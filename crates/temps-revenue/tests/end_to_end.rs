@@ -388,6 +388,12 @@ async fn a_customer_with_a_live_subscription_is_not_churned() {
     let cases = [
         // Comes back with a new subscription.
         [created, canceled, ("created", "sub_b", "trialing", now)],
+        // Keeps another one, whose last payment failed.
+        [
+            created,
+            ("created", "sub_b", "past_due", now - 90),
+            canceled,
+        ],
         // An update newer than the cancellation was already applied.
         [created, ("updated", "sub_a", "past_due", now), canceled],
     ];
@@ -400,15 +406,67 @@ async fn a_customer_with_a_live_subscription_is_not_churned() {
 }
 
 /// Only a cancellation is churn: an unpaid subscription can still recover.
+/// The order in which the two subscriptions' webhooks arrive does not matter.
 #[tokio::test]
-async fn an_unpaid_subscription_is_not_churn() {
+async fn a_customer_with_an_unpaid_subscription_is_not_churned() {
     let now = Utc::now().timestamp();
-    let webhooks = [
-        ("created", "sub_a", "active", now - 100),
-        ("updated", "sub_a", "unpaid", now),
+    let created_a = ("created", "sub_a", "active", now - 100);
+    let created_b = ("created", "sub_b", "active", now - 100);
+    let a_canceled = ("deleted", "sub_a", "canceled", now - 60);
+    let b_unpaid = ("updated", "sub_b", "unpaid", now - 30);
+    let b_canceled = ("deleted", "sub_b", "canceled", now);
+    let cases = [
+        (vec![b_unpaid], (1, 0, None)),
+        (vec![a_canceled, b_unpaid], (1, 0, None)),
+        (vec![b_unpaid, a_canceled], (1, 0, None)),
+        (vec![b_unpaid, a_canceled, b_canceled], (0, 1, Some(now))),
     ];
-    if let Some(result) = churn_after(&webhooks).await {
-        assert_eq!(result, (1, 0, None));
+    for (updates, expected) in cases {
+        let webhooks = [vec![created_a, created_b], updates].concat();
+        let Some(result) = churn_after(&webhooks).await else {
+            return;
+        };
+        assert_eq!(result, expected, "{webhooks:?}");
+    }
+}
+
+/// A subscription whose first payment never went through does not keep the
+/// customer active.
+#[tokio::test]
+async fn an_incomplete_subscription_does_not_hide_the_churn() {
+    let now = Utc::now().timestamp();
+    let created = ("created", "sub_a", "active", now - 100);
+    let canceled = ("deleted", "sub_a", "canceled", now - 60);
+    let incomplete = ("created", "sub_b", "incomplete", now - 30);
+    for webhooks in [
+        [created, canceled, incomplete],
+        [created, incomplete, canceled],
+    ] {
+        let Some(result) = churn_after(&webhooks).await else {
+            return;
+        };
+        assert_eq!(result, (0, 1, Some(now - 60)), "{webhooks:?}");
+    }
+}
+
+/// Churn is dated at the cancellation, not at a later update. A cancellation
+/// that arrives after a newer update is not projected; the update's time then
+/// stands in for it.
+#[tokio::test]
+async fn an_update_after_the_cancellation_does_not_hide_the_churn() {
+    let now = Utc::now().timestamp();
+    let created = ("created", "sub_a", "active", now - 100);
+    let canceled = ("deleted", "sub_a", "canceled", now - 60);
+    let updated = ("updated", "sub_a", "canceled", now - 30);
+    let cases = [
+        ([created, canceled, updated], now - 60),
+        ([created, updated, canceled], now - 30),
+    ];
+    for (webhooks, churned_at) in cases {
+        let Some(result) = churn_after(&webhooks).await else {
+            return;
+        };
+        assert_eq!(result, (0, 1, Some(churned_at)), "{webhooks:?}");
     }
 }
 

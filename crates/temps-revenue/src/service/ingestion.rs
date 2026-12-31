@@ -231,7 +231,7 @@ async fn persist_event(
 
     // After the subscription: churn is read from the projected rows.
     if let (Some(customer_ref), Some(_)) = (&event.customer_ref, event.subscription_status) {
-        project_customer_churn(txn, integration, customer_ref, event).await?;
+        project_customer_churn(txn, integration, customer_ref).await?;
     }
 
     Ok(PersistResult::Inserted)
@@ -275,15 +275,17 @@ async fn upsert_customer(
 /// Set or clear the customer's `churned_at` after a subscription lifecycle
 /// event.
 ///
-/// A cancellation that leaves the customer without a live subscription marks
-/// them churned at their latest cancellation, whatever order the webhooks
-/// arrived in. A customer with a live subscription is not churned, so one who
-/// comes back counts as active again.
+/// A customer whose subscriptions have all ended churned at their latest
+/// cancellation. One with an open subscription is not churned, so a customer
+/// who comes back counts as active again. An unpaid subscription is still
+/// open: it can recover. An incomplete one never started.
+///
+/// This reads the projected rows only, never the event at hand, so the order
+/// in which the webhooks of several subscriptions arrive does not matter.
 async fn project_customer_churn(
     txn: &DatabaseTransaction,
     integration: &IntegrationModel,
     customer_ref: &str,
-    event: &NormalizedEvent,
 ) -> Result<(), RevenueError> {
     // Row lock: providers cancel all of a customer's subscriptions at once.
     // Two such webhooks in flight must not each see the other's as live.
@@ -302,20 +304,21 @@ async fn project_customer_churn(
         .filter(revenue_subscriptions_state::Column::CustomerRef.eq(customer_ref))
         .all(txn)
         .await?;
-    let has_live = subscriptions
-        .iter()
-        .any(|s| matches!(s.status.as_str(), "active" | "trialing" | "past_due"));
+    let has_open = subscriptions.iter().any(|s| {
+        matches!(
+            s.status.as_str(),
+            "active" | "trialing" | "past_due" | "unpaid"
+        )
+    });
 
-    let churned_at = if has_live {
+    let churned_at = if has_open {
         None
-    } else if matches!(event.event_type, NormalizedEventType::SubscriptionCanceled) {
+    } else {
         subscriptions
             .iter()
-            .filter_map(|s| s.canceled_at)
+            .filter(|s| s.status == "canceled")
+            .filter_map(|s| s.canceled_at.or(s.last_event_at))
             .max()
-            .or(Some(event.occurred_at))
-    } else {
-        return Ok(());
     };
 
     if customer.churned_at != churned_at {
