@@ -15,6 +15,7 @@
 //! private authority: the rule covers authorities the browsers ship.
 
 use chrono::{DateTime, TimeDelta, Utc};
+use std::collections::VecDeque;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use x509_parser::x509::SubjectPublicKeyInfo;
 
@@ -106,31 +107,64 @@ fn der_sequence(contents: &[u8]) -> Vec<u8> {
     der
 }
 
-/// The name of an authority with a P-256 key on the way from the leaf of
-/// `chain` to a public root. Certificates of `chain` that are not on that way
-/// do not count.
+/// The name of an authority with a P-256 key that every way from the leaf of
+/// `chain` to a public root goes through. A bundle can offer several ways, with
+/// authorities signed by more than one root, and browsers take any they accept.
+/// Certificates of `chain` that are on no such way do not count.
 fn public_p256_authority<C: AsRef<[u8]>>(chain: &[C]) -> Option<String> {
     let certificates: Vec<X509Certificate<'_>> = chain
         .iter()
         .filter_map(|der| X509Certificate::from_der(der.as_ref()).ok())
         .map(|(_, certificate)| certificate)
         .collect();
-    let mut current = certificates.first()?;
-    let mut found = None;
-    // Bounded, because certificates can name each other as issuer.
-    for _ in 0..certificates.len() {
-        if let Some(root_is_p256) = signed_by_public_root(current) {
-            return found.or_else(|| root_is_p256.then(|| display_name(current.issuer())));
+    if way_to_a_public_root(&certificates, false).is_some() {
+        return None;
+    }
+    way_to_a_public_root(&certificates, true)?.p256_authority
+}
+
+/// How the first of some certificates leads to a root browsers ship.
+struct WayToPublicRoot {
+    /// The authority with a P-256 key on it that is closest to the first
+    /// certificate.
+    p256_authority: Option<String>,
+}
+
+/// The shortest way from the first of `certificates` to a public root, using
+/// authorities with a P-256 key only if `through_p256`. Each certificate is
+/// visited once, because certificates can name each other as issuer.
+fn way_to_a_public_root(
+    certificates: &[X509Certificate<'_>],
+    through_p256: bool,
+) -> Option<WayToPublicRoot> {
+    let mut to_visit = VecDeque::from([(certificates.first()?, None::<String>)]);
+    let mut unseen: Vec<&X509Certificate<'_>> = certificates.iter().skip(1).collect();
+    while let Some((current, p256_authority)) = to_visit.pop_front() {
+        match signed_by_public_root(current) {
+            Some(true) if through_p256 => {
+                return Some(WayToPublicRoot {
+                    p256_authority: p256_authority.or_else(|| Some(display_name(current.issuer()))),
+                });
+            }
+            Some(false) => return Some(WayToPublicRoot { p256_authority }),
+            Some(true) | None => {}
         }
-        current = certificates.iter().find(|authority| {
-            authority.subject().as_raw() == current.issuer().as_raw()
-                && current
+        unseen.retain(|authority| {
+            let p256 = is_p256(authority.public_key());
+            if (p256 && !through_p256)
+                || authority.subject().as_raw() != current.issuer().as_raw()
+                || current
                     .verify_signature(Some(authority.public_key()))
-                    .is_ok()
-        })?;
-        if found.is_none() && is_p256(current.public_key()) {
-            found = Some(display_name(current.subject()));
-        }
+                    .is_err()
+            {
+                return true;
+            }
+            let found = p256_authority
+                .clone()
+                .or_else(|| p256.then(|| display_name(authority.subject())));
+            to_visit.push_back((*authority, found));
+            false
+        });
     }
     None
 }
@@ -382,6 +416,97 @@ mod tests {
         chain_of_site.insert(1, unrelated[1].clone());
         let _root = testing::trust(&root);
         assert_eq!(early_distrust(&chain_of_site), None);
+    }
+
+    fn named(common_name: &str) -> DistinguishedName {
+        let mut name = DistinguishedName::new();
+        name.push(DnType::CommonName, common_name);
+        name
+    }
+
+    /// An authority's certificate, and the authority to sign with.
+    fn issued(
+        name: &str,
+        key: &KeyPair,
+        issuer: &Issuer<'_, KeyPair>,
+    ) -> (Vec<u8>, Issuer<'static, KeyPair>) {
+        let certificate = authority(named(name)).signed_by(key, issuer).unwrap();
+        let key = KeyPair::try_from(key.serialize_der()).unwrap();
+        (
+            certificate.der().to_vec(),
+            Issuer::new(authority(named(name)), key),
+        )
+    }
+
+    fn site(issuer: &Issuer<'_, KeyPair>) -> Vec<u8> {
+        let mut leaf = CertificateParams::new(vec!["app.example.com".to_string()]).unwrap();
+        leaf.not_after = after_the_date(1);
+        let key = KeyPair::generate_for(P384).unwrap();
+        leaf.signed_by(&key, issuer).unwrap().der().to_vec()
+    }
+
+    fn root(name: &str) -> (Vec<u8>, Issuer<'static, KeyPair>) {
+        let key = KeyPair::generate_for(P384).unwrap();
+        let certificate = authority(named(name)).self_signed(&key).unwrap();
+        (
+            certificate.der().to_vec(),
+            Issuer::new(authority(named(name)), key),
+        )
+    }
+
+    /// One authority, signed by a root that is gone and by a shipped one.
+    #[test]
+    fn a_cross_signed_authority_counts_whichever_comes_first() {
+        let (public, public_root) = root("Public Root");
+        let (_, retired_root) = root("Retired Root");
+        let key = KeyPair::generate_for(P256).unwrap();
+        let (by_retired, _) = issued("EX1", &key, &retired_root);
+        let (by_public, ex1) = issued("EX1", &key, &public_root);
+        let leaf = site(&ex1);
+        let _root = testing::trust(&public);
+        for bundle in [
+            [leaf.clone(), by_retired.clone(), by_public.clone()],
+            [leaf.clone(), by_public.clone(), by_retired.clone()],
+        ] {
+            let distrust = early_distrust(&bundle).expect("refused before it expires");
+            assert_eq!(distrust.authority, "EX1");
+        }
+        assert_eq!(early_distrust(&[leaf, by_retired]), None);
+    }
+
+    /// Browsers take the way without a P-256 authority when there is one.
+    #[test]
+    fn a_second_way_without_a_p256_authority_keeps_the_trust() {
+        let (public, public_root) = root("Public Root");
+        let old_key = KeyPair::generate_for(P256).unwrap();
+        let (old, old_authority) = issued("Old Authority", &old_key, &public_root);
+        let key = KeyPair::generate_for(P384).unwrap();
+        let (through_old, _) = issued("EX1", &key, &old_authority);
+        let (direct, ex1) = issued("EX1", &key, &public_root);
+        let leaf = site(&ex1);
+        let _root = testing::trust(&public);
+
+        let only_way = [leaf.clone(), through_old.clone(), old.clone()];
+        let distrust = early_distrust(&only_way).expect("refused before it expires");
+        assert_eq!(distrust.authority, "Old Authority");
+        assert_eq!(early_distrust(&[leaf, through_old, old, direct]), None);
+    }
+
+    /// Certificates that signed each other lead nowhere, and end the search.
+    #[test]
+    fn authorities_that_signed_each_other_are_not_followed_forever() {
+        let (_, start) = root("Start");
+        let first = KeyPair::generate_for(P256).unwrap();
+        let second = KeyPair::generate_for(P256).unwrap();
+        let (_, as_first) = issued("First", &first, &start);
+        let (_, as_second) = issued("Second", &second, &start);
+        let (first_by_second, _) = issued("First", &first, &as_second);
+        let (second_by_first, _) = issued("Second", &second, &as_first);
+        let _root = testing::trust_the_example_root();
+        assert_eq!(
+            early_distrust(&[site(&as_first), first_by_second, second_by_first]),
+            None
+        );
     }
 
     /// Every root browsers ship can be compared with, by name and key.
