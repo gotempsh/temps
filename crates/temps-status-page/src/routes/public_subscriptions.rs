@@ -31,12 +31,12 @@ use axum::{
     Form, Router,
 };
 use serde::Deserialize;
-use temps_core::public_status_page::{NOT_FOUND_HTML, SECURITY_HEADERS, STATUS_HOST_HEADER};
+use temps_core::public_status_page::{SECURITY_HEADERS, STATUS_HOST_HEADER};
 
 use super::public::PublicRateLimiter;
 use crate::services::page_access::PageAccessService;
 use crate::services::public_pages::render::render_notice_page;
-use crate::services::public_pages::{is_well_formed_slug, PublishedSnapshot, StatusSnapshotCache};
+use crate::services::public_pages::{PageMiss, PublishedSnapshot, StatusSnapshotCache};
 use crate::services::subscribers::tokens::is_well_formed_token;
 use crate::services::subscribers::{PublicOutcome, StatusPageSubscriberService};
 
@@ -129,29 +129,21 @@ fn html(status: StatusCode, body: String) -> Response {
     )
 }
 
-fn not_found() -> Response {
-    harden(
-        (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            NOT_FOUND_HTML,
-        )
-            .into_response(),
-    )
+fn missing(miss: PageMiss) -> Response {
+    harden(super::public::missing(miss, false))
 }
 
-fn find(
+async fn find(
     state: &PublicSubscriptionState,
     headers: &HeaderMap,
     slug: &str,
-) -> Option<(Arc<PublishedSnapshot>, Option<String>)> {
+) -> Result<(Arc<PublishedSnapshot>, Option<String>), PageMiss> {
     let host = custom_host(headers);
-    let snapshot = is_well_formed_slug(slug)
-        .then(|| state.cache.get(slug))
-        .flatten()
-        .filter(|snapshot| snapshot.serves_host(host.as_deref()))
-        .filter(|snapshot| snapshot.accepts_subscriptions())?;
-    Some((snapshot, host))
+    let snapshot = state.cache.find(slug, host.as_deref()).await?;
+    if !snapshot.accepts_subscriptions() {
+        return Err(PageMiss::NotFound);
+    }
+    Ok((snapshot, host))
 }
 
 fn message(
@@ -291,7 +283,7 @@ async fn rate_limit(
         (status = 401, description = "The page is password-protected and not unlocked", content_type = "text/html"),
         (status = 404, description = "No published status page taking subscriptions at this URL"),
         (status = 429, description = "Rate limited"),
-        (status = 503, description = "The page cannot take more subscriptions", content_type = "text/html"),
+        (status = 503, description = "The page cannot take more subscriptions, or the status pages are not loaded yet; retry", content_type = "text/html"),
     ),
     tag = "Status Page"
 )]
@@ -301,8 +293,9 @@ pub async fn subscribe(
     Path(slug): Path<String>,
     form: Result<Form<SubscribeForm>, FormRejection>,
 ) -> Response {
-    let Some((snapshot, host)) = find(&state, &headers, &slug) else {
-        return not_found();
+    let (snapshot, host) = match find(&state, &headers, &slug).await {
+        Ok(found) => found,
+        Err(miss) => return missing(miss),
     };
     // On a protected page only a visitor who typed the password sees the
     // form; anyone else gets the password form (ADR 108 D2).
@@ -335,6 +328,7 @@ pub async fn subscribe(
     responses(
         (status = 200, description = "Page with a confirm button", content_type = "text/html"),
         (status = 404, description = "Unknown page or malformed link"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -343,8 +337,9 @@ pub async fn confirm_form(
     headers: HeaderMap,
     Path((slug, token)): Path<(String, String)>,
 ) -> Response {
-    let Some((snapshot, host)) = find(&state, &headers, &slug) else {
-        return not_found();
+    let (snapshot, host) = match find(&state, &headers, &slug).await {
+        Ok(found) => found,
+        Err(miss) => return missing(miss),
     };
     if !is_well_formed_token(&token) {
         return outcome_page(
@@ -380,6 +375,7 @@ pub async fn confirm_form(
         (status = 200, description = "Subscription confirmed", content_type = "text/html"),
         (status = 404, description = "Unknown page, or the link expired or was used"),
         (status = 429, description = "Rate limited"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -388,8 +384,9 @@ pub async fn confirm(
     headers: HeaderMap,
     Path((slug, token)): Path<(String, String)>,
 ) -> Response {
-    let Some((snapshot, host)) = find(&state, &headers, &slug) else {
-        return not_found();
+    let (snapshot, host) = match find(&state, &headers, &slug).await {
+        Ok(found) => found,
+        Err(miss) => return missing(miss),
     };
     if !is_well_formed_token(&token) {
         return outcome_page(
@@ -417,6 +414,7 @@ pub async fn confirm(
     responses(
         (status = 200, description = "Page with an unsubscribe button", content_type = "text/html"),
         (status = 404, description = "Unknown page or malformed link"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -425,8 +423,9 @@ pub async fn unsubscribe_form(
     headers: HeaderMap,
     Path((slug, token)): Path<(String, String)>,
 ) -> Response {
-    let Some((snapshot, host)) = find(&state, &headers, &slug) else {
-        return not_found();
+    let (snapshot, host) = match find(&state, &headers, &slug).await {
+        Ok(found) => found,
+        Err(miss) => return missing(miss),
     };
     if !is_well_formed_token(&token) {
         return outcome_page(
@@ -462,6 +461,7 @@ pub async fn unsubscribe_form(
         (status = 200, description = "Unsubscribed (also for a link already used)", content_type = "text/html"),
         (status = 404, description = "Unknown page or malformed link"),
         (status = 429, description = "Rate limited"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -470,8 +470,9 @@ pub async fn unsubscribe(
     headers: HeaderMap,
     Path((slug, token)): Path<(String, String)>,
 ) -> Response {
-    let Some((snapshot, host)) = find(&state, &headers, &slug) else {
-        return not_found();
+    let (snapshot, host) = match find(&state, &headers, &slug).await {
+        Ok(found) => found,
+        Err(miss) => return missing(miss),
     };
     if !is_well_formed_token(&token) {
         return outcome_page(

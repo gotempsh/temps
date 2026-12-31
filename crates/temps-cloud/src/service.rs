@@ -2158,68 +2158,62 @@ impl CloudService {
 
     pub async fn shutdown(&self) {
         let _ = self.cancel.send(true);
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(task) = task {
-            await_task_shutdown(task, "managed telemetry mirror", SHUTDOWN_TASK_TIMEOUT).await;
-        }
-        let backup_task = self
-            .backup_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(task) = backup_task {
-            await_task_shutdown(task, "Cloud backup mirror", SHUTDOWN_TASK_TIMEOUT).await;
-        }
-        let rotation_task = self
-            .backup_credential_rotation_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(task) = rotation_task {
-            await_task_shutdown(
-                task,
+        let take = |task: &Mutex<Option<tokio::task::JoinHandle<()>>>| {
+            task.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        };
+        let tasks = [
+            (take(&self.task), "managed telemetry mirror"),
+            (take(&self.backup_task), "Cloud backup mirror"),
+            (
+                take(&self.backup_credential_rotation_task),
                 "Cloud backup credential rotation",
-                SHUTDOWN_TASK_TIMEOUT,
-            )
-            .await;
-        }
-        let heartbeat_task = self
-            .heartbeat_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(task) = heartbeat_task {
-            await_task_shutdown(task, "Cloud heartbeat sender", SHUTDOWN_TASK_TIMEOUT).await;
-        }
-        let console_session_task = self
-            .console_session_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(task) = console_session_task {
-            await_task_shutdown(
-                task,
+            ),
+            (take(&self.heartbeat_task), "Cloud heartbeat sender"),
+            (
+                take(&self.console_session_task),
                 "Temps Cloud console session checker",
-                SHUTDOWN_TASK_TIMEOUT,
-            )
-            .await;
-        }
-        let console_proxy_task = self
+            ),
+        ];
+        let console_proxy = self
             .console_proxy_task
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some((task, stop)) = console_proxy_task {
-            // The worker answers this with `GoingAway` on its open streams so
-            // Cloud can tell browsers to retry (ADR-045 §3).
-            let _ = stop.send(true);
-            await_task_shutdown(task, "Cloud console-proxy worker", SHUTDOWN_TASK_TIMEOUT).await;
-        }
+        stop_tasks(console_proxy, tasks, SHUTDOWN_TASK_TIMEOUT).await;
     }
+}
+
+/// Tell the console-proxy worker to stop, then wait for it and for `tasks`,
+/// which have been told already, all at once. A caller that gives the whole
+/// shutdown one deadline loses the last of several waits in a row, so none
+/// may come before the signal or add to another.
+async fn stop_tasks(
+    console_proxy: Option<(tokio::task::JoinHandle<()>, watch::Sender<bool>)>,
+    tasks: impl IntoIterator<Item = (Option<tokio::task::JoinHandle<()>>, &'static str)>,
+    timeout: Duration,
+) {
+    let mut waits: Vec<_> = tasks
+        .into_iter()
+        .filter_map(|(task, name)| Some((task?, name)))
+        .collect();
+    // Kept until the end: the worker also stops when its sender is gone.
+    let mut stop_signal = None;
+    if let Some((task, stop)) = console_proxy {
+        // The worker answers this with `GoingAway` on its open streams so
+        // Cloud can tell browsers to retry (ADR-045 §3).
+        let _ = stop.send(true);
+        stop_signal = Some(stop);
+        waits.push((task, "Cloud console-proxy worker"));
+    }
+    // One deadline for all: they stop side by side whichever is awaited first.
+    let deadline = tokio::time::Instant::now() + timeout;
+    for (task, name) in waits {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        await_task_shutdown(task, name, left).await;
+    }
+    drop(stop_signal);
 }
 
 async fn await_task_shutdown(
@@ -2438,6 +2432,28 @@ fn health_name(health: &temps_cloud_client::MirrorHealth) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_tasks_neither_delay_the_console_proxy_signal_nor_add_up() {
+        let started = tokio::time::Instant::now();
+        let (stop, mut stopped) = watch::channel(false);
+        let (told, when_told) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+            let _ = told.send(started.elapsed());
+        });
+        let slow = || Some(tokio::spawn(std::future::pending::<()>()));
+
+        stop_tasks(
+            Some((worker, stop)),
+            [(slow(), "one"), (None, "never started"), (slow(), "two")],
+            Duration::from_secs(6),
+        )
+        .await;
+
+        assert!(when_told.await.unwrap() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(7));
+    }
 
     #[test]
     fn inactive_subscription_requires_renewal_instead_of_retry() {

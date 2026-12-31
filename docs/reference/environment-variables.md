@@ -35,6 +35,12 @@ All use `TEMPS_` prefix:
 | `TEMPS_LOG_LEVEL` | -- | No |
 | `TEMPS_DB_STARTUP_WAIT` | `120` | No -- seconds `temps serve` keeps retrying an unreachable database at startup (exponential backoff, one log line per attempt) before it exits; `0` tries once. Bootstrap-time: it is read before any database connection exists. |
 
+Set by systemd, never by an operator or by Temps:
+
+| Variable | Default | Required |
+|---|---|---|
+| `LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES` | unset | No -- the `sd_listen_fds(3)` protocol a `.socket` unit uses to pass listening sockets to the service ([ADR-017 amendment](../adr/017-split-proxy-console-processes.md#amendment-2026-12-30-systemd-holds-the-console-listeners)). Bootstrap: the sockets have to be claimed before any thread or child process exists, and there is no other channel the variables could arrive through. Read once at the start of the process, honoured only when `LISTEN_PID` is this process, and removed from the environment so that no child inherits them. They carry sockets, not configuration: which addresses the console listens on is still decided by its flags |
+
 ## Host-level operator policy and debug toggles
 
 These are not bootstrap config and not per-tenant: each entry says why it is host-level operator policy (or a debug aid) rather than a per-record setting. They are not a precedent: new runtime configuration is a column, never a new variable.
