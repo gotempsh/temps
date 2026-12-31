@@ -288,9 +288,20 @@ test('AI access that could not be read is said, and read again from here', async
   const retry = await screen.findByRole('button', { name: /retry/i })
   broken = false
   fireEvent.click(retry)
+  // Until the answer is in, the page says that it reads again.
+  expect(
+    await screen.findByRole('status', {
+      name: "Reading the plugin's AI access again",
+    })
+  ).toBeTruthy()
   expect(
     await screen.findByText('AI access is off for this plugin')
   ).toBeTruthy()
+  expect(
+    screen.queryByRole('status', {
+      name: "Reading the plugin's AI access again",
+    })
+  ).toBeNull()
   expect(screen.queryByRole('button', { name: /retry/i })).toBeNull()
   // Asking again left the choice where the reader put it.
   expect(chosen('Look only')).toBe('true')
@@ -324,10 +335,17 @@ test('a choice made while the plugin could not be asked survives asking again', 
   fireEvent.click(screen.getByRole('radio', { name: 'Ask before each change' }))
   down = false
   fireEvent.click(await screen.findByRole('button', { name: /retry/i }))
+  // Until the plugin answers, the page says that it asks again.
+  expect(
+    await screen.findByRole('status', { name: 'Asking the plugin again' })
+  ).toBeTruthy()
   // Its own tools are offered now, and not chosen for the reader.
   expect(
     await screen.findByRole('radio', { name: 'Act on its own' })
   ).toBeTruthy()
+  expect(
+    screen.queryByRole('status', { name: 'Asking the plugin again' })
+  ).toBeNull()
   expect(chosen('Ask before each change')).toBe('true')
   expect(await prompt()).not.toContain('--plugin reports')
 })
@@ -463,6 +481,44 @@ test('a read that got no answer does not keep the page waiting', async () => {
   expect(await prompt()).toContain('--plugin reports')
   expect(screen.getByText("This plugin's AI access unavailable")).toBeTruthy()
   expect(screen.getByRole('button', { name: /retry/i })).toBeTruthy()
+})
+
+test('a browser that reports no connection does not keep the page waiting', async () => {
+  onlineManager.setOnline(false)
+  try {
+    // The instance answers all the same: it is on this machine.
+    page()
+    expect(
+      await screen.findByRole('radio', { name: 'Act on its own' })
+    ).toBeTruthy()
+    expect(chosen('Act on its own')).toBe('true')
+    expect(screen.getByText(/1 of its 3 tools/)).toBeTruthy()
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
+test('with no connection the reads fail, and are said with a retry', async () => {
+  onlineManager.setOnline(false)
+  try {
+    const unreachable = () => {
+      throw new TypeError('Failed to fetch')
+    }
+    page({
+      'GET /x/plugins/reports/ai-tools': unreachable,
+      'POST /x/reports/mcp': unreachable,
+    })
+    expect(
+      await screen.findByText("This plugin's own tools unavailable")
+    ).toBeTruthy()
+    expect(screen.getByText("This plugin's AI access unavailable")).toBeTruthy()
+    // The choices through Temps are there all the same.
+    expect(chosen('Look only')).toBe('true')
+    expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
+    expect(screen.getAllByRole('button', { name: /retry/i })).toHaveLength(2)
+  } finally {
+    onlineManager.setOnline(true)
+  }
 })
 
 test('nothing is read again behind the reader while the page is open', async () => {

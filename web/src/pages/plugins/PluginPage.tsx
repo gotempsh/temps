@@ -294,7 +294,7 @@ function PluginFrame() {
           <PluginConnectAgent name={plugin.name} displayName={displayName} />
           <PluginAiTools
             name={plugin.name}
-            onConnect={() => navigate(pluginConnectUrl(plugin.name))}
+            connectUrl={pluginConnectUrl(plugin.name)}
             // Each navigation has a key of its own, so following the link
             // again after closing the dialog opens it again.
             openForLink={

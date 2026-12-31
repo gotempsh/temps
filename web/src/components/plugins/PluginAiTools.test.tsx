@@ -41,7 +41,7 @@ function mount(
   open = true,
   role = 'admin',
   defaultOpen = false,
-  onConnect?: () => void
+  connectUrl?: string
 ) {
   const client = new QueryClient({
     defaultOptions: {
@@ -71,7 +71,7 @@ function mount(
           <PluginAiTools
             name="reports"
             openForLink={defaultOpen ? 'entry' : null}
-            onConnect={onConnect}
+            connectUrl={connectUrl}
           />
         </MemoryRouter>
       </AuthContext.Provider>
@@ -307,36 +307,39 @@ test('does not request or show admin consent settings for non-administrators', a
 
 test('says coding agents use the tools too, and leads to connecting one', async () => {
   mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
-  let connecting = 0
-  const view = mount(true, 'admin', false, () => connecting++)
+  const view = mount(true, 'admin', false, '/connect/reports')
   const said = view.getByText(/coding agents connected through Temps/)
   // Turning it off does not reach an agent connected to the plugin itself.
   expect(said.textContent).toContain(
     'keeps access until its API key is deleted'
   )
-  fireEvent.click(await view.findByRole('button', { name: 'Connect agent' }))
-  expect(connecting).toBe(1)
+  // A link: it can be opened in another tab, or its address copied.
+  const connect = await view.findByRole('link', { name: 'Connect agent' })
+  expect(connect.getAttribute('href')).toBe('/connect/reports')
+  fireEvent.click(connect)
   await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())
 })
 
 test('a choice that is not saved yet is not left behind for connecting an agent', async () => {
   mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
-  let connecting = 0
-  const view = mount(true, 'admin', false, () => connecting++)
-  const connect = (await view.findByRole('button', {
-    name: 'Connect agent',
-  })) as HTMLButtonElement
+  const view = mount(true, 'admin', false, '/connect/reports')
+  await view.findByRole('link', { name: 'Connect agent' })
   const allow = view.getByRole('checkbox', {
     name: /Allow AI to use these tools/,
   })
   fireEvent.click(allow)
-  expect(connect.disabled).toBe(true)
-  fireEvent.click(connect)
-  expect(connecting).toBe(0)
+  // Nothing leads away while the choice is pending.
+  expect(view.queryByRole('link', { name: 'Connect agent' })).toBeNull()
+  const held = view.getByRole('button', {
+    name: 'Connect agent',
+  }) as HTMLButtonElement
+  expect(held.disabled).toBe(true)
+  expect(held.title).toBe('Save the change first')
+  fireEvent.click(held)
   expect(view.getByRole('dialog')).toBeTruthy()
   // Put back as it was saved, nothing is pending.
   fireEvent.click(allow)
-  expect(connect.disabled).toBe(false)
+  expect(view.getByRole('link', { name: 'Connect agent' })).toBeTruthy()
 })
 
 test('a plugin without tools offers no agent to connect', async () => {
@@ -344,7 +347,8 @@ test('a plugin without tools offers no agent to connect', async () => {
     'GET /x/plugins/reports/ai-tools': () =>
       jsonResponse({ ...settings, tools: [] }),
   })
-  const view = mount(true, 'admin', false, () => {})
+  const view = mount(true, 'admin', false, '/connect/reports')
   await view.findByText('This plugin declares no AI tools.')
+  expect(view.queryByRole('link', { name: 'Connect agent' })).toBeNull()
   expect(view.queryByRole('button', { name: 'Connect agent' })).toBeNull()
 })

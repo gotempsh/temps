@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Bot } from 'lucide-react'
+import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
@@ -74,7 +75,7 @@ export function PluginAiTools({
   name,
   openForLink = null,
   historyStep = null,
-  onConnect,
+  connectUrl,
   className,
 }: {
   name: string
@@ -94,8 +95,8 @@ export function PluginAiTools({
    * dialog is open.
    */
   historyStep?: string | null
-  /** Opens the prompt that connects an agent to these tools. */
-  onConnect?: () => void
+  /** Where an agent is connected to these tools. */
+  connectUrl?: string
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
@@ -322,22 +323,26 @@ export function PluginAiTools({
                     Claude Code, Codex and other agents use these tools over
                     MCP.
                   </p>
-                  {onConnect && (
-                    <Button
-                      variant="outline"
-                      size="sm"
+                  {connectUrl &&
+                    (dirty ? (
                       // It leaves this page, and a choice not saved yet
                       // would be left behind with it.
-                      disabled={dirty}
-                      title={dirty ? 'Save the change first' : undefined}
-                      onClick={() => {
-                        setOpen(null)
-                        onConnect()
-                      }}
-                    >
-                      Connect agent
-                    </Button>
-                  )}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled
+                        title="Save the change first"
+                      >
+                        Connect agent
+                      </Button>
+                    ) : (
+                      // A link, so it can be opened elsewhere or copied.
+                      <Button asChild variant="outline" size="sm">
+                        <Link to={connectUrl} onClick={() => setOpen(null)}>
+                          Connect agent
+                        </Link>
+                      </Button>
+                    ))}
                 </div>
               )}
             </div>

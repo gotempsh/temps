@@ -73,8 +73,12 @@ function eventData(text: string): string[] {
 export async function answersInitialize(response: Response): Promise<boolean> {
   const reader = response.body?.getReader()
   if (!reader) return false
+  // A media type is the same in any case.
   const stream =
-    response.headers.get('content-type')?.includes('text/event-stream') ?? false
+    response.headers
+      .get('content-type')
+      ?.toLowerCase()
+      .includes('text/event-stream') ?? false
   const decoder = new TextDecoder()
   let text = ''
   let read = 0

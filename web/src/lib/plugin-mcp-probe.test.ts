@@ -14,7 +14,7 @@ const INITIALIZED = {
   result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } },
 }
 
-const events = (...chunks: string[]) =>
+const eventsAs = (type: string, ...chunks: string[]) =>
   new Response(
     new ReadableStream<Uint8Array>({
       start(controller) {
@@ -23,8 +23,9 @@ const events = (...chunks: string[]) =>
         controller.close()
       },
     }),
-    { headers: { 'Content-Type': 'text/event-stream' } }
+    { headers: { 'Content-Type': type } }
   )
+const events = (...chunks: string[]) => eventsAs('text/event-stream', ...chunks)
 
 test('asks the plugin the way an app does first, at its own endpoint', async () => {
   let asked: { accept: string | null; body: unknown } | undefined
@@ -234,6 +235,12 @@ test('an answer sent as events is read up to the answer, in whatever parts it co
         answer.slice(0, 20),
         answer.slice(20)
       )
+    )
+  ).toBe(true)
+  // A media type is the same however it is cased.
+  expect(
+    await answersInitialize(
+      eventsAs('Text/Event-Stream; charset=utf-8', answer)
     )
   ).toBe(true)
   // An answer whose last event was never ended.

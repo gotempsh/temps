@@ -28,6 +28,14 @@ import { useEffect } from 'react'
 import { Link, useParams } from 'react-router'
 
 /**
+ * A browser that reports no connection holds a read back until it reports
+ * one, and the page would wait with it. The instance is often on the same
+ * machine or network and answers regardless, so the reads are sent: one
+ * that cannot arrive fails, and is said with a retry like any other.
+ */
+const READ_WHATEVER_THE_BROWSER_SAYS = 'always'
+
+/**
  * Give a coding agent one plugin's tools: what the agent may do, what is
  * missing on this instance for that, and the prompt that connects it.
  */
@@ -86,10 +94,15 @@ function PluginConnect({ name }: { name: string }) {
     refetchOnMount: 'always',
     // While the page is open, only a retry the reader presses reads again.
     refetchOnReconnect: false,
+    networkMode: READ_WHATEVER_THE_BROWSER_SAYS,
   })
   // Only a plugin that serves MCP itself gives an agent its tools directly.
   const named = connectsDirectly(name)
-  const serves = useQuery({ ...pluginServesMcpOptions(name), enabled: named })
+  const serves = useQuery({
+    ...pluginServesMcpOptions(name),
+    enabled: named,
+    networkMode: READ_WHATEVER_THE_BROWSER_SAYS,
+  })
   // The choice starts from what the plugin has, so it is not offered before
   // both answered for this visit: the header of the plugin's page shares the
   // tools read, and what it left, a failure or an older list, is not that.
@@ -109,6 +122,11 @@ function PluginConnect({ name }: { name: string }) {
   const unread = isAdmin && tools.isError
   const known = isAdmin && !tools.isError ? tools.data : undefined
   const off = known !== undefined && !known.enabled
+  // Past the wait above, a read with nothing to show is one the reader
+  // asked for again. Its failure is no longer the latest word, and the
+  // answer is not in yet: that is said where the failure was.
+  const askingAgain = named && serves.isPending
+  const readingAgain = isAdmin && tools.isPending
   return (
     <>
       {serves.isError && (
@@ -119,6 +137,7 @@ function PluginConnect({ name }: { name: string }) {
           retrying={serves.isFetching}
         />
       )}
+      {askingAgain && <Again label="Asking the plugin again" />}
       {unread && (
         <ReadFailure
           resource="This plugin's AI access"
@@ -127,6 +146,7 @@ function PluginConnect({ name }: { name: string }) {
           retrying={tools.isFetching}
         />
       )}
+      {readingAgain && <Again label="Reading the plugin's AI access again" />}
       <ConnectAgentPanel
         plugin={name}
         servesMcp={serves.data === true}
@@ -149,6 +169,15 @@ function PluginConnect({ name }: { name: string }) {
         }
       />
     </>
+  )
+}
+
+/** In place of a failure while what failed is asked again. */
+function Again({ label }: { label: string }) {
+  return (
+    <div role="status" aria-label={label}>
+      <Skeleton className="h-24 w-full" />
+    </div>
   )
 }
 

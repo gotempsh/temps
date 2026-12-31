@@ -314,7 +314,9 @@ test('AI access leads to the page that connects an agent', async () => {
   )
   fireEvent.click(await screen.findByRole('button', { name: /AI access/ }))
   const dialog = within(await screen.findByRole('dialog'))
-  fireEvent.click(await dialog.findByRole('button', { name: 'Connect agent' }))
+  const connect = await dialog.findByRole('link', { name: 'Connect agent' })
+  expect(connect.getAttribute('href')).toBe('/settings/plugins/reports/connect')
+  fireEvent.click(connect)
   await waitFor(() =>
     expect(screen.getByTestId('address').textContent).toBe(
       '/settings/plugins/reports/connect'
