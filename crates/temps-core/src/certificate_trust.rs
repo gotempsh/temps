@@ -116,11 +116,23 @@ fn public_p256_authority<C: AsRef<[u8]>>(chain: &[C]) -> Option<String> {
         .filter_map(|der| X509Certificate::from_der(der.as_ref()).ok())
         .map(|(_, certificate)| certificate)
         .collect();
-    let issuers: Vec<Vec<usize>> = certificates
-        .iter()
-        .map(|certificate| issuers_of(certificate, &certificates))
-        .collect();
-    let root_is_p256: Vec<Option<bool>> = certificates.iter().map(signed_by_public_root).collect();
+    // Whoever presents the chain decides what is in it, and signatures are slow
+    // to check: only those of certificates above the leaf are.
+    let mut issuers = vec![Vec::new(); certificates.len()];
+    let mut root_is_p256 = vec![None; certificates.len()];
+    let mut above_leaf = vec![0];
+    let mut next = 0;
+    while let Some(&index) = above_leaf.get(next) {
+        let certificate = certificates.get(index)?;
+        root_is_p256[index] = signed_by_public_root(certificate);
+        issuers[index] = issuers_of(certificate, &certificates);
+        for issuer in &issuers[index] {
+            if !above_leaf.contains(issuer) {
+                above_leaf.push(*issuer);
+            }
+        }
+        next += 1;
+    }
 
     // An authority that expires by then keeps nothing trusted.
     let lasts = |index: usize| {
@@ -134,20 +146,18 @@ fn public_p256_authority<C: AsRef<[u8]>>(chain: &[C]) -> Option<String> {
     {
         return None;
     }
-    ways_up(&issuers, 0, |_| true)
-        .into_iter()
-        .find_map(|index| {
-            let certificate = &certificates[index];
-            let leads_to_a_root = || {
-                ways_up(&issuers, index, |_| true)
-                    .iter()
-                    .any(|above| root_is_p256[*above].is_some())
-            };
-            if index != 0 && is_p256(certificate.public_key()) && leads_to_a_root() {
-                return Some(display_name(certificate.subject()));
-            }
-            (root_is_p256[index] == Some(true)).then(|| display_name(certificate.issuer()))
-        })
+    above_leaf.into_iter().find_map(|index| {
+        let certificate = &certificates[index];
+        let leads_to_a_root = || {
+            ways_up(&issuers, index, |_| true)
+                .iter()
+                .any(|above| root_is_p256[*above].is_some())
+        };
+        if index != 0 && is_p256(certificate.public_key()) && leads_to_a_root() {
+            return Some(display_name(certificate.subject()));
+        }
+        (root_is_p256[index] == Some(true)).then(|| display_name(certificate.issuer()))
+    })
 }
 
 /// Where the authorities that signed `certificate` are in `certificates`,
