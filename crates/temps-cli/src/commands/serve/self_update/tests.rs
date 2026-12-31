@@ -199,6 +199,7 @@ fn updater(dir: &Path, disabled_by_flag: bool, supervisor: SupervisorKind) -> Bi
         // `handoff` has the successor-mode and failure-path ones.
         handoff: None,
         systemd_notify: Arc::new(RwLock::new(None)),
+        exit: ExitSignal::new(),
     }
 }
 

@@ -253,6 +253,29 @@ impl ProxyCommand {
         )
     }
 
+    /// The configuration this proxy shares with the console. `--data-dir` is
+    /// where the encryption key and the auth secret are, and
+    /// `ServerConfig::new` looks for them in `TEMPS_DATA_DIR`, so the flag is
+    /// bridged into it as `temps serve` does, before anything resolves the
+    /// directory. Without that the proxy looked for the keys in `~/.temps`.
+    fn server_config(&self, database_url: &str) -> anyhow::Result<ServerConfig> {
+        if let Some(dir) = &self.data_dir {
+            std::env::set_var("TEMPS_DATA_DIR", dir);
+        }
+        crate::server_secrets::checking_for_a_missing_key(
+            database_url,
+            std::time::Duration::ZERO,
+            || {
+                ServerConfig::new(
+                    self.address.clone(),
+                    database_url.to_string(),
+                    self.tls_address.clone(),
+                    self.console_address.clone(),
+                )
+            },
+        )
+    }
+
     pub fn execute_with_gates(
         self,
         ip_gate_builder: Option<FallibleProjectIpGateBuilder>,
@@ -293,18 +316,7 @@ impl ProxyCommand {
             );
         }
 
-        let serve_config = Arc::new(crate::server_secrets::checking_for_a_missing_key(
-            &database_url,
-            std::time::Duration::ZERO,
-            || {
-                temps_config::ServerConfig::new(
-                    self.address.clone(),
-                    database_url.clone(),
-                    self.tls_address.clone(),
-                    self.console_address.clone(),
-                )
-            },
-        )?);
+        let serve_config = Arc::new(self.server_config(&database_url)?);
 
         let cookie_crypto = Arc::new(temps_core::CookieCrypto::new(&serve_config.auth_secret)?);
         let mut server_keys = crate::key_providers::ServerKeys::new(
@@ -1216,6 +1228,74 @@ mod on_demand_callback_tests {
             "a domain absent from the latest load must be cleared"
         );
         assert!(manager.get_sleeping_environment("b.example.com").is_some());
+    }
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    /// Set in the re-executed test binary: the `--data-dir` to pass.
+    const CHILD_DATA_DIR: &str = "TEMPS_TEST_PROXY_DATA_DIR";
+
+    /// Not a test of its own: the process
+    /// [`the_encryption_key_is_read_from_the_data_dir_flag`] starts, because
+    /// resolving the data directory changes the process environment.
+    #[test]
+    fn data_dir_flag_process() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            proxy: super::ProxyCommand,
+        }
+
+        let Ok(data_dir) = std::env::var(CHILD_DATA_DIR) else {
+            return;
+        };
+        let cli = TestCli::parse_from(["temps", "--data-dir", &data_dir]);
+        let config = cli
+            .proxy
+            .server_config("postgres://127.0.0.1:1/temps")
+            .expect("server config");
+        println!("data_dir={}", config.data_dir.display());
+        println!("encryption_key={}", config.encryption_key);
+    }
+
+    #[test]
+    fn the_encryption_key_is_read_from_the_data_dir_flag() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(data_dir.path().join("encryption_key"), key).unwrap();
+        std::fs::write(data_dir.path().join("auth_secret"), key).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::proxy::data_dir_tests::data_dir_flag_process",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", home.path())
+            .env(CHILD_DATA_DIR, data_dir.path())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            printed.contains(&format!("data_dir={}", data_dir.path().display())),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(&format!("encryption_key={key}")),
+            "{printed}"
+        );
+        assert_eq!(
+            std::fs::read_dir(home.path()).unwrap().count(),
+            0,
+            "no keys may be created in the home directory"
+        );
     }
 }
 

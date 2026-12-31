@@ -6,6 +6,7 @@
 //! adapters wired into Traefik discovery.
 
 use super::*;
+use futures::FutureExt;
 
 /// Start the console's background services.
 pub(super) async fn start_background_services(

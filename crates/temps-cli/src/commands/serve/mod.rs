@@ -6,6 +6,7 @@ mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
 mod env_var_encryption;
+mod exit_signal;
 mod git_credential_encryption;
 mod internal_routing;
 mod listener_probe;
@@ -15,6 +16,7 @@ mod private_ingress;
 pub(crate) mod proxy;
 pub(crate) mod self_update;
 mod shutdown;
+mod split_restart;
 pub(crate) mod startup_failure;
 pub(crate) mod stateless;
 mod static_files;
@@ -1385,12 +1387,10 @@ impl ServeCommand {
         // sibling `temps proxy` keeps serving :80/:443 on the binary it already
         // exec'd, so the operator has to restart it separately to converge —
         // stated up front rather than discovered as version skew later.
-        let self_update_caveat = (self.role == ServeRole::Console).then(|| {
-            "This process runs the console only (ADR-017 split topology). The separate \
-             `temps proxy` service keeps serving traffic on the binary it started with — \
-             restart it too once the console is back to finish the upgrade."
-                .to_string()
-        });
+        let self_update_caveat = (self.role == ServeRole::Console)
+            .then(|| split_restart::caveat(&topology::console_listener_addresses(&serve_config)));
+        // What ends this process, shared by everything in it that serves.
+        let exit = exit_signal::ExitSignal::new();
         // Turns true once this process's proxy holds its public listeners;
         // the self-updater waits for it (issue #2251).
         let listeners_bound = temps_proxy::fatal_service::ListenersBound::new();
@@ -1449,6 +1449,7 @@ impl ServeCommand {
                 bound: listeners_bound.clone(),
             },
             handoff_support,
+            exit.clone(),
         ));
         // Kept for the handoff driver below, which reads the attempt record
         // the previous process writes on its way out; `params` takes the
@@ -1953,6 +1954,7 @@ impl ServeCommand {
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),
+            exit: exit.clone(),
             // ADR-130: the console's own listeners, the node API on the mesh
             // and the plugins' background work are all sequenced through
             // these, rather than having the console's future dropped
@@ -2006,13 +2008,14 @@ impl ServeCommand {
                     .await;
                 });
             }
-            return rt.block_on(async move {
+            let result = rt.block_on(async move {
                 start_console_api(params).await.map_err(|e| {
                     tracing::error!("❌ Console API failed: {}", e);
                     tracing::error!("Error details: {:?}", e);
                     e
                 })
             });
+            return exit.leave(rt, result);
         }
 
         // Single-binary mode (`--role=all`, the default): start the console in
@@ -2113,6 +2116,7 @@ impl ServeCommand {
             .as_ref()
             .map(self_update::handoff::InheritedListeners::read)
             .unwrap_or_default();
+        crate::inherited_sockets::adopt_handed_over(&inherited_listeners.console_sockets);
         if let Some(paths) = handoff_attempt.clone() {
             let gates = handoff_gates.clone();
             let at_the_socket = at_the_socket.clone();
@@ -2167,7 +2171,7 @@ impl ServeCommand {
         info!("Starting proxy server...");
 
         // Start proxy server (this will block until shutdown)
-        start_proxy_server(
+        let result = start_proxy_server(
             db,
             self.address.clone(),
             self.tls_address.clone(),
@@ -2208,8 +2212,10 @@ impl ServeCommand {
                     }),
                     inherited_tunnel_origin: inherited_listeners.tunnel_origin,
                 }),
+                exit: exit.clone(),
             },
-        )
+        );
+        exit.leave(rt, result)
     }
 }
 

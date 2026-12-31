@@ -21,6 +21,11 @@
 //! are cached per monitor and recomputed once per day, so a refresh scans at
 //! most the current day of raw checks.
 //!
+//! Until the first refresh of a process has finished, the cache cannot tell a
+//! published page from an unknown one. A request for either waits for it, up to
+//! [`FIRST_LOAD_WAIT`], and is then told to come back ([`PageMiss::NotLoaded`]),
+//! never that the page does not exist.
+//!
 //! Load and bounds: one refresh is ~6 queries per minute (one more while a
 //! component counts an address visitors cannot reach) plus one 90-day
 //! aggregate per monitor per day. Memory is one snapshot (a few KB of JSON and
@@ -40,7 +45,7 @@ use sea_orm::{
 };
 use temps_core::UtcDateTime;
 use temps_entities::{status_monitors, status_page_monitors, status_pages};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{debug, error, info, warn};
 
 use super::events::{
@@ -48,6 +53,7 @@ use super::events::{
 };
 use super::feed::render_atom_feed;
 use super::render::{render_public_page_html_with, render_unlock_page, PageActions};
+use super::service::is_well_formed_slug;
 use super::types::{
     PublicComponentStatus, PublicDayStatus, PublicIncident, PublicIncidentSeverity,
     PublicIncidentStatus, PublicIncidentUpdate, PublicMaintenance, PublicMaintenanceStatus,
@@ -60,6 +66,13 @@ use crate::services::subscribers::notices::{
 
 /// How often the background loop rebuilds every published snapshot.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// How soon the first refresh of a process is tried again when it fails: no
+/// page is served until one succeeds.
+const FIRST_LOAD_RETRY: Duration = Duration::from_secs(2);
+/// How long a request waits for the first refresh. Usually it needs none of
+/// it; the first refresh aggregates each monitor's whole history, so on a slow
+/// database it may take longer.
+pub const FIRST_LOAD_WAIT: Duration = Duration::from_secs(5);
 /// A check older than this no longer counts as the current state.
 const CURRENT_STATUS_MAX_AGE_HOURS: i64 = 24;
 /// Resolved incidents stay on the public page for this many days: as long as
@@ -346,8 +359,20 @@ pub(crate) struct RefreshData {
     pub unreachable_environments: HashSet<i32>,
 }
 
+/// Why no page is served for a slug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageMiss {
+    /// Unknown, malformed, unpublished, or not served on this hostname.
+    NotFound,
+    /// The published pages have not been read since this process started, so
+    /// the page may or may not exist.
+    NotLoaded,
+}
+
 pub struct StatusSnapshotCache {
     db: Arc<DatabaseConnection>,
+    /// Every published page has been read once.
+    loaded: watch::Sender<bool>,
     snapshots: ArcSwap<HashMap<String, Arc<PublishedSnapshot>>>,
     /// Serializes every writer. Mutations commit to the database *before*
     /// taking it, and every rebuild reads the database *after* taking it, so a
@@ -360,6 +385,7 @@ impl StatusSnapshotCache {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
         Self {
             db,
+            loaded: watch::channel(false).0,
             snapshots: ArcSwap::from_pointee(HashMap::new()),
             writer: Mutex::new(WriterState::default()),
         }
@@ -370,12 +396,43 @@ impl StatusSnapshotCache {
         self.snapshots.load().get(slug).cloned()
     }
 
-    /// Number of published pages currently served.
+    /// The page to serve at `slug` for a request the proxy tagged with
+    /// `custom_host`. No I/O; right after a start it waits for the first
+    /// refresh, at most [`FIRST_LOAD_WAIT`].
+    pub async fn find(
+        &self,
+        slug: &str,
+        custom_host: Option<&str>,
+    ) -> Result<Arc<PublishedSnapshot>, PageMiss> {
+        // No page has such a slug, loaded or not.
+        if !is_well_formed_slug(slug) {
+            return Err(PageMiss::NotFound);
+        }
+        let served = || {
+            self.get(slug)
+                .filter(|snapshot| snapshot.serves_host(custom_host))
+        };
+        if let Some(snapshot) = served() {
+            return Ok(snapshot);
+        }
+        if !*self.loaded.borrow() {
+            let mut loaded = self.loaded.subscribe();
+            if tokio::time::timeout(FIRST_LOAD_WAIT, loaded.wait_for(|loaded| *loaded))
+                .await
+                .is_err()
+            {
+                return Err(PageMiss::NotLoaded);
+            }
+        }
+        served().ok_or(PageMiss::NotFound)
+    }
+
     /// Every snapshot being served, for the subscriber dispatcher.
     pub fn all(&self) -> Vec<Arc<PublishedSnapshot>> {
         self.snapshots.load().values().cloned().collect()
     }
 
+    /// Number of published pages currently served.
     pub fn len(&self) -> usize {
         self.snapshots.load().len()
     }
@@ -451,7 +508,11 @@ impl StatusSnapshotCache {
     /// Rebuild forever on [`REFRESH_INTERVAL`]. A failed refresh keeps the
     /// previous snapshots and is retried on the next tick.
     pub async fn run_refresh_loop(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+        self.load().await;
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + REFRESH_INTERVAL,
+            REFRESH_INTERVAL,
+        );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
@@ -462,6 +523,31 @@ impl StatusSnapshotCache {
                     "failed to refresh public status page snapshots; serving the previous ones"
                 ),
             }
+        }
+    }
+
+    /// The first refresh, repeated every [`FIRST_LOAD_RETRY`] until it
+    /// succeeds: there are no previous snapshots to serve meanwhile.
+    async fn load(&self) {
+        let started = std::time::Instant::now();
+        loop {
+            match self.refresh_all().await {
+                Ok(count) => {
+                    info!(
+                        published_pages = count,
+                        elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "loaded the published status pages"
+                    );
+                    return;
+                }
+                Err(e) => error!(
+                    error = %e,
+                    retry_secs = FIRST_LOAD_RETRY.as_secs(),
+                    "failed to load the published status pages; they answer 503 until this succeeds"
+                ),
+            }
+            tokio::time::sleep(FIRST_LOAD_RETRY).await;
         }
     }
 
@@ -652,7 +738,10 @@ impl StatusSnapshotCache {
         next.extend(built);
         self.snapshots.store(Arc::new(next));
 
-        if !matches!(scope, Scope::All) {
+        if matches!(scope, Scope::All) {
+            // After the store: whoever waits for this reads the pages next.
+            self.loaded.send_replace(true);
+        } else {
             info!(scope = ?scope, published = count, "rebuilt public status page snapshots");
         }
         Ok(count)

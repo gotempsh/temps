@@ -355,6 +355,10 @@ RestartSec=3
 WantedBy=multi-user.target
 ```
 
+> These units leave the console's ports closed while it restarts. The current
+> units, with a socket unit that keeps them open, are in the
+> [2026-12-30 amendment](#amendment-2026-12-30-systemd-holds-the-console-listeners).
+
 **Zero-downtime console upgrade sequence:**
 
 1. Download the new binary to `/usr/local/bin/temps-new`.
@@ -1608,3 +1612,55 @@ assessment in §4.5.
 - Multi-node proxy upgrade coordination (requires cross-node health checks;
   Tier C scope).
 - `SIGHUP` config-only reload (separate feature, §4.6c).
+
+---
+
+## Amendment (2026-12-30): systemd holds the console listeners
+
+Phase 3 called a console restart "zero-downtime" because deployed applications
+keep being served. What the console itself answers was not covered: its API,
+analytics and error ingest, webhooks and public status pages were refused from
+the moment the old process exited until the new one had bound its ports, about
+two seconds on a split installation.
+
+**Decision.** The console accepts its listening sockets from systemd (socket
+activation, `sd_listen_fds(3)`), so a `.socket` unit can keep the ports open.
+Connections made during a restart queue in the kernel and the new process
+accepts them. This covers a self-update, `systemctl restart` and a crash with
+one mechanism, without two consoles ever running at once. The units are in
+[Keep the console ports open](../upgrade/page.mdx).
+
+- `--console-address`, `--console-ingress-address` and `--console-admin-address`
+  each use an inherited socket bound to exactly that address, and otherwise bind
+  as before. The flags still decide where the console listens. An inherited
+  socket that no address uses is logged with its address and never stops the
+  start.
+- The process keeps every inherited socket open until it exits and never calls
+  `shutdown()` on one, because that would act on systemd's copy too. Listeners
+  work on a duplicate.
+- `SIGTERM`, which had no handler, and the updater's exit now finish requests in
+  progress before the process ends. The console keeps accepting for as long as
+  it drains, answers with `Connection: close`, and only then stops accepting, so
+  a pooled connection of the proxy is not closed under a request. The proxy
+  drops idle connections to the console after 3 seconds, sooner than the console
+  closes them. Requests get 10 seconds; event streams and upgraded connections
+  are not waited for, since every queued request would wait with them.
+- `SIGTERM` does not mark running deployments as cancelled, unlike Ctrl+C under
+  `--role=all`. A successor is expected, and its own startup reconciliation
+  records the restart as the reason, which is what lets durable deployments
+  continue.
+- A status page whose content has not been loaded yet waits up to 5 seconds and
+  is then answered `503` with `Retry-After`, never `404`. The answer is the same
+  for a page that does not exist, so it reveals nothing.
+
+**Alternatives considered.** *`SO_REUSEPORT` with two overlapping consoles*
+needs two processes that both believe they own background work, and connections
+queued on the old socket are reset when it closes. *Retrying in the proxy*
+would have to buffer or replay requests, and a request that may have been
+processed must not be sent twice. *Extending ADR-130's handoff to the console*
+covers updates only, not a restart or a crash.
+
+**What remains.** Without the socket unit, the ports still close during a
+restart; the update dialog says so and links to the setup. Requests longer than
+the limit, streams, and requests in progress during a crash are cut. Restarting
+`temps proxy` itself is unchanged.

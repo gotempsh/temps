@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { UpdateCaveat } from '@/components/alerts/UpdateCaveat'
 import { PageHeader, SettingsSurface } from '@temps-sdk/ds'
 import { HighlightedCode } from '@/components/ui/code-block'
 
@@ -371,12 +372,7 @@ export function VersionPage() {
               </div>
             )}
 
-            {capability?.caveat && (
-              <p className="flex gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{capability.caveat}</span>
-              </p>
-            )}
+            {capability?.caveat && <UpdateCaveat caveat={capability.caveat} />}
           </CardContent>
         </Card>
 

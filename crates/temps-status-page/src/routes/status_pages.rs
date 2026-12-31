@@ -1277,6 +1277,9 @@ mod tests {
         .expect("server config");
         let config_service = Arc::new(ConfigService::new(Arc::new(config), db.clone()));
         let cache = Arc::new(StatusSnapshotCache::new(db.clone()));
+        // As the refresh loop does at startup: before it, no page can be told from
+        // an unknown one.
+        cache.refresh_all().await.expect("first load");
         let status_page_service = StatusPageService::new(db.clone(), config_service.clone());
         let public_status_page_service =
             PublicStatusPageService::new(db.clone(), config_service.clone(), cache.clone());

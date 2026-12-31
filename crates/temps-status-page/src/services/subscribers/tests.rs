@@ -366,6 +366,9 @@ async fn fixture() -> Option<Fx> {
         .id;
 
     let cache = Arc::new(StatusSnapshotCache::new(db.clone()));
+    // As the refresh loop does at startup: before it, no page can be told from
+    // an unknown one.
+    cache.refresh_all().await.expect("first load");
     let pages = Arc::new(PublicStatusPageService::new(
         db.clone(),
         config_service.clone(),

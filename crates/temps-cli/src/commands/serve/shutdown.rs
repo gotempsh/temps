@@ -7,7 +7,9 @@ use std::time::Duration;
 use temps_core::ReleaseSignal;
 use temps_database::DbConnection;
 use temps_proxy::{ProxyShutdownKind, ProxyShutdownSignal};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
+
+use super::exit_signal::ExitSignal;
 
 /// Release `drain` and wait, up to [`temps_core::SHUTDOWN_DRAIN_TIMEOUT`],
 /// for its holders to finish the unit of work under way.
@@ -22,8 +24,10 @@ pub(crate) async fn drain_before_shutdown(drain: &ReleaseSignal) {
     }
 }
 
-/// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout
-pub struct CtrlCShutdownSignal {
+/// When and how the proxy of a `--role=all` process stops: on Ctrl+C with a
+/// cleanup, on SIGTERM and after an update without one, and by handing its
+/// listeners over when a self-update does (ADR-130).
+pub(crate) struct ServeShutdownSignal {
     cleanup_timeout: Duration,
     db: Arc<DbConnection>,
     data_dir: PathBuf,
@@ -31,18 +35,20 @@ pub struct CtrlCShutdownSignal {
     /// a successor instead of closing them (ADR-130). Never fired on a process
     /// that cannot hand over, where this signal simply stays pending.
     hand_over_public_listeners: ReleaseSignal,
-    /// Released on Ctrl+C before cleanup, so tasks that hold it finish the
-    /// unit of work under way ([`temps_core::HandoffGates::drain`]).
+    /// Released before the exit, so tasks that hold it finish the unit of
+    /// work under way ([`temps_core::HandoffGates::drain`]).
     drain: ReleaseSignal,
+    exit: ExitSignal,
 }
 
-impl CtrlCShutdownSignal {
+impl ServeShutdownSignal {
     pub fn new(
         cleanup_timeout: Duration,
         db: Arc<DbConnection>,
         data_dir: PathBuf,
         hand_over_public_listeners: ReleaseSignal,
         drain: ReleaseSignal,
+        exit: ExitSignal,
     ) -> Self {
         Self {
             cleanup_timeout,
@@ -50,6 +56,7 @@ impl CtrlCShutdownSignal {
             data_dir,
             hand_over_public_listeners,
             drain,
+            exit,
         }
     }
 
@@ -167,7 +174,7 @@ impl CtrlCShutdownSignal {
     }
 }
 
-impl ProxyShutdownSignal for CtrlCShutdownSignal {
+impl ProxyShutdownSignal for ServeShutdownSignal {
     fn wait_for_signal(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProxyShutdownKind> + Send>> {
@@ -176,13 +183,14 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
         let data_dir = self.data_dir.clone();
         let hand_over = self.hand_over_public_listeners.clone();
         let drain = self.drain.clone();
+        let exit = self.exit.clone();
 
         Box::pin(async move {
-            // Two ways out, and they are opposites: Ctrl+C (or SIGINT) closes
-            // the listeners, while a self-update handoff passes them to a
+            // Two ways out, and they are opposites: an exit closes the
+            // listeners, while a self-update handoff passes them to a
             // successor that is already waiting for them (ADR-130). Whichever
             // comes first decides.
-            tokio::select! {
+            let cause = tokio::select! {
                 biased;
                 () = hand_over.wait() => {
                     info!(
@@ -196,36 +204,32 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
                     // its own order.
                     return ProxyShutdownKind::GracefulUpgrade;
                 }
-                signal = tokio::signal::ctrl_c() => {
-                    if let Err(e) = signal {
-                        // Without a handler there is no Ctrl+C to wait for.
-                        // Keep serving instead of shutting down; SIGINT then
-                        // falls back to the default disposition. The handoff
-                        // arm above still resolves, so an update is not
-                        // wedged by a missing signal handler.
-                        error!(
-                            "Failed to listen for ctrl-c signal, graceful Ctrl+C shutdown \
-                             disabled: {e}"
-                        );
-                        hand_over.wait().await;
-                        info!(
-                            "A self-update is handing this process's public listeners to the \
-                             new version; draining in-flight requests"
-                        );
-                        return ProxyShutdownKind::GracefulUpgrade;
-                    }
-                }
+                cause = exit.requested() => cause,
+            };
+            info!("Exiting because of {cause}, finishing requests in progress...");
+            // This proxy goes on serving applications meanwhile: it closes its
+            // listeners only when this future resolves.
+            tokio::join!(drain_before_shutdown(&drain), exit.console_finished());
+
+            if cause.expects_successor() {
+                // Nothing else to clean up. Running deployments keep their
+                // state on purpose: the next boot cancels them as interrupted
+                // by a restart, which is also what lets it resume the durable
+                // ones. Cancelling them here would record a shutdown instead
+                // and lose that.
+                crate::otel_export::shutdown().await;
+                info!("Graceful shutdown completed");
+                return ProxyShutdownKind::Fast;
             }
-            info!("Received Ctrl+C, initiating graceful shutdown...");
-            drain_before_shutdown(&drain).await;
 
             // Create a new instance for cleanup since we moved into the async block
-            let cleanup_handler = CtrlCShutdownSignal::new(
+            let cleanup_handler = ServeShutdownSignal::new(
                 cleanup_timeout,
                 db,
                 data_dir,
                 ReleaseSignal::pending(),
                 ReleaseSignal::pending(),
+                exit,
             );
             cleanup_handler.cleanup_resources().await;
 
