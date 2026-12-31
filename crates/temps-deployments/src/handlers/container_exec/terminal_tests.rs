@@ -24,23 +24,43 @@ use crate::handlers::deployments::tests::{
     create_test_app_state_with_host_policy, create_test_auth_context,
 };
 
-const CONTAINER_ID: &str = "replica-1";
+pub(super) const CONTAINER_ID: &str = "replica-1";
 const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worker-1"}"#;
+
+struct Membership(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl temps_core::ProjectAccessChecker for Membership {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
 
 /// A control plane with one container placed on a worker whose agent is at
 /// `agent`, served on a local port.
-struct ControlPlane {
+pub(super) struct ControlPlane {
+    pub(super) state: Arc<crate::handlers::types::AppState>,
+    pub(super) project_id: i32,
+    pub(super) environment_id: i32,
     address: SocketAddr,
     terminal_path: String,
     exec_path: String,
     /// The worker's row id, which an answer names it by beside its name.
-    node_id: i32,
+    pub(super) node_id: i32,
+    /// Who the server takes the next caller for.
+    pub(super) caller: Arc<std::sync::Mutex<temps_auth::AuthContext>>,
+    /// Whether everyone but instance admins may enter the project.
+    pub(super) member: Arc<std::sync::atomic::AtomicBool>,
     _database: temps_test_utils::TestDatabase,
 }
 
 impl ControlPlane {
     /// `None` when no test database is available.
-    async fn start(
+    pub(super) async fn start(
         agent: SocketAddr,
         host_policy: LocalHostPolicy,
         exec_enabled: bool,
@@ -55,9 +75,22 @@ impl ControlPlane {
         host_policy: LocalHostPolicy,
         exec_enabled: bool,
     ) -> Option<Self> {
-        let Ok(database) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Skipping terminal route test: no test database");
-            return None;
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if !temps_test_utils::external_database_configured()
+                    && temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Skipping terminal route test: no container runtime");
+                return None;
+            }
+            // Anything else is a failure: skipping would pass every test here
+            // without running it. The error of a configured database can hold
+            // its password.
+            Err(_) if temps_test_utils::external_database_configured() => {
+                panic!("the database in TEMPS_TEST_DATABASE_URL cannot be used")
+            }
+            Err(error) => panic!("the test database could not be set up: {error}"),
         };
         let db = database.connection_arc();
         let now = chrono::Utc::now();
@@ -154,12 +187,20 @@ impl ControlPlane {
         .await
         .expect("container");
 
-        let state = create_test_app_state_with_host_policy(
-            db,
-            std::env::temp_dir().join(format!("terminal-route-{}", uuid::Uuid::new_v4())),
-            host_policy,
+        let mut state = Arc::into_inner(
+            create_test_app_state_with_host_policy(
+                db,
+                std::env::temp_dir().join(format!("terminal-route-{}", uuid::Uuid::new_v4())),
+                host_policy,
+            )
+            .await,
         )
-        .await;
+        .expect("nothing else holds the state yet");
+        let member = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        state.project_access_checker = Some(Arc::new(Membership(member.clone())));
+        let state = Arc::new(state);
+        let caller = Arc::new(std::sync::Mutex::new(create_test_auth_context()));
+        let next_caller = caller.clone();
         let app = axum::Router::new()
             .route(
                 "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
@@ -170,13 +211,18 @@ impl ControlPlane {
                 axum::routing::post(super::exec_command),
             )
             .layer(axum::middleware::from_fn(
-                |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
-                    request.extensions_mut().insert(create_test_auth_context());
-                    request.extensions_mut().insert(super::audit_tests::metadata());
-                    next.run(request).await
+                move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+                    let caller = next_caller.lock().expect("caller").clone();
+                    async move {
+                        request.extensions_mut().insert(caller);
+                        request
+                            .extensions_mut()
+                            .insert(super::audit_tests::metadata());
+                        next.run(request).await
+                    }
                 },
             ))
-            .with_state(state);
+            .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -185,6 +231,9 @@ impl ControlPlane {
             let _ = axum::serve(listener, app).await;
         });
         Some(Self {
+            state,
+            project_id: project.id,
+            environment_id: environment.id,
             address,
             terminal_path: format!(
                 "/projects/{}/environments/{}/containers/{CONTAINER_ID}/terminal",
@@ -195,6 +244,8 @@ impl ControlPlane {
                 project.id, environment.id
             ),
             node_id: node.id,
+            caller,
+            member,
             _database: database,
         })
     }
@@ -211,7 +262,7 @@ impl ControlPlane {
         (status, response.json().await.unwrap_or_default())
     }
 
-    fn terminal_url(&self) -> String {
+    pub(super) fn terminal_url(&self) -> String {
         format!("ws://{}{}", self.address, self.terminal_path)
     }
 
@@ -305,14 +356,14 @@ async fn refusing_worker(
 }
 
 /// An address nothing listens on.
-async fn closed_port() -> SocketAddr {
+pub(super) async fn closed_port() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     listener.local_addr().expect("address")
 }
 
-fn control_plane_denying_exec() -> LocalHostPolicy {
+pub(super) fn control_plane_denying_exec() -> LocalHostPolicy {
     LocalHostPolicy::control_plane(Arc::new(temps_host_policy::HostPolicy::from_denials(
         [temps_host_policy::HostCapability::ContainerExec],
         temps_host_policy::ComposePins::default(),

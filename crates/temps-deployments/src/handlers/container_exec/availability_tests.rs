@@ -15,7 +15,7 @@ use tower::ServiceExt;
 use crate::handlers::deployments::tests::create_test_app_state_with_host_policy;
 
 /// An API key holding only `permissions`.
-fn key_with(permissions: Vec<Permission>) -> AuthContext {
+pub(super) fn key_with(permissions: Vec<Permission>) -> AuthContext {
     let now = chrono::Utc::now();
     let user = temps_entities::users::Model {
         id: 1,

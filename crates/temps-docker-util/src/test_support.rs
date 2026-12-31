@@ -42,11 +42,21 @@ pub(crate) fn unique_name(prefix: &str) -> String {
 
 /// Create and start a container that sleeps, for exec tests. Returns its name.
 pub(crate) async fn start_sleeping_container(docker: &Docker, prefix: &str) -> String {
+    start_container(docker, prefix, &["sleep", "300"], &[]).await
+}
+
+/// Create and start a container running `cmd` with `env`. Returns its name.
+pub(crate) async fn start_container(
+    docker: &Docker,
+    prefix: &str,
+    cmd: &[&str],
+    env: &[&str],
+) -> String {
     pull_image(docker, PullSpec::new(TEST_IMAGE))
         .await
         .expect("pull the test image");
     let name = unique_name(prefix);
-    create_and_start(docker, &name, &["sleep", "300"])
+    create_and_start(docker, &name, cmd, env)
         .await
         .expect("start the test container");
     name
@@ -54,13 +64,19 @@ pub(crate) async fn start_sleeping_container(docker: &Docker, prefix: &str) -> S
 
 /// Create and start a container named `name`. One that was created but would
 /// not start is removed first, because the caller's cleanup never sees it.
-async fn create_and_start(docker: &Docker, name: &str, cmd: &[&str]) -> Result<(), DockerError> {
+async fn create_and_start(
+    docker: &Docker,
+    name: &str,
+    cmd: &[&str],
+    env: &[&str],
+) -> Result<(), DockerError> {
     docker
         .create_container(
             Some(CreateContainerOptionsBuilder::new().name(name).build()),
             ContainerCreateBody {
                 image: Some(TEST_IMAGE.to_string()),
                 cmd: Some(cmd.iter().map(ToString::to_string).collect()),
+                env: Some(env.iter().map(ToString::to_string).collect()),
                 ..Default::default()
             },
         )
@@ -172,7 +188,7 @@ async fn a_container_that_will_not_start_is_removed() {
         .expect("pull the test image");
     let name = unique_name("no-start");
 
-    let started = create_and_start(&docker, &name, &["/no/such/binary"]).await;
+    let started = create_and_start(&docker, &name, &["/no/such/binary"], &[]).await;
     let left_behind = docker
         .inspect_container(&name, None::<InspectContainerOptions>)
         .await;
