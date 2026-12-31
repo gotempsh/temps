@@ -273,12 +273,12 @@ async fn settling_has_an_end_whatever_the_connections_do() {
 fn a_request_in_progress_is_never_taken_for_a_stream() {
     let connection = Arc::new(Connection::default());
     assert_eq!(connection.activity(), Activity::Idle);
-    let request = RequestInProgress::start(connection.clone());
+    let request = RequestInProgress::start(connection.clone(), false);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
-                let mut stream = RequestInProgress::start(connection.clone());
+                let mut stream = RequestInProgress::start(connection.clone(), false);
                 stream.is_stream();
             }
         });
@@ -289,7 +289,7 @@ fn a_request_in_progress_is_never_taken_for_a_stream() {
         assert_eq!(misread, 0);
     });
 
-    let mut stream = RequestInProgress::start(connection.clone());
+    let mut stream = RequestInProgress::start(connection.clone(), false);
     stream.is_stream();
     drop(request);
     assert_eq!(connection.activity(), Activity::Streaming);
@@ -375,6 +375,63 @@ async fn a_request_that_never_ends_is_cut_once_its_time_is_up() {
         .await
         .expect("the connection is closed");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+}
+
+/// It did not begin before the exit, so what it gets is the time of the close,
+/// also when it reuses a connection from before.
+#[tokio::test]
+async fn a_request_that_began_during_the_exit_is_not_cut_with_the_earlier_ones() {
+    let (server, address, serving) = listening().await;
+    let mut pooled = TcpStream::connect(address).await.unwrap();
+    exchange(&mut pooled, "GET", "/", "").await.unwrap();
+    let mut stuck = TcpStream::connect(address).await.unwrap();
+    stuck
+        .write_all(request("GET", "/stuck", "").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let bounds = ExitBounds {
+        requests: Duration::from_millis(400),
+        idle: Duration::from_millis(300),
+        ..ExitBounds::RESTART
+    };
+
+    let exiting = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server.settle(&bounds).await;
+            server.close(&bounds).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Takes 700 ms, longer than requests from before the exit still have.
+    let (_, body) = exchange(&mut pooled, "POST", "/slow", "began late")
+        .await
+        .expect("cut with the requests from before the exit");
+    assert_eq!(body, "began late");
+    exiting.await.unwrap();
+    serving.await.unwrap();
+}
+
+/// HTTP/2 carries several requests on one connection: an overdue one does not
+/// take a late one with it, and counts for nothing once that has ended.
+#[test]
+fn a_connection_tells_requests_from_before_the_exit_from_later_ones() {
+    let connection = Arc::new(Connection::default());
+    let early = RequestInProgress::start(connection.clone(), false);
+    assert!(connection.has_early_request() && !connection.has_late_request());
+    let late = RequestInProgress::start(connection.clone(), true);
+    let mut stream = RequestInProgress::start(connection.clone(), true);
+    stream.is_stream();
+    assert!(connection.has_early_request() && connection.has_late_request());
+    drop(early);
+    assert!(!connection.has_early_request() && connection.has_late_request());
+    assert_eq!(connection.activity(), Activity::Busy);
+    drop(late);
+    assert!(!connection.has_early_request() && !connection.has_late_request());
+    assert_eq!(connection.activity(), Activity::Streaming);
+    drop(stream);
+    assert_eq!(connection.activity(), Activity::Idle);
 }
 
 #[tokio::test]

@@ -568,6 +568,9 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
    sudo systemctl stop temps
    # Split deploy.sh installations also have this service:
    sudo systemctl stop temps-proxy
+   # If systemd holds the console's ports, stop them together with the console.
+   # Otherwise the next request starts it again, also during the restore:
+   sudo systemctl stop temps-console.socket temps-console
    # On macOS, stop the corresponding launchctl jobs.
    ```
 

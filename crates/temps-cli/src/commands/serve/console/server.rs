@@ -107,15 +107,15 @@ enum Phase {
 /// What one connection is doing. Requests touch only the atomics.
 #[derive(Debug, Default)]
 struct Connection {
-    /// Requests whose response has not been sent completely: those that end
-    /// in the lower half, event streams in the upper one. One number, so that
-    /// a reader never combines two moments and takes a busy connection for one
+    /// Requests whose response has not been sent completely, as three counts:
+    /// [`REQUEST`], [`LATE_REQUEST`] and [`STREAM`]. One number, so that a
+    /// reader never combines two moments and takes a busy connection for one
     /// that only streams.
     in_progress: AtomicU64,
     /// It has carried a request.
     used: AtomicBool,
     http2: AtomicBool,
-    /// Its request outlasted the time given to requests in progress.
+    /// A request in progress when the exit began outlasted its time.
     overdue: AtomicBool,
 }
 
@@ -131,8 +131,10 @@ enum Activity {
 
 /// One request that ends, in [`Connection::in_progress`].
 const REQUEST: u64 = 1;
-/// One event stream, in [`Connection::in_progress`].
-const STREAM: u64 = 1 << 32;
+/// One that ends and began after the exit did.
+const LATE_REQUEST: u64 = 1 << 21;
+/// One event stream.
+const STREAM: u64 = 1 << 42;
 
 impl Connection {
     fn activity(&self) -> Activity {
@@ -142,31 +144,46 @@ impl Connection {
             _ => Activity::Busy,
         }
     }
+
+    /// Whether a request that began after the exit did is in progress. It has
+    /// time until the connections are cut, also on an overdue connection.
+    fn has_late_request(&self) -> bool {
+        self.in_progress.load(Ordering::Acquire) % STREAM >= LATE_REQUEST
+    }
+
+    /// Whether a request from before the exit is in progress.
+    fn has_early_request(&self) -> bool {
+        !self
+            .in_progress
+            .load(Ordering::Acquire)
+            .is_multiple_of(LATE_REQUEST)
+    }
 }
 
 /// Counts one request on its connection for as long as its response lives.
 struct RequestInProgress {
     connection: Arc<Connection>,
-    /// What it counts as: [`REQUEST`] or [`STREAM`].
+    /// What it counts as: [`REQUEST`], [`LATE_REQUEST`] or [`STREAM`].
     counted: u64,
 }
 
 impl RequestInProgress {
-    fn start(connection: Arc<Connection>) -> Self {
-        connection.in_progress.fetch_add(REQUEST, Ordering::AcqRel);
+    fn start(connection: Arc<Connection>, exiting: bool) -> Self {
+        let counted = if exiting { LATE_REQUEST } else { REQUEST };
+        connection.in_progress.fetch_add(counted, Ordering::AcqRel);
         connection.used.store(true, Ordering::Release);
         Self {
             connection,
-            counted: REQUEST,
+            counted,
         }
     }
 
     /// Its response is an event stream. Called at most once.
     fn is_stream(&mut self) {
-        self.counted = STREAM;
         self.connection
             .in_progress
-            .fetch_add(STREAM - REQUEST, Ordering::AcqRel);
+            .fetch_add(STREAM - self.counted, Ordering::AcqRel);
+        self.counted = STREAM;
     }
 }
 
@@ -413,8 +430,11 @@ impl ConsoleServer {
                         "Requests are still in progress; they are cut when the console closes"
                     );
                 }
+                // A request that began meanwhile gets the time of the close.
                 for connection in busy {
-                    connection.overdue.store(true, Ordering::Release);
+                    if connection.has_early_request() {
+                        connection.overdue.store(true, Ordering::Release);
+                    }
                 }
                 return;
             }
@@ -436,17 +456,18 @@ impl ConsoleServer {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .any(|connection| {
-                    !connection.overdue.load(Ordering::Acquire)
-                        && match connection.activity() {
-                            Activity::Busy => true,
-                            Activity::Streaming => false,
-                            // On its way out, except an HTTP/2 client that
-                            // takes its time to acknowledge.
-                            Activity::Idle => {
-                                !connection.http2.load(Ordering::Acquire)
-                                    || started.elapsed() < bounds.first_request
+                    connection.has_late_request()
+                        || !connection.overdue.load(Ordering::Acquire)
+                            && match connection.activity() {
+                                Activity::Busy => true,
+                                Activity::Streaming => false,
+                                // On its way out, except an HTTP/2 client that
+                                // takes its time to acknowledge.
+                                Activity::Idle => {
+                                    !connection.http2.load(Ordering::Acquire)
+                                        || started.elapsed() < bounds.first_request
+                                }
                             }
-                        }
                 });
             if !accepting && !open {
                 break;
@@ -486,7 +507,8 @@ async fn serve_connection(
     let service = {
         let (shared, connection) = (shared.clone(), connection.clone());
         hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-            let in_progress = RequestInProgress::start(connection.clone());
+            let exiting = shared.leaving.load(Ordering::Acquire);
+            let in_progress = RequestInProgress::start(connection.clone(), exiting);
             answer(shared.clone(), in_progress, peer, app.clone(), request)
         })
     };

@@ -32,15 +32,20 @@ const SERVICES_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// in the WAL.
 const LOG_SEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long writing the last lines to the WAL may take. New connections wait
+/// for it.
+const LOG_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The most [`Leaving::run`] takes in a handoff, from the release of the
 /// listeners to the end of the background services: its steps that run side by
-/// side, then the two that follow one another.
+/// side, then the three that follow one another.
 pub(in crate::commands::serve) const LISTENERS_RELEASED_WITHIN: std::time::Duration = longest([
     ExitBounds::RESTART.settling(),
     LOG_SEAL_TIMEOUT,
     CLOUD_ENROLLMENT_SHUTDOWN_GRACE,
 ])
 .saturating_add(ExitBounds::RESTART.late_requests)
+.saturating_add(LOG_SYNC_TIMEOUT)
 .saturating_add(SERVICES_STOP_TIMEOUT);
 
 const fn longest(durations: [std::time::Duration; 3]) -> std::time::Duration {
@@ -350,12 +355,11 @@ impl Leaving {
         // side: from `close` on, new requests wait for the next process, and a
         // handoff gives all of this one deadline ([`LISTENERS_RELEASED_WITHIN`]).
         tokio::join!(
-            self.server.settle(&bounds),
-            async {
-                if let Some(writer) = self.log_writer {
-                    seal_log_heads(&writer).await;
+            settle_and_seal(self.server.settle(&bounds), || async {
+                if let Some(writer) = &self.log_writer {
+                    writer.flush_all().await;
                 }
-            },
+            }),
             async {
                 if exiting {
                     crate::commands::serve::shutdown::drain_before_shutdown(&self.drain).await;
@@ -365,6 +369,16 @@ impl Leaving {
         );
         self.server.close(&bounds).await;
         info!("Console listeners closed");
+        // Lines of the requests answered during the close: in the file, the
+        // next process finds them.
+        if let Some(writer) = &self.log_writer {
+            if tokio::time::timeout(LOG_SYNC_TIMEOUT, writer.sync_wals())
+                .await
+                .is_err()
+            {
+                warn!("Writing the last log lines to the WAL took too long; they may be lost");
+            }
+        }
 
         let stop_services = async {
             if let Some(service) = self.cloud {
@@ -388,13 +402,24 @@ impl Leaving {
     }
 }
 
-async fn seal_log_heads(writer: &Arc<temps_log_aggregator::ChunkWriterService>) {
-    match tokio::time::timeout(LOG_SEAL_TIMEOUT, writer.flush_all()).await {
-        Ok(()) => info!("Log heads sealed"),
-        Err(_) => warn!(
+/// Wait for `settle` while `seal` moves the log heads into storage, then seal
+/// what the requests `settle` waited for have written since. The first pass
+/// has most of the work and costs no time of its own; both share
+/// [`LOG_SEAL_TIMEOUT`].
+async fn settle_and_seal<F: std::future::Future<Output = ()>>(
+    settle: impl std::future::Future<Output = ()>,
+    seal: impl Fn() -> F,
+) {
+    let deadline = tokio::time::Instant::now() + LOG_SEAL_TIMEOUT;
+    let (_, first) = tokio::join!(settle, tokio::time::timeout_at(deadline, seal()));
+    let sealed = first.is_ok() && tokio::time::timeout_at(deadline, seal()).await.is_ok();
+    if sealed {
+        info!("Log heads sealed");
+    } else {
+        warn!(
             timeout_secs = LOG_SEAL_TIMEOUT.as_secs(),
             "Sealing log heads took too long; unsealed lines stay in the WAL"
-        ),
+        );
     }
 }
 
@@ -404,4 +429,38 @@ fn report_unused_sockets(config: &ServerConfig) {
     crate::inherited_sockets::report_unused(
         &crate::commands::serve::topology::console_listener_addresses(config),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// A request in progress when the exit began may still store log lines.
+    #[tokio::test(start_paused = true)]
+    async fn lines_written_while_requests_finish_are_sealed() {
+        let (written, sealed) = (AtomicUsize::new(1), AtomicUsize::new(0));
+        let settle = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            written.store(2, Ordering::Relaxed);
+        };
+        settle_and_seal(settle, || async {
+            sealed.store(written.load(Ordering::Relaxed), Ordering::Relaxed);
+        })
+        .await;
+        assert_eq!(sealed.into_inner(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_storage_holds_the_exit_up_only_so_long() {
+        for seconds_per_pass in [15, 3600] {
+            let started = tokio::time::Instant::now();
+            settle_and_seal(tokio::time::sleep(ExitBounds::RESTART.settling()), || {
+                tokio::time::sleep(Duration::from_secs(seconds_per_pass))
+            })
+            .await;
+            assert!(started.elapsed() <= LOG_SEAL_TIMEOUT + Duration::from_millis(10));
+        }
+    }
 }

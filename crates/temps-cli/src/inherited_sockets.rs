@@ -105,6 +105,9 @@ struct InheritedSocket {
     /// Kept for the life of the process; listeners get a duplicate.
     listener: TcpListener,
     address: SocketAddr,
+    /// An IPv6 socket that takes no IPv4 connections (`BindIPv6Only=` in the
+    /// `.socket` unit).
+    ipv6_only: bool,
     /// A listener was made from it.
     taken: bool,
 }
@@ -135,7 +138,7 @@ impl Registry {
 
     /// A listener on the unused socket whose address is one of `addresses`.
     fn take(&mut self, addresses: &[SocketAddr]) -> Option<std::io::Result<TcpListener>> {
-        self.take_where(|inherited| addresses.iter().any(|asked| same(asked, inherited)))
+        self.take_where(|socket| addresses.iter().any(|asked| same(asked, socket)))
             .map(|(listener, _)| listener)
     }
 
@@ -145,17 +148,17 @@ impl Registry {
         &mut self,
         addresses: &[SocketAddr],
     ) -> Option<(std::io::Result<TcpListener>, SocketAddr)> {
-        self.take_where(|inherited| addresses.iter().any(|asked| overlap(asked, inherited)))
+        self.take_where(|socket| addresses.iter().any(|asked| overlap(asked, socket)))
     }
 
     fn take_where(
         &mut self,
-        matches: impl Fn(&SocketAddr) -> bool,
+        matches: impl Fn(&InheritedSocket) -> bool,
     ) -> Option<(std::io::Result<TcpListener>, SocketAddr)> {
         let socket = self
             .sockets
             .iter_mut()
-            .find(|socket| !socket.taken && matches(&socket.address))?;
+            .find(|socket| !socket.taken && matches(socket))?;
         socket.taken = true;
         Some((socket.listener.try_clone(), socket.address))
     }
@@ -165,7 +168,7 @@ impl Registry {
     /// one each, on exactly the address or else on one that overlaps it
     /// ([`Self::take`], [`Self::take_overlapping`]).
     fn covers(&self, listeners: &[Vec<SocketAddr>]) -> Vec<bool> {
-        let mut free: Vec<SocketAddr> = self.sockets.iter().map(|socket| socket.address).collect();
+        let mut free: Vec<&InheritedSocket> = self.sockets.iter().collect();
         let mut covered = vec![false; listeners.len()];
         for matches in [same, overlap] {
             for (covered, asked) in covered.iter_mut().zip(listeners) {
@@ -195,7 +198,8 @@ impl Registry {
 
 /// Same IP and port. The IPv6 flow label is not part of an address an
 /// operator writes, and a scope only counts when both sides name one.
-fn same(asked: &SocketAddr, inherited: &SocketAddr) -> bool {
+fn same(asked: &SocketAddr, socket: &InheritedSocket) -> bool {
+    let inherited = &socket.address;
     let scopes_agree = match (asked, inherited) {
         (SocketAddr::V6(asked), SocketAddr::V6(inherited)) => {
             asked.scope_id() == 0
@@ -207,8 +211,12 @@ fn same(asked: &SocketAddr, inherited: &SocketAddr) -> bool {
     asked.port() == inherited.port() && asked.ip() == inherited.ip() && scopes_agree
 }
 
-/// Whether a socket on `inherited` can keep this process from binding `asked`.
-fn overlap(asked: &SocketAddr, inherited: &SocketAddr) -> bool {
+/// Whether `socket` can keep this process from binding `asked`.
+fn overlap(asked: &SocketAddr, socket: &InheritedSocket) -> bool {
+    let inherited = &socket.address;
+    if socket.ipv6_only && asked.ip().to_canonical().is_ipv4() {
+        return false;
+    }
     // `[::]` also takes the IPv4 connections of its port; `0.0.0.0` takes
     // only those.
     let covers = |wildcard: std::net::IpAddr, other: std::net::IpAddr| {
@@ -253,18 +261,23 @@ fn adopt_fd(fd: RawFd) -> Result<InheritedSocket, InheritedSocketError> {
     listener
         .set_nonblocking(true)
         .map_err(|error| unusable(error.to_string()))?;
+    let ipv6_only = address.is_ipv6()
+        && socket_option(&listener, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)
+            .map_err(|error| unusable(error.to_string()))?
+            != 0;
     Ok(InheritedSocket {
         listener,
         address,
+        ipv6_only,
         taken: false,
     })
 }
 
 fn is_listening(socket: &OwnedFd) -> std::io::Result<bool> {
-    if socket_option(socket, libc::SO_TYPE)? != libc::SOCK_STREAM {
+    if socket_option(socket, libc::SOL_SOCKET, libc::SO_TYPE)? != libc::SOCK_STREAM {
         return Ok(false);
     }
-    match socket_option(socket, libc::SO_ACCEPTCONN) {
+    match socket_option(socket, libc::SOL_SOCKET, libc::SO_ACCEPTCONN) {
         Ok(accepting) => Ok(accepting != 0),
         // macOS does not answer this question; a stream socket that is not
         // listening shows when the first connection is accepted.
@@ -273,7 +286,11 @@ fn is_listening(socket: &OwnedFd) -> std::io::Result<bool> {
     }
 }
 
-fn socket_option(socket: &OwnedFd, option: libc::c_int) -> std::io::Result<libc::c_int> {
+fn socket_option(
+    socket: &impl AsRawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+) -> std::io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
     let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `value` and `length` are valid for writes for the duration of
@@ -281,7 +298,7 @@ fn socket_option(socket: &OwnedFd, option: libc::c_int) -> std::io::Result<libc:
     let result = unsafe {
         libc::getsockopt(
             socket.as_raw_fd(),
-            libc::SOL_SOCKET,
+            level,
             option,
             (&raw mut value).cast(),
             &mut length,
@@ -565,19 +582,64 @@ mod tests {
 
     #[test]
     fn a_wildcard_socket_overlaps_a_specific_address_but_is_not_equal_to_it() {
-        let wildcard: SocketAddr = "0.0.0.0:8081".parse().unwrap();
-        let wildcard_v6: SocketAddr = "[::]:8081".parse().unwrap();
-        let loopback: SocketAddr = "127.0.0.1:8081".parse().unwrap();
-        let mapped: SocketAddr = "[::ffff:127.0.0.1]:8081".parse().unwrap();
-        let other: SocketAddr = "192.0.2.1:8081".parse().unwrap();
+        // Only the address matters here, not what the socket is bound to.
+        let on = |address: &str, ipv6_only| InheritedSocket {
+            listener: TcpListener::bind("127.0.0.1:0").unwrap(),
+            address: address.parse().unwrap(),
+            ipv6_only,
+            taken: false,
+        };
+        let asked = |address: &str| address.parse::<SocketAddr>().unwrap();
+        let wildcard = on("0.0.0.0:8081", false);
+        let dual_stack = on("[::]:8081", false);
+        let ipv6_only = on("[::]:8081", true);
+        let mapped = on("[::ffff:127.0.0.1]:8081", false);
 
-        assert!(!same(&loopback, &wildcard));
-        assert!(overlap(&loopback, &wildcard));
-        assert!(overlap(&wildcard, &wildcard_v6));
-        assert!(overlap(&loopback, &mapped));
-        assert!(!overlap(&wildcard, &"[::1]:8081".parse().unwrap()));
-        assert!(!overlap(&loopback, &other));
-        assert!(!overlap(&loopback, &"0.0.0.0:8082".parse().unwrap()));
+        assert!(!same(&asked("127.0.0.1:8081"), &wildcard));
+        assert!(overlap(&asked("127.0.0.1:8081"), &wildcard));
+        assert!(overlap(&asked("0.0.0.0:8081"), &dual_stack));
+        assert!(overlap(&asked("127.0.0.1:8081"), &dual_stack));
+        assert!(overlap(&asked("127.0.0.1:8081"), &mapped));
+        assert!(!overlap(&asked("[::1]:8081"), &wildcard));
+        assert!(!overlap(&asked("192.0.2.1:8081"), &mapped));
+        assert!(!overlap(&asked("0.0.0.0:8082"), &wildcard));
+
+        // It takes no IPv4 connection, so it answers for no IPv4 address.
+        assert!(!overlap(&asked("127.0.0.1:8081"), &ipv6_only));
+        assert!(!overlap(&asked("0.0.0.0:8081"), &ipv6_only));
+        assert!(overlap(&asked("[::1]:8081"), &ipv6_only));
+    }
+
+    #[test]
+    fn an_ipv6_only_socket_is_recognised() {
+        for ipv6_only in [false, true] {
+            // SAFETY: opens a socket this test owns.
+            let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
+            if fd < 0 {
+                eprintln!("skipped: this machine has no IPv6");
+                return;
+            }
+            // SAFETY: `fd` was just opened and nothing else owns it.
+            let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+            let value = libc::c_int::from(ipv6_only);
+            // SAFETY: `value` outlives the call and its size is given.
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&raw const value).cast(),
+                    std::mem::size_of_val(&value) as libc::socklen_t,
+                )
+            };
+            assert_eq!(set, 0);
+            // Listening without `bind` picks a port on `[::]`.
+            // SAFETY: `socket` is an open stream socket.
+            assert_eq!(unsafe { libc::listen(socket.as_raw_fd(), 1) }, 0);
+
+            let adopted = adopt_fd(socket.into_raw_fd()).unwrap();
+            assert_eq!(adopted.ipv6_only, ipv6_only);
+        }
     }
 
     /// The console serves on an overlapping socket too, so requests to that
