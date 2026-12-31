@@ -347,6 +347,7 @@ async fn attend(stream: UnixStream, path: &Path, state: &mut State) -> Ended {
         };
         match message {
             AgentMessage::Arm { config, policy } => {
+                temps_core::outbound::set_private_server(config.private_server);
                 state.stand_down().await;
                 let policy = match policy {
                     Some(wire) => Arc::new(DnsPolicy::from_wire(&wire)),

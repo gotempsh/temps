@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use temps_core::outbound::OutboundCall;
 use url::Url;
 
 use super::error::ModelCatalogError;
@@ -382,11 +383,16 @@ fn redacted_source_url(url: &str) -> String {
     }
 }
 
-/// Fetch a catalog body, bounded in time and size.
+/// Fetch a catalog body, bounded in time and size. A private server
+/// does not ask for the `public_catalog`, checked right before the request.
 pub(crate) async fn fetch_catalog(
     client: &ProviderHttpClient,
     url: &Url,
+    public_catalog: bool,
 ) -> Result<Vec<u8>, ModelCatalogError> {
+    if public_catalog {
+        temps_core::outbound::permit(OutboundCall::ModelCatalog)?;
+    }
     let display = url.as_str().to_string();
     let request = async {
         let mut response = client

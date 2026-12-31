@@ -149,7 +149,7 @@ impl SidecarGuard {
                 Some(spec.env.clone())
             },
             user: spec.user.clone(),
-            labels: Some(labels),
+            labels: Some(temps_workload::labels::pinned(labels)),
             host_config: Some(host_config),
             ..Default::default()
         };

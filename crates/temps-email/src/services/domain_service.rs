@@ -19,6 +19,9 @@ use crate::providers::{
 use crate::services::ProviderService;
 
 mod project_scoped;
+mod trust;
+
+pub use trust::DomainAuthority;
 
 /// Trigger the provider's own check, then read back per-record verification
 /// details. A free function taking `&dyn EmailProvider` (rather than a
@@ -75,6 +78,8 @@ pub struct ImportDomainRequest {
 pub struct DomainWithDnsRecords {
     pub domain: email_domains::Model,
     pub dns_records: Vec<DnsRecord>,
+    /// See [`DomainService::needing_review`].
+    pub needs_review: bool,
 }
 
 impl DomainService {
@@ -170,6 +175,7 @@ impl DomainService {
         Ok(DomainWithDnsRecords {
             domain: result,
             dns_records,
+            needs_review: false,
         })
     }
 
@@ -179,8 +185,14 @@ impl DomainService {
     /// Instead it calls `get_identity_details` to look up the pre-existing identity and
     /// persists a new `email_domains` row using the current verification state.
     ///
+    /// `authority` says who asks: a domain on a provider that cannot check who
+    /// controls it is imported only for an administrator.
+    ///
     /// Errors if:
     /// - The provider is not found.
+    /// - `authority` does not cover this provider
+    ///   ([`EmailError::DomainTrustNeedsAdministrator`]), before the provider is
+    ///   contacted.
     /// - `get_identity_details` fails (e.g. the identity doesn't exist provider-side).
     /// - `domain` is already registered in temps, for this or any other provider
     ///   (`email_domains.domain` has a global unique index — a domain can only
@@ -188,6 +200,7 @@ impl DomainService {
     pub async fn import(
         &self,
         request: ImportDomainRequest,
+        authority: DomainAuthority,
     ) -> Result<DomainWithDnsRecords, EmailError> {
         debug!(
             "Importing email domain: {} for provider: {}",
@@ -212,6 +225,7 @@ impl DomainService {
 
         // Get the provider.
         let provider = self.provider_service.get(request.provider_id).await?;
+        let trust_confirmed_at = Self::require_domain_trust(&provider, &request.domain, authority)?;
 
         // Build the provider instance.
         let provider_instance = self
@@ -276,6 +290,7 @@ impl DomainService {
             provider_identity_id: Set(request.provider_identity_id.clone()),
             last_verified_at: Set(last_verified_at),
             verification_error: Set(verification_error),
+            trust_confirmed_at: Set(trust_confirmed_at),
             ..Default::default()
         };
 
@@ -300,6 +315,7 @@ impl DomainService {
         Ok(DomainWithDnsRecords {
             domain: result,
             dns_records,
+            needs_review: false,
         })
     }
 
@@ -474,12 +490,21 @@ impl DomainService {
             }
         };
 
+        // Read before the live status replaces the stored one: an SMTP domain
+        // is always live-verified, while the stored status says whether it
+        // sends.
+        let needs_review = self
+            .needing_review(std::slice::from_ref(&domain))
+            .await?
+            .contains(&domain.id);
+
         // Override the domain status with computed status
         domain.status = computed_status;
 
         Ok(DomainWithDnsRecords {
             domain,
             dns_records,
+            needs_review,
         })
     }
 
@@ -734,13 +759,23 @@ impl DomainService {
     }
 
     /// Verify a domain's DNS configuration and return the domain with DNS records
-    pub async fn verify(&self, id: i32) -> Result<DomainWithDnsRecords, EmailError> {
+    ///
+    /// `authority` says who asks: a domain on a provider that cannot check who
+    /// controls it is verified only for an administrator. Anyone else gets
+    /// [`EmailError::DomainTrustNeedsAdministrator`], before the provider is
+    /// contacted and with the row unchanged.
+    pub async fn verify(
+        &self,
+        id: i32,
+        authority: DomainAuthority,
+    ) -> Result<DomainWithDnsRecords, EmailError> {
         let domain = self.get(id).await?;
 
         debug!("Verifying domain: {}", domain.domain);
 
         // Get the provider
         let provider = self.provider_service.get(domain.provider_id).await?;
+        let trust_confirmed_at = Self::require_domain_trust(&provider, &domain.domain, authority)?;
 
         // Create provider instance
         let provider_instance = self
@@ -803,12 +838,16 @@ impl DomainService {
         if last_verified_at.is_some() {
             active_model.last_verified_at = Set(last_verified_at);
         }
+        if trust_confirmed_at.is_some() {
+            active_model.trust_confirmed_at = Set(trust_confirmed_at);
+        }
 
         let result = active_model.update(self.db.as_ref()).await?;
 
         Ok(DomainWithDnsRecords {
             domain: result,
             dns_records,
+            needs_review: false,
         })
     }
 
@@ -1101,6 +1140,7 @@ mod tests {
             provider_identity_id: Some("identity-1".to_string()),
             last_verified_at: None,
             verification_error: None,
+            trust_confirmed_at: None,
             created_at: now,
             updated_at: now,
         }
@@ -1313,6 +1353,7 @@ mod tests {
             provider_identity_id: None,
             last_verified_at: None,
             verification_error: None,
+            trust_confirmed_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -1328,6 +1369,7 @@ mod tests {
         let domain_with_records = DomainWithDnsRecords {
             domain: domain.clone(),
             dns_records: dns_records.clone(),
+            needs_review: false,
         };
 
         assert_eq!(domain_with_records.domain.id, 1);
@@ -1358,6 +1400,7 @@ mod tests {
             provider_identity_id: Some("identity-123".to_string()),
             last_verified_at: Some(now),
             verification_error: None,
+            trust_confirmed_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -1754,6 +1797,7 @@ mod tests {
             provider_identity_id: None,
             last_verified_at: Some(now),
             verification_error: None,
+            trust_confirmed_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -1769,11 +1813,14 @@ mod tests {
         let service = DomainService::new(db, provider_service);
 
         let result = service
-            .import(ImportDomainRequest {
-                provider_id: 1,
-                domain: "mail.example.com".to_string(),
-                provider_identity_id: None,
-            })
+            .import(
+                ImportDomainRequest {
+                    provider_id: 1,
+                    domain: "mail.example.com".to_string(),
+                    provider_identity_id: None,
+                },
+                DomainAuthority::InstanceAdmin,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1825,6 +1872,7 @@ mod tests {
             provider_identity_id: None,
             last_verified_at: Some(now),
             verification_error: None,
+            trust_confirmed_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -1840,11 +1888,14 @@ mod tests {
         let service = DomainService::new(db, provider_service);
 
         let result = service
-            .import(ImportDomainRequest {
-                provider_id: 2,
-                domain: "mail.example.com".to_string(),
-                provider_identity_id: None,
-            })
+            .import(
+                ImportDomainRequest {
+                    provider_id: 2,
+                    domain: "mail.example.com".to_string(),
+                    provider_identity_id: None,
+                },
+                DomainAuthority::InstanceAdmin,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1933,6 +1984,7 @@ mod tests {
             provider_identity_id: None,
             last_verified_at: Some(now),
             verification_error: None,
+            trust_confirmed_at: None,
             created_at: now,
             updated_at: now,
         };

@@ -244,7 +244,7 @@ export function ImportProject() {
               branches={branchesData?.branches}
               mode="inline"
               showRepositoryCard={false}
-              onSubmit={async (data, deliveryProvider) => {
+              onSubmit={async (data, deliveryProvider, deploymentApiAccess) => {
                 // A named local so the step-up retry below can re-run exactly
                 // this submission after verification (ADR 045: a slug this
                 // host grants the Docker socket to is admin-only and
@@ -254,6 +254,7 @@ export function ImportProject() {
                     await createProjectMutationM.mutateAsync({
                       body: {
                         delivery_provider: deliveryProvider,
+                        deployment_api_access: deploymentApiAccess,
                         name: data.name,
                         preset: data.preset,
                         directory: data.rootDirectory,

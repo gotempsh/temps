@@ -42,6 +42,10 @@ pub struct Model {
     pub is_active: bool,
     pub expires_at: Option<DBDateTime>,
     pub last_used_at: Option<DBDateTime>,
+    /// When the secret was last rotated. `NULL` for a token never rotated:
+    /// its secret is as old as the token. Rotation clears `last_used_at`, so
+    /// this is what a token not used since counts from.
+    pub rotated_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
     /// User who created this token
@@ -50,7 +54,32 @@ pub struct Model {
     /// `TEMPS_API_TOKEN`). Such a token is never reused for a deployment, and
     /// is revoked when the sandbox is destroyed. `NULL` for every other token.
     pub sandbox_id: Option<i32>,
+    /// Whether this is the token the deploy pipeline minted and injects into
+    /// deployments as `TEMPS_API_TOKEN`. The pipeline reuses only such a
+    /// token and respects its state: once revoked or expired it injects
+    /// nothing rather than minting a replacement. Defaults to `false`.
+    pub auto_injected: bool,
+    /// Set on a token Temps mints for one purpose and manages itself:
+    /// [`MANAGED_TELEMETRY`], the credential of a deployment's OTLP exporter,
+    /// [`MANAGED_TELEMETRY_REPLACED`] or [`MANAGED_API_REPLACED`]. `NULL` for
+    /// every other token.
+    pub managed_purpose: Option<String>,
 }
+
+/// `managed_purpose` of the token a deployment's OTLP exporter authenticates
+/// with. It can only send telemetry, and is never injected as
+/// `TEMPS_API_TOKEN`.
+pub const MANAGED_TELEMETRY: &str = "telemetry";
+
+/// `managed_purpose` of a telemetry token whose stored value no key reads any
+/// more, so that another took its place. Running deployments still send with
+/// it. It can only do that, like the one it was.
+pub const MANAGED_TELEMETRY_REPLACED: &str = "telemetry_replaced";
+
+/// `managed_purpose` of an injected token whose stored value no key reads any
+/// more, so that another took its place. It is still the `TEMPS_API_TOKEN` of
+/// running deployments, so it follows the project's choice of API access.
+pub const MANAGED_API_REPLACED: &str = "api_replaced";
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
@@ -163,6 +192,8 @@ pub enum DeploymentTokenPermission {
     KvWrite,
     /// Delete KV store data
     KvDelete,
+    /// Upload source maps and other release files
+    SourceMapsWrite,
     /// Full access (all permissions)
     FullAccess,
 }
@@ -184,6 +215,7 @@ impl DeploymentTokenPermission {
             DeploymentTokenPermission::KvRead => "kv:read",
             DeploymentTokenPermission::KvWrite => "kv:write",
             DeploymentTokenPermission::KvDelete => "kv:delete",
+            DeploymentTokenPermission::SourceMapsWrite => "source_maps:write",
             DeploymentTokenPermission::FullAccess => "*",
         }
     }
@@ -205,6 +237,7 @@ impl DeploymentTokenPermission {
             "kv:read" => Some(DeploymentTokenPermission::KvRead),
             "kv:write" => Some(DeploymentTokenPermission::KvWrite),
             "kv:delete" => Some(DeploymentTokenPermission::KvDelete),
+            "source_maps:write" => Some(DeploymentTokenPermission::SourceMapsWrite),
             "*" | "full_access" => Some(DeploymentTokenPermission::FullAccess),
             _ => None,
         }
@@ -226,8 +259,19 @@ impl DeploymentTokenPermission {
             DeploymentTokenPermission::KvRead,
             DeploymentTokenPermission::KvWrite,
             DeploymentTokenPermission::KvDelete,
+            DeploymentTokenPermission::SourceMapsWrite,
             DeploymentTokenPermission::FullAccess,
         ]
+    }
+
+    /// Whether a token's stored permission list gives it this permission. A
+    /// token without a list has none.
+    pub fn is_granted_by(&self, stored: Option<&serde_json::Value>) -> bool {
+        stored.and_then(|list| list.as_array()).is_some_and(|list| {
+            list.iter()
+                .filter_map(|name| name.as_str().and_then(Self::from_str))
+                .any(|granted| granted.grants(self))
+        })
     }
 
     /// Check if this permission grants access to another permission

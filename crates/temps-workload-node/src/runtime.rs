@@ -103,10 +103,17 @@ pub struct NodeRuntime {
     /// This node's own host entries for deployments (the PostgreSQL HA
     /// primary endpoint), read at each create.
     node_hosts: Option<temps_workload::HostsSource>,
+    /// The networks Temps manages on this node, read at each create. An
+    /// instance that names any other is refused, so without this only one
+    /// that names none is created.
+    managed_networks: Option<ManagedNetworksSource>,
 }
 
 /// Answers this node's current private address.
 pub type PublishHostIp = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Answers the Docker networks Temps manages on this node.
+pub type ManagedNetworksSource = Arc<dyn Fn() -> temps_workload::ManagedNetworks + Send + Sync>;
 
 /// A condition with a caller-chosen transition time, so a state reported on
 /// every pass compares equal to the last report (and is not re-sent, nor
@@ -189,7 +196,14 @@ impl NodeRuntime {
             publish_host_ip: None,
             cluster_dns: None,
             node_hosts: None,
+            managed_networks: None,
         })
+    }
+
+    /// Let instances join the networks `networks` answers at create time.
+    pub fn with_managed_networks(mut self, networks: ManagedNetworksSource) -> Self {
+        self.managed_networks = Some(networks);
+        self
     }
 
     /// Bind published ports to the address `host_ip` answers at create
@@ -595,13 +609,49 @@ impl NodeRuntime {
                 ..base
             });
         }
+        // The template is the control plane's word. Refused here, before the
+        // environment is asked for or Docker is touched, whatever it says.
+        let networks = self
+            .managed_networks
+            .as_ref()
+            .map(|networks| networks())
+            .unwrap_or_default();
+        // What is joined is this node's own network for each name: the
+        // control plane's name for the app network may differ from ours.
+        let attachments = match temps_workload::AttachmentGuard::new(&handle.name, &networks)
+            .attachments(instance.template.security, &instance.template.attachments)
+        {
+            Ok(attachments) => attachments,
+            Err(refused) => {
+                outcome.errors += 1;
+                tracing::warn!(
+                    node_id = self.node_id,
+                    instance = %handle.name,
+                    "Refused an instance's attachments: {refused}"
+                );
+                return Some(InstanceReport {
+                    phase: "failed".to_string(),
+                    finished_at: Some(Utc::now()),
+                    conditions: vec![condition(
+                        ConditionKind::Running,
+                        "AttachmentRefused",
+                        format!("node {}: {refused}", self.node_id),
+                    )],
+                    ..base
+                });
+            }
+        };
         let kept = match self.link.instance_env(instance.id).await {
             Ok(env) => {
                 let kept = KeptEnv {
                     env: env.env,
                     secret_files: env.secret_files,
                 };
-                if let Err(error) = self.secrets.save(&handle.name, &kept) {
+                if let Err(error) = self.secrets.save(
+                    &handle.name,
+                    &kept,
+                    instance.template.read_only_root.is_some(),
+                ) {
                     tracing::warn!(
                         node_id = self.node_id,
                         instance = %handle.name,
@@ -651,7 +701,7 @@ impl NodeRuntime {
                 });
             }
         };
-        let mut attach = instance.template.attachments.clone();
+        let mut attach = attachments;
         if let Some(dns) = &self.cluster_dns {
             dns.apply(&mut attach.network);
         }
@@ -718,8 +768,11 @@ impl NodeRuntime {
             name: name.to_string(),
         };
         match self.driver.inspect(&handle).await {
-            Ok(status) if status.state == InstanceState::Missing => {}
-            Ok(_) => match self.driver.remove(&handle, true).await {
+            // Removed when it is missing too: the driver keeps secret files
+            // for the container on this host, and they outlive one that was
+            // lost (a pruned daemon, an operator's `docker rm`).
+            Ok(status) => match self.driver.remove(&handle, true).await {
+                Ok(()) if status.state == InstanceState::Missing => {}
                 Ok(()) => {
                     outcome.removed += 1;
                     tracing::info!(node_id = self.node_id, instance = %name, "removed an instance");
@@ -868,6 +921,19 @@ mod tests {
         ports: Mutex<HashMap<String, Vec<temps_workload::PortBinding>>>,
         /// The resolvers each container was created with.
         dns: Mutex<HashMap<String, Option<Vec<String>>>>,
+        /// The networks each container was created on.
+        networks: Mutex<HashMap<String, temps_workload::NetworkAttachment>>,
+        /// The instances whose secret files are on the host: written by a
+        /// create, deleted only by a remove, like the Docker driver's.
+        secret_files: Mutex<std::collections::BTreeSet<String>>,
+        /// What each container was created with.
+        created_with: Mutex<HashMap<String, CreatedWith>>,
+    }
+
+    /// The secret file names and the volumes of one create.
+    struct CreatedWith {
+        secret_files: Vec<String>,
+        volumes: Vec<String>,
     }
 
     fn caps() -> &'static DriverCapabilities {
@@ -905,6 +971,25 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .insert(spec.name.clone(), attach.network.dns.clone());
+            self.networks
+                .lock()
+                .expect("lock")
+                .insert(spec.name.clone(), attach.network.clone());
+            self.secret_files
+                .lock()
+                .expect("lock")
+                .insert(spec.name.clone());
+            self.created_with.lock().expect("lock").insert(
+                spec.name.clone(),
+                CreatedWith {
+                    secret_files: spec
+                        .secret_files
+                        .iter()
+                        .map(|file| file.name.clone())
+                        .collect(),
+                    volumes: attach.volumes.clone(),
+                },
+            );
             self.containers.lock().expect("lock").insert(
                 spec.name.clone(),
                 (InstanceState::Created, spec.env.clone()),
@@ -939,6 +1024,7 @@ mod tests {
         }
         async fn remove(&self, h: &InstanceHandle, _: bool) -> Result<(), DriverError> {
             self.containers.lock().expect("lock").remove(&h.name);
+            self.secret_files.lock().expect("lock").remove(&h.name);
             Ok(())
         }
         async fn inspect(&self, h: &InstanceHandle) -> Result<InstanceStatus, DriverError> {
@@ -999,6 +1085,8 @@ mod tests {
     struct FakeLink {
         up: std::sync::atomic::AtomicBool,
         responses: Mutex<Vec<StateResponse>>,
+        /// The secret files every instance's environment answer carries.
+        secret_files: Mutex<Vec<temps_workload::SecretFile>>,
     }
 
     #[async_trait]
@@ -1027,7 +1115,7 @@ mod tests {
                     ("DATABASE_URL".into(), SEEDED_IMPORTED.into()),
                     ("MODE".into(), "batch".into()),
                 ],
-                secret_files: Vec::new(),
+                secret_files: self.secret_files.lock().expect("lock").clone(),
             })
         }
     }
@@ -1094,6 +1182,7 @@ mod tests {
                 attachments: Attachments::default(),
                 long_running: false,
                 capabilities: Vec::new(),
+                read_only_root: None,
             },
         }
     }
@@ -1126,6 +1215,7 @@ mod tests {
         let link = Arc::new(FakeLink {
             up: std::sync::atomic::AtomicBool::new(up),
             responses: Mutex::new(Vec::new()),
+            secret_files: Mutex::new(Vec::new()),
         });
         let runtime =
             NodeRuntime::open(5, dir, "temps", docker.clone(), link.clone()).expect("opened");
@@ -1175,6 +1265,148 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// The template is the control plane's word: a host path, the Docker
+    /// socket, the host's network or another container's never reach the
+    /// driver, and the instance's environment is never asked for.
+    #[tokio::test]
+    async fn an_instance_attached_to_the_host_is_refused_before_the_driver_runs() {
+        fn socket(attach: &mut Attachments) {
+            attach
+                .volumes
+                .push("/var/run/docker.sock:/var/run/docker.sock".into());
+        }
+        type Attach = fn(&mut Attachments);
+        let attached: [(&str, Attach); 8] = [
+            ("'/'", |a| a.volumes.push("/:/host".into())),
+            ("/var/run/docker.sock", socket),
+            // Where credentials are delivered as files (ADR-137): the
+            // directory mounted there is this node's own, never one the
+            // control plane names.
+            ("/srv/other", |a| {
+                a.volumes.push("/srv/other:/run/secrets:ro".into())
+            }),
+            ("'host'", |a| a.network.primary = Some("host".into())),
+            ("container:x", |a| {
+                a.network.primary = Some("container:x".into())
+            }),
+            ("'host'", |a| a.network.required.push("host".into())),
+            ("other", |a| a.network.optional.push("other".into())),
+            ("someone-elses-network", |a| {
+                a.network.primary = Some("someone-elses-network".into())
+            }),
+        ];
+        for (names, attach) in attached {
+            let dir = tempfile::tempdir().expect("tempdir");
+            // The control plane does not answer: a create that asked it for
+            // the environment would report that instead.
+            let (runtime, docker, _) = runtime(dir.path(), false);
+            let runtime = runtime.with_managed_networks(Arc::new(|| {
+                temps_workload::ManagedNetworks::new("temps-app", [])
+            }));
+            let mut bad = instance(11, 1, "pending");
+            attach(&mut bad.template.attachments);
+            runtime
+                .apply(full("100", vec![bad]))
+                .await
+                .expect("applied");
+
+            let outcome = runtime.reconcile().await;
+            assert_eq!((outcome.created, outcome.errors), (0, 1), "{names}");
+            assert!(docker.containers.lock().expect("lock").is_empty());
+            assert!(docker.secret_files.lock().expect("lock").is_empty());
+            let report = &runtime.pending_reports().await[0];
+            assert_eq!(report.phase, "failed", "{names}");
+            assert_eq!(report.conditions[0].reason, "AttachmentRefused");
+            let message = &report.conditions[0].message;
+            assert!(message.contains(names), "{names}: {message}");
+        }
+    }
+
+    /// What a real instance names: this node's app network and a volume.
+    #[tokio::test]
+    async fn an_instance_on_a_managed_network_with_a_named_volume_is_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, _, _) = runtime(dir.path(), true);
+        let runtime = runtime.with_managed_networks(Arc::new(|| {
+            temps_workload::ManagedNetworks::new("temps-app", [])
+        }));
+        let mut good = instance(11, 1, "pending");
+        good.template.attachments.network.primary = Some("temps-app".into());
+        good.template.attachments.volumes = vec!["temps-vol-environment-3-uploads:/data".into()];
+        runtime
+            .apply(full("100", vec![good]))
+            .await
+            .expect("applied");
+        assert_eq!(runtime.reconcile().await.created, 1);
+    }
+
+    /// Regression: the control plane names the app network as it calls its
+    /// own, which a node installed another way calls differently. The
+    /// replica joins this node's app network, never one of that name.
+    #[tokio::test]
+    async fn an_instance_naming_the_control_planes_app_network_joins_this_nodes() {
+        for (own, asked) in [
+            ("temps-app-network", "temps-docker-workloads"),
+            ("temps-docker-workloads", "temps-app-network"),
+            ("temps-app-network", "temps-local"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (runtime, docker, _) = runtime(dir.path(), true);
+            let runtime = runtime.with_managed_networks(Arc::new(move || {
+                temps_workload::ManagedNetworks::new(own, ["temps0".to_string()])
+            }));
+            let mut replica = instance(11, 1, "pending");
+            replica.template.attachments.network.primary = Some(asked.into());
+            replica.template.attachments.network.optional = vec!["temps0".into()];
+            runtime
+                .apply(full("100", vec![replica]))
+                .await
+                .expect("applied");
+
+            let outcome = runtime.reconcile().await;
+            assert_eq!((outcome.created, outcome.errors), (1, 0), "{asked}");
+            let joined = docker.networks.lock().expect("lock");
+            let network = joined.values().next().expect("the replica's network");
+            assert_eq!(network.primary.as_deref(), Some(own), "{asked}");
+            assert_eq!(network.optional, vec!["temps0".to_string()]);
+        }
+    }
+
+    /// ADR-137 delivers an instance's credentials as files. They arrive with
+    /// its environment, never as an attachment, so the attachment check
+    /// (ADR-135) has nothing of theirs to refuse, and the volumes the driver
+    /// is given are the template's own: the host directory mounted at
+    /// `/run/secrets` is the driver's, on this node.
+    #[tokio::test]
+    async fn an_instance_given_its_credentials_as_files_passes_the_attachment_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, link) = runtime(dir.path(), true);
+        *link.secret_files.lock().expect("lock") = vec![temps_workload::SecretFile {
+            name: "DATABASE_PASSWORD".into(),
+            value: SEEDED_IMPORTED.into(),
+        }];
+        let runtime = runtime.with_managed_networks(Arc::new(|| {
+            temps_workload::ManagedNetworks::new("temps-app", [])
+        }));
+        let mut replica = instance(11, 1, "pending");
+        replica.template.attachments.network.primary = Some("temps-app".into());
+        replica.template.attachments.volumes = vec!["temps-vol-environment-3-uploads:/data".into()];
+        runtime
+            .apply(full("100", vec![replica]))
+            .await
+            .expect("applied");
+
+        let outcome = runtime.reconcile().await;
+        assert_eq!((outcome.created, outcome.errors), (1, 0), "{outcome:?}");
+        let created = docker.created_with.lock().expect("lock");
+        let replica = created.values().next().expect("the replica");
+        assert_eq!(replica.secret_files, ["DATABASE_PASSWORD".to_string()]);
+        assert_eq!(
+            replica.volumes,
+            ["temps-vol-environment-3-uploads:/data".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -1235,6 +1467,52 @@ mod tests {
             .lock()
             .expect("lock")
             .contains_key("temps-job-3-a1"));
+    }
+
+    /// A container that vanished leaves its secret files on the host; they go
+    /// when the control plane drops the instance, like a present one's.
+    #[tokio::test]
+    async fn removing_an_instance_whose_container_vanished_deletes_its_secret_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, _) = runtime(dir.path(), true);
+        runtime
+            .apply(full("100", vec![instance(11, 1, "pending")]))
+            .await
+            .expect("applied");
+        runtime.reconcile().await;
+        assert_eq!(docker.secret_files.lock().expect("lock").len(), 1);
+
+        docker.containers.lock().expect("lock").clear();
+        runtime.apply(full("200", vec![])).await.expect("applied");
+        let outcome = runtime.reconcile().await;
+
+        assert_eq!(outcome.errors, 0, "{outcome:?}");
+        assert_eq!(outcome.removed, 0, "there was no container to remove");
+        assert!(
+            docker.secret_files.lock().expect("lock").is_empty(),
+            "the vanished container's secret files are still on the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_environment_kept_for_a_read_only_root_is_marked_and_still_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut protected = instance(11, 1, "pending");
+        protected.template.read_only_root = Some(Default::default());
+        let (first, docker, _) = runtime(dir.path(), true);
+        first
+            .apply(full("100", vec![protected]))
+            .await
+            .expect("applied");
+        first.reconcile().await;
+        docker.containers.lock().expect("lock").clear();
+        let kept = std::fs::read(dir.path().join("secrets/temps-job-3-a1.env")).expect("kept");
+        assert!(kept.starts_with(br#"{"read_only_root":"#));
+
+        let (restarted, _, _) = runtime(dir.path(), false);
+        restarted.state.lock().await.observed.clear();
+        let outcome = restarted.reconcile().await;
+        assert_eq!(outcome.created, 1, "{outcome:?}");
     }
 
     #[tokio::test]

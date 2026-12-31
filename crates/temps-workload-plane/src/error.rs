@@ -104,6 +104,11 @@ pub enum PlaneError {
 
     #[error("instance {instance_id} is not an unfinished instance assigned to node {node_id}")]
     InstanceNotOnNode { instance_id: i64, node_id: i32 },
+    #[error(
+        "instance {instance_id} must have a read-only root filesystem, which the agent of node \
+         {node_id} does not say it applies"
+    )]
+    ReadOnlyRootNotApplied { instance_id: i64, node_id: i32 },
 
     #[error(
         "workload {workload_id}: the environment of instance {instance_id} could not be resolved: \

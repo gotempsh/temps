@@ -21,6 +21,7 @@ export const sections = [
   { title: 'Sandboxes on worker nodes', id: 'sandboxes' },
   { title: 'A control plane that runs no workloads', id: 'control-plane-profile' },
   { title: 'Building from source', id: 'control-plane-builds' },
+  { title: 'What each layout protects', id: 'trust-boundaries' },
   { title: 'Mixed architectures', id: 'mixed-architectures' },
   { title: 'Current limitations', id: 'limitations' },
 ]
@@ -171,6 +172,8 @@ temps agent
 ```
 
 The agent reads its config from `~/.temps/agent.json` and begins sending heartbeats to the control plane every 30 seconds.
+
+A worker never receives the control plane's database credentials or its installation key. Joining one does not by itself move anything off the control plane, though: in the default profile the control plane keeps running applications and builds next to that key. [What each layout protects](#trust-boundaries) says which layout does.
 
 ---
 
@@ -394,11 +397,11 @@ sudo temps agent leave
 - the overlay's VXLAN device and Linux bridge;
 - the `temps-wg0` mesh interface;
 - the agent's nftables tables, matched by name (`temps_internal_proxy`, `temps_netpol_boot_guard`, `temps_mesh`, `temps_metadata`, `temps_netpol*`); a control plane's `*_cp` tables are never touched;
-- the `temps-mesh` firewalld zone;
+- the mesh's iptables rules and the `temps-mesh` firewalld zone;
 - the agent's keys and caches in its data directory (the node TLS key and certificate, the cluster CA, `wireguard/`, `dns/`, and the network policy and Shield files);
 - `agent.json`, last, and only when everything before it was removed. A run that stopped partway keeps it, so running `leave` again still finds the worker's overlay network name.
 
-On a machine that also runs the control plane (`temps serve`, detected by its `temps.service` unit or its `temps_internal_proxy_cp` table), the mesh interface and its keys, the `temps_mesh`, `temps_metadata` and network policy tables, the overlay network, bridge and VXLAN device, `dns/` and the firewalld zone are shared with it. `leave` leaves those and says so, and removes only what is the agent's alone.
+On a machine that also runs the control plane (`temps serve`, detected by its `temps.service` unit or its `temps_internal_proxy_cp` table), the mesh interface and its keys, the `temps_mesh`, `temps_metadata` and network policy tables, the overlay network, bridge and VXLAN device, `dns/`, the mesh's iptables rules and the firewalld zone are shared with it. `leave` leaves those and says so, and removes only what is the agent's alone.
 
 It prints one line for each item: removed, not present, or not removed and why. Containers still running on the machine are left alone. A Docker network with containers attached cannot be removed; stop them and run `leave` again. `temps agent service uninstall` removes only the units and reminds you to run `leave`. To use the machine again, run `temps join`; it joins as a new node.
 
@@ -654,6 +657,19 @@ TEMPS_SERVE_PROFILE=control-plane temps serve
 The default is `--profile full`, which is the behaviour described everywhere
 else in these docs and is unchanged.
 
+This profile is also the layout in which no application, build or managed
+service runs on the machine that holds the database credentials and the
+installation key. It does not move the public proxy or the console off that
+machine; see [What each layout protects](#trust-boundaries).
+
+The profile stops anything new from being placed on this machine. It does not
+move or stop what already runs there: switching an existing server from
+`full` to `control-plane` leaves its application and managed-service
+containers running under its Docker daemon, which this profile no longer
+manages. Before relying on the separation, redeploy each environment so it is
+placed on a worker, move or delete its managed services, and stop what is
+left on the control plane's Docker daemon.
+
 ### What the control-plane profile turns off
 
 These plugins are not constructed at all — they hold no memory and start no
@@ -671,6 +687,19 @@ background tasks:
 | Workload importers | Every importer adopts containers from the local daemon | A `full`-profile host |
 | Image builds from source | Builds run against a local daemon; there is none | A worker node — see [Building from source](#control-plane-builds) below |
 | On-demand wake/sleep, workspace preview gateway, Traefik label discovery | All operate on local containers | The node that owns the containers |
+| Local screenshots | They open the application's page, scripts included, in a browser on this machine | *External screenshot API* with its URL, in **Settings > Screenshots**. With the local service selected, or no URL, each capture is refused with that message |
+
+A separate `temps proxy` follows the profile too. `temps serve` records its
+profile in the database when it starts, and the proxy reads it before it wakes
+or sleeps an application container on this machine: under `control-plane`, or
+when the record cannot be read, it does neither. A static site has no container,
+so it still sleeps and wakes, as long as Docker answers on the proxy's machine.
+A proxy that cannot reach Docker starts no on-demand wake or sleep at all, as
+before: nothing goes to sleep there, and a static site that was already asleep
+is not woken by it. Until a `temps serve` of this
+version has started once there is no record and no topology status, and the
+proxy wakes and sleeps applications as it did before.
+Switching back to `full` takes effect once `temps serve` has restarted with it.
 
 <Note>
 Vulnerability scanning is **off** in this profile and honestly reported as
@@ -748,6 +777,20 @@ replicas — and otherwise on a worker eligible to run the deployment. A
 [dedicated node](#dedicated-nodes) is only eligible for an environment that
 pins it in its target nodes.
 
+**On a `full`-profile control plane, joining a builder node changes nothing by
+itself.** The build location is *Control plane* by default, and those builds
+run on the control plane whatever nodes have joined. To use a builder, set
+**Build location** to *Worker node* in the project's deployment settings, or on
+one environment.
+
+A builder node is a preference, not a pin. Where builds go to workers (the
+`control-plane` profile, or build location *Worker node*), a builder that is
+active and has reported its architecture is chosen ahead of every application
+worker, so keep one online for every architecture you deploy to. When none is,
+the build runs on a worker that can run the image instead of failing, and under
+`full` it can fall back to the control plane. A setting that refuses to build
+anywhere else is planned and not available yet.
+
 **Static sites** (Vite, Create React App, Astro, ...) build the same way. The
 control plane then fetches only the output directory (for example `/app/dist`)
 from the node that built it, checks it under the same size, file-count and
@@ -794,6 +837,103 @@ plane, a worker scopes `RUN --mount=type=cache` mounts by project, environment
 and branch, so one project's build cannot read or overwrite another's package
 or compiler cache. Upgrade `temps agent` on build nodes to get this; an older
 agent builds without the namespace.
+
+---
+
+## What each layout protects {{ anchor: true, id: 'trust-boundaries' }}
+
+The control plane holds two things that unlock everything else: the
+credentials of the Temps database, and the installation key that decrypts the
+secrets stored in it. Someone with root on the machine that holds them has the
+whole installation. What you can choose is how much else runs on that machine.
+
+| Layout | Runs next to the database credentials and the installation key | Runs on other machines |
+| --- | --- | --- |
+| One server (the default) | Everything: the proxy, the console, builds, applications and managed databases | Nothing |
+| Workers joined, `--profile full` | The proxy, the console, and any build or application placed on the control plane | Applications and builds placed on workers |
+| Workers joined, `--profile control-plane` | The proxy and the console, plus any container started before the switch until you move or stop it | Every application, build and managed service placed after it |
+
+**What a worker holds.** Its own credentials for talking to the control plane,
+and the decrypted variables and secrets of the workloads placed on it, which it
+needs to start them. It has no database credentials and no installation key.
+Root on a worker gets what runs on that worker and can alter images built
+there; it does not get the other workers' workloads or the stored secrets of
+projects that never ran on it.
+
+**What the `control-plane` profile protects.** A flaw in an application, a
+build or a managed database can no longer reach the control plane's files or
+its Docker socket, because none of them run on that machine. The profile
+needs no Docker daemon, so the machine does not have to run one at all. On a
+server that ran the `full` profile before, this holds only once the
+containers it started then are moved or stopped
+([see above](#control-plane-profile)).
+
+**What it does not protect.**
+
+- The public proxy and the console still run on the control plane, in a
+  process that holds the database credentials and the installation key. A
+  flaw in either one is a flaw on that machine.
+- Running `temps proxy` beside `temps serve --role=console` separates
+  restarts, not secrets: the proxy reads the same database and the same key.
+- A [builder node](#control-plane-builds) is preferred for builds, not
+  required. Without one online, the worker that runs your application also
+  builds it.
+- A worker that takes public traffic holds the private keys of the
+  certificates it serves, and sees that traffic in plaintext.
+- Root on the control plane's machine is always the whole installation.
+  Restrict who can sign in to it, and keep a copy of the installation key
+  somewhere other than that machine: without it the stored secrets cannot be
+  recovered from a backup.
+
+To see which layout an installation is in, open **Settings > Worker Nodes**:
+the line **Where roles run**, above the node list, states whether new
+applications and builds are placed on the machine that holds the installation
+key, and how many workers can take them now. The CLI prints the same
+statement, with the roles each machine runs:
+
+```bash
+bunx @temps-sdk/cli platform topology
+```
+
+Or ask the API directly:
+
+```bash
+curl -H "Authorization: Bearer $TEMPS_API_KEY" https://your-temps/api/platform/topology
+```
+
+```json
+{
+  "layout": "workers_only",
+  "summary": "New applications and builds are not placed on the control plane, which holds the database credentials and the installation key: 1 worker node can take them, 1 build node can take builds. Containers already running there are not checked.",
+  "control_plane_workloads": "not_placed_existing_unchecked",
+  "profile": "control-plane",
+  "control_plane": {
+    "roles": ["console_api", "public_ingest", "key_material", "public_proxy"],
+    "key_material": "data_directory",
+    "database_address": "local_address",
+    "public_proxy": "in_process"
+  },
+  "proxies": [],
+  "workers": { "total": 2, "active": 2, "applications": 1, "builders": 1, "accepting_applications": 1, "accepting_dedicated": 0, "accepting_builds": 1, "edges": 0, "public_ingress": 0 },
+  "docs_url": "https://temps.sh/docs/multi-node#trust-boundaries"
+}
+```
+
+`key_material` says where the control plane read the installation key from
+(`data_directory`, `injected_file` or `environment`), never the key.
+`database_address` is the kind of address the database is reached at, not the
+machine it runs on: `local_address` for a loopback address or a socket, which
+can be a forward to another machine, and `other_address` for anything else,
+which can be a container on the same one. A value Temps cannot establish is
+reported as `unknown`.
+
+`control_plane_workloads` is the placement policy. `placed_here` means new
+workloads can go to the control plane. `not_placed_existing_unchecked` means
+none do, and that Temps has not looked for containers started there earlier:
+check with `docker ps` on that machine before relying on the separation. The
+`accepting_` counts are the workers that can take work now; a dedicated node
+takes only the environments that select it. A worker that is offline, draining
+or out of disk still counts in `total`.
 
 ---
 
@@ -922,8 +1062,10 @@ Multi-node is functional but still evolving. Known limitations:
 - **Drain rebuilds what it moves** — a deployment whose only replicas are on the draining node is rebuilt elsewhere from its source: the Git ref it was built from, the same image for image deployments, or the retained ZIP for uploaded-source deployments. If any such deployment has nothing to rebuild from (for example its uploaded archive is gone), the drain is refused with a `409` that names it (the first 50 individually, the rest counted), and the node is left unchanged; redeploy or delete that workload first.
 - **Drain keeps the replica count** — a replica on the draining node is redeployed to another eligible node even when its deployment has replicas elsewhere. Anti-affinity is a preference here, as it is when placing a deployment: if its configured replicas cannot all run on separate eligible nodes, the replacement shares a node with another replica, and the drain response (and the console's toast, and `temps nodes drain`) carries a warning naming the deployment. Undrain the node or add one, then redeploy, to spread them again. A replica is only retired, leaving its deployment short until the node is undrained, when no other node can run it at all (or the scheduler refuses the spread because nodes are excluded for a lasting reason, such as their architecture) and another replica is confirmed running.
 - **A retired replica gets a grace period for its requests** — a replica the drain retires is first taken out of routing; Temps waits up to 10 seconds for the proxy to confirm it reloaded its routes, then stops the container with the environment's stop timeout (10 seconds by default) before removing it, so requests already in flight have that long to complete. A request still running when the stop timeout ends is cut off.
-- **Managed services and their cluster members don't move on drain**: a drain moves deployment containers, not a managed service on the node or a member of an HA cluster (a PostgreSQL standby or its monitor). A node with any of them is never reported removable (`can_remove` stays `false`). The node list, the drain status and the drain itself name each one, for example `postgres 'orders' (id 4) member 'orders-node-2' (replica)`. Add a member on another node and remove this one from the service's **Members** tab, or delete the service, then remove the node. If the host is gone for good, a forced removal (`?force=true` on a node with no heartbeat for 90 seconds) retires its HA data members itself, one at a time, the same way as removing a member from the service's **Members** tab: each is dropped from its cluster's pg_auto_failover monitor and deleted, and its container is recorded as orphaned on the lost host. The response lists them in `retired_members`. A monitor that does not confirm the drop is listed with the `pg_autoctl drop node --force` command to finish it. Each member is retired only while the node is still lost by a fresh read: if the worker heartbeats again partway through, the removal stops with a `409` and the members not yet retired stay. The same `409` applies when a member is still the cluster's confirmed primary, or when removing it would leave the cluster without quorum; members already retired stay retired, and are listed. A cluster's monitor and standalone services on the node still block the removal; delete those services first.
+- **A service on a worker keeps its container**: Temps doesn't replace the container of a managed service on a worker node. Changing what needs a new one, such as its image, port, `max_connections` or environment variables, is refused with a `409` before anything is stored, and the service keeps running. The console doesn't offer these settings there. To use other values, back the service up, create one with them on the node and restore into it. If the stored settings differ from what the container runs with, `temps services update` accepts the container's own values and stores them. Any other value is refused, also one that is stored already.
+- **Managed services and their cluster members don't move on drain**: a drain moves deployment containers, not a managed service on the node or a member of an HA cluster (a PostgreSQL standby or its monitor). A node with any of them is never reported removable (`can_remove` stays `false`). The node list, the drain status and the drain itself name each one, for example `postgres 'orders' (id 4) member 'orders-node-2' (replica)`. Add a member on another node and remove this one from the service's **Members** tab, or delete the service, then remove the node. While the node is reachable, a member can be removed only if the cluster's failover monitor answers; otherwise the removal is refused with a `409`: bring the monitor back, then remove the member. If the host is gone for good, a forced removal (`?force=true` on a node with no heartbeat for 90 seconds) retires its HA data members itself, one at a time, the same way as removing a member from the service's **Members** tab: each is dropped from its cluster's pg_auto_failover monitor and deleted, and its container is recorded as orphaned on the lost host. If that host comes back while its node still exists, Temps removes the container and its data only once the monitor no longer lists the member. The response lists them in `retired_members`. A monitor that does not confirm the drop is listed with the `pg_autoctl drop node --force` command to finish it. Each member is retired only while the node is still lost by a fresh read: if the worker heartbeats again partway through, the removal stops with a `409` and the members not yet retired stay. The same `409` applies when a member is still the cluster's confirmed primary, or when removing it would leave the cluster without quorum; members already retired stay retired, and are listed. A cluster's monitor and standalone services on the node still block the removal; delete those services first.
 - **Removing a node cleans up what Temps left on it** — before a drained node is removed, Temps removes the containers it placed there that no deployment needs but that may still exist, such as a failed deployment's container, or one a drain's redeploy replaced while the node was unreachable. With the agent running, Temps asks the node about each of those containers individually: one that is still there is removed after its labels confirm the owning project, and only Docker reporting it not found counts as already gone, so nothing it placed there is forgotten. Containers that earlier releases recorded as removed on a worker without confirming it are checked the same way after upgrading. Containers of a current or still-running deployment block removal until the drain has moved them, and so do those of the deployment a rollout in progress would fall back to if its new deployment fails its checks; retry once the rollout finishes. If the node's agent cannot confirm that a container is gone, removal is refused with a `409` listing each container (the first 50 are described individually and the rest are counted). Start `temps agent` on the node, or remove them on that host with `docker rm -f`, then retry. If the host is gone for good, remove it with `?force=true` (**Remove Anyway** in the console's remove dialog, or `temps node remove <id> --yes --force`): the containers are recorded as orphaned on that node, listed in the response, and later project deletion skips them instead of failing. Because removal deletes containers on the host, it asks an administrator with MFA enrolled to verify again in the console, as draining does; API keys and CLI tokens are not prompted.
+- **A new container waits for its network rules** — on a node whose network policy mode is `enforce`, a container that has just started, whether Temps manages it or not, can't use the workload networks until the node has identified it, normally well under a second. The host's health checks and proxy reach it meanwhile, and connections it tries to open are retried rather than refused. If the agent (or, on the control plane, `temps serve`) is stopped, a container that comes back with a new address waits until it runs again. Networks Temps does not manage are not covered (Docker's default bridge, macvlan, ipvlan and bridges you named yourself), and no container waits on a node where Temps itself runs in a container. Setting the node's mode to `off` lifts the rules on the agent's next pass; if the agent cannot run, `nft list tables` on the node shows the `temps_netpol*` tables and `nft delete table inet <name>` removes one.
 - **Sandboxes need a `full`-profile control plane** — a control plane started with `--profile control-plane` serves no sandbox API, so it cannot place sandboxes on workers either.
 
 ---

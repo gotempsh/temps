@@ -422,7 +422,8 @@ pub fn prepare_build_context(
         )));
     }
     let spec = BuildSpec {
-        version: BuildSpec::version_for(&build_args),
+        pull_base_images: request.pull_base_images,
+        version: BuildSpec::version_for(&build_args, request.pull_base_images),
         image_name: request.image_name.clone(),
         dockerfile: dockerfile.to_string_lossy().into_owned(),
         platform: request.platform.clone(),
@@ -577,6 +578,19 @@ struct RemotePullImageRequest {
 #[derive(Deserialize)]
 struct RemotePullImageResponse {
     image_id: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// What a worker holds after a pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePulledImage {
+    pub image_id: String,
+    /// The registry digest the worker reports for it (`sha256:…`). A worker
+    /// that also holds the image under another repository may report that
+    /// one's, on an agent of an earlier release: check that the worker knows
+    /// the image by this digest before relying on it.
+    pub digest: Option<String>,
 }
 
 /// Wire body for `POST /agent/images/remove`: images the control plane
@@ -633,6 +647,32 @@ pub struct ListOwnedImagesRequest {
 /// Path of the agent's owned-image listing endpoint.
 pub const LIST_OWNED_IMAGES_PATH: &str = "/agent/images/owned";
 
+/// Body of `POST /agent/images/names`: the images of the node that were
+/// uploaded to Temps, with their names.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UploadedImageNamesRequest {
+    /// Image IDs the control plane recorded for uploads. The node also lists
+    /// images with a name Temps gives only to an uploaded image.
+    pub image_ids: Vec<String>,
+}
+
+/// Path of the agent's listing of uploaded images' names.
+pub const UPLOADED_IMAGE_NAMES_PATH: &str = "/agent/images/names";
+
+/// Body of `POST /agent/images/names/remove`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RemoveImageNamesRequest {
+    /// Each name with the image it must still belong to.
+    #[schema(value_type = Vec<Object>)]
+    pub names: Vec<crate::ImageName>,
+}
+
+/// Path of the agent's endpoint that removes names from images.
+pub const REMOVE_IMAGE_NAMES_PATH: &str = "/agent/images/names/remove";
+
+/// Largest answer about image names read from a node.
+const MAX_IMAGE_NAMES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Largest image-removal answer read from a node: 500 outcomes of a few
 /// hundred bytes each, with room to spare.
 const MAX_REMOVE_IMAGES_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -647,6 +687,9 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+    /// Set when the worker's own host policy refused the request (ADR-135).
+    #[serde(default)]
+    host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
 
 /// Deploys containers to a remote node by calling its agent HTTP API.
@@ -1073,6 +1116,16 @@ impl RemoteNodeDeployer {
             ))
         })?;
 
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
+
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
                 return Err(DeployerError::ContainerNotFound(format!(
@@ -1183,14 +1236,19 @@ impl RemoteNodeDeployer {
                 temps_core::sealed_request::older_agent_message(&self.node_name),
             ));
         }
-        if path == "/agent/v2/containers/deploy"
-            && matches!(
+        let newer = match path {
+            "/agent/v2/containers/deploy" => Some("container entrypoint overrides"),
+            "/agent/v3/containers/deploy" => Some("a read-only root filesystem"),
+            _ => None,
+        };
+        if let Some(feature) = newer.filter(|_| {
+            matches!(
                 status,
                 reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
             )
-        {
+        }) {
             return Err(DeployerError::DeploymentFailed(format!(
-                "Node {} does not support container entrypoint overrides; upgrade its worker agent before deploying this container",
+                "Node {} does not support {feature}; upgrade its worker agent before deploying this container",
                 self.node_name
             )));
         }
@@ -1200,6 +1258,16 @@ impl RemoteNodeDeployer {
                 self.node_name, url, e
             ))
         })?;
+
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
 
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
@@ -1416,8 +1484,8 @@ impl RemoteNodeDeployer {
     /// This is the path used for registry-sourced deploys so a control-plane
     /// process with no Docker client of its own (the control-plane serve
     /// profile) can still get an image onto a worker node — the worker does
-    /// all the Docker work itself. Returns the resolved image ID reported by
-    /// the worker's Docker daemon.
+    /// all the Docker work itself. Returns the image ID and registry digest
+    /// the worker's Docker daemon reports.
     ///
     /// Uses a request-scoped timeout matching the worker's own 30-minute pull
     /// deadline, mirroring [`Self::import_image`]'s handling of its long-running
@@ -1426,7 +1494,7 @@ impl RemoteNodeDeployer {
         &self,
         image: &str,
         credentials: Option<RemotePullCredentials>,
-    ) -> Result<String, DeployerError> {
+    ) -> Result<RemotePulledImage, DeployerError> {
         self.pull_image(image, credentials, false).await
     }
 
@@ -1438,7 +1506,7 @@ impl RemoteNodeDeployer {
         &self,
         image: &str,
         credentials: Option<RemotePullCredentials>,
-    ) -> Result<String, DeployerError> {
+    ) -> Result<RemotePulledImage, DeployerError> {
         self.pull_image(image, credentials, true).await
     }
 
@@ -1447,7 +1515,7 @@ impl RemoteNodeDeployer {
         image: &str,
         credentials: Option<RemotePullCredentials>,
         replace_cached: bool,
-    ) -> Result<String, DeployerError> {
+    ) -> Result<RemotePulledImage, DeployerError> {
         tracing::info!(
             node = %self.node_name,
             image = %image,
@@ -1522,7 +1590,10 @@ impl RemoteNodeDeployer {
             "Image pulled successfully on remote node"
         );
 
-        Ok(data.image_id)
+        Ok(RemotePulledImage {
+            image_id: data.image_id,
+            digest: data.digest,
+        })
     }
 }
 
@@ -1577,8 +1648,11 @@ impl ContainerDeployer for RemoteNodeDeployer {
     ) -> Result<DeployResult, DeployerError> {
         // Older workers ignore unknown JSON fields. Use a route they cannot
         // accept whenever ENTRYPOINT is set (including an explicit clear),
-        // and never retry that request against the legacy route.
-        let path = if request.entrypoint.is_some() {
+        // and never retry that request against the legacy route. The same
+        // goes for a read-only root filesystem.
+        let path = if request.read_only_root.is_some() {
+            "/agent/v3/containers/deploy"
+        } else if request.entrypoint.is_some() {
             "/agent/v2/containers/deploy"
         } else {
             "/agent/containers/deploy"
@@ -1812,6 +1886,51 @@ impl ContainerDeployer for RemoteNodeDeployer {
         )
         .await
     }
+
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<crate::NamedImage>, DeployerError> {
+        self.agent_image_call(
+            UPLOADED_IMAGE_NAMES_PATH,
+            &UploadedImageNamesRequest {
+                image_ids: image_ids.to_vec(),
+            },
+            MAX_IMAGE_NAMES_RESPONSE_BYTES,
+            "listing the names of uploaded images",
+        )
+        .await
+    }
+
+    async fn remove_image_names(
+        &self,
+        names: &[crate::ImageName],
+    ) -> Result<Vec<crate::NameRemoval>, DeployerError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answers: Vec<crate::NameRemoval> = self
+            .agent_image_call(
+                REMOVE_IMAGE_NAMES_PATH,
+                &RemoveImageNamesRequest {
+                    names: names.to_vec(),
+                },
+                MAX_IMAGE_NAMES_RESPONSE_BYTES,
+                "removing names of images",
+            )
+            .await?;
+        if answers.len() != names.len() {
+            return Err(DeployerError::ImageRemoval {
+                location: format!("node {}", self.node_name),
+                reason: format!(
+                    "the agent returned {} answers for {} image names",
+                    answers.len(),
+                    names.len()
+                ),
+            });
+        }
+        Ok(answers)
+    }
 }
 
 /// Whether a build node has a free build slot.
@@ -1911,6 +2030,19 @@ impl RemoteNodeDeployer {
         )
         .await
     }
+}
+
+/// `error` followed by its causes. A request that fails because its own body
+/// broke off says so only in a cause.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
 }
 
 #[async_trait]
@@ -2128,10 +2260,10 @@ impl ImageBuilder for RemoteNodeDeployer {
                     temps_core::sealed_request::older_agent_message(&self.node_name),
                 ));
             }
-            // An agent that predates build arguments refuses version 2.
+            // An agent refuses the versions it predates.
             let upgrade = if detail.contains("Unsupported worker build protocol version") {
-                ". This worker runs an older Temps agent that cannot receive build arguments; \
-                 upgrade Temps on the worker"
+                ". This worker runs an older Temps agent that cannot build with these options \
+                 (build arguments, or fresh base images); upgrade Temps on the worker"
             } else {
                 ""
             };
@@ -2258,8 +2390,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .await
             .map_err(|error| {
                 BuilderError::Other(format!(
-                    "Failed to stream image '{tag}' to node {} at {url}: {error}",
-                    self.node_name
+                    "Failed to stream image '{tag}' to node {} at {url}: {}",
+                    self.node_name,
+                    with_causes(&error)
                 ))
             })?;
         let status = response.status();
@@ -2348,6 +2481,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .json(&ImageScanRequest {
                 image: image_name.to_string(),
                 expected_image_id: expected_image_id.map(str::to_string),
+                // This control plane stores and shows such a scan as what it
+                // is (`vulnerability_scans.database_refresh_error`).
+                accepts_stale_database: true,
             })
             .send()
             .await
@@ -2433,6 +2569,17 @@ impl ImageBuilder for RemoteNodeDeployer {
         Err(BuilderError::Other(
             "Remove image not supported on remote nodes".into(),
         ))
+    }
+
+    async fn image_identity(
+        &self,
+        image_name: &str,
+    ) -> Result<crate::LocalImageIdentity, BuilderError> {
+        let info = self.inspect_image(image_name).await?;
+        Ok(crate::LocalImageIdentity {
+            id: info.id,
+            repo_digests: info.repo_digests,
+        })
     }
 
     async fn inspect_image(&self, image_name: &str) -> Result<ImageInfo, BuilderError> {
@@ -2701,7 +2848,9 @@ mod tests {
         )
         .expect("git config");
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -2843,6 +2992,24 @@ mod tests {
         }
     }
 
+    /// Only version 3 says so, which an older worker refuses instead of
+    /// building with the images it has.
+    #[test]
+    fn a_worker_is_told_to_pull_base_images() {
+        let source = tempfile::tempdir().expect("source");
+        std::fs::write(source.path().join("Dockerfile"), "FROM node:22\n").expect("Dockerfile");
+        let mut request = context_request(source.path(), None);
+        for (pull, version) in [(false, 1), (true, 3)] {
+            request.pull_base_images = pull;
+            let (_, spec) = prepare_build_context(&request).expect("spec");
+            let sent = serde_json::to_string(&spec).expect("serialize");
+            let received: BuildSpec = serde_json::from_str(&sent).expect("deserialize");
+            assert_eq!(received.version, version);
+            assert_eq!(received.pull_base_images, pull);
+            assert_eq!(sent.contains("pull_base_images"), pull);
+        }
+    }
+
     /// BuildKit's own arguments change how a worker builds (its frontend
     /// image, cache export), so they are refused by name before anything is
     /// uploaded, and the refusal never quotes the value.
@@ -2876,7 +3043,9 @@ mod tests {
         std::fs::write(source.path().join("Dockerfile"), "FROM scratch\n").expect("Dockerfile");
         std::os::unix::fs::symlink("/etc/passwd", source.path().join("linked")).expect("symlink");
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -2912,7 +3081,9 @@ mod tests {
 
     fn context_request(root: &Path, dockerfile: Option<PathBuf>) -> BuildRequest {
         BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -3498,6 +3669,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_carries_the_registry_digests_the_node_reports() {
+        for (body, digests) in [
+            (
+                br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":[],"created":null,"working_dir":null,"repo_digests":["registry.example.test/app@sha256:abc"]}"#.as_slice(),
+                vec!["registry.example.test/app@sha256:abc".to_string()],
+            ),
+            // An agent that predates the field.
+            (
+                br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":[],"created":null,"working_dir":null}"#.as_slice(),
+                Vec::new(),
+            ),
+        ] {
+            let (url, _server) = spawn_one_shot_agent("200 OK", "application/json", body).await;
+            let remote = RemoteNodeDeployer::new(url, "test-token".into(), "worker".into()).unwrap();
+            let identity = remote.image_identity("app:1").await.unwrap();
+            assert_eq!(identity.id, "sha256:test");
+            assert_eq!(identity.repo_digests, digests);
+        }
+    }
+
+    #[tokio::test]
     async fn inspection_carries_the_image_config_the_node_reports() {
         let (url, _server) = spawn_one_shot_agent("200 OK", "application/json", br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":["app:1"],"created":null,"working_dir":"/app","config":{"exposed_ports":[8080],"user":"app","env":["A=1"],"entrypoint":["/app/server"]}}"#).await;
         let remote = RemoteNodeDeployer::new(url, "test-token".into(), "builder".into()).unwrap();
@@ -3514,6 +3706,10 @@ mod tests {
             image_id: "sha256:built".into(),
             scanner: "trivy".into(),
             scanner_version: Some("0.58.1".into()),
+            database_updated_at: None,
+            database_refresh_error: None,
+            stale_database: None,
+            java_database_updated_at: None,
             findings: Vec::new(),
         })
         .unwrap();
@@ -3537,6 +3733,11 @@ mod tests {
         assert!(
             request.contains(r#""expected_image_id":"sha256:built""#),
             "{request}"
+        );
+        assert!(
+            request.contains(r#""accepts_stale_database":true"#),
+            "the node fails a scan made with an old database for a caller that does not say \
+             it can record one: {request}"
         );
     }
 
@@ -3894,6 +4095,69 @@ mod tests {
         assert_eq!(listed.images[0].in_use_by.as_deref(), Some("c0ffee"));
     }
 
+    #[tokio::test]
+    async fn names_of_uploads_are_asked_for_and_removed_through_the_agent() {
+        let (address, server) = one_shot_agent(
+            "200 OK",
+            r#"{"success":true,"data":[{"image_id":"sha256:aa","names":["app:1"]}],"error":null}"#,
+        )
+        .await;
+        let images = test_remote(address)
+            .names_of_uploads(&["sha256:aa".to_string()])
+            .await
+            .expect("the agent's images");
+        let request = server.await.expect("mock agent task");
+        assert!(
+            request.starts_with("POST /agent/images/names "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"{"image_ids":["sha256:aa"]}"#),
+            "{request}"
+        );
+        assert_eq!(images[0].names, ["app:1"]);
+
+        let name = crate::ImageName {
+            name: "app:1".to_string(),
+            image_id: "sha256:aa".to_string(),
+            deployments: Vec::new(),
+        };
+        let (address, server) = one_shot_agent(
+            "200 OK",
+            r#"{"success":true,"data":[{"status":"in_use","container":"web"}],"error":null}"#,
+        )
+        .await;
+        let answers = test_remote(address)
+            .remove_image_names(std::slice::from_ref(&name))
+            .await
+            .expect("the agent's answers");
+        let request = server.await.expect("mock agent task");
+        assert!(
+            request.starts_with("POST /agent/images/names/remove "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"{"names":[{"name":"app:1","image_id":"sha256:aa"}]}"#),
+            "{request}"
+        );
+        assert_eq!(
+            answers,
+            [crate::NameRemoval::InUse {
+                container: "web".to_string()
+            }]
+        );
+
+        // An answer that does not say what happened to every name is none.
+        let (address, server) =
+            one_shot_agent("200 OK", r#"{"success":true,"data":[],"error":null}"#).await;
+        let short = test_remote(address).remove_image_names(&[name]).await;
+        server.abort();
+        assert!(
+            matches!(short, Err(DeployerError::ImageRemoval { .. })),
+            "{short:?}"
+        );
+    }
+
     /// A node cannot make the control plane buffer an arbitrary answer.
     #[tokio::test]
     async fn an_oversized_agent_answer_is_refused_before_it_is_parsed() {
@@ -4176,6 +4440,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         };
 
@@ -4324,7 +4589,9 @@ mod tests {
         .unwrap();
         let result = deployer
             .build_image(BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: Vec::new(),
                 image_name: "test:latest".to_string(),
@@ -4355,7 +4622,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let result = deployer
             .build_image(BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: crate::BuildSecrets::new(
                     [("API_KEY".to_string(), "secret-value-1725".to_string())].into(),
                 ),
@@ -4707,6 +4976,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         }
     }
@@ -4739,6 +5009,48 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&opened).unwrap();
             assert_eq!(body["entrypoint"], serde_json::json!(entrypoint));
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_root_goes_only_to_a_worker_that_applies_it() {
+        let mut request = startup_request(Some(vec!["/custom-entrypoint".into()]));
+        request.read_only_root = temps_workload::ReadOnlyRoot::parse(&["/data"]).ok();
+
+        let (url, server) = spawn_one_shot_agent("200 OK", "application/json",
+            br#"{"success":true,"data":{"container_id":"test-id","container_name":"startup-test","container_port":8080,"host_port":30000,"status":"Running"},"error":null}"#).await;
+        let (private, sealing) = test_node_key();
+        RemoteNodeDeployer::new(url, "token".into(), "worker".into())
+            .unwrap()
+            .with_sealing(sealing)
+            .deploy_container(request.clone())
+            .await
+            .unwrap();
+        let wire = server.await.unwrap();
+        let path = "/agent/v3/containers/deploy";
+        assert!(wire.starts_with(&format!("POST {path} HTTP/1.1")), "{wire}");
+        let sealed = wire.split("\r\n\r\n").nth(1).unwrap();
+        let opened =
+            temps_core::sealed_request::open_request(&private, path, sealed.as_bytes()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+        assert_eq!(body["read_only_root"], serde_json::json!(["/data"]));
+        assert_eq!(
+            body["entrypoint"],
+            serde_json::json!(["/custom-entrypoint"])
+        );
+
+        // An older worker has no such route: refused, never started writable.
+        let (url, _server) = spawn_one_shot_agent("404 Not Found", "text/plain", b"").await;
+        let error = RemoteNodeDeployer::new(url, "token".into(), "legacy-worker".into())
+            .unwrap()
+            .with_sealing(test_node_key().1)
+            .deploy_container(request)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("legacy-worker does not support a read-only root filesystem"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -4789,6 +5101,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         };
 
@@ -4816,12 +5129,13 @@ mod tests {
         let deployer =
             RemoteNodeDeployer::new(url, "token".to_string(), "worker-1".to_string()).unwrap();
 
-        let image_id = deployer
+        let pulled = deployer
             .pull_image_from_registry("ghcr.io/acme/app:v1", None)
             .await
             .expect("pull should succeed against a mock agent reporting success");
 
-        assert_eq!(image_id, "sha256:abc123");
+        assert_eq!(pulled.image_id, "sha256:abc123");
+        assert_eq!(pulled.digest.as_deref(), Some("sha256:def456"));
     }
 
     /// Serves one pull with success and returns the raw request it received.
@@ -5043,5 +5357,40 @@ mod tests {
             Err(DeployerError::ExecTimeout { .. })
         ));
         server.abort();
+    }
+
+    /// ADR-135: a worker that denies `container_exec` refuses exec health
+    /// probes too. The probe fails with the typed refusal naming the worker
+    /// and the capability, not a generic exec error.
+    #[tokio::test]
+    async fn an_exec_health_probe_refused_by_the_workers_host_policy_says_why() {
+        let (url, server) = spawn_one_shot_agent(
+            "403 Forbidden",
+            "application/json",
+            br#"{"success":false,"data":null,"error":"refused","host_policy_denied":{"capability":"container_exec","node":"worker-1"}}"#,
+        )
+        .await;
+        let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-1".into())
+            .unwrap()
+            .with_sealing(test_node_key().1);
+        let result = remote
+            .exec_in_container(
+                "worker-container",
+                vec!["check".into()],
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+        match result {
+            Err(DeployerError::HostPolicyDenied { source }) => {
+                assert_eq!(
+                    source.capability,
+                    temps_host_policy::HostCapability::ContainerExec
+                );
+                assert_eq!(source.node, "worker-1");
+            }
+            other => panic!("expected the worker's host policy refusal, got {other:?}"),
+        }
+        let request = server.await.unwrap();
+        assert!(request.contains("/agent/containers/worker-container/health-exec"));
     }
 }

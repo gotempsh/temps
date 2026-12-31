@@ -191,6 +191,9 @@ pub enum LoginError {
     #[error("The credential produced by '{provider_id}' could not be imported: {reason}")]
     CredentialImport { provider_id: String, reason: String },
 
+    #[error(transparent)]
+    SettingsRefused(#[from] temps_core::settings_refusal::SettingsWriteRefusal),
+
     #[error(
         "The Temps data directory for '{provider_id}' is not writable by the user the CLI runs \
          as ('{run_user}')"
@@ -355,6 +358,7 @@ impl From<LoginError> for Problem {
             LoginError::Cancelled { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Sign-in Cancelled")
                 .with_detail(error.to_string()),
+            LoginError::SettingsRefused(refusal) => refusal.to_problem(),
             LoginError::Spawn { .. }
             | LoginError::NoChallenge { .. }
             | LoginError::DisallowedHost { .. }

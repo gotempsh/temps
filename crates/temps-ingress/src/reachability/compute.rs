@@ -10,6 +10,7 @@
 
 use std::net::IpAddr;
 
+use temps_core::environment_address::ReachExtent;
 use temps_core::tailnet::{messages as tailnet_messages, TailnetCheckOutcome, TailscaleReport};
 use temps_core::tailnet::{TailscaleState, TAILSCALE_SERVE_COMMAND};
 use temps_core::worker_ingress::{address_scope, AddressScope, PrivateCheckOutcome};
@@ -319,6 +320,10 @@ fn private_range(ip: IpAddr) -> Option<&'static str> {
     }
 }
 
+/// How the reason of an address with only private DNS answers ends while
+/// Temps has not opened it ([`super::internal_check`] says what it found).
+pub const UNCHECKED_FROM_HERE: &str = " Temps can't check it from here.";
+
 /// The private ranges DNS answered in, when every answer is private or
 /// carrier-grade NAT; `None` when there is none or any answer is not.
 fn private_dns(ips: &[IpAddr]) -> Option<PrivateDns> {
@@ -381,6 +386,9 @@ pub fn address_reachability(
         network: None,
         nothing_set_up: false,
         private_dns: None,
+        internal: None,
+        extent: None,
+        lost_internet_at: None,
         findings: Vec::new(),
     };
     // ADR 068 D4: only these verdicts may read as "no address"; every other
@@ -546,7 +554,7 @@ pub fn address_reachability(
                 format!(
                     "{address} is internal: it resolves only to {}, in {networks}, so only \
                      clients that can route there, on that network or over a VPN, can open \
-                     it. Temps can't check it from here.",
+                     it.{UNCHECKED_FROM_HERE}",
                     ip_list(ips)
                 ),
                 Some(ReachAction::new(
@@ -735,6 +743,9 @@ fn private_reachability(facts: &AddressFacts, environment_name: &str) -> Address
         network,
         nothing_set_up: false,
         private_dns: None,
+        internal: None,
+        extent: None,
+        lost_internet_at: None,
         findings: Vec::new(),
     };
     let listener = binding
@@ -1011,6 +1022,9 @@ fn tailnet_reachability(facts: &AddressFacts, environment_name: &str) -> Address
         // `no_address` (ADR 068 D4), like a private listener.
         nothing_set_up: false,
         private_dns: None,
+        internal: None,
+        extent: None,
+        lost_internet_at: None,
         findings: Vec::new(),
     };
     let (Some(private), Some(tailnet)) = (
@@ -1270,6 +1284,18 @@ pub fn summary(
                 format!("Only for listed tailnet users at {}", address.address)
             }
             _ => format!("Public at {}", address.address),
+        };
+    }
+    // Not public, and somebody can open it: that is the news, not the gap.
+    if let Some((extent, address)) = super::addresses::best_internal(addresses) {
+        return match extent {
+            ReachExtent::ThisComputer => format!(
+                "Opens on the computer Temps runs on, at {}",
+                address.address
+            ),
+            ReachExtent::Network | ReachExtent::Internet => {
+                format!("Opens on this server's network at {}", address.address)
+            }
         };
     }
     if let Some(address) = best(ReachState::Checking) {
@@ -1733,6 +1759,9 @@ mod tests {
             network: None,
             nothing_set_up: false,
             private_dns: None,
+            internal: None,
+            extent: None,
+            lost_internet_at: None,
             findings: Vec::new(),
         };
         let both = vec![

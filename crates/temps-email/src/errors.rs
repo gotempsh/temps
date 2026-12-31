@@ -52,6 +52,16 @@ pub enum EmailError {
         provider_type: String,
     },
 
+    #[error(
+        "Email domain '{domain}' uses {provider_type} provider {provider_id}, which cannot check \
+         who controls a domain, so only an instance administrator may put it into use"
+    )]
+    DomainTrustNeedsAdministrator {
+        domain: String,
+        provider_id: i32,
+        provider_type: String,
+    },
+
     #[error("Project not found: {0}")]
     ProjectNotFound(i32),
 
@@ -67,6 +77,14 @@ pub enum EmailError {
         status: String,
         reason: String,
     },
+
+    /// Too many emails with large content are being sent at once; the caller
+    /// should wait and repeat the request.
+    #[error(
+        "{limit} emails with large content are already being sent; this one was not sent. \
+         Try again shortly"
+    )]
+    LargeSendsBusy { limit: usize },
 
     /// The background task delivering a console resend ended without a
     /// result (it panicked, or the runtime shut down underneath it).

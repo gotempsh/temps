@@ -216,6 +216,12 @@ async fn send_before_exit(db: &DatabaseConnection, data_dir: &Path, event: Telem
         let Ok(preference) = temps_product_telemetry::stored_preference(db).await else {
             return;
         };
+        if temps_config::private_server::publish_stored(db)
+            .await
+            .is_err()
+        {
+            return;
+        }
         reporter.apply_admin_preference(preference);
         reporter.send_now(event).await;
     };

@@ -42,7 +42,8 @@ function providerStep(providers: EmailProviderResponse[]): EmailSetupStep {
 
 function domainStep(
   domains: EmailDomainResponse[],
-  providers: EmailProviderResponse[]
+  providers: EmailProviderResponse[],
+  isAdmin: boolean
 ): EmailSetupStep {
   const title = 'Verify the domain you send from'
   const verified = domains.find((domain) => domain.status === 'verified')
@@ -66,15 +67,18 @@ function domainStep(
     }
   }
   const to = `/email/domains/${waiting.id}`
-  // Temps checks no DNS for SMTP domains: they only wait to be enabled.
+  // Temps checks no DNS for SMTP domains: they only wait for an administrator
+  // to enable them.
   const provider = providers.find((p) => p.id === waiting.provider_id)
   if (isSmtpProvider(provider)) {
     return {
       id: 'domain',
       title,
-      detail: `Sending from ${waiting.domain} is paused until you enable it.`,
+      detail: isAdmin
+        ? `Sending from ${waiting.domain} is paused until you enable it.`
+        : `Sending from ${waiting.domain} is paused until an instance administrator enables it.`,
       done: false,
-      action: { label: 'Enable sending', to },
+      action: { label: isAdmin ? 'Enable sending' : 'Open domain', to },
     }
   }
   return {
@@ -116,10 +120,11 @@ export function emailSetupSteps(input: {
   providers: EmailProviderResponse[]
   domains: EmailDomainResponse[]
   stats: EmailStatsResponse
+  isAdmin: boolean
 }): EmailSetupStep[] {
   return [
     providerStep(input.providers),
-    domainStep(input.domains, input.providers),
+    domainStep(input.domains, input.providers, input.isAdmin),
     sendStep(input.stats),
   ]
 }
@@ -151,7 +156,9 @@ export function emailOverviewSections(input: {
   domains: EmailDomainResponse[]
   stats: EmailStatsResponse
 }): EmailOverviewSections {
-  if (emailSetupSteps(input).every((step) => step.done)) return ALL_SECTIONS
+  // Who asks changes how a step is worded, never whether it is done.
+  const steps = emailSetupSteps({ ...input, isAdmin: false })
+  if (steps.every((step) => step.done)) return ALL_SECTIONS
   const anyEmail = input.stats.total > 0
   return {
     domains: input.domains.length > 0,

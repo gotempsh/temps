@@ -9,7 +9,7 @@
 //! CLI call the same idempotent entry point.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,6 +104,9 @@ pub struct ControlPlaneOverlay {
     /// The control plane's end of the managed WireGuard mesh, when that is
     /// the underlay; the reconciler keeps its peers in step with the cluster.
     mesh: Option<MeshEnd>,
+    /// Where the mesh key is, while the mesh is off: the reconciler takes back
+    /// what was opened for the mesh until that worked.
+    mesh_off_key_dir: Option<PathBuf>,
 }
 
 /// What the control plane needs to (re)create its mesh interface.
@@ -175,6 +178,7 @@ impl ControlPlaneOverlay {
         let config = self.config.clone();
         let alloc = self.alloc.clone();
         let mesh = self.mesh.clone();
+        let mesh_off_key_dir = self.mesh_off_key_dir.clone();
         tokio::spawn(async move {
             let allocator = PostgresAllocator::new(db.clone());
             let mut tick: u32 = 0;
@@ -224,9 +228,13 @@ impl ControlPlaneOverlay {
                 }
                 // WireGuard first: a new node's VXLAN peer is useless until
                 // its tunnel exists.
-                if let Some(end) = &mesh {
-                    rebootstrap |= tend_mesh(end, &db).await;
-                }
+                rebootstrap |= mesh_tick(
+                    mesh.as_ref(),
+                    mesh_off_key_dir.as_deref(),
+                    &db,
+                    crate::mesh_host_access::remove,
+                )
+                .await;
                 match allocator.control_plane_peer_list().await {
                     Ok(peers) => {
                         let peers: Vec<_> = peers
@@ -306,6 +314,29 @@ fn transport_changed(built: &Transport, stored: &network_config::Model) -> bool 
     }
 }
 
+/// The mesh's part of one overlay tick. On: [`tend_mesh`]. Off: `remove`, given
+/// the mesh key's directory, takes back what was opened for the mesh in the
+/// host firewall, on every tick because an earlier attempt may have failed.
+async fn mesh_tick<'a, F, Fut>(
+    mesh: Option<&MeshEnd>,
+    mesh_off_key_dir: Option<&'a Path>,
+    db: &DatabaseConnection,
+    remove: F,
+) -> bool
+where
+    F: FnOnce(&'a Path) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    match (mesh, mesh_off_key_dir) {
+        (Some(end), _) => tend_mesh(end, db).await,
+        (None, Some(key_dir)) => {
+            remove(key_dir).await;
+            false
+        }
+        (None, None) => false,
+    }
+}
+
 /// One reconcile tick for the control plane's mesh end: lockdown, then
 /// peers, recreating the interface when it is gone. Returns whether the
 /// interface was recreated or reconfigured.
@@ -327,7 +358,7 @@ async fn tend_mesh(end: &MeshEnd, db: &DatabaseConnection) -> bool {
 async fn ensure_mesh_host_access(end: &MeshEnd, relay: bool) {
     match crate::mesh_host_access::MeshHostAccess::new(end.interface.address, &end.lockdown(relay))
     {
-        Ok(access) => crate::mesh_host_access::ensure(Some(&access)).await,
+        Ok(access) => crate::mesh_host_access::ensure(&access).await,
         Err(error) => warn!(
             error = %error,
             address = %end.interface.address,
@@ -453,7 +484,7 @@ pub async fn setup_mesh_only(
 ) -> Result<Option<ControlPlaneMesh>, ControlPlaneSetupError> {
     let Some(settings) = crate::mesh::load_settings(db).await? else {
         // Mesh off: take back what was opened for it in the host firewall.
-        crate::mesh_host_access::ensure(None).await;
+        crate::mesh_host_access::remove(mesh_key_dir).await;
         return Ok(None);
     };
     let end = setup_mesh(
@@ -787,7 +818,9 @@ pub async fn setup_reporting(
         }
         None => {
             // Mesh off: take back what was opened for it in the host firewall.
-            crate::mesh_host_access::ensure(None).await;
+            if let Some(key_dir) = mesh_key_dir {
+                crate::mesh_host_access::remove(key_dir).await;
+            }
             let underlay_address = underlay_address.unwrap_or_default();
             let address: IpAddr =
                 underlay_address
@@ -957,6 +990,9 @@ pub async fn setup_reporting(
         config,
         manager,
         docker: docker.clone(),
+        mesh_off_key_dir: mesh_key_dir
+            .filter(|_| mesh_end.is_none())
+            .map(Path::to_path_buf),
         mesh: mesh_end,
     })
 }
@@ -1213,6 +1249,27 @@ mod tests {
             .append_query_results([Vec::<temps_entities::network_config::Model>::new()])
             .into_connection();
         assert!(!is_hub(&empty).await);
+    }
+
+    /// A clean-up that iptables refused at first works once the operator has
+    /// fixed that, without a restart: every tick asks for it again.
+    #[tokio::test]
+    async fn every_overlay_tick_with_the_mesh_off_removes_its_firewall_rules() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let removed = std::sync::Mutex::new(Vec::new());
+        let remove = |key_dir: &Path| {
+            removed.lock().unwrap().push(key_dir.to_path_buf());
+            std::future::ready(())
+        };
+        let key_dir = Path::new("/data/wireguard");
+        for _ in 0..2 {
+            // Nothing was rebuilt, so the overlay is not set up again.
+            assert!(!mesh_tick(None, Some(key_dir), &db, remove).await);
+        }
+        assert_eq!(*removed.lock().unwrap(), [key_dir, key_dir]);
+        // Nowhere to read whether this node was ever on the mesh.
+        assert!(!mesh_tick(None, None, &db, remove).await);
+        assert_eq!(removed.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -22,6 +22,12 @@ pub struct Model {
     /// answer (no connection, or Temps answered itself) and for rows written
     /// before the column existed.
     pub http_status: Option<i16>,
+    /// [`super::status_monitors::Model::checked_subject`] of the monitor when
+    /// this check ran: failures of a replaced target do not count towards an
+    /// outage of the new one. `None` for rows written before the column
+    /// existed or by a writer that does not know it; such a check counts for
+    /// whichever target is current.
+    pub checked_subject: Option<i64>,
     pub created_at: DBDateTime,
 }
 

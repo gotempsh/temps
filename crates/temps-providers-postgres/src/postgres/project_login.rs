@@ -17,17 +17,44 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 const INSTALL_HBA: &str = concat!(
+    include_str!("replay_lock.sh"),
+    "\n",
     include_str!("project_login_hba_guard.sh"),
     "\n",
     include_str!("project_login_hba.sh")
 );
 pub(super) const ADOPT_DATABASE_OBJECTS: &str = include_str!("project_login_adopt.sql");
-const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
-const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
-const ROLE_PREFIX: &str = "temps_project_";
+pub(super) const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
+pub(super) const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
+pub(super) const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
-const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
+/// Opens the file the replay of a dump locks for as long as it runs, as file
+/// descriptor 8. A restart of the container ends the replay and with it the lock.
+const OPEN_REPLAY_LOCK: &str = include_str!("replay_lock.sh");
+/// Run a command under that lock, shared with everything but a replay, after a
+/// line with the replays so far. When `TEMPS_PROJECT_REPLAYS` is set, it has to be
+/// that line. An image that cannot lock the file runs no replay either.
+const WITHOUT_A_REPLAY: &str = concat!(
+    include_str!("replay_lock.sh"),
+    r#"
+if command -v flock >/dev/null && (project_login_open_replay_lock) 2>/dev/null; then
+    project_login_open_replay_lock
+    if ! flock -s -n 8; then
+        echo 'A restore may still be writing into this database, so project logins stay closed until it ended' >&2
+        exit 1
+    fi
+fi
+replays=$(project_login_replays_so_far)
+if [ "${TEMPS_PROJECT_REPLAYS-$replays}" != "$replays" ]; then
+    echo 'Another restore wrote into this database meanwhile, so project logins stay closed until their access is read again' >&2
+    exit 1
+fi
+printf 'replays=%s\n' "$replays"
+exec "$@"
+"#
+);
+pub(super) const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
 pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
 pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
     DO $temps$
@@ -67,6 +94,56 @@ pub fn project_login_identity_command(
             "postgres".into(),
             "-c".into(),
             SERVER_IDENTITY_SQL.into(),
+        ],
+        local_admin_environment(admin_user, admin_password, port),
+    )
+}
+
+/// A role name as an SQL literal. The name is hexadecimal by construction.
+pub(super) fn project_role_literal(login_id: Uuid) -> String {
+    format!("'{}'", ProjectLoginAccess::role_name(login_id))
+}
+
+/// Run one read-only statement inside the container as the service
+/// administrator and print its single value.
+pub fn project_login_read_command(
+    admin_user: &str,
+    admin_password: &str,
+    port: u16,
+    database: &str,
+    statement: &str,
+) -> (Vec<String>, HashMap<String, String>) {
+    let (command, mut environment) =
+        project_login_write_command(admin_user, admin_password, port, database, statement);
+    environment.insert(
+        "PGOPTIONS".into(),
+        "-c statement_timeout=10s -c default_transaction_read_only=on".into(),
+    );
+    (command, environment)
+}
+
+/// Run statements inside the container as the service administrator, as one
+/// simple query, which PostgreSQL applies as one transaction.
+pub fn project_login_write_command(
+    admin_user: &str,
+    admin_password: &str,
+    port: u16,
+    database: &str,
+    statement: &str,
+) -> (Vec<String>, HashMap<String, String>) {
+    (
+        vec![
+            "env".into(),
+            "-u".into(),
+            "PGSERVICE".into(),
+            "psql".into(),
+            "-XwAtq".into(),
+            "-v".into(),
+            "ON_ERROR_STOP=1".into(),
+            "-d".into(),
+            database.into(),
+            "-c".into(),
+            statement.into(),
         ],
         local_admin_environment(admin_user, admin_password, port),
     )
@@ -140,8 +217,17 @@ temps_install_project_login_guard || {{
 /// project's databases on this service. Neither slug nor database name
 /// identifies the role.
 pub struct ProjectLoginAccess {
+    login_id: Uuid,
+    databases: Vec<String>,
     role: String,
     hba_rules: String,
+}
+
+/// The databases each project login owns, and the replays there had been when
+/// they were read.
+pub(super) struct OwnedDatabases {
+    replays: String,
+    by_role: HashMap<String, Vec<String>>,
 }
 
 /// Interpret the version tag stored for a managed PostgreSQL service.
@@ -158,6 +244,15 @@ pub struct ProjectLoginServer<'a> {
     pub admin_user: &'a str,
     pub admin_password: &'a str,
     pub admin_database: &'a str,
+}
+
+/// Why no project login may own `database`, when it is one PostgreSQL or Temps
+/// administers the server through.
+pub fn reserved_database_reason(database: &str, admin_database: &str) -> Option<String> {
+    (database == admin_database
+        || matches!(database, "postgres" | "template0" | "template1")
+        || database.starts_with(INITIALIZING_DATABASE_PREFIX))
+    .then(|| format!("Database '{database}' is reserved for PostgreSQL administration"))
 }
 
 pub struct PreparedProjectLogin {
@@ -183,14 +278,8 @@ impl ProjectLoginServer<'_> {
         adopt_existing: bool,
         expected_identity: &str,
     ) -> Result<PreparedProjectLogin> {
-        if database == self.admin_database
-            || matches!(database, "postgres" | "template0" | "template1")
-            || database.starts_with(INITIALIZING_DATABASE_PREFIX)
-        {
-            return Err(EngineError::conflict(
-                self.service,
-                format!("Database '{database}' is reserved for PostgreSQL administration"),
-            ));
+        if let Some(reason) = reserved_database_reason(database, self.admin_database) {
+            return Err(EngineError::conflict(self.service, reason));
         }
         let bootstrap = self.connect("postgres").await?;
         let version: i32 = bootstrap
@@ -266,8 +355,13 @@ impl ProjectLoginServer<'_> {
             .await?;
         let databases = bootstrap
             .query(
-                "SELECT datname::text FROM pg_catalog.pg_database WHERE datdba = \
-                    (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                // A login keeps a database it is handing over until the
+                // containers using it are gone (`project_login_handover`).
+                "SELECT datname::text FROM pg_catalog.pg_database WHERE datdba IN ( \
+                    SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1 \
+                    UNION ALL SELECT m.roleid FROM pg_catalog.pg_auth_members m \
+                    JOIN pg_catalog.pg_roles member ON member.oid = m.member \
+                    WHERE member.rolname = $1) \
                  AND datallowconn AND NOT datistemplate \
                  AND NOT pg_catalog.starts_with(datname::text, $2)",
                 &[&login.role(), &INITIALIZING_DATABASE_PREFIX],
@@ -400,10 +494,11 @@ impl ProjectLoginAccess {
         for database in &databases {
             PostgresService::validate_database_name(database)?;
         }
+        let databases: Vec<String> = databases.into_iter().map(str::to_string).collect();
         let database_selector = if databases.is_empty() {
             "all".to_string()
         } else {
-            let alternatives = databases.into_iter().collect::<Vec<_>>().join("|");
+            let alternatives = databases.join("|");
             format!("\"/^(?!({alternatives})$)\"")
         };
         let hba_rules = format!(
@@ -412,7 +507,23 @@ impl ProjectLoginAccess {
              local replication {role} reject\n\
              host replication {role} all reject"
         );
-        Ok(Self { role, hba_rules })
+        Ok(Self {
+            login_id,
+            databases,
+            role,
+            hba_rules,
+        })
+    }
+
+    pub fn login_id(&self) -> Uuid {
+        self.login_id
+    }
+
+    /// The databases the login may reach, sorted. With
+    /// [`Self::login_id`], everything [`Self::new`] needs to make the same
+    /// access again on the node that applies it.
+    pub fn databases(&self) -> &[String] {
+        &self.databases
     }
 
     pub fn role(&self) -> &str {
@@ -564,7 +675,8 @@ impl ProjectLoginAccess {
                 "SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) \
                     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m \
                                     JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid \
-                                    WHERE m.member = r.oid AND parent.rolname <> $2) \
+                                    WHERE m.member = r.oid AND parent.rolname <> $2 \
+                                    AND parent.rolname !~ '^temps_project_[0-9a-f]{32}$') \
                  FROM pg_catalog.pg_roles r WHERE rolname = $1",
                 &[&self.role, &GUARD_ROLE],
             )
@@ -755,6 +867,16 @@ impl ProjectLoginAccess {
         if let Some(identity) = expected_identity {
             env.insert("TEMPS_PROJECT_POSTGRES_IDENTITY".into(), identity.into());
         }
+        self.run_install(docker, container, command, env).await
+    }
+
+    async fn run_install(
+        &self,
+        docker: &Docker,
+        container: &str,
+        command: Vec<String>,
+        env: HashMap<String, String>,
+    ) -> Result<()> {
         run_exec_as(
             docker,
             container,
@@ -842,15 +964,91 @@ impl ProjectLoginAccess {
 
     /// Run the guard inside the same exec as a logical replay so a Docker
     /// failure creating or starting that exec leaves the current HBA intact.
+    /// The dump arrives on that exec's standard input, so the guard gets none.
+    /// `TEMPS_RESTORE_HAS_PROJECT_LOGINS=1` in the exec's environment makes the
+    /// guard refuse a server that cannot restrict those logins.
+    ///
+    /// To be passed to [`Self::locked_dump_command`].
     pub(super) fn guarded_cluster_dump_command(replay: &str) -> String {
         format!(
             "set -e\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
-             TEMPS_RESET_PROJECT_HBA=1 TEMPS_CHECK_LEGACY_RESTORE_DUMP=1\n{INSTALL_HBA}\n)\nset +e\n{replay}"
+             TEMPS_RESET_PROJECT_HBA=1\n{INSTALL_HBA}\n) </dev/null\nset +e\n{replay}"
         )
+    }
+
+    /// Run `replay` only while no other replay runs, and only if it starts by
+    /// `TEMPS_RESTORE_START_BY` (in seconds since 1970).
+    ///
+    /// Every process of the replay holds the lock until it ends, so
+    /// [`Self::replay_holds_lock`] can tell without the exec's ID. Because the
+    /// replay never starts late, one that holds no lock after that time ended or
+    /// will never run.
+    pub(super) fn locked_dump_command(replay: &str) -> String {
+        format!(
+            "{OPEN_REPLAY_LOCK}
+command -v flock >/dev/null || {{
+    echo 'The database image has no flock command, which a restore needs. Nothing was changed' >&2
+    exit 1
+}}
+project_login_open_replay_lock || exit 1
+# Access rules being written hold it for a moment.
+attempt=0
+until flock -n 8; do
+    attempt=$((attempt + 1))
+    if [ \"$attempt\" -ge 60 ]; then
+        echo 'Another restore is still running in this database. Nothing was changed' >&2
+        exit 1
+    fi
+    sleep 0.25
+done
+if [ \"$(date +%s)\" -gt \"$TEMPS_RESTORE_START_BY\" ]; then
+    echo 'The restore did not start in time, so Temps no longer waits for it. Nothing was changed' >&2
+    exit 1
+fi
+if ! project_login_note_replay; then
+    echo 'Could not note the restore in /tmp of the database container. Nothing was changed' >&2
+    exit 1
+fi
+{replay}"
+        )
+    }
+
+    /// Whether a replay started by [`Self::locked_dump_command`] is still
+    /// running in `container`.
+    pub(super) async fn replay_holds_lock(docker: &Docker, container: &str) -> Result<bool> {
+        // A shared lock: access rules being written are not a replay.
+        let probe = format!(
+            "{OPEN_REPLAY_LOCK}
+# An image without flock runs no replay (`locked_dump_command` refuses to).
+command -v flock >/dev/null || {{ echo ended; exit 0; }}
+project_login_open_replay_lock || exit 1
+if flock -s -n 8; then echo ended; else echo running; fi"
+        );
+        let result = run_exec_as(
+            docker,
+            container,
+            vec!["sh".into(), "-c".into(), probe],
+            None,
+            Duration::from_secs(30),
+            Some("postgres"),
+        )
+        .await?;
+        match result.output.trim() {
+            "ended" => Ok(false),
+            "running" => Ok(true),
+            other => Err(EngineError::failed(
+                container,
+                format!("Could not tell whether a restore is still running: {other}"),
+            )),
+        }
     }
 
     /// WAL and logical dumps preserve role membership and database ownership,
     /// which reconstruct the allowed names even when the file is older.
+    ///
+    /// No replay runs from the moment the ownership is read until the last rule is
+    /// written, or this fails: each step holds the replay's lock, and refuses when
+    /// a replay ran since the first one.
     pub async fn restore_database_rules(
         docker: &Docker,
         container: &str,
@@ -858,10 +1056,32 @@ impl ProjectLoginAccess {
         admin_password: &str,
         admin_database: &str,
     ) -> Result<()> {
+        let owned = Self::read_owned_databases(
+            docker,
+            container,
+            admin_user,
+            admin_password,
+            admin_database,
+        )
+        .await?;
+        Self::install_owned_rules(docker, container, admin_user, admin_password, owned).await
+    }
+
+    pub(super) async fn read_owned_databases(
+        docker: &Docker,
+        container: &str,
+        admin_user: &str,
+        admin_password: &str,
+        admin_database: &str,
+    ) -> Result<OwnedDatabases> {
         let output = run_exec_as(
             docker,
             container,
             vec![
+                "sh".into(),
+                "-c".into(),
+                WITHOUT_A_REPLAY.into(),
+                "sh".into(),
                 "env".into(),
                 "-u".into(),
                 "PGSERVICE".into(),
@@ -876,7 +1096,11 @@ impl ProjectLoginAccess {
                  FROM (
                     SELECT r.rolname, array_agg(d.datname::text ORDER BY d.datname) AS databases
                     FROM pg_catalog.pg_database d
-                    JOIN pg_catalog.pg_roles r ON r.oid = d.datdba
+                    -- A login keeps a database it is handing over until the
+                    -- containers using it are gone (`project_login_handover`).
+                    JOIN pg_catalog.pg_roles r ON r.oid = d.datdba OR EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_auth_members handover
+                        WHERE handover.roleid = d.datdba AND handover.member = r.oid)
                     JOIN pg_catalog.pg_auth_members m ON m.member = r.oid
                     JOIN pg_catalog.pg_roles guard ON guard.oid = m.roleid
                     WHERE guard.rolname = 'temps_project_login_guard'
@@ -894,14 +1118,33 @@ impl ProjectLoginAccess {
             Some("postgres"),
         )
         .await?;
-        let owned: HashMap<String, Vec<String>> = serde_json::from_str(output.output.trim())
-            .map_err(|error| {
+        let (replays, owned) = output
+            .output
+            .strip_prefix("replays=")
+            .and_then(|output| output.split_once('\n'))
+            .ok_or_else(|| {
+                EngineError::failed(container, "Could not tell which restores ran before")
+            })?;
+        Ok(OwnedDatabases {
+            replays: replays.to_string(),
+            by_role: serde_json::from_str(owned.trim()).map_err(|error| {
                 EngineError::failed(
                     container,
                     format!("Could not parse PostgreSQL project ownership after recovery: {error}"),
                 )
-            })?;
-        for (role, databases) in owned {
+            })?,
+        })
+    }
+
+    pub(super) async fn install_owned_rules(
+        docker: &Docker,
+        container: &str,
+        admin_user: &str,
+        admin_password: &str,
+        owned: OwnedDatabases,
+    ) -> Result<()> {
+        let replays = ("TEMPS_PROJECT_REPLAYS".to_string(), owned.replays);
+        for (role, databases) in owned.by_role {
             let id = role
                 .strip_prefix(ROLE_PREFIX)
                 .and_then(|id| Uuid::parse_str(id).ok())
@@ -911,18 +1154,29 @@ impl ProjectLoginAccess {
                         format!("Invalid restored PostgreSQL project login '{role}'"),
                     )
                 })?;
-            Self::new(id, databases.iter().map(String::as_str))?
-                .install(
-                    docker,
-                    container,
-                    admin_user,
-                    admin_password,
-                    STANDALONE_PORT,
-                    None,
-                )
-                .await?;
+            let access = Self::new(id, databases.iter().map(String::as_str))?;
+            let (command, mut env) =
+                access.install_command(admin_user, admin_password, STANDALONE_PORT);
+            env.extend([replays.clone()]);
+            access.run_install(docker, container, command, env).await?;
         }
-        Ok(())
+        // Also when no login owns a database: a replay could have brought one.
+        run_exec_as(
+            docker,
+            container,
+            vec![
+                "sh".into(),
+                "-c".into(),
+                WITHOUT_A_REPLAY.into(),
+                "sh".into(),
+                "true".into(),
+            ],
+            Some(exec_environment(HashMap::from([replays]))),
+            Duration::from_secs(30),
+            Some("postgres"),
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -952,6 +1206,23 @@ mod tests {
                  host replication {role} all reject"
             )
         );
+    }
+
+    #[test]
+    fn administration_databases_are_reserved() {
+        for reserved in [
+            "postgres",
+            "template0",
+            "template1",
+            "main",
+            "temps_project_init_1",
+        ] {
+            assert!(
+                reserved_database_reason(reserved, "main").is_some_and(|r| r.contains(reserved)),
+                "{reserved}"
+            );
+        }
+        assert_eq!(reserved_database_reason("shop", "main"), None);
     }
 
     #[test]
@@ -1171,6 +1442,67 @@ mod tests {
             )
             .await
             .unwrap();
+        // The preview counts what the switch below transfers, names what
+        // would stop it, and changes nothing.
+        async fn preview<T: serde::de::DeserializeOwned>(client: &Client, sql: String) -> T {
+            let value: serde_json::Value = client.query_one(&sql, &[]).await.unwrap().get(0);
+            serde_json::from_value(value).unwrap()
+        }
+        use super::super::project_login_preview::{
+            database_preview_sql, server_preview_sql, DatabasePreview, ServerPreview,
+        };
+        let server_view: ServerPreview =
+            preview(&legacy, server_preview_sql(&["legacy", "beta", "missing"])).await;
+        assert!(server_view.supports_project_logins() && server_view.managed_hba);
+        assert_eq!(
+            server_view.owners,
+            HashMap::from([
+                ("legacy".to_string(), "postgres".to_string()),
+                ("beta".to_string(), beta.role().to_string()),
+            ])
+        );
+        assert!(server_view.templates.is_empty());
+        root.batch_execute("CREATE DATABASE model IS_TEMPLATE true")
+            .await
+            .unwrap();
+        let server_view: ServerPreview =
+            preview(&legacy, server_preview_sql(&["legacy", "model"])).await;
+        assert_eq!(server_view.templates, ["model"]);
+        // DROP DATABASE cannot share a statement batch.
+        for sql in [
+            "ALTER DATABASE model IS_TEMPLATE false",
+            "DROP DATABASE model",
+        ] {
+            root.batch_execute(sql).await.unwrap();
+        }
+        let clean: DatabasePreview = preview(&legacy, database_preview_sql("postgres")).await;
+        // The schema, the table and the publication. The identity sequence
+        // follows its table.
+        assert_eq!((clean.transferable, clean.blocked), (3, 0), "{clean:?}");
+        legacy
+            .batch_execute(
+                "CREATE TEXT SEARCH CONFIGURATION application.words (COPY = simple);
+                 CREATE EXTENSION file_fdw;
+                 CREATE EXTENSION pgcrypto;",
+            )
+            .await
+            .unwrap();
+        let extended: DatabasePreview = preview(&legacy, database_preview_sql("postgres")).await;
+        assert_eq!(
+            (extended.transferable, extended.blocked),
+            (4, 0),
+            "{extended:?}"
+        );
+        // pgcrypto is trusted, and still the administrator's to update.
+        assert_eq!(extended.administrator_extensions, ["file_fdw", "pgcrypto"]);
+        assert_eq!(
+            root.query_one(super::super::sandbox::DATABASE_OWNER_QUERY, &[&"legacy"])
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "postgres"
+        );
+
         let switched = server
             .prepare("legacy", Uuid::from_u128(3), true, &identity)
             .await
@@ -1198,10 +1530,26 @@ mod tests {
                  INSERT INTO application.existing DEFAULT VALUES;
                  CREATE TABLE application.after_switch (value text);
                  ALTER PUBLICATION application_updates ADD TABLE application.after_switch;
-                 INSERT INTO application.after_switch VALUES ('after switch');",
+                 INSERT INTO application.after_switch VALUES ('after switch');
+                 CREATE EXTENSION hstore;",
             )
             .await
             .unwrap();
+        assert!(scoped
+            .batch_execute("ALTER EXTENSION pgcrypto UPDATE")
+            .await
+            .is_err());
+        scoped
+            .batch_execute("ALTER EXTENSION hstore UPDATE")
+            .await
+            .unwrap();
+        let switched_view: DatabasePreview =
+            preview(&legacy, database_preview_sql("postgres")).await;
+        assert_eq!(
+            switched_view.administrator_extensions,
+            ["file_fdw", "pgcrypto"]
+        );
+        assert_eq!((switched_view.transferable, switched_view.blocked), (0, 0));
         let reporting = connect(port, "reporting", "test-reporting-password", "legacy")
             .await
             .unwrap();

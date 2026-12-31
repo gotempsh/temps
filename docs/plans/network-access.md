@@ -211,11 +211,23 @@ Network access is part of the workload spec, so it is chosen when the workload i
 
 **Why rules survive address changes in steady state.** Rules never contain addresses. They name identities (`sandbox/7`, `deployment/12`, `service/3`), and each identity is an nftables set of its current addresses. The enforcer identifies containers from their plane labels on every pass and rewrites the sets. A container that comes back with a new IP is in the right set on the next pass, and its old IP leaves the set at the same moment, so an address reused by another workload is judged by the new owner's rules, never the old one's.
 
+**What ships today does less.** Two gaps are open, and the console and the CLI say so next to every restriction:
+
+- *A new container on the nftables backend.* The start-event wake below is attached only for eBPF. With nftables a container is unfiltered until the next pass, up to about 15 s after it starts, and connections it opens before that stay open, since established traffic is accepted.
+- *Published ports on one bridge.* A workload can reach another's published port from the same Docker network past the receiver's ingress rules.
+
+A container on the host's network (`network_mode: host`) has no address of its own, so nftables never filters it. eBPF filters it by its cgroup, except for loopback, which is the host's with every port published there. On both, the node reports it and its workload reads as not enforced.
+
+The enforcer sees containers only. An environment with a replica in a microVM and a sandbox on another backend than Docker read as not enforced, whatever their node's mode is, until §4.12 covers them.
+
 **Three gaps this design closes:**
 
 1. **The window before a pass.** Waiting up to 15 s for the next pass is too long for a container that just started.
    - The enforcer subscribes to Docker events (container `start` and `die`, network `connect` and `disconnect`) and runs a pass immediately, aiming for under a second.
    - The 15 s loop stays as the safety net for missed events.
+   - With nftables, an address no pass has seen is held until one does (`hold.rs`): on an enforcing node a new container, managed by Temps or not, has no network for the length of that pass, except answering what the host dials. If passes stop, a container with a new address stays held; a workload that restarts while the control plane is away is let go under the policy already in force.
+   - Not held: Docker's default bridge, macvlan and ipvlan networks, and a bridge somebody else named, whose subnet may be the host's LAN. Nothing is held at all when Temps itself runs in a container on the same Docker daemon, because the hold could then keep Temps from starting again.
+   - The first container on a network Docker has just created can still start before the pass that sees the network. The connections its rules refuse are forgotten when they apply (`conntrack.rs`), so none outlives the gap. That needs the host's connection table: with Docker in a VM (macOS development) it is out of reach, and wherever forgetting them fails, those connections stay open until they close or a later pass succeeds. The node logs a warning. Restarting Temps on the node ends the retries: the new process takes the addresses already under rules as settled, so what was still open then stays open until it closes.
 2. **The window at boot.** Persisting the last full ruleset and reloading it at boot is **wrong**: its sets hold the old addresses and its bindings name veths that no longer exist, so it could judge a workload by another one's rules. Instead:
    - A **base table with no addresses or interface names** is loaded at boot by a systemd oneshot ordered `Before=docker.service` (`temps-netpol-base.service`, installed by `temps join` on nodes in `enforce`).
    - It holds one rule: traffic entering a Temps-managed bridge from a container port is dropped unless its source is in `@identified`, which starts empty. DNS to the node resolver is allowed.

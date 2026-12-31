@@ -3150,6 +3150,11 @@ mod tests {
             main_branch: Set("main".to_string()),
             preset: Set(temps_entities::preset::Preset::NextJs),
             slug: Set("replay-visitor-clock".to_string()),
+            // Session replay needs a stored visitor id; a new project would
+            // otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db.as_ref())

@@ -75,6 +75,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
     operations: [
       { value: 'MFA_SETUP_STARTED', label: 'MFA setup started' },
       { value: 'MFA_ENABLED', label: 'MFA enabled' },
+      {
+        value: 'SECOND_FACTOR_RULE_TURNED_ON',
+        label: 'Second factor rule turned on',
+      },
       { value: 'MFA_DISABLED', label: 'MFA disabled' },
       { value: 'MFA_VERIFIED', label: 'MFA verified' },
       { value: 'MFA_VERIFICATION_FAILED', label: 'MFA verification failed' },
@@ -201,7 +205,11 @@ export const OPERATION_GROUPS: OperationGroup[] = [
   },
   {
     label: 'Containers',
-    operations: [{ value: 'CONTAINER_ACTION', label: 'Container action' }],
+    operations: [
+      { value: 'CONTAINER_ACTION', label: 'Container action' },
+      { value: 'CONTAINER_COMMAND', label: 'Container command' },
+      { value: 'CONTAINER_TERMINAL', label: 'Container terminal' },
+    ],
   },
   {
     label: 'Workspaces',
@@ -319,6 +327,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
     operations: [
       { value: 'EMAIL_DOMAIN_CREATED', label: 'Email domain created' },
       { value: 'EMAIL_DOMAIN_VERIFIED', label: 'Email domain verified' },
+      { value: 'EMAIL_DOMAIN_DNS_SETUP', label: 'Email domain DNS set up' },
       { value: 'EMAIL_DOMAIN_DELETED', label: 'Email domain deleted' },
       { value: 'EMAIL_PROVIDER_CREATED', label: 'Email provider created' },
       { value: 'EMAIL_PROVIDER_TESTED', label: 'Email provider tested' },

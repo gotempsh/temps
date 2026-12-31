@@ -91,7 +91,7 @@ async fn reconcile_control_plane_overlay(
             .is_none()
     {
         // Mesh off: take back what was opened for it in the host firewall.
-        temps_network::mesh_host_access::ensure(None).await;
+        temps_network::mesh_host_access::remove(mesh_key_dir).await;
         return Ok(None);
     }
 

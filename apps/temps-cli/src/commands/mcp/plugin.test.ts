@@ -184,7 +184,7 @@ describe('mcp add --plugin', () => {
 
   async function run(
     argv: string[],
-    { supported = true, url, confirm, seen }: { supported?: boolean; url?: string; confirm?: (message: string) => boolean; seen?: { created: number; deleted: number[] } } = {},
+    { supported = true, url, confirm, seen, loginExpires }: { supported?: boolean; url?: string; loginExpires?: string; confirm?: (message: string) => boolean; seen?: { created: number; deleted: number[] } } = {},
   ) {
     const prompts = await import('../../ui/prompts.js')
     const contexts = await import('../../config/contexts.js')
@@ -219,6 +219,9 @@ describe('mcp add --plugin', () => {
       spyOn(sdk, 'createApiKey').mockImplementation((async ({ body }: { body: Record<string, unknown> }) => {
         created.push(body)
         if (seen) seen.created++
+        if (loginExpires && body.expires_at && new Date(String(body.expires_at)) > new Date(loginExpires)) {
+          return { error: { detail: 'the key would outlive the login', latest_expires_at: loginExpires } }
+        }
         return { data: { id: 50, api_key: 'tk_new_secret', name: body.name, key_prefix: 'tk_new' } }
       }) as never),
       spyOn(sdk, 'deleteApiKey').mockImplementation((async ({ path }: { path: { id: number } }) => {
@@ -266,6 +269,22 @@ describe('mcp add --plugin', () => {
     expect((await run(['remove', 'claude-code', '--plugin', 'reports'])).exitCode).toBe(0)
     expect(servers()).toEqual({})
     expect(keyFiles()).toEqual([])
+  })
+
+  test('the key asks for its 90 days, which an older server would make a year if left out', async () => {
+    const { created } = await run(add('cursor'))
+    expect(created).toHaveLength(1)
+    const days = (new Date(String(created[0]?.expires_at)).getTime() - Date.now()) / (24 * 60 * 60 * 1000)
+    expect(days).toBeGreaterThan(89)
+    expect(days).toBeLessThanOrEqual(90)
+  })
+
+  test('a login that ends sooner gets a key that ends with it, not a refusal', async () => {
+    const loginExpires = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString()
+    const { created, exitCode } = await run(add('cursor'), { loginExpires })
+    expect(exitCode).toBe(0)
+    expect(created).toHaveLength(2)
+    expect(created[1]).toEqual({ ...created[0], expires_at: loginExpires })
   })
 
   test('a home directory with a quote in it is one word to the shell', () => {

@@ -1712,6 +1712,7 @@ async fn authorization_revocation_stops_an_active_native_provider_stream() {
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -1725,6 +1726,7 @@ async fn authorization_revocation_stops_an_active_native_provider_stream() {
         permissions: None,
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -1796,6 +1798,7 @@ async fn project_revocation_stops_an_active_native_provider_stream() {
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -1812,6 +1815,7 @@ async fn project_revocation_stops_an_active_native_provider_stream() {
         ),
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -1895,6 +1899,7 @@ async fn runtime_permission_downgrade_stops_an_active_native_provider_stream() {
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let active_key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -1910,6 +1915,7 @@ async fn runtime_permission_downgrade_stops_an_active_native_provider_stream() {
         ),
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -1988,6 +1994,7 @@ async fn newly_linked_project_is_authorized_during_an_active_native_provider_str
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -2004,6 +2011,7 @@ async fn newly_linked_project_is_authorized_during_an_active_native_provider_str
         ),
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -2131,6 +2139,7 @@ async fn tool_authorization_uses_current_api_key_permissions() {
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -2144,6 +2153,7 @@ async fn tool_authorization_uses_current_api_key_permissions() {
         permissions: Some("[\"projects:read\"]".to_string()),
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -2175,6 +2185,7 @@ async fn tool_authorization_caps_an_admin_key_whose_owner_was_demoted() {
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -2188,6 +2199,7 @@ async fn tool_authorization_caps_an_admin_key_whose_owner_was_demoted() {
         permissions: None,
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -2219,6 +2231,75 @@ async fn tool_authorization_caps_an_admin_key_whose_owner_was_demoted() {
         .expect("the key still authorizes as its owner");
     assert_ne!(refreshed.effective_role, Role::Admin);
     assert!(!refreshed.has_permission(&Permission::UsersWrite));
+}
+
+/// A turn goes on after its request: the key that started it is held to the
+/// networks it may be used from now, at the address that request came from.
+#[tokio::test]
+async fn tool_authorization_holds_a_key_to_its_current_networks() {
+    let now = Utc::now();
+    let user = test_auth().user.expect("test user");
+    let key = |allowed: &str| temps_entities::api_keys::Model {
+        allowed_cidrs: Some(vec![allowed.to_string()]),
+        project_id: None,
+        environment_id: None,
+        bundle_id: None,
+        id: 74,
+        name: "restricted".to_string(),
+        key_hash: "hash".to_string(),
+        key_prefix: "tk_test_".to_string(),
+        user_id: user.id,
+        created_by_user_id: None,
+        role_type: "custom".to_string(),
+        permissions: Some("[\"projects:read\"]".to_string()),
+        is_active: true,
+        expires_at: Some(now + chrono::Duration::hours(1)),
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        rotated_at: None,
+        service_id: None,
+    };
+    let captured = |source: Option<&str>| {
+        AuthContext::new_api_key(
+            user.clone(),
+            None,
+            Some(vec![Permission::ProjectsRead]),
+            "restricted".to_string(),
+            74,
+        )
+        .with_api_key_source(source.map(|ip| ip.parse().expect("address")))
+    };
+    let db = |allowed: &str| {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[key(allowed)]])
+            .append_query_results([[user.clone()]])
+            .append_query_results([Vec::<temps_entities::roles::Model>::new()])
+            .into_connection()
+    };
+
+    let refreshed =
+        refresh_tool_authorization(&db("203.0.113.0/24"), &captured(Some("203.0.113.9")))
+            .await
+            .expect("inside its networks");
+    assert_eq!(
+        refreshed.api_key_source(),
+        Some("203.0.113.9".parse().expect("address")),
+        "the next refresh checks the same address"
+    );
+    // Narrowed while the turn runs, or started from an unrecorded address.
+    for (allowed, source) in [
+        ("198.51.100.0/24", Some("203.0.113.9")),
+        ("203.0.113.0/24", None),
+    ] {
+        assert!(
+            matches!(
+                refresh_tool_authorization(&db(allowed), &captured(source)).await,
+                Err(ToolAuthorizationRefreshError::PrincipalInactive)
+            ),
+            "{allowed} {source:?}"
+        );
+    }
 }
 
 pub(super) fn test_request_metadata() -> RequestMetadata {
@@ -2436,6 +2517,7 @@ fn service_with_current_tool_auth_and_session_clear(
     let now = Utc::now();
     let user = test_auth().user.expect("test user");
     let key = temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         bundle_id: None,
@@ -2449,6 +2531,7 @@ fn service_with_current_tool_auth_and_session_clear(
         permissions: None,
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -4560,6 +4643,8 @@ fn project_with_toggle(
         cross_project_trace_sharing: true,
         serves_own_temps_api: false,
         allowed_capabilities: Vec::new(),
+        read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }

@@ -11,8 +11,9 @@ import {
   acceptsSourceArchive,
   canRedeployAnyInPlace,
   redeployCurrentDeployments,
-  redeploySummary,
+  notifyRedeploy,
 } from '@/lib/service-link-redeploy'
+import { isApprovalsQuery } from '@/lib/approvals'
 import {
   environmentsAffectedByChange,
   variableChangeRedeployMessage,
@@ -92,9 +93,10 @@ export function useVariableChangeRedeploy(
               completed
             )
               .then((outcomes) => {
-                const summary = redeploySummary(outcomes)
-                if (summary.started > 0) toast.success(summary.message)
-                else toast.warning(summary.message)
+                notifyRedeploy(outcomes, toast)
+                void queryClient.invalidateQueries({
+                  predicate: (query) => isApprovalsQuery(query.queryKey),
+                })
                 void queryClient.invalidateQueries({
                   queryKey: getProjectDeploymentsQueryKey({
                     path: { id: project.id },

@@ -79,6 +79,48 @@ impl TempsPlugin for AuthPlugin {
                 Arc::new(crate::DefaultSensitiveActionAuthorizer::new(db.clone()));
             context.register_service(sensitive_action_authorizer);
 
+            // Second-person approvals (ADR-136). The replay handle is filled
+            // once the server has built its router; until then an approval
+            // answers that it cannot run yet.
+            let approval_replay = Arc::new(crate::approvals::ApprovalReplayHandle::new());
+            context.register_service(approval_replay.clone());
+            let approval_service = Arc::new(crate::approvals::ApprovalService::new(
+                db.clone(),
+                encryption_service.clone(),
+                approval_replay,
+            ));
+            context.register_service(approval_service.clone());
+
+            // Settles requests nobody is reading (expired, or cut off by a
+            // restart) and writes decision audit events that failed the first
+            // time. Three indexed statements when there is nothing to do.
+            let approvals_sweep = approval_service.clone();
+            let approvals_audit = audit_service.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(crate::approvals::SWEEP_INTERVAL);
+                // The first tick fires at once; skip it, as start-up is busy.
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let swept = match approvals_sweep.settle_overdue().await {
+                        Ok(()) => {
+                            approvals_sweep
+                                .deliver_due_audits(approvals_audit.as_ref())
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = swept {
+                        tracing::warn!(%error, "The approvals sweep failed; it will be retried");
+                    }
+                }
+            });
+            let change_approvals: Arc<dyn temps_core::ChangeApprovals> = approval_service;
+            context.register_service(change_approvals);
+            context.register_service(Arc::new(crate::approvals::ApprovalSettingsService::new(
+                db.clone(),
+            )));
+
             // Create OidcService
             let oidc_service = Arc::new(crate::oidc_service::OidcService::new(
                 db.clone(),
@@ -116,6 +158,27 @@ impl TempsPlugin for AuthPlugin {
                 }
             });
 
+            // End sessions nobody used for longer than the idle limit. The
+            // check on each request already refuses them; this ends what
+            // keeps running on behalf of a session that makes none.
+            let sessions_db = db.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    match crate::session_idle::end_idle_sessions(sessions_db.as_ref()).await {
+                        Ok(0) => {}
+                        Ok(ended) => {
+                            tracing::info!(sessions = ended, "Ended idle console sessions");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Could not end idle console sessions; trying again in a minute");
+                        }
+                    }
+                }
+            });
+
             // Resolve the telemetry reporter; default to no-op so auth never
             // hard-fails if the telemetry crate isn't registered.
             let telemetry = context
@@ -126,14 +189,22 @@ impl TempsPlugin for AuthPlugin {
                 });
 
             // Create AuthState for handlers
-            let auth_state = Arc::new(AuthState::new(
-                db.clone(),
-                audit_service.clone(),
-                encryption_service.clone(),
-                cookie_crypto.clone(),
-                notification_service.clone(),
-                telemetry,
-            ));
+            // The key `temps login` receives is issued from this state, so it
+            // reads its limits from the slot startup registered.
+            let auth_state = Arc::new(
+                AuthState::new(
+                    db.clone(),
+                    audit_service.clone(),
+                    encryption_service.clone(),
+                    cookie_crypto.clone(),
+                    notification_service.clone(),
+                    telemetry,
+                    oidc_service,
+                )
+                .with_credential_limits(
+                    context.require_service::<temps_core::CredentialLimitsSlot>(),
+                ),
+            );
             context.register_service(auth_state);
 
             tracing::debug!("Auth plugin services registered successfully");
@@ -148,13 +219,30 @@ impl TempsPlugin for AuthPlugin {
                 .clone()
                 .with_sensitive_action_authorizer(
                     context.require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
-                ),
+                )
+                .with_approval_gate(crate::approvals::ApprovalGate::from_context(context)),
         );
+
+        let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
+        let approvals = context.require_service::<crate::approvals::ApprovalService>();
+        // Lets an approval notice that the requester lost access to the
+        // project meanwhile. Registered by the teams plugin; without it,
+        // project access follows from the role alone, which is checked anyway.
+        if let Some(checker) = context.get_service::<dyn temps_core::ProjectAccessChecker>() {
+            approvals.set_project_access(checker);
+        }
+        let approvals_state = Arc::new(crate::approvals::ApprovalsState {
+            approvals,
+            settings: context.require_service::<crate::approvals::ApprovalSettingsService>(),
+            gate: crate::approvals::ApprovalGate::from_context(context),
+            audit_service,
+        });
 
         // Use the existing configure_routes function which includes all endpoints
         let auth_routes = handlers::configure_routes()
             .merge(crate::oidc_handler::configure_oidc_routes())
-            .with_state(auth_state);
+            .with_state(auth_state)
+            .merge(crate::approvals::configure_routes().with_state(approvals_state));
         Some(PluginRoutes::new(temps_authz::never_for_plugins(
             auth_routes,
             "Sign-in, sessions and accounts",
@@ -170,6 +258,7 @@ impl TempsPlugin for AuthPlugin {
         let auth_schema = <handlers::AuthApiDoc as OpenApiTrait>::openapi();
         let user_schema = <handlers::UserApiDoc as OpenApiTrait>::openapi();
         let oidc_schema = <crate::oidc_handler::OidcApiDoc as OpenApiTrait>::openapi();
+        let approvals_schema = <crate::approvals::ApprovalsApiDoc as OpenApiTrait>::openapi();
 
         // Create a new combined OpenAPI schema
         let mut combined = OpenApiBuilder::new()
@@ -196,6 +285,9 @@ impl TempsPlugin for AuthPlugin {
         for (path, path_item) in oidc_schema.paths.paths {
             combined.paths.paths.insert(path, path_item);
         }
+        for (path, path_item) in approvals_schema.paths.paths {
+            combined.paths.paths.insert(path, path_item);
+        }
 
         // Merge components from auth, user, and OIDC schemas.
         let mut merged_components = ComponentsBuilder::new();
@@ -203,6 +295,7 @@ impl TempsPlugin for AuthPlugin {
             auth_schema.components.as_ref(),
             user_schema.components.as_ref(),
             oidc_schema.components.as_ref(),
+            approvals_schema.components.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -222,6 +315,10 @@ impl TempsPlugin for AuthPlugin {
             TagBuilder::new()
                 .name("Users")
                 .description(Some("User management endpoints"))
+                .build(),
+            TagBuilder::new()
+                .name("Approvals")
+                .description(Some("Second-person approval of sensitive changes"))
                 .build(),
         ]);
 
@@ -278,5 +375,35 @@ mod tests {
     async fn test_auth_plugin_default() {
         let auth_plugin = AuthPlugin;
         assert_eq!(auth_plugin.name(), "auth");
+    }
+
+    /// Temps Cloud ends sign-ins through the registered service, and the
+    /// sign-in routes have to notice: both must be the same instance.
+    #[tokio::test]
+    async fn the_sign_in_routes_use_the_registered_oidc_service() {
+        use crate::http_test_support::{NoopAudit, NoopNotifications};
+        let context = ServiceRegistrationContext::new();
+        context.register_service(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        ));
+        context.register_service(Arc::new(NoopAudit) as Arc<dyn temps_core::AuditLogger>);
+        context.register_service(Arc::new(temps_core::EncryptionService::new_from_password(
+            "auth-plugin-test",
+        )));
+        context.register_service(Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])));
+        context
+            .register_service(Arc::new(NoopNotifications)
+                as Arc<dyn temps_core::notifications::NotificationService>);
+        context.register_service(Arc::new(temps_core::CredentialLimitsSlot::default()));
+
+        AuthPlugin::new()
+            .register_services(&context)
+            .await
+            .expect("registration must succeed");
+
+        assert!(Arc::ptr_eq(
+            &context.require_service::<crate::oidc_service::OidcService>(),
+            &context.require_service::<AuthState>().oidc_service,
+        ));
     }
 }

@@ -39,6 +39,15 @@ fn certificate_policy_due(
     )
 }
 
+/// The sandbox and port a preview hostname (`ws-<16 hex>-<port>.…`) names.
+fn preview_of_hostname(hostname: &str) -> Option<(String, u16)> {
+    let (label, _) = hostname.split_once('.')?;
+    let (id, port) = label.strip_prefix("ws-")?.rsplit_once('-')?;
+    let is_id = id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit());
+    let port = port.parse().ok().filter(|port| *port != 0)?;
+    is_id.then(|| (format!("sbx_{}", id.to_ascii_lowercase()), port))
+}
+
 /// Even a large configured window must not immediately renew a fresh certificate.
 /// Cap it at one third of the actual lifetime (renew after two thirds elapsed).
 fn certificate_renewal_window(cert: &Certificate, configured_days: i32) -> chrono::Duration {
@@ -442,6 +451,94 @@ impl TlsService {
         &self,
         renewal_threshold_days: i32,
     ) -> Result<RenewalReport, TlsError> {
+        let (report, _) = self.check(renewal_threshold_days, false).await?;
+        Ok(report)
+    }
+
+    /// The certificates in `batch` that were issued for the preview of a
+    /// sandbox destroyed since. Nothing answers at those names again (an id is
+    /// never reused), so renewing one spends the certificate authority's
+    /// limit, and an alert about one asks for something nobody can use.
+    ///
+    /// A certificate belongs here only when Temps itself allowed that port
+    /// (`sandbox_preview_hosts`) and its name is the preview's own, on the
+    /// domain previews use now. Another domain may have a name that looks the
+    /// same. A failed read skips none of them.
+    async fn destroyed_preview_certificates(
+        &self,
+        batch: &[Certificate],
+    ) -> std::collections::HashSet<i32> {
+        use sea_orm::{
+            ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+        };
+        use temps_entities::{sandbox_preview_hosts as hosts, sandboxes};
+
+        let mut previews: Vec<(&Certificate, String, u16)> = batch
+            .iter()
+            .filter_map(|cert| {
+                let (public_id, port) = preview_of_hostname(&cert.domain)?;
+                Some((cert, public_id, port))
+            })
+            .collect();
+        let (false, Some(db), Some(config)) = (previews.is_empty(), &self.db, &self.config_service)
+        else {
+            return Default::default();
+        };
+        let base = match config.get_settings().await {
+            Ok(settings) => temps_core::public_hostname::base_domain(&settings.preview_domain),
+            Err(error) => {
+                warn!(
+                    %error,
+                    previews = previews.len(),
+                    "Could not read the preview domain; renewing the certificates of destroyed \
+                     sandboxes as usual"
+                );
+                return Default::default();
+            }
+        };
+        previews.retain(|(cert, id, port)| {
+            temps_core::public_hostname::sandbox_preview_hostname(id, *port, &base)
+                .eq_ignore_ascii_case(&cert.domain)
+        });
+        let destroyed: Result<Vec<(String, i32)>, _> = hosts::Entity::find()
+            .select_only()
+            .column(sandboxes::Column::PublicId)
+            .column(hosts::Column::Port)
+            .join(JoinType::InnerJoin, hosts::Relation::Sandbox.def())
+            .filter(sandboxes::Column::Status.eq("destroyed"))
+            .filter(sandboxes::Column::PublicId.is_in(previews.iter().map(|(_, id, _)| id)))
+            .into_tuple()
+            .all(db.as_ref())
+            .await;
+        match destroyed {
+            Ok(destroyed) => previews
+                .into_iter()
+                .filter(|(_, id, port)| {
+                    destroyed
+                        .iter()
+                        .any(|(i, p)| i == id && *p == i32::from(*port))
+                })
+                .map(|(cert, _, _)| cert.id)
+                .collect(),
+            Err(error) => {
+                warn!(
+                    %error,
+                    previews = previews.len(),
+                    "Could not check which preview certificates belong to destroyed sandboxes; \
+                     renewing them as usual"
+                );
+                Default::default()
+            }
+        }
+    }
+
+    /// The check, or with `only_lost_keys` the part of it for certificates that
+    /// cannot be served. Also returns whether replacing one of those failed.
+    async fn check(
+        &self,
+        renewal_threshold_days: i32,
+        only_lost_keys: bool,
+    ) -> Result<(RenewalReport, bool), TlsError> {
         // Read instance preferences once per cycle. A read failure must not silently
         // replace configured alert choices with defaults.
         let preferences = if let Some(db) = &self.db {
@@ -469,6 +566,7 @@ impl TlsService {
             manual_action_needed: Vec::new(),
         };
 
+        let mut lost_key_failed = false;
         let mut after_id = -1;
         loop {
             let batch = self
@@ -505,7 +603,12 @@ impl TlsService {
             } else {
                 std::collections::HashMap::new()
             };
-            for stored_cert in &batch {
+            let unused = self.destroyed_preview_certificates(&batch).await;
+            let due = batch
+                .iter()
+                .filter(|cert| !unused.contains(&cert.id))
+                .filter(|cert| !only_lost_keys || cert.has_lost_its_key());
+            for stored_cert in due {
                 let mut cert = stored_cert.clone();
                 let policy = policies.get(&cert.id);
                 if let Some(policy) = policy.filter(|_| cert.verification_method != "manual") {
@@ -519,6 +622,10 @@ impl TlsService {
                     .and_then(|p| p.alerts_enabled)
                     .unwrap_or(preferences.ssl_expiration_enabled);
                 let now = Utc::now();
+                // One without its private key cannot be served, however long it
+                // is valid.
+                let has_no_key = cert.has_lost_its_key();
+                let failed_before = report.renewal_failed.len();
                 let (renew_due, alert_due) = certificate_policy_due(
                     cert.expiration_time,
                     now,
@@ -526,9 +633,10 @@ impl TlsService {
                     alert_days,
                     alerts_enabled,
                 );
-                let automatic_renewal_due = cert.expiration_time.signed_duration_since(now)
-                    <= certificate_renewal_window(&cert, renewal_days);
-                if !renew_due {
+                let automatic_renewal_due = has_no_key
+                    || cert.expiration_time.signed_duration_since(now)
+                        <= certificate_renewal_window(&cert, renewal_days);
+                if !renew_due && !has_no_key {
                     if alert_due {
                         self.send_manual_renewal_notification(&cert).await;
                     }
@@ -581,12 +689,12 @@ impl TlsService {
                         self.handle_dns01_notification(
                             &cert,
                             &mut report,
-                            alert_due,
+                            alert_due || has_no_key,
                             automatic_renewal_due,
                         )
                         .await;
                     }
-                    "manual" if alert_due => {
+                    "manual" if alert_due || has_no_key => {
                         // Manual-renewal notification: TlsCertExpiring (escalating to
                         // Critical inside 7 days), not TlsRenewalFailed. The certificate
                         // was not ACME-issued; the operator must renew it themselves.
@@ -600,13 +708,14 @@ impl TlsService {
                     "manual" => {}
                     _ => unreachable!("matched from a fixed set above"),
                 }
+                lost_key_failed |= has_no_key && report.renewal_failed.len() > failed_before;
             }
         }
 
         // Send summary notification
         self.send_renewal_summary(&report).await;
 
-        Ok(report)
+        Ok((report, lost_key_failed))
     }
 
     /// Get the ACME contact email from `letsencrypt.email` settings.
@@ -724,6 +833,30 @@ impl TlsService {
         }
     }
 
+    /// Whether renewing `cert` ended with `error` only because someone else
+    /// got there first since the scheduler read it: another certificate is
+    /// installed, or a newer order replaced the renewal's. Nothing failed
+    /// then, and nobody needs to act.
+    async fn renewal_overtaken(
+        domain_service: &Arc<crate::DomainService>,
+        cert: &Certificate,
+        error: &crate::DomainServiceError,
+    ) -> bool {
+        let overtaken = matches!(
+            error,
+            crate::DomainServiceError::NewerCertificateKept { .. }
+                | crate::DomainServiceError::NewerOrderKept { .. }
+                | crate::DomainServiceError::OrderReplaced { .. }
+        ) || domain_service.replaced_since(cert).await;
+        if overtaken {
+            info!(
+                "Renewal of {} (domain ID {}) left as it is: {}",
+                cert.domain, cert.id, error
+            );
+        }
+        overtaken
+    }
+
     /// Order-based HTTP-01 auto-renewal. Mirrors the manual `renew_domain` handler:
     /// `request_challenge` creates and persists a fresh ACME order (so the UI can act on
     /// it), then `complete_challenge` accepts the challenge and finalizes. The proxy
@@ -738,10 +871,11 @@ impl TlsService {
     ) {
         // Step 1: Persist a new ACME order while keeping any usable certificate active.
         let challenge = match domain_service
-            .request_challenge_unreported(&cert.domain, email, ChallengeType::Http01)
+            .request_renewal(cert, email, ChallengeType::Http01)
             .await
         {
             Ok(challenge) => challenge,
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => return,
             Err(e) => {
                 error!("❌ Failed to initiate renewal for {}: {}", cert.domain, e);
                 report.renewal_failed.push(RenewalFailure {
@@ -778,9 +912,10 @@ impl TlsService {
 
         // Step 3: Accept the challenge and finalize the persisted order.
         match domain_service
-            .complete_challenge_unreported(&cert.domain, email)
+            .complete_renewal(cert, &challenge, email)
             .await
         {
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => {}
             Ok(_renewed) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());
@@ -885,9 +1020,10 @@ impl TlsService {
             report_telemetry: false,
         };
         match domain_service
-            .renew_dns01_through_provider(&cert.domain, &email, &automation)
+            .renew_dns01_through_provider(cert, &email, &automation)
             .await
         {
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => true,
             Ok(crate::Dns01Outcome::Issued) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());
@@ -1060,7 +1196,7 @@ impl TlsService {
             container_id: None,
             service_id: None,
             alarm_type: AlarmType::TlsCertExpiring,
-            severity: if days_remaining <= 7 {
+            severity: if days_remaining <= 7 || cert.has_lost_its_key() {
                 AlarmSeverity::Critical
             } else if days_remaining <= 14 {
                 AlarmSeverity::Warning
@@ -1068,7 +1204,10 @@ impl TlsService {
                 AlarmSeverity::Info
             },
             title: format!("Action Required: Renew Certificate for {}", cert.domain),
-            message: format!(
+            message: if cert.has_lost_its_key() {
+                lost_key_message(cert, cert_type)
+            } else {
+                format!(
                 "Your {} for {} will expire in {} days.\n\nOpen Temps Dashboard → Domains → {} to check renewal status. {} Your current certificate remains active during renewal.",
                 cert_type,
                 cert.domain,
@@ -1079,7 +1218,8 @@ impl TlsService {
                     "manual" => "Upload a replacement certificate before expiry.",
                     _ => "Check the automatic renewal schedule and any failed attempts; renew now if needed.",
                 }
-            ),
+                )
+            },
             metadata: Some(serde_json::json!({
                 "domain": cert.domain,
                 "expires_at": cert.expiration_time.to_rfc3339(),
@@ -1250,28 +1390,13 @@ impl TlsService {
 
         info!("Starting certificate renewal scheduler");
 
-        // Run initial check on startup
-        match self.check_and_renew_certificates(30).await {
-            Ok(report) => {
-                for event in renewal_telemetry_events(&report) {
-                    telemetry.report(event);
-                }
-                if report.total_checked > 0 {
-                    info!(
-                        "Initial certificate check: {} checked, {} renewed, {} failed, {} manual",
-                        report.total_checked,
-                        report.auto_renewed.len(),
-                        report.renewal_failed.len(),
-                        report.manual_action_needed.len()
-                    );
-                }
-            }
-            Err(e) => {
-                error!("Initial certificate renewal check failed: {}", e);
-            }
-        }
-
+        let mut only_lost_keys = false;
+        let mut failures = 0;
         loop {
+            // Asked before the check: what is decided meanwhile is not missed.
+            let waits_for_key = self.waits_for_key().await;
+            let failed = self.checked(only_lost_keys, telemetry.as_ref()).await;
+            failures = if failed { failures + 1 } else { 0 };
             let now = chrono::Utc::now();
 
             // Calculate time until next 3:00 AM UTC
@@ -1294,27 +1419,19 @@ impl TlsService {
                 sleep_duration.num_hours()
             );
 
+            let retry = retry_lost_keys_after(failures);
             tokio::select! {
                 _ = time::sleep(time::Duration::from_secs(sleep_secs)) => {
                     info!("Running scheduled certificate renewal check");
-
-                    match self.check_and_renew_certificates(30).await {
-                        Ok(report) => {
-                            for event in renewal_telemetry_events(&report) {
-                                telemetry.report(event);
-                            }
-                            info!(
-                                "Certificate renewal check: {} checked, {} renewed, {} failed, {} manual",
-                                report.total_checked,
-                                report.auto_renewed.len(),
-                                report.renewal_failed.len(),
-                                report.manual_action_needed.len()
-                            );
-                        }
-                        Err(e) => {
-                            error!("Certificate renewal check failed: {}", e);
-                        }
-                    }
+                    only_lost_keys = false;
+                }
+                _ = time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
+                    info!("Trying again to replace the certificates that cannot be served");
+                    only_lost_keys = true;
+                }
+                _ = self.encryption_key_recorded(), if waits_for_key => {
+                    info!("The encryption key is on record: replacing the certificates it does not open");
+                    only_lost_keys = true;
                 }
                 _ = cancellation_token.cancelled() => {
                     info!("Certificate renewal scheduler shutting down");
@@ -1323,6 +1440,89 @@ impl TlsService {
             }
         }
     }
+
+    /// One check of the scheduler. Returns whether a certificate that cannot be
+    /// served could not be replaced, so that it is worth to try again soon.
+    async fn checked(
+        &self,
+        only_lost_keys: bool,
+        telemetry: &dyn temps_core::telemetry::TelemetryReporter,
+    ) -> bool {
+        match self.check(30, only_lost_keys).await {
+            Ok((report, failed)) => {
+                for event in renewal_telemetry_events(&report) {
+                    telemetry.report(event);
+                }
+                info!(
+                    "Certificate renewal check: {} checked, {} renewed, {} failed, {} manual",
+                    report.total_checked,
+                    report.auto_renewed.len(),
+                    report.renewal_failed.len(),
+                    report.manual_action_needed.len()
+                );
+                failed
+            }
+            Err(e) => {
+                error!("Certificate renewal check failed: {}", e);
+                false
+            }
+        }
+    }
+
+    async fn waits_for_key(&self) -> bool {
+        self.repository.waits_for_key().await.unwrap_or_else(|e| {
+            error!(
+                "Could not read whether the encryption key is recorded: {}",
+                e
+            );
+            true
+        })
+    }
+
+    /// Waits until this server's encryption key is on record: then nothing opens a
+    /// private key any more that it does not. One small query a minute, and none
+    /// once a key is recorded.
+    async fn encryption_key_recorded(&self) {
+        loop {
+            tokio::time::sleep(KEY_INTERVAL).await;
+            if !self.waits_for_key().await {
+                return;
+            }
+        }
+    }
+}
+
+/// For a certificate that Temps cannot replace on its own.
+fn lost_key_message(cert: &Certificate, cert_type: &str) -> String {
+    format!(
+        "Your {} for {} cannot be served, so the domain is offline over HTTPS. Its private key \
+         was encrypted with another encryption key than this server's, and Temps cannot replace \
+         it on its own.\n\nOpen Temps Dashboard → Domains → {}. {}",
+        cert_type,
+        cert.domain,
+        cert.domain,
+        match cert.verification_method.as_str() {
+            "dns-01" =>
+                "Start renewal, publish the displayed TXT records, then verify and finalize.",
+            _ => "Upload the certificate and its private key again.",
+        }
+    )
+}
+
+const KEY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When to try again to replace certificates that cannot be served, after
+/// `failures` checks in a row that could not. Their sites are offline, so not only
+/// the next night; but a certificate authority counts failed attempts (Let's
+/// Encrypt allows five an hour for a name), so after a few it is once a night.
+fn retry_lost_keys_after(failures: u32) -> Option<std::time::Duration> {
+    let minutes = match failures {
+        1 => 15,
+        2 => 60,
+        3 => 240,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_secs(minutes * 60))
 }
 
 /// Anonymous telemetry for one automatic renewal pass: one
@@ -1444,6 +1644,115 @@ fn load_private_key(content: &[u8]) -> Result<PrivateKeyDer<'static>, TlsError> 
 
 #[cfg(test)]
 mod tests {
+    /// Its private key was sealed with another encryption key, so it cannot be
+    /// served although it is valid for long.
+    #[tokio::test]
+    async fn a_fresh_certificate_without_its_private_key_is_renewed() {
+        let renewals = |private_key_pem: &str| {
+            let mut cert = expiring_cert("unreadable.example.test", "http-01");
+            cert.last_renewed = Some(Utc::now());
+            cert.expiration_time = Utc::now() + chrono::Duration::days(89);
+            cert.private_key_pem = private_key_pem.to_string();
+            async move {
+                let repo = Arc::new(MockCertificateRepository::new());
+                repo.save_certificate(cert).await.unwrap();
+                let report = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+                    .unwrap()
+                    .check_and_renew_certificates(90)
+                    .await
+                    .unwrap();
+                report.auto_renewed.len() + report.renewal_failed.len()
+            }
+        };
+        assert_eq!(renewals("key").await, 0);
+        assert_eq!(renewals("").await, 1);
+    }
+
+    /// One Temps cannot replace on its own is reported at once: its site is offline.
+    #[tokio::test]
+    async fn a_certificate_nobody_can_serve_is_reported_when_temps_cannot_replace_it() {
+        for method in ["manual", "dns-01"] {
+            for (private_key_pem, expected) in [("key", 0), ("", 1)] {
+                let mut cert = expiring_cert("offline.example.test", method);
+                cert.expiration_time = Utc::now() + chrono::Duration::days(80);
+                cert.private_key_pem = private_key_pem.to_string();
+                let repo = Arc::new(MockCertificateRepository::new());
+                repo.save_certificate(cert.clone()).await.unwrap();
+                let report = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+                    .unwrap()
+                    .check_and_renew_certificates(90)
+                    .await
+                    .unwrap();
+                assert_eq!(report.manual_action_needed.len(), expected, "{method}");
+                let message = lost_key_message(&cert, "certificate");
+                assert!(message.contains("offline over HTTPS"), "{message}");
+                assert!(!message.contains("remains active"), "{message}");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Attempts(std::sync::atomic::AtomicUsize);
+
+    impl temps_core::telemetry::TelemetryReporter for Attempts {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn report(&self, _event: temps_core::telemetry::TelemetryEvent) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Nobody waits for the next night while a site is offline: neither after a
+    /// failed attempt, nor for a decision about the encryption key.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_nobody_can_serve_is_tried_again_soon() {
+        use std::sync::atomic::Ordering;
+        let repo = Arc::new(MockCertificateRepository::new());
+        repo.waits_for_key.store(true, Ordering::SeqCst);
+        // Without an address for the account each attempt fails.
+        let service =
+            TlsService::new(repo.clone(), Arc::new(MockCertificateProvider::new())).unwrap();
+        let attempts = Arc::new(Attempts::default());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let scheduler = {
+            let (stop, attempts) = (stop.clone(), attempts.clone());
+            tokio::spawn(async move {
+                service
+                    .start_certificate_renewal_scheduler(stop, attempts)
+                    .await
+            })
+        };
+        let minutes =
+            |minutes: u64| tokio::time::sleep(std::time::Duration::from_secs(minutes * 60 + 1));
+        let count = || attempts.0.load(Ordering::SeqCst);
+        minutes(1).await;
+        assert_eq!(count(), 0, "it opens, as far as anybody knows");
+
+        // An administrator keeps the key, so this one is lost.
+        let mut cert = expiring_cert("offline.example.test", "http-01");
+        cert.expiration_time = Utc::now() + chrono::Duration::days(80);
+        cert.private_key_pem.clear();
+        repo.save_certificate(cert).await.unwrap();
+        repo.waits_for_key.store(false, Ordering::SeqCst);
+        minutes(2).await;
+        assert_eq!(count(), 1);
+        minutes(16).await;
+        assert_eq!(count(), 2);
+
+        stop.cancel();
+        scheduler.await.unwrap().unwrap();
+    }
+
+    /// An authority counts failed attempts.
+    #[test]
+    fn a_few_attempts_follow_a_failed_one() {
+        let minutes = |failures| retry_lost_keys_after(failures).map(|wait| wait.as_secs() / 60);
+        let waits: Vec<_> = (0..6).map(minutes).collect();
+        assert_eq!(waits, [None, Some(15), Some(60), Some(240), None, None]);
+    }
+
     #[tokio::test]
     async fn oversized_renewal_window_skips_fresh_certificates_on_daily_checks() {
         for age in 1..=5 {
@@ -2673,6 +2982,98 @@ mod tests {
         assert!(!operations[0].1.contains("secret-acme-proof"));
 
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    /// Places another order for the domain while its records propagate.
+    struct ReplacedWhilePropagating {
+        repository: Arc<DefaultCertificateRepository>,
+        domain_id: i32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Dns01PropagationCheck for ReplacedWhilePropagating {
+        async fn wait_visible(&self, _name: &str, _values: &[String]) -> bool {
+            let mut order = self
+                .repository
+                .find_acme_order_by_domain(self.domain_id)
+                .await
+                .expect("read the order")
+                .expect("the renewal's order");
+            order.order_url = "https://acme.test/order/an-operators".to_string();
+            order.created_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+            self.repository
+                .save_acme_order(order)
+                .await
+                .expect("the operator's order");
+            true
+        }
+    }
+
+    /// An operator orders the certificate anew while its scheduled renewal
+    /// waits for DNS. The renewal leaves that order alone and is not a
+    /// failure: nobody has to be alerted.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn a_dns_renewal_replaced_while_it_waits_is_no_failure() {
+        let Some(fixture) = DnsAutomationFixture::new("dns01-replaced-renewal").await else {
+            return;
+        };
+        let dns_server = pebble_dns_server().await;
+        fixture.add_zone("example.com", dns_server.uri()).await;
+        let name = "replaced.example.com";
+        let domain_id = fixture
+            .domain_service()
+            .create_domain(name, "dns-01")
+            .await
+            .expect("create domain")
+            .id;
+        fixture.expiring_certificate(domain_id, name).await;
+        let domain_service =
+            fixture
+                .domain_service()
+                .with_dns01_propagation(Arc::new(ReplacedWhilePropagating {
+                    repository: fixture.repository.clone(),
+                    domain_id,
+                }));
+        let service = TlsService::new(
+            fixture.repository.clone(),
+            fixture.certificate_provider.clone(),
+        )
+        .unwrap()
+        .with_config_service(fixture.config_service.clone())
+        .with_domain_service(Arc::new(domain_service))
+        .with_dns_provider_service(fixture.dns_provider_service.clone())
+        .with_dns_automation_gate(default_policy_slot());
+
+        std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        let report = service.check_and_renew_certificates(30).await;
+        std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+        let report = report.expect("run scheduled certificate renewal");
+
+        assert_eq!(report.total_checked, 1);
+        assert!(report.renewal_failed.is_empty(), "{report:?}");
+        assert!(report.auto_renewed.is_empty(), "{report:?}");
+        assert!(report.manual_action_needed.is_empty(), "{report:?}");
+        assert_eq!(
+            fixture
+                .certificate_provider
+                .completion_calls
+                .load(AtomicOrdering::SeqCst),
+            0,
+            "the operator's order is not submitted"
+        );
+        assert!(
+            !pebble_calls(&dns_server).await.is_empty(),
+            "the renewal had published its records"
+        );
+        let order = fixture
+            .repository
+            .find_acme_order_by_domain(domain_id)
+            .await
+            .expect("read the order")
+            .expect("the operator's order");
+        assert_eq!(order.order_url, "https://acme.test/order/an-operators");
+        assert_eq!(order.status, "pending");
     }
 
     /// Regression: a wildcard DNS-01 certificate whose zone a DNS provider
@@ -4008,6 +4409,106 @@ mod tests {
         assert!(
             report.manual_action_needed.is_empty(),
             "\"acme\" alias must NOT dispatch to the manual-renewal path"
+        );
+    }
+
+    #[test]
+    fn a_preview_hostname_names_its_sandbox_and_port() {
+        assert_eq!(
+            preview_of_hostname("ws-0123456789abcdef-3000.example.com"),
+            Some(("sbx_0123456789abcdef".to_string(), 3000))
+        );
+        for other in [
+            "shop.example.com",
+            "ws-0123456789abcdef.example.com",
+            "ws-0123456789abcdef-0.example.com",
+            "ws-0123456789abcdef-70000.example.com",
+            "ws-0123456789abcde-3000.example.com",
+            "ws-0123456789abcdef-3000",
+        ] {
+            assert_eq!(preview_of_hostname(other), None, "{other}");
+        }
+    }
+
+    /// The preview certificate of a destroyed sandbox is left to expire. The
+    /// neighbours are renewed: a live sandbox's, and those whose name only
+    /// looks like the destroyed sandbox's preview (a port Temps never allowed,
+    /// or the same label on a domain previews are not served at).
+    #[tokio::test]
+    async fn the_preview_certificate_of_a_destroyed_sandbox_is_not_renewed() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping preview renewal test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        test_db
+            .db
+            .execute_unprepared(
+                "INSERT INTO sandboxes (id, public_id, name, status) VALUES \
+                 (9101, 'sbx_00000000000000aa', 'gone', 'destroyed'), \
+                 (9102, 'sbx_00000000000000bb', 'live', 'running'); \
+                 INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES \
+                 (9101, 3000), (9102, 3000);",
+            )
+            .await
+            .expect("seed sandboxes");
+        let app_settings = temps_config::AppSettings {
+            preview_domain: "*.example.com".to_string(),
+            ..Default::default()
+        };
+        temps_entities::settings::ActiveModel {
+            id: sea_orm::ActiveValue::Set(1),
+            data: sea_orm::ActiveValue::Set(app_settings.to_json()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .expect("seed settings");
+        let config_dir =
+            std::env::temp_dir().join(format!("temps-preview-renewal-{}", uuid::Uuid::new_v4()));
+        let config = Arc::new(temps_config::ConfigService::new(
+            Arc::new(dns_renewal_test_server_config(config_dir.clone())),
+            test_db.db.clone(),
+        ));
+        let repo = Arc::new(MockCertificateRepository::new());
+        for (id, host) in [
+            (1, "ws-00000000000000aa-3000.example.com"),
+            (2, "ws-00000000000000bb-3000.example.com"),
+            (3, "ws-00000000000000aa-4000.example.com"),
+            (4, "ws-00000000000000aa-3000.example.net"),
+        ] {
+            let mut cert = expiring_cert(host, "http-01");
+            cert.id = id;
+            repo.save_certificate(cert).await.unwrap();
+        }
+        let service = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+            .unwrap()
+            .with_db(test_db.db.clone())
+            .with_config_service(config);
+        let report = service.check_and_renew_certificates(30).await.unwrap();
+
+        let _ = std::fs::remove_dir_all(config_dir);
+
+        // No ACME email is configured, so each one that was tried failed.
+        let mut tried: Vec<_> = report
+            .renewal_failed
+            .iter()
+            .map(|failure| failure.domain.as_str())
+            .collect();
+        tried.sort_unstable();
+        assert_eq!(
+            tried,
+            [
+                "ws-00000000000000aa-3000.example.net",
+                "ws-00000000000000aa-4000.example.com",
+                "ws-00000000000000bb-3000.example.com"
+            ]
         );
     }
 

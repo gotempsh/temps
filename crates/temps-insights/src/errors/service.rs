@@ -13,6 +13,9 @@
 //! Page speed reads `performance_metrics`: each visitor's slowest LCP on a
 //! page decides whether they had a fast or slow load, and their conversion
 //! on the goal after that first load is compared between the two sides.
+//! Loads from hosting networks are left out as the Speed reports leave them
+//! out: a goal event from there is excluded when it is ingested, so counting
+//! only the load would lower the page's conversion rate.
 //!
 //! Cost: four statements for error impact and two for page speed, each over
 //! a window of at most 90 days, grouped in the database.
@@ -22,6 +25,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{DatabaseConnection, FromQueryResult};
+use temps_analytics::datacenter::hosting_traffic_counted;
 use temps_analytics_funnels::goals::{
     goal_condition_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC,
 };
@@ -472,7 +476,9 @@ impl ErrorImpactService {
         };
 
         let mut b = Binds::default();
+        // The first bind, so the project is `$1` for the predicate too.
         let p = b.push(project_id);
+        let hosting_counted = hosting_traffic_counted("ig", "$1");
         let start = b.push(window.start);
         let end = b.push(window.end);
         let limit_bind = b.push(limit as i64);
@@ -494,8 +500,10 @@ impl ErrorImpactService {
                      SELECT pm.pathname, pm.visitor_id, MAX(pm.lcp)::float8 AS lcp, \
                             MIN(pm.recorded_at) AS first_at \
                      FROM performance_metrics pm \
+                     LEFT JOIN ip_geolocations ig ON ig.id = pm.ip_address_id \
                      WHERE pm.project_id = {p} AND pm.recorded_at >= {start} \
                        AND pm.recorded_at < {end} AND NOT pm.is_crawler \
+                       AND {hosting_counted} \
                        AND pm.lcp IS NOT NULL AND pm.visitor_id IS NOT NULL \
                        AND pm.pathname IS NOT NULL \
                      GROUP BY pm.pathname, pm.visitor_id \

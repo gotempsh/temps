@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { pageAlert } from '../fixtures'
 const stamp = '2026-09-09T12:00:00Z'
 const traceId = 'a'.repeat(32)
 const fixtures = {
@@ -746,7 +747,7 @@ test('log key:value autocomplete applies, edits and validates filters', async ({
   ).toHaveText('level:info')
   await input.fill('node:invalid')
   await input.press('Enter')
-  await expect(page.getByRole('alert')).toContainText('positive numeric ID')
+  await expect(pageAlert(page)).toContainText('positive numeric ID')
   await expect(page).not.toHaveURL(/node_id=/)
   await input.press('Escape')
   await expect(input).toHaveAttribute('aria-expanded', 'false')

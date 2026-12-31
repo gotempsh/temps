@@ -29,6 +29,17 @@ pub struct Model {
     pub text_body: Option<String>,
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub headers: Option<Json>,
+    /// Message id this email answers, as its `In-Reply-To` header carries it.
+    pub in_reply_to: Option<String>,
+    /// Message ids of the conversation this email continues, oldest first;
+    /// its `References` header is built from them.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub reference_ids: Option<Json>,
+    /// Attached files: `[{filename, content_type, content_id, size_bytes,
+    /// sha256}]`. Their content is in `email_attachment_contents` while the
+    /// email can be resent.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub attachments: Option<Json>,
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub tags: Option<Json>,
     pub status: String,

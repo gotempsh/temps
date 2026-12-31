@@ -41,6 +41,17 @@ pub const MAX_SEALED_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// HKDF label, kept apart from certificate bundles and Shield keys.
 const INFO_LABEL: &[u8] = b"temps-agent-request-v1\n";
 
+/// Set to `1` on the WebSocket upgrade of a sandbox byte channel whose node
+/// opens sealed input. A node from before that ignores the request for it, so
+/// without this header the control plane sends nothing.
+pub const SEALED_INPUT_HEADER: &str = "x-temps-sealed-input";
+
+/// What the input of `sandbox`'s byte channel is sealed for: a frame cannot be
+/// moved to another sandbox or read as another route's request.
+pub fn byte_channel_seal_path(sandbox: &str) -> String {
+    format!("/agent/sandboxes/byte-channel?sandbox={sandbox}")
+}
+
 fn request_info(path: &str) -> Vec<u8> {
     let mut info = Vec::with_capacity(INFO_LABEL.len() + path.len());
     info.extend_from_slice(INFO_LABEL);

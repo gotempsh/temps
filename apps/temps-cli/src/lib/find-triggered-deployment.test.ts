@@ -147,6 +147,34 @@ describe('waitForTriggeredDeployment', () => {
     }
   })
 
+  test('asks again after a failure that may pass', async () => {
+    for (const status of [undefined, 408, 425, 429, 500, 503]) {
+      let calls = 0
+      const result = await waitForTriggeredDeployment(
+        async () => (++calls === 1 ? { error: new Error('try again'), status } : { deployments: [{ id: 42 }] }),
+        { afterId: 41, maxAttempts: 3, sleep: async () => {} },
+      )
+      expect(result).toEqual({ ok: true, deploymentId: 42 })
+      expect(calls).toBe(2)
+    }
+  })
+
+  test('stops at the first refusal, and reports a failure that never passes', async () => {
+    const cause = new Error('no')
+    for (const { status, asked } of [401, 403, 404].map((status) => ({ status, asked: 1 })).concat({ status: 503, asked: 3 })) {
+      let calls = 0
+      const result = await waitForTriggeredDeployment(
+        async () => {
+          calls++
+          return { error: cause, status }
+        },
+        { afterId: 0, maxAttempts: 3, sleep: async () => {} },
+      )
+      expect(result).toEqual({ ok: false, error: 'fetch_failed', cause })
+      expect(calls).toBe(asked)
+    }
+  })
+
   test('returns not_found after exhausting attempts', async () => {
     const result = await waitForTriggeredDeployment(
       async () => ({

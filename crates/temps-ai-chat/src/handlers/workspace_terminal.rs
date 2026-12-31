@@ -33,6 +33,8 @@ pub(super) fn workspace_terminal_params(
         cmd: None,
         cols: query.cols,
         rows: query.rows,
+        // AI workspace terminals carry no per-session variables.
+        session_env: None,
     }
 }
 

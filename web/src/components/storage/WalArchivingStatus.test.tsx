@@ -6,11 +6,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type {
   ArchiveTargetTestResponse,
-  NotificationDeliveryCoverageResponse,
   PostgresWalHealth,
+  WalAlarmCoverageResponse,
 } from '@/api/client/types.gen'
 import { archivingState } from '@/lib/wal-health'
 import {
+  walAlarmCoverageNotice,
   WalArchivingStatus,
   WalArchivingStatusView,
 } from './WalArchivingStatus'
@@ -29,7 +30,7 @@ const snapshot: PostgresWalHealth = {
 
 function render(props: {
   snapshot?: PostgresWalHealth
-  coverage?: NotificationDeliveryCoverageResponse
+  coverage?: WalAlarmCoverageResponse
   result?: ArchiveTargetTestResponse
   testError?: { message: string; setupPath?: string }
 }): string {
@@ -218,34 +219,108 @@ describe('WalArchivingStatusView', () => {
     expect(html).toContain('#backups')
   })
 
-  test('without notifications it says the alarms reach no one and how to fix it', () => {
+  const nobody: WalAlarmCoverageResponse = {
+    configured: false,
+    uncertain: false,
+    linked: true,
+    raised: true,
+    reason:
+      'No enabled notification route sends critical metric alerts to an enabled provider',
+    setup_path: '/settings/notifications?tab=routes',
+  }
+
+  const covered: WalAlarmCoverageResponse = {
+    configured: true,
+    uncertain: false,
+    linked: true,
+    raised: true,
+  }
+
+  test('without a destination it says the alarms reach no one and how to fix it', () => {
+    const html = render({ coverage: nobody })
+    expect(html).toContain('Archiving alarms won&#x27;t notify anyone yet')
+    expect(html).toContain('No enabled notification route sends critical')
+    expect(html).toContain('Check the notification routes')
+    expect(html).toContain('/settings/notifications?tab=routes')
+    expect(html).not.toContain('not linked to a project')
+  })
+
+  test('when only some linked projects have a destination it says the alarms may not reach anyone', () => {
+    const html = render({
+      coverage: {
+        ...nobody,
+        uncertain: true,
+        reason:
+          'No enabled notification route sends critical metric alerts to an enabled provider for some of the projects this database is linked to',
+      },
+    })
+    expect(html).toContain('Archiving alarms may not notify anyone')
+    expect(html).toContain('for some of the projects')
+    expect(html).not.toContain('won&#x27;t notify')
+  })
+
+  test('for a database linked to no project it says which routes deliver its alarms', () => {
+    const html = render({ coverage: { ...nobody, linked: false } })
+    expect(html).toContain('Archiving alarms won&#x27;t notify anyone yet')
+    expect(html).toContain('only a route without a project filter')
+  })
+
+  // The answer comes from the server, for every project the alarm can be
+  // raised for. It is shown as given: an uncovered project this user cannot
+  // list still warns, and an answer that could not be read is never taken as
+  // "someone is notified".
+  test('the notice is the server answer, and a failed read is a warning', () => {
+    expect(walAlarmCoverageNotice(undefined, false)).toBeUndefined()
+    expect(walAlarmCoverageNotice(covered, false)).toBeUndefined()
+    expect(walAlarmCoverageNotice(nobody, false)).toEqual(nobody)
+    const unread = walAlarmCoverageNotice(undefined, true)
+    expect(unread?.configured).toBe(false)
+    expect(unread?.uncertain).toBe(true)
+    const html = render({ coverage: unread })
+    expect(html).toContain('Archiving alarms may not notify anyone')
+    expect(html).toContain(
+      'Could not check where archiving alarms are delivered'
+    )
+  })
+
+  // An earlier read said someone is notified; the latest one failed. Routes
+  // and rules may have changed since, so that earlier answer is not shown.
+  test('a failed refresh is a warning even when an earlier read found a destination', () => {
+    const stale = walAlarmCoverageNotice(covered, true)
+    expect(stale?.configured).toBe(false)
+    expect(stale?.uncertain).toBe(true)
+    expect(render({ coverage: stale })).toContain(
+      'Could not check where archiving alarms are delivered'
+    )
+    // What an earlier read found missing is still what is shown.
+    expect(walAlarmCoverageNotice(nobody, true)).toEqual(nobody)
+  })
+
+  test('with both alert rules off it says no alarm is raised, and leads to the rules', () => {
     const html = render({
       coverage: {
         configured: false,
-        reason: 'No notification provider is configured',
-        setup_path: '/settings/notifications/new',
-        severity: 'critical',
-        provider_ids: [],
-        route_ids: [],
-        cloud_delivery: false,
+        uncertain: false,
+        linked: false,
+        raised: false,
+        reason:
+          'No WAL archiving alert rule of this database is on, so no alarm is raised',
+        setup_path: '/storage/7/monitoring',
       },
     })
-    expect(html).toContain('Archiving alarms won&#x27;t notify anyone yet')
-    expect(html).toContain('No notification provider is configured')
-    expect(html).toContain('Add a notification provider')
-    expect(html).toContain('/settings/notifications/new')
+    expect(html).toContain('Archiving alarms are off')
+    expect(html).toContain('so no alarm is raised')
+    expect(html).toContain('Review the alert rules')
+    expect(html).toContain('/storage/7/monitoring')
+    expect(html).not.toContain('Check the notification routes')
+    expect(html).not.toContain('notify anyone')
   })
 
   test('with notifications configured there is no onboarding notice', () => {
     const html = render({
-      coverage: {
-        configured: true,
-        severity: 'critical',
-        provider_ids: [1],
-        route_ids: [1],
-        cloud_delivery: false,
-      },
+      coverage: walAlarmCoverageNotice(covered, false),
     })
     expect(html).not.toContain('won&#x27;t notify')
+    expect(html).not.toContain('may not notify')
   })
 })

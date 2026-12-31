@@ -32,7 +32,9 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         };
         queue.send(Job::GitPushEvent(git_push_job)).await.unwrap();
 
@@ -91,7 +93,9 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         };
         queue.send(Job::GitPushEvent(git_push_job)).await.unwrap();
 
@@ -136,7 +140,9 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         };
         queue.send(Job::GitPushEvent(git_push_job)).await.unwrap();
 

@@ -65,8 +65,9 @@ use crate::storage::{
 };
 use crate::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, IngestErrorSummary, Insight,
-    InsightStatus, LogQuery, LogRecord, MetricBucket, MetricPoint, MetricQuery, SpanRecord,
-    SpanStats, SpanStatsQuery, StorageQuota, TraceQuery, TraceSummary,
+    InsightStatus, LogDestination, LogDestinationQuery, LogQuery, LogRecord, MetricBucket,
+    MetricPoint, MetricQuery, ReleaseSignalQuery, SpanRecord, SpanStats, SpanStatsQuery,
+    StorageQuota, StoredReleaseSignals, TraceQuery, TraceSummary,
 };
 
 /// The Cloud-side half of the read path.
@@ -533,6 +534,14 @@ impl OtelStorage for CloudRoutedOtelStorage {
         self.local.store_logs(records).await
     }
 
+    async fn store_log_delivery(
+        &self,
+        delivery: uuid::Uuid,
+        records: Vec<LogRecord>,
+    ) -> StorageResult<u64> {
+        self.local.store_log_delivery(delivery, records).await
+    }
+
     async fn archive_logs(&self, records: Vec<LogRecord>) -> StorageResult<u64> {
         self.local.archive_logs(records).await
     }
@@ -661,6 +670,20 @@ impl OtelStorage for CloudRoutedOtelStorage {
 
     async fn count_logs(&self, query: LogQuery) -> StorageResult<u64> {
         self.local.count_logs(query).await
+    }
+
+    async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> StorageResult<Vec<LogDestination>> {
+        self.local.log_destinations(query).await
+    }
+
+    async fn release_signals(
+        &self,
+        query: ReleaseSignalQuery,
+    ) -> StorageResult<Option<StoredReleaseSignals>> {
+        self.local.release_signals(query).await
     }
 
     // ── Span reads: routed ───────────────────────────────────────────────

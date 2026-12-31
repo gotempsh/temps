@@ -50,13 +50,26 @@ export function VisitorIdentityCard({ project }: { project: ProjectResponse }) {
   const update = useMutation({
     ...updateAnalyticsIdentitySettingsMutation(),
     onSuccess: async (result) => {
+      // A read started before the save would answer with the mode the
+      // project left and replace the saved one: drop it first.
+      await queryClient.cancelQueries({ queryKey: options.queryKey })
       toast.success(
         result.mode === 'cookieless'
           ? 'Cookieless tracking is on. Add the cookieless option to the tracker too.'
           : 'Returning visitors are recognised again from their next visit.'
       )
       setChoice(null)
-      await queryClient.invalidateQueries({ queryKey: options.queryKey })
+      // The response is the saved settings, so they replace the cached read
+      // at once. Refetching instead would leave the old mode in the cache,
+      // and on every view of it, until a read succeeds.
+      queryClient.setQueryData(options.queryKey, result)
+      // Still marked out of date, so the next view reconciles with the
+      // server; not read again now, which on failure would replace the
+      // saved mode with an error.
+      await queryClient.invalidateQueries({
+        queryKey: options.queryKey,
+        refetchType: 'none',
+      })
     },
     onError: (error) =>
       toast.error(

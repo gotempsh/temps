@@ -140,6 +140,7 @@ fn make_deployment(id: i32, project_id: i32, environment_id: i32) -> deployments
         docker_socket_mounted: false,
         runs_as_root: false,
         image_user: None,
+        resolved_image: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     }
@@ -175,6 +176,7 @@ fn make_environment(
         last_activity_at: None,
         ingress_mode: Default::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }

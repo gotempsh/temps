@@ -27,6 +27,7 @@ export function registerApikeysEndpoints(program: Command): void {
     description: "Update api key",
     path: { id: 'int' },
     body: {
+      allowed_cidrs: 'strings',
       expires_at: 'string',
       is_active: 'bool',
       name: 'string',

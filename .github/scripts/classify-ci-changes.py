@@ -88,6 +88,8 @@ from pathlib import Path
 TEST_INPUT_DOCS = frozenset(
     {
         "docs/installation/page.mdx",
+        "docs/release-notes/v0.1.0-beta.70.md",
+        "docs/release-notes/v0.1.0-beta.71.md",
         "docs/release-notes/v0.1.0.md",
         "docs/upgrade/page.mdx",
     }

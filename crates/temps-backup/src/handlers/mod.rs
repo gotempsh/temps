@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub(crate) mod audit;
+#[cfg(test)]
+mod audit_route_tests;
 pub(crate) mod authz;
 pub(crate) mod backup_handler;
 pub(crate) mod database_backup;

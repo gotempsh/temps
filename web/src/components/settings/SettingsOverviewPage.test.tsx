@@ -16,6 +16,8 @@ import { installBrowserWindow } from '@/test/dom'
 import { mockApi } from '@/test/fetch-mock'
 import { SettingsLayout } from './SettingsLayout'
 import { SettingsOverviewPage } from './SettingsOverviewPage'
+import { EVERYTHING, withArea } from '@/lib/console-areas/areas'
+import { writeConsoleAreas } from '@/lib/console-areas/store'
 
 installBrowserWindow()
 afterEach(cleanup)
@@ -140,5 +142,27 @@ describe('a settings entry with several pages', () => {
     expect(view.getByRole('heading', { level: 1 }).className).not.toContain(
       'sr-only'
     )
+  })
+})
+
+describe('areas switched off', () => {
+  test('are named on the overview, with the page that lists them again', () => {
+    writeConsoleAreas(withArea(EVERYTHING, 'email', false))
+    try {
+      const view = renderSettings('/settings/overview', 'admin')
+      expect(view.queryByRole('link', { name: 'Email' })).toBeNull()
+      expect(view.getByText(/Email is switched off\./)).toBeTruthy()
+      expect(
+        view.getByRole('link', { name: 'Choose areas' }).getAttribute('href')
+      ).toBe('/settings/console')
+    } finally {
+      localStorage.clear()
+    }
+  })
+
+  test('nothing is said while every area is on', () => {
+    const view = renderSettings('/settings/overview', 'admin')
+    expect(view.getByRole('link', { name: 'Email' })).toBeTruthy()
+    expect(view.queryByRole('link', { name: 'Choose areas' })).toBeNull()
   })
 })

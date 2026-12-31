@@ -33,8 +33,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use temps_core::UtcDateTime;
@@ -71,6 +72,27 @@ pub enum TlsProvisionerError {
         stored: String,
         declared: String,
     },
+
+    #[error("Host '{host}' was added to Domains by someone else meanwhile")]
+    NameTaken { host: String },
+}
+
+/// The live `domains` row of a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnsuredDomain {
+    pub id: i32,
+    /// Whether this call made it; one there already may be someone else's.
+    pub created: bool,
+}
+
+/// A certificate from an import, validated, as it is stored for `host`.
+#[derive(Clone, Copy)]
+pub struct ImportedCert<'a> {
+    pub host: &'a str,
+    pub certificate_pem: &'a str,
+    pub key_pem: &'a str,
+    pub renewal_method: &'a str,
+    pub not_after: chrono::DateTime<chrono::Utc>,
 }
 
 /// Adapter boundary for ACME issuance and certificate persistence.
@@ -84,32 +106,42 @@ pub enum TlsProvisionerError {
 /// the host-ownership check have passed; they must not duplicate those checks.
 #[async_trait]
 pub trait DiscoveredHostTlsProvisioner: Send + Sync {
-    /// Ensure a `domains` row exists for `host` with `challenge_type` set, then
-    /// call `request_challenge` to kick off ACME issuance (Path A).
+    /// Ensure a `domains` row exists for `host` with `challenge_type` set
+    /// (Path A), without asking for a certificate yet. Written on `txn`, in
+    /// which the caller also records the row as its route's: there is never
+    /// a new row nothing owns.
     ///
     /// Returns `Err(TlsProvisionerError::VerificationMethodConflict)` when a
     /// `domains` row already exists with a **different** `verification_method`
     /// so the service can surface the 409 with both values named.
+    async fn ensure_acme_domain(
+        &self,
+        txn: &DatabaseTransaction,
+        host: &str,
+        challenge_type: &str,
+    ) -> Result<EnsuredDomain, TlsProvisionerError>;
+
+    /// Kick off ACME issuance for the row [`Self::ensure_acme_domain`]
+    /// returned, and never for another row of that name.
     async fn request_acme_cert(
         &self,
         host: &str,
-        challenge_type: &str,
+        domain_id: i32,
     ) -> Result<(), TlsProvisionerError>;
 
-    /// Persist a validated certificate + key into the `domains` table via
-    /// `CertificateRepository::save_certificate` (Path B). Returns the
-    /// `domains.id` of the upserted row.
+    /// Persist a validated certificate + key into the `domains` table (Path
+    /// B), on `txn`: over the live row `owned` of the name, or as a new row
+    /// when `None`. Fails, writing nothing, when that row is no longer the
+    /// name's, or the name got one meanwhile. Returns the row's `domains.id`.
     ///
     /// `not_after` is the leaf certificate's expiry timestamp, already parsed
     /// by `validate_cert_entry`; the adapter writes it to `domains.expiration_time`
     /// without re-parsing the PEM.
     async fn save_imported_cert(
         &self,
-        host: &str,
-        certificate_pem: &str,
-        key_pem: &str,
-        renewal_method: &str,
-        not_after: chrono::DateTime<chrono::Utc>,
+        txn: &DatabaseTransaction,
+        cert: ImportedCert<'_>,
+        owned: Option<i32>,
     ) -> Result<i32, TlsProvisionerError>;
 
     /// Whether a verified, `auto_manage`-enabled DNS zone covers `host` — i.e.
@@ -172,6 +204,20 @@ pub enum TraefikDiscoveryAdminError {
     /// encryption failed, DB write failed).
     #[error("TLS provisioner error for host '{host}': {reason}")]
     Upstream { host: String, reason: String },
+
+    /// The certificate could not be ordered. The route was authorized before
+    /// asking, and `claim` keeps the domain it was linked to: authorizing it
+    /// again carries on.
+    #[error("Could not order the certificate for host '{host}': {reason}")]
+    OrderFailed {
+        host: String,
+        reason: String,
+        claim: Box<certs::Model>,
+        /// The container the route pointed at, which `claim` may not name: it
+        /// keeps the one an earlier authorization was for.
+        container_id: String,
+        container_name: String,
+    },
 }
 
 impl TraefikDiscoveryAdminError {
@@ -591,6 +637,41 @@ pub struct TraefikDiscoveryAdminService {
     provisioner: Arc<dyn DiscoveredHostTlsProvisioner>,
 }
 
+/// Whether a route's `claim` on a host owns the `domains` row `domain_id` of
+/// that name, so importing or ordering a certificate may overwrite it.
+///
+/// Only the row the claim links: the name alone proves nothing. The link goes
+/// when the row is deleted (`ON DELETE SET NULL`), and a row someone adds
+/// under the name afterwards is theirs. The row a route makes is linked in the
+/// transaction that makes it, so a retry after a failed order finds it linked.
+fn claim_owns(claim: Option<&certs::Model>, domain_id: i32) -> bool {
+    claim.and_then(|claim| claim.certificate_id) == Some(domain_id)
+}
+
+/// Why an ordered certificate did not leave its route authorized.
+enum AuthorizeOrdered {
+    /// The claim is not as the order found it.
+    Superseded(String),
+    Failed(TraefikDiscoveryAdminError),
+}
+
+impl From<TraefikDiscoveryAdminError> for AuthorizeOrdered {
+    fn from(error: TraefikDiscoveryAdminError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// The refusal for a live `domains` row of `host` its route does not own.
+fn owned_by_domain(host: &str, id: i32) -> TraefikDiscoveryAdminError {
+    TraefikDiscoveryAdminError::HostOwned {
+        host: host.to_string(),
+        owner: format!(
+            "a domains row (id={id}) this route is not linked to; delete that domain first to \
+             give the name to this route"
+        ),
+    }
+}
+
 impl TraefikDiscoveryAdminService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -611,28 +692,27 @@ impl TraefikDiscoveryAdminService {
     /// 1. `environment_domains` — auto-generated `<env>.<project>.temps.local` and
     ///    custom environment subdomains.
     /// 2. `project_custom_domains` — operator-added custom domains.
-    /// 3. `domains` — if a row exists for this host and no `traefik_route_certificates`
-    ///    row exists for it, a different Temps feature (e.g. the wildcard setup
-    ///    domain, or a generic custom TLS domain) owns it. Only this service ever
-    ///    writes `traefik_route_certificates`, so the mere existence of a row for
-    ///    the host — regardless of `cert_authorized` or whether `certificate_id`
-    ///    has been linked yet — is sufficient proof of ownership. `authorize_acme_cert`
-    ///    relies on this: it writes an unauthorized claim row *before* calling the
-    ///    provisioner, precisely so a failed first attempt still leaves this check
-    ///    passable on retry instead of a permanently unreachable orphan.
+    /// 3. `status_page_domains` — a hostname attached to a status page, published
+    ///    or not: a draft's has no `domains` row until the page is published.
+    /// 4. `domains` — if a live row exists for this host and this route's claim
+    ///    (its `traefik_route_certificates` row) does not own it ([`claim_owns`]),
+    ///    a different Temps feature (e.g. the wildcard setup domain, or a generic
+    ///    custom TLS domain) does.
     ///
     /// The check is always evaluated fresh from the database — never from a
     /// stale in-memory set — so a domain added or removed between reconcile
-    /// passes is still caught.
-    async fn check_host_ownership(
+    /// passes is still caught. Returns the live `domains` row the claim owns,
+    /// if the name has one.
+    async fn check_host_ownership<C: ConnectionTrait>(
         &self,
+        conn: &C,
         host: &str,
         existing_cert_row: Option<&certs::Model>,
-    ) -> Result<(), TraefikDiscoveryAdminError> {
+    ) -> Result<Option<i32>, TraefikDiscoveryAdminError> {
         // 1. environment_domains
         let env_domain_count = environment_domains::Entity::find()
             .filter(environment_domains::Column::Domain.eq(host))
-            .count(self.db.as_ref())
+            .count(conn)
             .await
             .map_err(|e| {
                 TraefikDiscoveryAdminError::database(
@@ -650,7 +730,7 @@ impl TraefikDiscoveryAdminService {
         // 2. project_custom_domains
         let custom_domain_count = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
-            .count(self.db.as_ref())
+            .count(conn)
             .await
             .map_err(|e| {
                 TraefikDiscoveryAdminError::database(
@@ -665,25 +745,76 @@ impl TraefikDiscoveryAdminService {
             });
         }
 
-        // 3. domains — a row for this host owned by a different certificate.
+        // 3. status_page_domains
+        if temps_entities::status_page_domains::attached_hostname_conflict(conn, host)
+            .await
+            .map_err(|e| {
+                TraefikDiscoveryAdminError::database("checking status pages for host ownership", e)
+            })?
+        {
+            return Err(TraefikDiscoveryAdminError::HostOwned {
+                host: host.to_string(),
+                owner: "a status page".to_string(),
+            });
+        }
+
+        // 4. domains — a row for this host owned by a different certificate.
         let domain_row = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(host))
-            .one(self.db.as_ref())
+            .filter(domains::live_named([host]))
+            .one(conn)
             .await
             .map_err(|e| {
                 TraefikDiscoveryAdminError::database("checking domains table for host ownership", e)
             })?;
 
-        if let Some(domain) = domain_row {
-            if existing_cert_row.is_none() {
-                return Err(TraefikDiscoveryAdminError::HostOwned {
-                    host: host.to_string(),
-                    owner: format!("a domains row (id={}, status={})", domain.id, domain.status),
-                });
+        match domain_row {
+            Some(domain) if !claim_owns(existing_cert_row, domain.id) => {
+                Err(owned_by_domain(host, domain.id))
             }
+            row => Ok(row.map(|domain| domain.id)),
         }
+    }
 
-        Ok(())
+    /// The route's claim on `host`, held until `txn` ends, so two requests
+    /// for one host never both decide from the same claim.
+    async fn locked_claim(
+        txn: &DatabaseTransaction,
+        host: &str,
+    ) -> Result<Option<certs::Model>, TraefikDiscoveryAdminError> {
+        certs::Entity::find()
+            .filter(certs::Column::Host.eq(host))
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(|e| {
+                TraefikDiscoveryAdminError::database("looking up cert authorization record", e)
+            })
+    }
+
+    /// The claim of `host`, locked, once no project, environment or status
+    /// page can be attaching the name: whoever is, commits first and is seen
+    /// by the ownership check, or waits for this transaction.
+    async fn locked_host(
+        txn: &DatabaseTransaction,
+        host: &str,
+    ) -> Result<Option<certs::Model>, TraefikDiscoveryAdminError> {
+        temps_entities::status_page_domains::lock_hostname_claim(txn, host)
+            .await
+            .map_err(|e| TraefikDiscoveryAdminError::database("locking the hostname", e))?;
+        Self::locked_claim(txn, host).await
+    }
+
+    async fn begin(&self) -> Result<DatabaseTransaction, TraefikDiscoveryAdminError> {
+        self.db
+            .begin()
+            .await
+            .map_err(|e| TraefikDiscoveryAdminError::database("starting a transaction", e))
+    }
+
+    async fn commit(txn: DatabaseTransaction) -> Result<(), TraefikDiscoveryAdminError> {
+        txn.commit()
+            .await
+            .map_err(|e| TraefikDiscoveryAdminError::database("saving a route's certificate", e))
     }
 
     /// Capability + status. Never fails on "discovery is off" — that is a
@@ -933,57 +1064,17 @@ impl TraefikDiscoveryAdminService {
             })?
             .ok_or_else(|| TraefikDiscoveryAdminError::NotFound { host: host.clone() })?;
 
-        // Step 4: look up any existing cert row — needed both for the ownership
-        // check below and for the upsert in Step 5.
-        let existing = certs::Entity::find()
-            .filter(certs::Column::Host.eq(host.clone()))
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| {
-                TraefikDiscoveryAdminError::database("looking up cert authorization record", e)
-            })?;
-
-        // Step 4b: host ownership check — verify the host is not already claimed
-        // by an environment subdomain, a project custom domain, or a `domains`
-        // row that a different cert record (or no cert record) owns. Evaluated
-        // fresh from the DB, never from a stale reconcile-time set.
-        self.check_host_ownership(&host, existing.as_ref()).await?;
-
-        // Step 5: claim the host now, before calling the provisioner. This is
-        // what makes the ownership check above survivable on retry: if a
-        // brand-new host's ACME challenge request fails below, this claim row
-        // already exists, so a future `authorize_acme_cert` call for the same
-        // host passes `check_host_ownership` and can retry rather than being
-        // permanently rejected as owned by an indistinguishable orphaned
-        // `domains` row. A pre-existing row (a prior authorization, or one
-        // left `cert_authorized = false` by `deauthorize_cert`) is reused
-        // as-is; only a genuinely new host gets an INSERT here.
-        let claim = match existing {
-            Some(row) => row,
-            None => certs::ActiveModel {
-                host: Set(host.clone()),
-                cert_authorized: Set(false),
-                authorized_network: Set(network.clone()),
-                authorized_container_id: Set(route.target_container_id.clone()),
-                authorized_container_name: Set(route.target_container_name.clone()),
-                renewal_method: Set(request.challenge_type.clone()),
-                source: Set("acme".to_string()),
-                certificate_id: Set(None),
-                imported_at: Set(None),
-                ..Default::default()
-            }
-            .insert(self.db.as_ref())
-            .await
-            .map_err(|e| {
-                TraefikDiscoveryAdminError::database("claiming cert authorization record", e)
-            })?,
-        };
-
-        // Step 6: delegate to provisioner. A failure here just leaves the claim
-        // above at `cert_authorized = false` for the caller to retry — no
-        // rollback of the `domains` row it may have created is needed.
-        self.provisioner
-            .request_acme_cert(&host, &request.challenge_type)
+        // Steps 4 and 5, in one transaction: the ownership check, the claim
+        // and the `domains` row it is linked to. A failure or a cancelled
+        // request leaves all of it or none, so there is never a row its own
+        // route is refused.
+        let txn = self.begin().await?;
+        let existing = Self::locked_host(&txn, &host).await?;
+        self.check_host_ownership(&txn, &host, existing.as_ref())
+            .await?;
+        let domain = self
+            .provisioner
+            .ensure_acme_domain(&txn, &host, &request.challenge_type)
             .await
             .map_err(|e| match e {
                 TlsProvisionerError::VerificationMethodConflict {
@@ -993,6 +1084,12 @@ impl TraefikDiscoveryAdminService {
                     stored,
                     declared,
                 },
+                taken @ TlsProvisionerError::NameTaken { .. } => {
+                    TraefikDiscoveryAdminError::HostOwned {
+                        host: host.clone(),
+                        owner: taken.to_string(),
+                    }
+                }
                 TlsProvisionerError::Failed { reason, .. } => {
                     TraefikDiscoveryAdminError::Upstream {
                         host: host.clone(),
@@ -1000,36 +1097,117 @@ impl TraefikDiscoveryAdminService {
                     }
                 }
             })?;
-
-        // Step 7: the provisioner succeeded, so a `domains` row for this host
-        // definitely exists now — link the claim to it via `certificate_id`
-        // and mark it authorized.
-        let now = chrono::Utc::now();
-        let domain_id = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(host.clone()))
-            .one(self.db.as_ref())
+        let claim = match existing {
+            Some(claim) if claim_owns(Some(&claim), domain.id) => claim,
+            // Added by someone else since the ownership check.
+            _ if !domain.created => return Err(owned_by_domain(&host, domain.id)),
+            // A prior authorization, or one left `cert_authorized = false`
+            // by `deauthorize_cert`, whose own row is gone.
+            Some(claim) => {
+                let mut linked = claim.into_active_model();
+                linked.certificate_id = Set(Some(domain.id));
+                linked.update(&txn).await.map_err(|e| {
+                    TraefikDiscoveryAdminError::database(
+                        "linking the domain to its route's claim",
+                        e,
+                    )
+                })?
+            }
+            None => certs::ActiveModel {
+                host: Set(host.clone()),
+                cert_authorized: Set(false),
+                authorized_network: Set(network.clone()),
+                authorized_container_id: Set(route.target_container_id.clone()),
+                authorized_container_name: Set(route.target_container_name.clone()),
+                renewal_method: Set(request.challenge_type.clone()),
+                source: Set("acme".to_string()),
+                certificate_id: Set(Some(domain.id)),
+                imported_at: Set(None),
+                ..Default::default()
+            }
+            .insert(&txn)
             .await
             .map_err(|e| {
-                TraefikDiscoveryAdminError::database("looking up domain to link authorization", e)
-            })?
-            .map(|d| d.id);
+                TraefikDiscoveryAdminError::database("claiming cert authorization record", e)
+            })?,
+        };
+        Self::commit(txn).await?;
 
-        let mut active = claim.into_active_model();
+        // Step 6: ask for the certificate, for that row only, then mark the
+        // claim authorized while it is still as it was left above. A failure
+        // leaves the claim as it is for the caller to retry.
+        let order_failed = |reason: String| TraefikDiscoveryAdminError::OrderFailed {
+            host: host.clone(),
+            reason,
+            claim: Box::new(claim.clone()),
+            container_id: route.target_container_id.clone(),
+            container_name: route.target_container_name.clone(),
+        };
+        if let Err(error) = self.provisioner.request_acme_cert(&host, domain.id).await {
+            return Err(order_failed(match error {
+                TlsProvisionerError::Failed { reason, .. } => reason,
+                other @ (TlsProvisionerError::VerificationMethodConflict { .. }
+                | TlsProvisionerError::NameTaken { .. }) => other.to_string(),
+            }));
+        }
+
+        self.authorize_ordered(&claim, &route, request, user_id)
+            .await
+            .map_err(|error| match error {
+                AuthorizeOrdered::Superseded(reason) => order_failed(reason),
+                AuthorizeOrdered::Failed(error) => order_failed(error.to_string()),
+            })
+    }
+
+    /// Mark `claim` authorized for `route` once its certificate was ordered,
+    /// unless someone changed the claim meanwhile: whoever took the
+    /// authorization back, or imported a certificate, has the last word.
+    async fn authorize_ordered(
+        &self,
+        claim: &certs::Model,
+        route: &discovered::Model,
+        request: &RequestDiscoveredRouteCertRequest,
+        user_id: i32,
+    ) -> Result<certs::Model, AuthorizeOrdered> {
+        use sea_orm::IntoActiveModel;
+
+        let txn = self.begin().await?;
+        let Some(current) = Self::locked_claim(&txn, &claim.host)
+            .await?
+            .filter(|current| current.id == claim.id && current.updated_at == claim.updated_at)
+        else {
+            return Err(AuthorizeOrdered::Superseded(
+                "the route's certificate authorization was changed or removed while the \
+                 certificate was being ordered, so it was left as it is now; authorize the \
+                 route again if you still want it"
+                    .to_string(),
+            ));
+        };
+        // Deleting the domain clears the link and leaves the rest as it was.
+        if current.certificate_id != claim.certificate_id {
+            return Err(AuthorizeOrdered::Superseded(
+                "its domain was deleted while the certificate was being ordered; authorize the \
+                 route again"
+                    .to_string(),
+            ));
+        }
+        let now = chrono::Utc::now();
+        let mut active = current.into_active_model();
         active.cert_authorized = Set(true);
         active.authorized_at = Set(Some(now));
         active.authorized_by_user_id = Set(Some(user_id));
-        active.authorized_network = Set(network.clone());
+        active.authorized_network = Set(route.network.clone());
         active.authorized_container_id = Set(route.target_container_id.clone());
         active.authorized_container_name = Set(route.target_container_name.clone());
         active.renewal_method = Set(request.challenge_type.clone());
         active.source = Set("acme".to_string());
-        active.certificate_id = Set(domain_id);
         // Clear any existing drift state when re-authorizing.
         active.container_drift_detected_at = Set(None);
         active.last_drift_alarmed_container_id = Set(None);
-        let cert_row = active.update(self.db.as_ref()).await.map_err(|e| {
+        let cert_row = active.update(&txn).await.map_err(|e| {
             TraefikDiscoveryAdminError::database("updating cert authorization record", e)
         })?;
+        Self::commit(txn).await?;
 
         Ok(cert_row)
     }
@@ -1233,45 +1411,48 @@ impl TraefikDiscoveryAdminService {
             let not_after_str = validated.not_after.to_rfc3339();
             let sans = validated.sans.clone();
 
-            // Fetch the existing cert authorization record for this host now,
-            // before any write.  We need it both for the ownership check and to
-            // decide whether to INSERT or UPDATE below.
-            let existing_cert = certs::Entity::find()
-                .filter(certs::Column::Host.eq(host_normalized.clone()))
-                .one(self.db.as_ref())
-                .await
-                .map_err(|e| {
-                    TraefikDiscoveryAdminError::database("looking up cert authorization record", e)
-                })?;
+            // One transaction per host: the ownership check, the certificate
+            // and the claim linked to its row, all of it or none.
+            let txn = self.begin().await?;
+            // We need the existing cert authorization record both for the
+            // ownership check and to decide whether to INSERT or UPDATE below.
+            let existing_cert = Self::locked_host(&txn, &host_normalized).await?;
 
             // Check host ownership: reject hosts that belong to another resource
             // (environment subdomain, custom domain, or a different cert row in
             // the `domains` table) before writing anything.
-            if let Err(e) = self
-                .check_host_ownership(&host_normalized, existing_cert.as_ref())
+            let owned = match self
+                .check_host_ownership(&txn, &host_normalized, existing_cert.as_ref())
                 .await
             {
-                failed += 1;
-                verdicts.push(ImportedHostVerdict {
-                    host: host_normalized.clone(),
-                    success: false,
-                    error: Some(e.to_string()),
-                    not_after: Some(not_after_str),
-                    sans,
-                });
-                continue;
-            }
+                Ok(owned) => owned,
+                Err(e) => {
+                    failed += 1;
+                    verdicts.push(ImportedHostVerdict {
+                        host: host_normalized.clone(),
+                        success: false,
+                        error: Some(e.to_string()),
+                        not_after: Some(not_after_str),
+                        sans,
+                    });
+                    continue;
+                }
+            };
 
             if !request.dry_run {
                 // Write: delegate to provisioner, then upsert authorization record.
                 let certificate_id = match self
                     .provisioner
                     .save_imported_cert(
-                        &host_normalized,
-                        &validated.certificate_pem,
-                        &validated.key_pem,
-                        &request.renewal_method,
-                        validated.not_after,
+                        &txn,
+                        ImportedCert {
+                            host: &host_normalized,
+                            certificate_pem: &validated.certificate_pem,
+                            key_pem: &validated.key_pem,
+                            renewal_method: &request.renewal_method,
+                            not_after: validated.not_after,
+                        },
+                        owned,
                     )
                     .await
                 {
@@ -1303,7 +1484,7 @@ impl TraefikDiscoveryAdminService {
                     active.imported_at = Set(Some(now));
                     active.container_drift_detected_at = Set(None);
                     active.last_drift_alarmed_container_id = Set(None);
-                    active.update(self.db.as_ref()).await.map_err(|e| {
+                    active.update(&txn).await.map_err(|e| {
                         TraefikDiscoveryAdminError::database(
                             "updating cert authorization record",
                             e,
@@ -1326,7 +1507,7 @@ impl TraefikDiscoveryAdminService {
                         imported_at: Set(Some(now)),
                         ..Default::default()
                     }
-                    .insert(self.db.as_ref())
+                    .insert(&txn)
                     .await
                     .map_err(|e| {
                         TraefikDiscoveryAdminError::database(
@@ -1335,6 +1516,7 @@ impl TraefikDiscoveryAdminService {
                         )
                     })?;
                 }
+                Self::commit(txn).await?;
             }
 
             succeeded += 1;
@@ -1398,21 +1580,31 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DiscoveredHostTlsProvisioner for NoopProvisioner {
+        async fn ensure_acme_domain(
+            &self,
+            _txn: &DatabaseTransaction,
+            _host: &str,
+            _challenge_type: &str,
+        ) -> Result<EnsuredDomain, TlsProvisionerError> {
+            Ok(EnsuredDomain {
+                id: 42,
+                created: false,
+            })
+        }
+
         async fn request_acme_cert(
             &self,
             _host: &str,
-            _challenge_type: &str,
+            _domain_id: i32,
         ) -> Result<(), TlsProvisionerError> {
             Ok(())
         }
 
         async fn save_imported_cert(
             &self,
-            _host: &str,
-            _certificate_pem: &str,
-            _key_pem: &str,
-            _renewal_method: &str,
-            _not_after: chrono::DateTime<chrono::Utc>,
+            _txn: &DatabaseTransaction,
+            _imported: ImportedCert<'_>,
+            _owned: Option<i32>,
         ) -> Result<i32, TlsProvisionerError> {
             Ok(1)
         }
@@ -1429,10 +1621,23 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DiscoveredHostTlsProvisioner for FailingProvisioner {
+        /// Makes the row; the order is what fails.
+        async fn ensure_acme_domain(
+            &self,
+            _txn: &DatabaseTransaction,
+            _host: &str,
+            _challenge_type: &str,
+        ) -> Result<EnsuredDomain, TlsProvisionerError> {
+            Ok(EnsuredDomain {
+                id: 42,
+                created: true,
+            })
+        }
+
         async fn request_acme_cert(
             &self,
             host: &str,
-            _challenge_type: &str,
+            _domain_id: i32,
         ) -> Result<(), TlsProvisionerError> {
             Err(TlsProvisionerError::Failed {
                 host: host.to_string(),
@@ -1442,14 +1647,12 @@ mod tests {
 
         async fn save_imported_cert(
             &self,
-            host: &str,
-            _certificate_pem: &str,
-            _key_pem: &str,
-            _renewal_method: &str,
-            _not_after: chrono::DateTime<chrono::Utc>,
+            _txn: &DatabaseTransaction,
+            imported: ImportedCert<'_>,
+            _owned: Option<i32>,
         ) -> Result<i32, TlsProvisionerError> {
             Err(TlsProvisionerError::Failed {
-                host: host.to_string(),
+                host: imported.host.to_string(),
                 reason: "mock provisioner always fails".to_string(),
             })
         }
@@ -1478,21 +1681,28 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DiscoveredHostTlsProvisioner for DnsZoneUnmanagedProvisioner {
+        async fn ensure_acme_domain(
+            &self,
+            _txn: &DatabaseTransaction,
+            _host: &str,
+            _challenge_type: &str,
+        ) -> Result<EnsuredDomain, TlsProvisionerError> {
+            unreachable!("the dns-01 consent gate must reject before calling ensure_acme_domain")
+        }
+
         async fn request_acme_cert(
             &self,
             _host: &str,
-            _challenge_type: &str,
+            _domain_id: i32,
         ) -> Result<(), TlsProvisionerError> {
             unreachable!("the dns-01 consent gate must reject before calling request_acme_cert")
         }
 
         async fn save_imported_cert(
             &self,
-            _host: &str,
-            _certificate_pem: &str,
-            _key_pem: &str,
-            _renewal_method: &str,
-            _not_after: chrono::DateTime<chrono::Utc>,
+            _txn: &DatabaseTransaction,
+            _imported: ImportedCert<'_>,
+            _owned: Option<i32>,
         ) -> Result<i32, TlsProvisionerError> {
             unreachable!("the dns-01 consent gate must reject before calling save_imported_cert")
         }
@@ -1838,6 +2048,19 @@ mod tests {
 
     // ── authorize_acme_cert ───────────────────────────────────────────────────
 
+    /// The answer to locking the hostname, before the claim is read.
+    fn hostname_locked() -> sea_orm::MockExecResult {
+        sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }
+    }
+
+    /// No status page holds the hostname.
+    fn no_status_page() -> Vec<temps_entities::status_page_domains::Model> {
+        Vec::new()
+    }
+
     fn cert_model(host: &str) -> certs::Model {
         let now = Utc::now();
         certs::Model {
@@ -1885,31 +2108,81 @@ mod tests {
         );
     }
 
+    /// The order fails after the host's row was made: the claim is linked to
+    /// that row already, so a retry owns it. Also when the claim was linked to
+    /// a duplicate set aside for a row deleted since.
     #[tokio::test]
-    async fn authorize_acme_cert_with_failing_provisioner_returns_upstream_error() {
-        // The host exists as an enabled route, but the provisioner fails. The
-        // service must propagate the error; the claim row it wrote before
-        // calling the provisioner (Step 5) is deliberately left in place at
-        // `cert_authorized = false` rather than rolled back — see
-        // `check_host_ownership`'s doc comment.
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            // discovered route lookup
-            .append_query_results([vec![route_model("app.example.com", true)]])
-            // existing cert row lookup (none)
-            .append_query_results([Vec::<certs::Model>::new()])
-            // ownership checks (env_domains, project_custom_domains, domains)
-            .append_query_results([vec![count_row(0)]])
-            .append_query_results([vec![count_row(0)]])
-            .append_query_results([Vec::<temps_entities::domains::Model>::new()])
-            // claim row insert (Step 5), before the provisioner is called
-            .append_query_results([vec![cert_model("app.example.com")]])
-            .into_connection();
-        let service = TraefikDiscoveryAdminService::new(
-            Arc::new(db),
-            disabled_handle(),
-            failing_provisioner(),
-        );
+    async fn a_failed_order_leaves_the_claim_linked_to_the_row_it_made() {
+        let linked = |certificate_id: Option<i32>| certs::Model {
+            certificate_id,
+            ..cert_model("app.example.com")
+        };
+        for before in [None, Some(linked(Some(7)))] {
+            let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
+                // discovered route lookup
+                .append_query_results([vec![route_model("app.example.com", true)]])
+                .append_exec_results([hostname_locked()])
+                // existing cert row lookup
+                .append_query_results([before.clone().into_iter().collect::<Vec<_>>()])
+                // ownership checks (env_domains, project_custom_domains, status pages, domains)
+                .append_query_results([vec![count_row(0)]])
+                .append_query_results([vec![count_row(0)]])
+                .append_query_results([no_status_page()])
+                .append_query_results([Vec::<temps_entities::domains::Model>::new()]);
+            // The claim, new or not, linked to the new row before the order.
+            mock = mock.append_query_results([vec![linked(Some(42))]]);
+            let db = Arc::new(mock.into_connection());
+            let service = TraefikDiscoveryAdminService::new(
+                db.clone(),
+                disabled_handle(),
+                failing_provisioner(),
+            );
 
+            let req = RequestDiscoveredRouteCertRequest {
+                challenge_type: "http-01".to_string(),
+                acknowledge_manual_dns_renewal: false,
+            };
+            let err = service
+                .authorize_acme_cert("app.example.com", &req, 1)
+                .await
+                .expect_err("a provisioner failure must surface as Err, never Ok");
+            assert!(
+                matches!(&err, TraefikDiscoveryAdminError::OrderFailed { claim, .. }
+                    if claim.certificate_id == Some(42)),
+                "expected OrderFailed from the failing provisioner, got {err:?}"
+            );
+
+            drop(service);
+            let log = Arc::try_unwrap(db)
+                .expect("only this test holds it")
+                .into_transaction_log();
+            let last = format!("{:?}", log.last().expect("the link"));
+            let write = if before.is_none() { "INSERT" } else { "UPDATE" };
+            assert!(
+                last.contains(write) && last.contains("certificate_id"),
+                "{last}"
+            );
+            assert!(last.contains("Int(Some(42))"), "{last}");
+            assert!(last.contains("COMMIT"), "{last}");
+        }
+    }
+
+    /// Someone added the domain between the ownership check and the order:
+    /// it is theirs, and nothing is linked or ordered.
+    #[tokio::test]
+    async fn a_domain_added_after_the_ownership_check_is_not_taken_over() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![route_model("app.example.com", true)]])
+            .append_exec_results([hostname_locked()])
+            .append_query_results([Vec::<certs::Model>::new()])
+            .append_query_results([vec![count_row(0)]])
+            .append_query_results([vec![count_row(0)]])
+            .append_query_results([no_status_page()])
+            .append_query_results([Vec::<temps_entities::domains::Model>::new()])
+            .into_connection();
+        // Finds row 42 there already.
+        let service =
+            TraefikDiscoveryAdminService::new(Arc::new(db), disabled_handle(), noop_provisioner());
         let req = RequestDiscoveredRouteCertRequest {
             challenge_type: "http-01".to_string(),
             acknowledge_manual_dns_renewal: false,
@@ -1917,27 +2190,25 @@ mod tests {
         let err = service
             .authorize_acme_cert("app.example.com", &req, 1)
             .await
-            .expect_err("a provisioner failure must surface as Err, never Ok");
-
+            .expect_err("someone else's domain");
         assert!(
-            matches!(&err, TraefikDiscoveryAdminError::Upstream { .. }),
-            "expected Upstream error from failing provisioner, got {err:?}"
+            matches!(&err, TraefikDiscoveryAdminError::HostOwned { owner, .. }
+                if owner.contains("id=42")),
+            "{err:?}"
         );
     }
 
     #[tokio::test]
     async fn authorize_acme_cert_retry_is_not_blocked_by_ownership_check() {
         // Two real scenarios collapse to the same DB state: (a) a first
-        // attempt whose ACME challenge request failed after a claim row and
-        // a `domains` row were already written, or (b) a host that was
+        // attempt whose ACME challenge request failed after the claim was
+        // linked to the `domains` row it made, or (b) a host that was
         // `deauthorize_cert`-ed earlier and is now being re-authorized. In
-        // both, `certs::Entity::find` returns an existing row with
-        // `cert_authorized = false`, and a `domains` row for the host already
-        // exists. Before this fix, `check_host_ownership` compared
-        // `certificate_id` (never populated on the ACME path) to the
-        // domain's id and always rejected this as owned by someone else,
-        // permanently blocking retry/re-authorization. It must now succeed.
-        let existing_claim = cert_model("app.example.com");
+        // both, the claim has `cert_authorized = false` and links the row.
+        let existing_claim = certs::Model {
+            certificate_id: Some(42),
+            ..cert_model("app.example.com")
+        };
         let now = Utc::now();
         let domain_row = temps_entities::domains::Model {
             id: 42,
@@ -1959,22 +2230,27 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             // discovered route lookup
             .append_query_results([vec![route_model("app.example.com", true)]])
+            .append_exec_results([hostname_locked()])
             // existing cert row lookup — the leftover unauthorized claim
-            .append_query_results([vec![existing_claim]])
-            // ownership checks (env_domains, project_custom_domains, domains)
+            .append_query_results([vec![existing_claim.clone()]])
+            // ownership checks (env_domains, project_custom_domains, status pages, domains)
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
-            .append_query_results([vec![domain_row.clone()]])
+            .append_query_results([no_status_page()])
+            .append_query_results([vec![domain_row]])
             // Step 5 reuses the existing claim row — no insert.
             // provisioner succeeds (noop_provisioner issues no DB calls).
-            // Step 7: domain lookup to link certificate_id
-            .append_query_results([vec![domain_row]])
+            // The claim, read again once the certificate was ordered.
+            .append_query_results([vec![existing_claim]])
             // UPDATE returning the now-authorized row
             .append_query_results([vec![{
                 let mut m = cert_model("app.example.com");
@@ -2033,17 +2309,22 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             // discovered route lookup
             .append_query_results([vec![route_model("app.example.com", true)]])
+            .append_exec_results([hostname_locked()])
             // existing cert row lookup — no traefik_route_certificates row
             .append_query_results([Vec::<certs::Model>::new()])
-            // ownership checks (env_domains, project_custom_domains, domains)
+            // ownership checks (env_domains, project_custom_domains, status pages, domains)
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
+            .append_query_results([no_status_page()])
             .append_query_results([vec![foreign_domain]])
             .into_connection();
         let service =
@@ -2062,6 +2343,92 @@ mod tests {
             matches!(&err, TraefikDiscoveryAdminError::HostOwned { .. }),
             "expected HostOwned, got {err:?}"
         );
+    }
+
+    /// A claim lets a route overwrite the row it made, never a live row of
+    /// the same name that someone else added.
+    #[tokio::test]
+    async fn a_claim_owns_only_the_row_its_route_made() {
+        let now = Utc::now();
+        let live = |original_domain: Option<&str>| temps_entities::domains::Model {
+            id: 42,
+            domain: "app.example.com".to_string(),
+            certificate: Some("pem".to_string()),
+            private_key: Some("key".to_string()),
+            expiration_time: None,
+            last_renewed: None,
+            status: "active".to_string(),
+            dns_challenge_token: None,
+            dns_challenge_value: None,
+            http_challenge_token: None,
+            http_challenge_key_authorization: None,
+            last_error: None,
+            last_error_type: None,
+            is_wildcard: false,
+            verification_method: "manual".to_string(),
+            on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: original_domain.map(str::to_string),
+            created_at: now,
+            updated_at: now,
+        };
+        let claim = |certificate_id: Option<i32>| certs::Model {
+            certificate_id,
+            ..cert_model("app.example.com")
+        };
+        let renamed = Some("App.Example.com");
+        for (claim, live, owned, why) in [
+            (None, live(None), false, "no claim"),
+            (Some(claim(Some(42))), live(None), true, "its own row"),
+            (
+                Some(certs::Model {
+                    cert_authorized: true,
+                    source: "imported".to_string(),
+                    ..claim(None)
+                }),
+                live(None),
+                false,
+                "its row was deleted, and someone added the name again",
+            ),
+            (
+                Some(claim(Some(7))),
+                live(renamed),
+                false,
+                "its own row was set aside as a duplicate",
+            ),
+            (
+                Some(claim(None)),
+                live(renamed),
+                false,
+                "that duplicate was deleted since",
+            ),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![count_row(0)]])
+                .append_query_results([vec![count_row(0)]])
+                .append_query_results([no_status_page()])
+                .append_query_results([vec![live]])
+                .into_connection();
+            let service = TraefikDiscoveryAdminService::new(
+                Arc::new(db),
+                disabled_handle(),
+                noop_provisioner(),
+            );
+            let checked = service
+                .check_host_ownership(service.db.as_ref(), "app.example.com", claim.as_ref())
+                .await;
+            match (owned, checked) {
+                (true, Ok(Some(42))) => {}
+                (false, Err(TraefikDiscoveryAdminError::HostOwned { owner, .. })) => {
+                    assert!(owner.contains("id=42"), "{why}: {owner}")
+                }
+                (_, other) => panic!("{why}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

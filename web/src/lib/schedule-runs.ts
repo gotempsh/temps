@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { errorWithStatus } from '@/lib/http-error-status'
+import {
+  listScheduleRunJobs as readScheduleRunJobs,
+  listScheduleRuns as readScheduleRuns,
+} from '@/api/client'
+import { dataOrThrow } from './api-problem'
+import { errorWithStatus } from './http-error-status'
 
 /**
  * Hand-written helpers for the schedule run-history and run-now endpoints.
  *
- * TODO(sdk-regen): replace with generated SDK helpers for
- *   GET /backups/schedules/{id}/runs
- *   POST /backups/schedules/{id}/run
- * once `bun run openapi-ts` is re-run against a server that exposes these
- * endpoints.
+ * TODO: move the changes (run, cancel) to the generated client as well.
  *
  * Pattern mirrors `external-service-backups.ts`.
  */
@@ -93,15 +94,13 @@ export async function listScheduleRuns(
   page = 1,
   pageSize = 20
 ): Promise<ScheduleRunListResponse> {
-  const params = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  })
-  const response = await fetch(
-    `/api/backups/schedules/${scheduleId}/runs?${params}`,
-    { credentials: 'include' }
-  )
-  return readJsonOrThrow<ScheduleRunListResponse>(response)
+  return (await dataOrThrow(
+    readScheduleRuns({
+      path: { id: scheduleId },
+      query: { page, page_size: pageSize },
+    }),
+    'Could not load the runs of the schedule'
+  )) as ScheduleRunListResponse
 }
 
 /**
@@ -164,15 +163,13 @@ export async function listScheduleRunJobs(
   page = 1,
   pageSize = 50
 ): Promise<ScheduleRunJobEntry[]> {
-  const params = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  })
-  const response = await fetch(
-    `/api/backups/schedule-runs/${runId}/jobs?${params}`,
-    { credentials: 'include' }
-  )
-  return readJsonOrThrow<ScheduleRunJobEntry[]>(response)
+  return (await dataOrThrow(
+    readScheduleRunJobs({
+      path: { id: runId },
+      query: { page, page_size: pageSize },
+    }),
+    'Could not load the jobs of the run'
+  )) as ScheduleRunJobEntry[]
 }
 
 export function listScheduleRunJobsOptions(

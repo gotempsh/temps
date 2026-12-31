@@ -14,6 +14,17 @@ pub enum DataError {
     #[error("Connection lost: {0}")]
     ConnectionLost(String),
 
+    /// Nothing connects while the replay of a restore may be writing: connecting
+    /// writes the role of the data browser.
+    #[error(
+        "Restore run {restore_run_id} may still be writing into service {service_id}. Temps \
+         checks every minute whether it ended; try again then. Restarting the service also ends it"
+    )]
+    RestoreMayBeWriting {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
     /// Query execution failed
     #[error("Query failed: {0}")]
     QueryFailed(String),

@@ -7,6 +7,7 @@ import { RedirectWithQuery } from '@/components/routing/RedirectWithQuery'
 import { RetiredAiWorkspaceRedirect } from '@/components/routing/RetiredAiWorkspaceRedirect'
 import { CommandPalette } from '@/components/command/CommandPalette'
 import {
+  BannerBoundary,
   CompactErrorFallback,
   ErrorBoundary,
   ErrorFallback,
@@ -28,7 +29,10 @@ import {
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query'
+import { getCurrentUser } from '@/api/client'
 import { getCurrentUserOptions } from '@/api/client/@tanstack/react-query.gen'
+import { createSessionActivity, watchInput } from '@/lib/session-activity'
+import { WHATS_NEW_URL, useWhatsNewBaseline } from '@/lib/whats-new/seen'
 import { lazy, Suspense, useEffect, type ReactNode } from 'react'
 import {
   BrowserRouter,
@@ -39,6 +43,11 @@ import {
 } from 'react-router'
 import { toast, Toaster } from 'sonner'
 import { gitProviderSetupPath, problemSetupPath } from '@/lib/api-problem'
+import {
+  approvalRequiredToast,
+  isApprovalRequired,
+  isApprovalsQuery,
+} from '@/lib/approvals'
 import { useScrollToLinkedSection } from '@/hooks/useOpenSectionFromHash'
 import {
   nodeCapabilityQueryKey,
@@ -73,6 +82,11 @@ import {
   PageSkeleton,
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
+import { AccountEmailSetupBanner } from './components/alerts/AccountEmailSetupBanner'
+import { UploadedImageNamesBanner } from './components/alerts/UploadedImageNamesBanner'
+import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
+import { EncryptionKeyBanner } from './components/alerts/EncryptionKeyBanner'
+import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
@@ -100,6 +114,10 @@ const Account = lazy(() =>
 )
 const Setup = lazy(() =>
   import('./pages/Setup').then((m) => ({ default: m.Setup }))
+)
+// Loaded on demand: the page's chunk carries the bundled release notes.
+const WhatsNew = lazy(() =>
+  import('./pages/WhatsNew').then((m) => ({ default: m.WhatsNew }))
 )
 const GetStarted = lazy(() =>
   import('./pages/GetStarted').then((m) => ({ default: m.GetStarted }))
@@ -430,6 +448,11 @@ const CloudSettingsPage = lazy(() =>
     default: m.CloudSettingsPage,
   }))
 )
+const ConsoleAreasPage = lazy(() =>
+  import('./pages/settings/ConsoleAreasPage').then((m) => ({
+    default: m.ConsoleAreasPage,
+  }))
+)
 const VersionPage = lazy(() =>
   import('./pages/settings/VersionPage').then((m) => ({
     default: m.VersionPage,
@@ -443,6 +466,16 @@ const SecurityPage = lazy(() =>
 const ShieldProposalsPage = lazy(() =>
   import('./pages/settings/ShieldProposalsPage').then((m) => ({
     default: m.ShieldProposalsPage,
+  }))
+)
+const ApprovalRequestsPage = lazy(() =>
+  import('./pages/settings/ApprovalRequestsPage').then((m) => ({
+    default: m.ApprovalRequestsPage,
+  }))
+)
+const ApprovalSettingsPage = lazy(() =>
+  import('./pages/settings/ApprovalSettingsPage').then((m) => ({
+    default: m.ApprovalSettingsPage,
   }))
 )
 const RateLimitingPage = lazy(() =>
@@ -528,6 +561,11 @@ const NodesPage = lazy(() =>
 const McpServerPage = lazy(() =>
   import('./pages/settings/McpServerPage').then((m) => ({
     default: m.McpServerPage,
+  }))
+)
+const OutboundConnectionsPage = lazy(() =>
+  import('./pages/settings/OutboundConnectionsPage').then((m) => ({
+    default: m.OutboundConnectionsPage,
   }))
 )
 const TelemetrySettingsPage = lazy(() =>
@@ -643,6 +681,9 @@ const FullAppRoutes = () => {
   useVisualViewportFit(chatPage)
   // A link to a setting lands on that setting, on every page.
   useScrollToLinkedSection()
+  // The release running when a browser first opens the console is not news;
+  // only a later upgrade marks "What's new" unread.
+  useWhatsNewBaseline()
 
   // Lock the document to the viewport while the app shell is mounted. The shell
   // is a fixed-height (`dvh`) layout whose content scrolls in inner containers,
@@ -699,22 +740,57 @@ const FullAppRoutes = () => {
                   : undefined
               }
             >
+              {/* Each banner has its own boundary: one that throws hides
+              itself, and the page under it stays usable. */}
+              {/* The server's key does not open the stored secrets. */}
+              <BannerBoundary name="EncryptionKeyBanner">
+                <EncryptionKeyBanner />
+              </BannerBoundary>
               {/* App-wide disk-space banner — sits above the header inside the
               content column (to the right of the fixed sidebar, so it's never
               clipped by it), full content width, on every page. */}
-              <DiskSpaceAlert />
+              <BannerBoundary name="DiskSpaceAlert">
+                <DiskSpaceAlert />
+              </BannerBoundary>
               {/* App-wide "newer release published" banner — informational, per-
               version dismissible, links the upgrade docs. */}
-              <UpdateAvailableBanner />
-              <AiHarnessPendingBanner />
+              <BannerBoundary name="UpdateAvailableBanner">
+                <UpdateAvailableBanner />
+              </BannerBoundary>
+              <BannerBoundary name="AiHarnessPendingBanner">
+                <AiHarnessPendingBanner />
+              </BannerBoundary>
               {/* Docker Compose CLI too old/missing for Compose deployments. */}
-              <ComposeVersionAlert />
+              <BannerBoundary name="ComposeVersionAlert">
+                <ComposeVersionAlert />
+              </BannerBoundary>
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
-              <AcmeContactEmailBanner />
+              <BannerBoundary name="AcmeContactEmailBanner">
+                <AcmeContactEmailBanner />
+              </BannerBoundary>
+              {/* Password reset and verification mail need an email provider
+              an administrator marked; shown to administrators until then. */}
+              <BannerBoundary name="AccountEmailSetupBanner">
+                <AccountEmailSetupBanner />
+              </BannerBoundary>
+              {/* What Temps changed on uploaded images after an upgrade. */}
+              <BannerBoundary name="UploadedImageNamesBanner">
+                <UploadedImageNamesBanner />
+              </BannerBoundary>
+              {/* A plugin's rule is set and the plugin is not running. */}
+              <BannerBoundary name="UnenforcedRulesBanner">
+                <UnenforcedRulesBanner />
+              </BannerBoundary>
+              {/* No allowlist limits who can open the console. */}
+              <BannerBoundary name="ConsoleOpenBanner">
+                <ConsoleOpenBanner />
+              </BannerBoundary>
               {/* Deployed containers cannot reach this instance: their API
               calls, telemetry and error reports are being lost. */}
-              <ControlPlaneReachBanner />
+              <BannerBoundary name="ControlPlaneReachBanner">
+                <ControlPlaneReachBanner />
+              </BannerBoundary>
               {/* Wrap header with independent error boundary */}
               <ErrorBoundary
                 fallback={(error, _errorInfo, resetError) => (
@@ -797,6 +873,7 @@ const FullAppRoutes = () => {
                         />
                         <Route path="/account" element={<Account />} />
                         <Route path="/setup" element={<Setup />} />
+                        <Route path={WHATS_NEW_URL} element={<WhatsNew />} />
                         <Route path="/get-started" element={<GetStarted />} />
                         <Route path="/welcome" element={<Welcome />} />
                         <Route path="/setup/ai" element={<AiOnboarding />} />
@@ -1068,10 +1145,22 @@ const FullAppRoutes = () => {
                           />
                           {/* Security */}
                           <Route path="version" element={<VersionPage />} />
+                          <Route
+                            path="console"
+                            element={<ConsoleAreasPage />}
+                          />
                           <Route path="security" element={<SecurityPage />} />
                           <Route
                             path="shield-proposals"
                             element={<ShieldProposalsPage />}
+                          />
+                          <Route
+                            path="approvals"
+                            element={<ApprovalRequestsPage />}
+                          />
+                          <Route
+                            path="approvals/settings"
+                            element={<ApprovalSettingsPage />}
                           />
                           <Route
                             path="rate-limiting"
@@ -1109,6 +1198,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="telemetry"
                             element={<TelemetrySettingsPage />}
+                          />
+                          <Route
+                            path="outbound"
+                            element={<OutboundConnectionsPage />}
                           />
                           <Route path="nodes" element={<NodesPage />} />
                           <Route
@@ -1544,7 +1637,27 @@ const queryClient = new QueryClient({
   // failure, a handler that also awaits the mutation without a catch must not
   // have it announced a second time by the unhandled-rejection reporter.
   mutationCache: new MutationCache({
-    onError: (error) => markErrorReported(error),
+    onError: (error) => {
+      markErrorReported(error)
+      // A change held for a second person (ADR-136) has not failed: it is
+      // recorded and runs once another administrator approves it. Announced
+      // here, where every mutation passes, so a page with its own `onError`
+      // still says so; the default `onError` below stays silent for it.
+      if (isApprovalRequired(error)) {
+        const held = approvalRequiredToast(error)
+        toast.info(held.title, {
+          description: held.description,
+          duration: 10000,
+          action: {
+            label: held.actionLabel,
+            onClick: () => window.location.assign(held.actionPath),
+          },
+        })
+        void queryClient.invalidateQueries({
+          predicate: (query) => isApprovalsQuery(query.queryKey),
+        })
+      }
+    },
   }),
   queryCache: new QueryCache({
     onError: (error, query) => {
@@ -1620,6 +1733,9 @@ const queryClient = new QueryClient({
             .error_code ?? problemDetails.extensions?.error_code
         if (errorCode === 'STEP_UP_REQUIRED') return
 
+        // A held change is announced by the mutation cache above.
+        if (isApprovalRequired(problemDetails)) return
+
         if (problemDetails.title === 'Git Provider Rate Limit') {
           const safeSetupPath = gitProviderSetupPath(problemDetails)
           toast.error(problemDetails.title, {
@@ -1681,6 +1797,11 @@ client.setConfig({ baseUrl: '/api' })
 if (!client.interceptors.error.exists(attachHttpStatus)) {
   client.interceptors.error.use(attachHttpStatus)
 }
+// Lets the server end a session nobody uses although its page stays open.
+const sessionActivity = createSessionActivity({
+  keepAlive: () => void getCurrentUser(),
+})
+client.interceptors.request.use(sessionActivity.mark)
 
 export interface TempsConsoleProps {
   extensions?: ConsoleExtensions
@@ -1692,6 +1813,8 @@ export const TempsConsole = ({
   baseUrl = '/api',
 }: TempsConsoleProps) => {
   client.setConfig({ baseUrl })
+
+  useEffect(() => watchInput(sessionActivity), [])
 
   // Our own HTML shell declares `lang="en"`; an edition that mounts the
   // console in its own shell may not. The console's text is English, so

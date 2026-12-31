@@ -28,7 +28,7 @@ use temps_core::RequestMetadata;
 
 use crate::services::github::GithubAppServiceError;
 use octocrab::models::webhook_events::payload::InstallationRepositoriesWebhookEventAction;
-use octocrab::models::webhook_events::{EventInstallation, WebhookEvent, WebhookEventPayload};
+use octocrab::models::webhook_events::{WebhookEvent, WebhookEventPayload};
 
 /// Browser-driven GitHub App callbacks. GitHub redirects the operator's own
 /// browser to these, so they stay on the session-bearing console surface.
@@ -192,6 +192,11 @@ async fn handle_manifest_conversion_with_source(
         "Processing GitHub App manifest conversion for the operator who started it"
     );
 
+    state
+        .git_provider_manager
+        .ensure_git_is_accepted()
+        .await
+        .map_err(Problem::from)?;
     let github_app_data = fetch_manifest_app(GITHUB_API_URL, &code).await?;
 
     // Create the GitHub App with source tracking (this creates both github_apps entry and git_provider)
@@ -300,6 +305,7 @@ fn app_creation_problem(error: GithubAppServiceError) -> Problem {
                 .detail(message)
                 .build()
         }
+        GithubAppServiceError::SourceRefused(refusal) => Problem::from(refusal),
         error @ (GithubAppServiceError::DatabaseError(_)
         | GithubAppServiceError::GithubApiError(_)
         | GithubAppServiceError::NotFound(_)
@@ -474,19 +480,17 @@ async fn github_webhook_events(
         }
     };
 
-    let installation_id = match &webhook_event.installation {
-        Some(EventInstallation::Full(installation)) => Some(installation.id.into_inner()),
-        Some(EventInstallation::Minimal(installation)) => Some(installation.id.into_inner()),
-        None => None,
-    }
-    .map(i32::try_from)
-    .transpose()
-    .map_err(|_| {
-        problem_new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Webhook Installation")
-            .with_detail("GitHub installation ID is out of range")
-    })?
-    .unwrap_or(0);
+    let installation_id = webhook_event
+        .installation
+        .as_ref()
+        .map(|installation| i32::try_from(installation.id().into_inner()))
+        .transpose()
+        .map_err(|_| {
+            problem_new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid Webhook Installation")
+                .with_detail("GitHub installation ID is out of range")
+        })?
+        .unwrap_or(0);
 
     let mut sender = None;
     if installation_id != 0 {
@@ -1152,6 +1156,7 @@ fn installation_failure_code(error: &GithubAppServiceError) -> OperationFailureC
         | GithubAppServiceError::DecryptionFailed(_) => OperationFailureCode::Authentication,
         GithubAppServiceError::InvalidConfiguration(_)
         | GithubAppServiceError::PrivateKeyCreationFailed(_)
+        | GithubAppServiceError::SourceRefused(_)
         | GithubAppServiceError::Validation(_) => OperationFailureCode::InvalidConfiguration,
         GithubAppServiceError::EncryptionFailed(_) | GithubAppServiceError::Other(_) => {
             OperationFailureCode::Unknown

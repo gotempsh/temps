@@ -28,6 +28,15 @@ use crate::{
 /// `/agent/*` endpoints, as before.
 pub const STATE_STREAM_CAPABILITY: &str = "state_stream";
 
+/// The node capability of an agent that gives a container a read-only root
+/// filesystem when its template asks for one.
+pub const READ_ONLY_ROOT_CAPABILITY: &str = "read_only_root";
+
+/// The header with which a node says, on the very request it needs before it
+/// creates a container, what it can apply to one. The heartbeat says the same
+/// but can be older than the agent now running.
+pub const NODE_CAPABILITIES_HEADER: &str = "x-temps-node-capabilities";
+
 /// The driver name of instances a worker's node runtime creates from its
 /// stream. Any other instance in a node's view (one created through the
 /// `/agent/*` API) is the control plane's to drive; the node only keeps
@@ -214,6 +223,11 @@ pub struct InstanceTemplate {
     /// granted any: they deserialize as fully hardened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<crate::ContainerCapability>,
+    /// A read-only root filesystem. A node that does not advertise
+    /// [`READ_ONLY_ROOT_CAPABILITY`] would ignore it, so the control plane
+    /// gives such a node no instance with one, nor its environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_root: Option<crate::ReadOnlyRoot>,
     /// A long-running instance (a deployment replica): a stop is reported
     /// as `Running = False / Stopped`, not as a finished attempt, and a
     /// container removed after it ran is never recreated. Absent from
@@ -244,6 +258,7 @@ impl InstanceTemplate {
             labels: self.labels,
             security: self.security,
             capabilities: self.capabilities,
+            read_only_root: self.read_only_root,
         }
     }
 }

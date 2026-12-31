@@ -4,6 +4,7 @@
 import {
   Activity,
   ArrowUpCircle,
+  ArrowUpRight,
   BarChart3,
   Boxes,
   Clock,
@@ -17,6 +18,7 @@ import {
   KeyRound,
   LockKeyhole,
   Network,
+  PanelsTopLeft,
   Puzzle,
   RadioTower,
   ScrollText,
@@ -24,6 +26,7 @@ import {
   Settings2,
   Shield,
   ShieldCheck,
+  UserCheck,
   Users,
   UsersRound,
   Waypoints,
@@ -32,6 +35,7 @@ import {
 import type { ComponentType, ReactNode } from 'react'
 import { createElement, Fragment } from 'react'
 import type { ConsoleSettingsNavItem } from '@temps-sdk/console-kit'
+import { CONSOLE_AREAS_URL } from '@/lib/console-areas/areas'
 import { SETTINGS_AREA_GROUPS, areaOwnsPath } from '@/lib/server-navigation'
 import {
   AUDIT_LOGS_URL,
@@ -179,6 +183,28 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         keywords: ['learning', 'attackers', 'approve', 'block', 'review'],
       },
       {
+        title: 'Approvals',
+        url: '/settings/approvals',
+        icon: UserCheck,
+        description: 'Changes that wait for a second person.',
+        keywords: [
+          'second person',
+          'four eyes',
+          'approve',
+          'reject',
+          'pending',
+          'protected environment',
+        ],
+        tabs: [
+          { title: 'Requests', url: '/settings/approvals', icon: UserCheck },
+          {
+            title: 'Settings',
+            url: '/settings/approvals/settings',
+            icon: Settings2,
+          },
+        ],
+      },
+      {
         title: 'Network policy',
         url: '/settings/network-policy',
         icon: Network,
@@ -218,6 +244,24 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         keywords: ['update', 'upgrade', 'release'],
       },
       {
+        title: 'Console',
+        url: CONSOLE_AREAS_URL,
+        icon: PanelsTopLeft,
+        description: 'Which areas the menus list in this browser.',
+        keywords: [
+          'simple',
+          'advanced',
+          'show everything',
+          'hide',
+          'areas',
+          'menu',
+          'sidebar',
+          'tabs',
+          'customize',
+          'turn on',
+        ],
+      },
+      {
         title: 'Load balancer',
         url: '/settings/load-balancer',
         icon: Server,
@@ -227,7 +271,8 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         title: 'Docker registry',
         url: '/settings/docker-registry',
         icon: Boxes,
-        description: 'The registry built images are pushed to.',
+        description:
+          'Logins for private images, and the mirror for base images.',
       },
       {
         title: 'DNS',
@@ -328,6 +373,21 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
           'anonymous',
           'usage data',
           'opt out',
+        ],
+      },
+      {
+        title: 'Outgoing connections',
+        url: '/settings/outbound',
+        icon: ArrowUpRight,
+        description: 'Every address this server contacts, and what stops it.',
+        keywords: [
+          'private server',
+          'firewall',
+          'allow-list',
+          'air gap',
+          'egress',
+          'public address',
+          'update check',
         ],
       },
       {

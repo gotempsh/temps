@@ -15,6 +15,7 @@ homepage.workspace = true
 temps-core = { path = "../temps-core" }
 temps-database = { path = "../temps-database" }
 temps-docker-util = { path = "../temps-docker-util" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-entities = { path = "../temps-entities" }
 temps-providers-core = { path = "../temps-providers-core" }
 async-trait = { workspace = true }

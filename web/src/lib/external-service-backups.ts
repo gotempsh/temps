@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { listExternalServiceBackups as readServiceBackups } from '@/api/client'
+import { dataOrThrow } from './api-problem'
+
 /**
- * Hand-written helpers for the per-service backup listing endpoint.
- *
- * TODO(sdk-regen): replace with generated SDK helpers for
- *   GET /backups/external-services/{service_id}/backups
- * once `bun run openapi-ts` is re-run against a server that exposes this
- * endpoint.
+ * Types and query options for the per-service backup listing endpoint.
  */
 
 export interface ServiceBackupEntry {
@@ -36,23 +34,6 @@ export interface ServiceBackupListResponse {
   page_size: number
 }
 
-async function readJsonOrThrow<T>(response: Response): Promise<T> {
-  if (!response.ok) {
-    let detail = response.statusText
-    try {
-      const body = (await response.json()) as {
-        detail?: string
-        title?: string
-      }
-      detail = body.detail ?? body.title ?? detail
-    } catch {
-      // fall through with statusText
-    }
-    throw new Error(detail)
-  }
-  return (await response.json()) as T
-}
-
 /**
  * Fetch a page of backups for a specific external service.
  * Never triggers an S3 scan — always returns DB-only results in <100 ms.
@@ -62,15 +43,13 @@ export async function listExternalServiceBackups(
   page = 1,
   pageSize = 20
 ): Promise<ServiceBackupListResponse> {
-  const params = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  })
-  const response = await fetch(
-    `/api/backups/external-services/${serviceId}/backups?${params}`,
-    { credentials: 'include' }
-  )
-  return readJsonOrThrow<ServiceBackupListResponse>(response)
+  return (await dataOrThrow(
+    readServiceBackups({
+      path: { service_id: serviceId },
+      query: { page, page_size: pageSize },
+    }),
+    'Could not load the backups of the service'
+  )) as ServiceBackupListResponse
 }
 
 /**

@@ -5,11 +5,78 @@ import { Button } from '@/components/ui/button'
 import { useDiskStatus } from '@/hooks/useDiskStatus'
 import { HardDrive, X } from 'lucide-react'
 import { Link } from 'react-router'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 
 interface DiskSpaceAlertProps {
   dismissible?: boolean
+}
+
+/** Usage at or above which the warning is critical. */
+const CRITICAL_PERCENT = 90
+
+/** localStorage key holding the warning an administrator dismissed here. */
+const DISMISSED_KEY = 'temps-disk-space-alert-dismissed'
+
+type Severity = 'warning' | 'critical'
+
+/** What was dismissed: which disk, and how bad it was at the time. */
+interface Dismissal {
+  mount: string
+  severity: Severity
+}
+
+function severityOf(usagePercent: number): Severity {
+  return usagePercent >= CRITICAL_PERCENT ? 'critical' : 'warning'
+}
+
+function readDismissal(): Dismissal | null {
+  try {
+    const stored = localStorage.getItem(DISMISSED_KEY)
+    if (!stored) return null
+    const parsed: unknown = JSON.parse(stored)
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'mount' in parsed &&
+      typeof parsed.mount === 'string' &&
+      'severity' in parsed &&
+      (parsed.severity === 'warning' || parsed.severity === 'critical')
+    ) {
+      return { mount: parsed.mount, severity: parsed.severity }
+    }
+    return null
+  } catch {
+    // Storage unavailable (private mode, disabled) or holding something
+    // else: nothing was dismissed.
+    return null
+  }
+}
+
+function storeDismissal(dismissal: Dismissal | null): void {
+  try {
+    if (dismissal) {
+      localStorage.setItem(DISMISSED_KEY, JSON.stringify(dismissal))
+    } else {
+      localStorage.removeItem(DISMISSED_KEY)
+    }
+  } catch {
+    // Best effort: the in-memory state still hides it for this session.
+  }
+}
+
+/**
+ * Whether the warning for `mount` at `severity` was already dismissed. A
+ * dismissal covers the disk it was made for, at that severity or a lower
+ * one: a disk that goes on filling to critical is announced again.
+ */
+function covers(
+  dismissal: Dismissal | null,
+  mount: string,
+  severity: Severity
+): boolean {
+  if (!dismissal || dismissal.mount !== mount) return false
+  return dismissal.severity === 'critical' || severity === 'warning'
 }
 
 /**
@@ -17,10 +84,16 @@ interface DiskSpaceAlertProps {
  * disk space. Renders only when disk monitoring is enabled and at least one
  * monitored disk meets or exceeds the configured threshold. Critical (>= 90%)
  * usage uses a red treatment; otherwise orange.
+ *
+ * Dismissing it is remembered in this browser, so it does not return on the
+ * next page load or sign-in. It comes back when there is something new to
+ * say: the disk reached critical, another disk became the worst one, or the
+ * disk recovered and filled up again (whether or not another disk kept
+ * alerting meanwhile).
  */
 export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
   const { data } = useDiskStatus()
-  const [isDismissed, setIsDismissed] = useState(false)
+  const [dismissal, setDismissal] = useState(readDismissal)
 
   const alerts = data?.alerts ?? []
   // The worst (highest-usage) disk drives the banner copy and severity.
@@ -29,11 +102,36 @@ export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
     undefined
   )
 
-  if (!data?.enabled || !worst || isDismissed) {
+  // The dismissed disk was measured and is no longer over the threshold: the
+  // episode the dismissal was for is over, so that disk's next one is
+  // announced. Another disk still alerting does not keep it. A check that
+  // did not see the disk (its list came back empty, the disk is unmounted)
+  // says nothing about it, so the dismissal stays.
+  const recovered =
+    data?.enabled === true &&
+    dismissal !== null &&
+    data.disks.some((disk) => disk.mount_point === dismissal.mount) &&
+    !alerts.some((alert) => alert.mount_point === dismissal.mount)
+  if (recovered) setDismissal(null)
+  // The browser keeps what is dismissed now, whichever way it changed.
+  useEffect(() => {
+    storeDismissal(dismissal)
+  }, [dismissal])
+
+  if (!data?.enabled || !worst) {
     return null
   }
 
-  const isCritical = worst.usage_percent >= 90
+  const severity = severityOf(worst.usage_percent)
+  if (dismissible && covers(dismissal, worst.mount_point, severity)) {
+    return null
+  }
+
+  const dismiss = () => {
+    setDismissal({ mount: worst.mount_point, severity })
+  }
+
+  const isCritical = severity === 'critical'
 
   const accent = isCritical
     ? {
@@ -103,7 +201,7 @@ export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
         <Button
           size="sm"
           variant="ghost"
-          onClick={() => setIsDismissed(true)}
+          onClick={dismiss}
           aria-label="Dismiss disk space warning"
           className={cn('-mr-1 h-6 w-6 shrink-0 p-0', accent.dismiss)}
         >

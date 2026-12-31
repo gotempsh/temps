@@ -7,6 +7,9 @@ use super::plugin_delegation::PluginDelegation;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_entities::deployment_tokens::DeploymentTokenPermission;
+use temps_entities::project_deployment_api_access::{
+    DeploymentApiFeature, DEPLOYMENT_API_ACCESS_SETTING,
+};
 use temps_entities::users;
 use utoipa::ToSchema;
 
@@ -45,6 +48,26 @@ pub struct DeploymentTokenInfo {
     pub token_name: String,
 }
 
+/// The deployment-token permission that satisfies `permission`, for the few
+/// a deployment token can hold.
+fn deployment_permission_for(permission: &Permission) -> Option<DeploymentTokenPermission> {
+    use DeploymentTokenPermission as Token;
+    match permission {
+        Permission::AnalyticsRead => Some(Token::AnalyticsRead),
+        Permission::AnalyticsWrite => Some(Token::VisitorsEnrich),
+        Permission::EmailsSend => Some(Token::EmailsSend),
+        Permission::AiGatewayExecute => Some(Token::AiGatewayExecute),
+        Permission::FlagsRead => Some(Token::FlagsRead),
+        Permission::BlobRead => Some(Token::BlobRead),
+        Permission::BlobWrite => Some(Token::BlobWrite),
+        Permission::BlobDelete => Some(Token::BlobDelete),
+        Permission::KvRead => Some(Token::KvRead),
+        Permission::KvWrite => Some(Token::KvWrite),
+        Permission::KvDelete => Some(Token::KvDelete),
+        _ => None,
+    }
+}
+
 /// The standard permissions that stand behind a deployment-token permission.
 ///
 /// This is the inverse of the mapping in [`AuthContext::has_permission`]: a
@@ -68,6 +91,7 @@ pub fn standard_permissions_behind(permission: &DeploymentTokenPermission) -> Ve
         Token::KvRead => vec![Permission::KvRead],
         Token::KvWrite => vec![Permission::KvWrite],
         Token::KvDelete => vec![Permission::KvDelete],
+        Token::SourceMapsWrite => vec![Permission::ErrorTrackingCreate],
         Token::FullAccess => Token::all()
             .iter()
             .filter(|each| **each != Token::FullAccess)
@@ -113,6 +137,12 @@ pub enum AuthSource {
         /// session start can refuse one a rotation replaced meanwhile.
         #[serde(skip)]
         credential: Option<AgentKeyCredential>,
+        /// The address the key was presented from, so work that outlives the
+        /// request can hold the key to its allowed networks again (ADR-137).
+        /// `None` when it was not recorded, which a restricted key is
+        /// refused for.
+        #[serde(skip)]
+        source_ip: Option<std::net::IpAddr>,
     },
     /// Deployment token for machine-to-machine API access
     /// Used by deployed applications to access Temps APIs
@@ -239,6 +269,7 @@ impl AuthContext {
                 scope: None,
                 bundle_id: None,
                 credential: None,
+                source_ip: None,
             },
             effective_role: role.unwrap_or(Role::Custom),
             custom_permissions: permissions,
@@ -299,6 +330,30 @@ impl AuthContext {
         self
     }
 
+    /// Records the address an API key was presented from.
+    pub fn with_api_key_source(mut self, source: Option<std::net::IpAddr>) -> Self {
+        if let AuthSource::ApiKey { source_ip, .. } = &mut self.source {
+            *source_ip = source;
+        }
+        self
+    }
+
+    /// The address this request's API key was presented from, when known.
+    pub fn api_key_source(&self) -> Option<std::net::IpAddr> {
+        match &self.source {
+            AuthSource::ApiKey { source_ip, .. } => *source_ip,
+            _ => None,
+        }
+    }
+
+    /// The id of the API key behind this request, if one is.
+    pub fn api_key_id(&self) -> Option<i32> {
+        match &self.source {
+            AuthSource::ApiKey { key_id, .. } => Some(*key_id),
+            _ => None,
+        }
+    }
+
     /// Which secret of an agent key authenticated this request, when known.
     pub fn agent_key_credential(&self) -> Option<&AgentKeyCredential> {
         match &self.source {
@@ -332,6 +387,17 @@ impl AuthContext {
             AuthSource::ApiKey { scope, .. } => scope.as_ref(),
             _ => None,
         }
+    }
+
+    /// The only environment an API key may see, when it is scoped to one.
+    ///
+    /// `project_scope_guard!` proves the project and nothing narrower. A
+    /// handler listed in `ENVIRONMENT_READ_ROUTES` therefore passes this to
+    /// the query that finds the row, so that a row of another environment is
+    /// not found. `None` is every other caller: no environment confinement
+    /// from the credential.
+    pub fn api_key_environment(&self) -> Option<i32> {
+        self.api_key_scope().and_then(|scope| scope.environment_id)
     }
 
     /// Create auth context for a deployment token
@@ -379,19 +445,8 @@ impl AuthContext {
                 return false;
             };
 
-            let required_dt_perm = match permission {
-                Permission::AnalyticsRead => DeploymentTokenPermission::AnalyticsRead,
-                Permission::AnalyticsWrite => DeploymentTokenPermission::VisitorsEnrich,
-                Permission::EmailsSend => DeploymentTokenPermission::EmailsSend,
-                Permission::AiGatewayExecute => DeploymentTokenPermission::AiGatewayExecute,
-                Permission::FlagsRead => DeploymentTokenPermission::FlagsRead,
-                Permission::BlobRead => DeploymentTokenPermission::BlobRead,
-                Permission::BlobWrite => DeploymentTokenPermission::BlobWrite,
-                Permission::BlobDelete => DeploymentTokenPermission::BlobDelete,
-                Permission::KvRead => DeploymentTokenPermission::KvRead,
-                Permission::KvWrite => DeploymentTokenPermission::KvWrite,
-                Permission::KvDelete => DeploymentTokenPermission::KvDelete,
-                _ => return false,
+            let Some(required_dt_perm) = deployment_permission_for(permission) else {
+                return false;
             };
 
             return dt_permissions
@@ -406,6 +461,29 @@ impl AuthContext {
 
         // Fall back to role-based permissions
         self.effective_role.has_permission(permission)
+    }
+
+    /// What a refusal for want of `permission` says. The token deploys give an
+    /// app is held to its project's choice, so that names the setting. One a
+    /// person made has permissions of its own, which the setting does not change.
+    pub fn missing_permission_detail(&self, permission: &Permission) -> String {
+        let refusal = format!("This operation requires the {permission} permission");
+        let feature = deployment_permission_for(permission)
+            .filter(|_| self.is_deployment_token())
+            .and_then(|needed| {
+                DeploymentApiFeature::ALL
+                    .into_iter()
+                    .find(|feature| feature.permissions().contains(&needed))
+            });
+        match feature {
+            Some(feature) => format!(
+                "{refusal}, which this token does not have. If a deploy gave the app the token, \
+                 turn on '{}' under {DEPLOYMENT_API_ACCESS_SETTING}. If somebody made the token, \
+                 change its permissions there",
+                feature.as_str()
+            ),
+            None => refusal,
+        }
     }
 
     /// Check if this deployment token has a specific deployment token permission
@@ -735,6 +813,33 @@ mod tests {
         assert!(!full.has_permission(&Permission::AiGatewayWrite));
     }
 
+    /// An app its project does not allow a feature is told which setting
+    /// allows it. Nobody else is, and neither is an app asking for what no
+    /// deployment token can do.
+    #[test]
+    fn a_refused_app_is_told_which_setting_allows_the_feature() {
+        let app = deployment_token_ctx(7, vec![DeploymentTokenPermission::EventsWrite]);
+        assert_eq!(
+            app.missing_permission_detail(&Permission::KvWrite),
+            "This operation requires the kv:write permission, which this token does not have. If \
+             a deploy gave the app the token, turn on 'kv' under 'Access to the Temps API' in the \
+             project's Settings, Deployment tokens. If somebody made the token, change its \
+             permissions there"
+        );
+        for (caller, permission) in [
+            (&app, Permission::UsersWrite),
+            (
+                &AuthContext::new_session(test_user(), Role::Reader),
+                Permission::KvWrite,
+            ),
+        ] {
+            assert_eq!(
+                caller.missing_permission_detail(&permission),
+                format!("This operation requires the {permission} permission")
+            );
+        }
+    }
+
     #[test]
     fn deployment_token_rejected_for_other_project_with_narrow_permission() {
         let ctx = deployment_token_ctx(7, vec![DeploymentTokenPermission::AnalyticsRead]);
@@ -854,13 +959,14 @@ mod tests {
     fn grant_requirements_match_what_a_token_can_use() {
         // Every token permission that gates something must map to the standard
         // permission `has_permission` accepts for it, so the ceiling cannot
-        // drift from the mapping tokens are checked against. `errors:read` and
-        // `events:write` use dedicated handlers outside this mapping.
+        // drift from the mapping tokens are checked against. `errors:read`,
+        // `events:write` and `source_maps:write` are outside this mapping.
         for permission in DeploymentTokenPermission::all() {
             if matches!(
                 permission,
                 DeploymentTokenPermission::FullAccess
                     | DeploymentTokenPermission::ErrorsRead
+                    | DeploymentTokenPermission::SourceMapsWrite
                     | DeploymentTokenPermission::EventsWrite
             ) {
                 continue;

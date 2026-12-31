@@ -82,6 +82,7 @@ impl BackupEngine for MariadbDumpEngine {
             .ok_or_else(|| BackupError::PermanentFailure {
                 reason: format!("service {} not found", service_id),
             })?;
+        let settings = v2_common::open_service_settings(&service, &deps.encryption_service)?;
 
         let (s3_source, s3_client) = v2_common::load_and_build_s3_client(
             deps.db.as_ref(),
@@ -119,10 +120,6 @@ impl BackupEngine for MariadbDumpEngine {
                         ),
                     });
                 };
-                let config_json = deps
-                    .encryption_service
-                    .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-                    .unwrap_or_else(|_| "{}".to_string());
                 node_half::dump_backup(
                     docker,
                     s3_client.clone(),
@@ -130,7 +127,7 @@ impl BackupEngine for MariadbDumpEngine {
                         service_id,
                         service_name: service.name.clone(),
                         container_name: super::dispatch::service_container_name(&service),
-                        root_password: root_password_from_config(&config_json),
+                        root_password: root_password_from_config(&settings),
                         bucket: s3_source.bucket_name.clone(),
                         key: s3_key.clone(),
                     },
@@ -268,10 +265,9 @@ async fn dump_on_worker(
     }
 }
 
-/// Extract the root password from the decrypted service config JSON.
-fn root_password_from_config(config_json: &str) -> String {
-    let params: Value = serde_json::from_str(config_json).unwrap_or_else(|_| json!({}));
-    params
+/// The root password in the settings of a service.
+fn root_password_from_config(settings: &Value) -> String {
+    settings
         .get("root_password")
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -285,10 +281,9 @@ mod tests {
     #[test]
     fn root_password_parsed_from_config() {
         assert_eq!(
-            root_password_from_config(r#"{"root_password":"s3cr3t"}"#),
+            root_password_from_config(&json!({"root_password": "s3cr3t"})),
             "s3cr3t"
         );
-        assert_eq!(root_password_from_config("{}"), "");
-        assert_eq!(root_password_from_config("not json"), "");
+        assert_eq!(root_password_from_config(&json!({})), "");
     }
 }

@@ -19,6 +19,7 @@ use crate::service_definition::{self, ServiceDefinition, ServiceLocations, Servi
 mod agent_service;
 mod docker_pools;
 mod firecracker;
+mod key_provider;
 mod mesh;
 pub use docker_pools::DockerPoolsDoctorArgs;
 pub use mesh::MeshDoctorArgs;
@@ -276,6 +277,42 @@ impl DoctorCommand {
         println!();
         println!("{}", "  Database".bright_yellow().bold());
         let db = self.check_database(&database, &mut report).await;
+        report.print();
+        report.checks.clear();
+
+        // -- Key provider (the stored keys require DB) --
+        println!();
+        println!("{}", "  Key provider".bright_yellow().bold());
+        let secrets_env = SecretsEnvironment::choose(service.as_ref());
+        if let SecretsEnvironment::Unknown { service, reason } = &secrets_env {
+            report.add(
+                "Provider",
+                environment_unknown_result(&service.path, reason),
+            );
+        } else if let Some(variable) = secrets_env.not_unicode() {
+            report.add(
+                "Provider",
+                CheckResult::Info(format!(
+                    "Not checked: this shell sets {variable} to a value that is not valid Unicode"
+                )),
+            );
+        } else {
+            let secrets = temps_config::inspect_installation_secrets_with(&data_dir, |name| {
+                secrets_env.get(name)
+            });
+            let connection = match &db {
+                DatabaseState::Connected(connection) => Some(connection),
+                DatabaseState::NoUrl | DatabaseState::Unreachable => None,
+            };
+            let checks = key_provider::check(&data_dir, &secrets.encryption_key, connection).await;
+            for (label, result) in checks {
+                report.add(label, result);
+            }
+            // A guessed directory says nothing about the server's own keys.
+            if data_dir_unverified {
+                report.mark_unverified_since(0, &data_dir, &[]);
+            }
+        }
         report.print();
         report.checks.clear();
 
@@ -920,6 +957,7 @@ impl DoctorCommand {
                 use sea_orm::TryGetable;
                 match serde_json::Value::try_get_by(&row, "data") {
                     Ok(data) => {
+                        report.add("Console access", console_access_result(&data));
                         let settings = temps_config::AppSettings::from_json(data);
 
                         // External URL
@@ -1114,6 +1152,14 @@ impl DoctorCommand {
                     )),
                 );
             }
+            (Some(temps_config::GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER), _) => report.add(
+                "GeoLite2 last check",
+                CheckResult::Info(
+                    "Skipped, because the server was private at that time (Settings -> \
+                     Outgoing connections). Lookups use the database on disk, if there is one."
+                        .to_string(),
+                ),
+            ),
             (Some(_), Some(checked_at)) => report.add(
                 "GeoLite2 last check",
                 CheckResult::Pass(format!("Succeeded at {}", iso8601(checked_at))),
@@ -1578,6 +1624,58 @@ fn ignored_probes(probes: &[ServiceProbe]) -> impl Iterator<Item = (&Path, &str)
     })
 }
 
+/// Which allowlist is stored for the console. One given to the server through
+/// its environment replaces it and is not visible here, so no result claims
+/// more than what is stored.
+fn console_access_result(data: &serde_json::Value) -> CheckResult {
+    use super::serve::admin_gate_service::{AdminGateSettings, ADMIN_GATE_SETTINGS_HINT};
+    use temps_core::admin_gate::{AdminGateConfig, AdminGateSource};
+
+    let unusable = |error: String| {
+        CheckResult::Fail(format!(
+            "The stored console allowlist cannot be used ({error}); the server refuses to start on \
+             it. Store a new one with `temps setup --console-allowed-ip`"
+        ))
+    };
+
+    let stored = match data.get("admin_gate").filter(|value| !value.is_null()) {
+        None => AdminGateSettings::default(),
+        Some(value) => match serde_json::from_value::<AdminGateSettings>(value.clone()) {
+            Ok(stored) => stored,
+            Err(error) => return unusable(error.to_string()),
+        },
+    };
+    if let Err(error) = AdminGateConfig::from_parts(
+        &stored.allowed_ips,
+        &stored.allowed_hosts,
+        stored.trust_forwarded_for,
+        AdminGateSource::Db,
+    ) {
+        return unusable(error.to_string());
+    }
+    let stored = stored.normalized();
+    let mut limits = Vec::new();
+    if !stored.allowed_ips.is_empty() {
+        limits.push(format!("addresses {}", stored.allowed_ips.join(", ")));
+    }
+    if !stored.allowed_hosts.is_empty() {
+        limits.push(format!("host names {}", stored.allowed_hosts.join(", ")));
+    }
+    if limits.is_empty() {
+        CheckResult::Warn(format!(
+            "No allowlist is stored, so the console answers anyone who reaches this server unless \
+             TEMPS_ADMIN_ALLOWED_IPS or TEMPS_ADMIN_ALLOWED_HOSTS is set on it. Limit it under \
+             {ADMIN_GATE_SETTINGS_HINT}"
+        ))
+    } else {
+        CheckResult::Pass(format!(
+            "The stored allowlist limits it to {}. A TEMPS_ADMIN_* variable on the server replaces \
+             that list",
+            limits.join(" and ")
+        ))
+    }
+}
+
 /// The installed service doctor read, and anything it references that could
 /// not be used.
 fn check_installed_service(
@@ -1703,8 +1801,8 @@ fn auth_secret_result(
 }
 
 /// Like [`auth_secret_result`], except that a missing key on an installation
-/// that already has its auth secret is a failure: the key serve would
-/// generate cannot decrypt the credentials stored with the old one.
+/// that already has its auth secret is a failure: a new key cannot decrypt
+/// the credentials stored with the old one.
 fn encryption_key_result(
     inspected: &Result<temps_config::InspectedSecret, temps_config::ConfigServiceError>,
     initialized: bool,
@@ -1725,8 +1823,9 @@ fn encryption_key_result(
         Ok(temps_config::InspectedSecret::NotCreatedYet { path }) if initialized => {
             CheckResult::Fail(format!(
                 "{} is missing, but this data directory already has an auth secret: \
-                 `temps serve` would generate a new key that cannot decrypt the credentials \
-                 stored with the old one. Restore the original encryption_key",
+                 a new key cannot decrypt the credentials stored with the old one, so \
+                 `temps serve` refuses to start while the database holds any. Restore the \
+                 original encryption_key",
                 path.display()
             ))
         }

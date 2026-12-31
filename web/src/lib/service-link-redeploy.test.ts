@@ -5,11 +5,13 @@ import { describe, expect, test } from 'bun:test'
 import type { DeploymentResponse, EnvironmentResponse } from '@/api/client'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { installBrowserWindow } from '@/test/dom'
+import { approvalRequiredToast } from './approvals'
 import {
   acceptsSourceArchive,
   canRedeployAnyInPlace,
   redeployAvailability,
   environmentsToRedeploy,
+  notifyRedeploy,
   redeployCurrentDeployments,
   redeploySummary,
   serviceLinkRedeployMessage,
@@ -208,6 +210,99 @@ describe('redeployCurrentDeployments', () => {
       message:
         'production not redeployed: it was deployed from an uploaded archive; upload it again',
     })
+  })
+})
+
+describe('a redeploy that waits for approval', () => {
+  const held = {
+    error_code: 'APPROVAL_REQUIRED',
+    approval_request_id: 7,
+    detail: 'held as request #7',
+  }
+  function apiHolding(): { api: RedeployApi; asked: number[] } {
+    const asked: number[] = []
+    const api = {
+      getDeployment: async (options: { path: { deployment_id: number } }) => ({
+        data: deployment(
+          options.path.deployment_id,
+          options.path.deployment_id / 10,
+          { branch: 'main' }
+        ),
+      }),
+      triggerProjectPipeline: async (options: {
+        body: { environment_id: number }
+      }) => {
+        asked.push(options.body.environment_id)
+        if (options.body.environment_id === 1) throw held
+        return { data: {} }
+      },
+    } as unknown as RedeployApi
+    return { api, asked }
+  }
+  function recorder() {
+    const said: Array<[string, string, string?, string?]> = []
+    return {
+      said,
+      notify: {
+        info: (
+          title: string,
+          options: { description: string; action?: { label: string } }
+        ) =>
+          void said.push([
+            'info',
+            title,
+            options.description,
+            options.action?.label,
+          ]),
+        success: (message: string) => void said.push(['success', message]),
+        warning: (message: string) => void said.push(['warning', message]),
+      },
+    }
+  }
+
+  test('is not a failure, and is not asked for again', async () => {
+    const { api, asked } = apiHolding()
+    const completed = new Set<number>()
+    const environments = [env(1, 'production', 10), env(2, 'staging', 20)]
+    const outcomes = await redeployCurrentDeployments(
+      1,
+      'git',
+      environments,
+      api,
+      completed
+    )
+    expect(outcomes.some((outcome) => outcome.failed)).toBe(false)
+    await redeployCurrentDeployments(1, 'git', environments, api, completed)
+    expect(asked).toEqual([1, 2])
+
+    const { said, notify } = recorder()
+    notifyRedeploy(outcomes, notify)
+    expect(said).toEqual([
+      [
+        'info',
+        'Sent for approval',
+        'Redeploying staging. production is redeployed once another administrator approves it (request #7)',
+        'View requests',
+      ],
+    ])
+  })
+
+  test('does not hide the failure of another environment', () => {
+    const { said, notify } = recorder()
+    notifyRedeploy(
+      [
+        {
+          environment: 'production',
+          held: { requestId: 7, toast: approvalRequiredToast(held) },
+        },
+        { environment: 'staging', failed: 'unavailable' },
+      ],
+      notify
+    )
+    expect(said).toHaveLength(1)
+    expect(said[0][0]).toBe('warning')
+    expect(said[0][1]).toContain('staging redeploy failed: unavailable')
+    expect(said[0][1]).toContain('production is redeployed once')
   })
 })
 

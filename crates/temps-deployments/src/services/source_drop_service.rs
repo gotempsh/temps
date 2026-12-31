@@ -21,8 +21,8 @@ use temps_entities::{deployments, environments, projects, source_bundles};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    lock_environment_for_deployment_generation, DeploymentGateSlot, JobProcessorService,
-    WorkflowExecutionService, WorkflowPlanner,
+    lock_environment_to_deploy, DeploymentGateSlot, DeploymentInsertError, JobProcessorService,
+    WorkflowExecutionService, WorkflowPlanner, NOBODY_ASKED,
 };
 
 const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
@@ -295,6 +295,99 @@ async fn stage_archive(
     Ok((relative_path, absolute_path, size_bytes, checksum))
 }
 
+/// A source drop into a protected environment while second-person approvals
+/// are on (ADR-136 D8). The HTTP deploy paths hold such a deployment for a
+/// second person or refuse it; a source drop has nobody's request to hold,
+/// so it is refused here, which covers every caller of
+/// [`SourceDropDeployer`]. An unprotected environment is not looked up.
+async fn refuse_protected_environment<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+    environment: &environments::Model,
+) -> Result<(), SourceDropError> {
+    if !environment.protected {
+        return Ok(());
+    }
+    let approvals_on = temps_entities::approval_settings::enabled_for_write(conn)
+        .await
+        .map_err(|error| SourceDropError::Database {
+            reason: format!(
+                "could not read the approval settings before deploying to environment {} of \
+                 project {project_id}: {error}",
+                environment.id
+            ),
+        })?;
+    if approvals_on {
+        tracing::warn!(
+            project_id,
+            environment_id = environment.id,
+            "Refused a source drop into a protected environment while approvals are on"
+        );
+        return Err(SourceDropError::ProtectedEnvironment {
+            project_id,
+            environment_id: environment.id,
+            environment_name: environment.name.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// A drop that would give a manual project an uploaded source changes its
+/// source, which waits for a second person while approvals are on; a drop
+/// cannot be held, so it is refused, whatever the environment. Unreadable
+/// settings refuse too.
+async fn refuse_source_promotion<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+) -> Result<(), SourceDropError> {
+    let approvals_on = temps_entities::approval_settings::enabled_for_write(conn)
+        .await
+        .map_err(|error| SourceDropError::Database {
+            reason: format!(
+                "could not read the approval settings before giving project {project_id} an \
+                 uploaded source: {error}"
+            ),
+        })?;
+    if approvals_on {
+        tracing::warn!(
+            project_id,
+            "Refused a source drop that would change a manual project's source while approvals are on"
+        );
+        return Err(SourceDropError::SourcePromotionNeedsApproval { project_id });
+    }
+    Ok(())
+}
+
+/// Lock the environment and ask again what was asked before the archive was
+/// copied: protection or approvals may have been turned on since.
+async fn lock_for_source_drop(
+    transaction: &sea_orm::DatabaseTransaction,
+    project_id: i32,
+    environment_id: i32,
+    promote_manual_source: bool,
+) -> Result<(), SourceDropError> {
+    lock_environment_to_deploy(transaction, project_id, environment_id, &NOBODY_ASKED)
+        .await
+        .map_err(|error| match error {
+            DeploymentInsertError::NeedsSecondPerson {
+                project_id,
+                environment_id,
+                environment_name,
+            } => SourceDropError::ProtectedEnvironment {
+                project_id,
+                environment_id,
+                environment_name,
+            },
+            error @ DeploymentInsertError::Database { .. } => SourceDropError::Database {
+                reason: format!("could not lock deployment generation: {error}"),
+            },
+        })?;
+    if promote_manual_source {
+        refuse_source_promotion(transaction, project_id).await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SourceDropDeployer for SourceDropService {
     async fn deploy_source_drop(
@@ -357,6 +450,10 @@ impl SourceDropDeployer for SourceDropService {
                     project_id: project.id,
                 })?,
         };
+        refuse_protected_environment(self.db.as_ref(), project.id, &environment).await?;
+        if promote_manual_source {
+            refuse_source_promotion(self.db.as_ref(), project.id).await?;
+        }
         let (relative_path, absolute_path, size_bytes, checksum) =
             stage_archive(&self.data_dir, &request.archive_path).await?;
         let transaction = self
@@ -366,14 +463,15 @@ impl SourceDropDeployer for SourceDropService {
             .map_err(|error| SourceDropError::Database {
                 reason: error.to_string(),
             })?;
-        if let Err(error) =
-            lock_environment_for_deployment_generation(&transaction, project.id, environment.id)
-                .await
+        if let Err(original) = lock_for_source_drop(
+            &transaction,
+            project.id,
+            environment.id,
+            promote_manual_source,
+        )
+        .await
         {
             let _ = transaction.rollback().await;
-            let original = SourceDropError::Database {
-                reason: format!("could not lock deployment generation: {error}"),
-            };
             return Err(self
                 .compensate(original, None, None, None, &absolute_path)
                 .await);
@@ -1034,6 +1132,103 @@ mod tests {
         Ok(())
     }
 
+    /// Protection, or approvals alone, turned on after the drop was checked
+    /// and before its deployment is created: the change holds the
+    /// environment's lock until the drop, its archive copied, waits for it.
+    #[tokio::test]
+    async fn a_source_drop_is_refused_when_it_needs_a_second_person_by_the_time_it_is_copied(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        for protect in [true, false] {
+            let Some(test_db) = source_drop_test_database().await? else {
+                return Ok(());
+            };
+            let db = test_db.connection_arc();
+            let (project, environment) = source_drop_fixture(db.as_ref(), "drop-late").await?;
+            let data_dir = tempfile::tempdir()?;
+            let source_dir = tempfile::tempdir()?;
+            let planner = Arc::new(RecordingPlanner {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            });
+            let queue = Arc::new(RecordingQueue {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            });
+            let service = SourceDropService::for_test(
+                db.clone(),
+                data_dir.path().to_path_buf(),
+                planner.clone(),
+                queue.clone(),
+            );
+
+            // Only the environment at first: the drop reads the approval
+            // settings before it copies the archive, and would wait there.
+            let change = db.as_ref().begin().await?;
+            change
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE environments SET protected = $1 WHERE id = $2",
+                    [protect.into(), environment.id.into()],
+                ))
+                .await?;
+            let request = SourceDropRequest {
+                project_id: project.id,
+                environment_id: Some(environment.id),
+                archive_path: valid_source_archive(source_dir.path()),
+                original_filename: "source.zip".to_string(),
+                promote_manual_source: true,
+            };
+            let drop = tokio::spawn(async move { service.deploy_source_drop(request).await });
+            let mut waiting = 0;
+            for _ in 0..300 {
+                assert!(!drop.is_finished(), "the drop did not wait for the lock");
+                waiting = db
+                    .query_one(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*) AS waiting FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                         AND query LIKE 'SELECT \"environments\"%'",
+                    ))
+                    .await?
+                    .expect("one row")
+                    .try_get::<i64>("", "waiting")?;
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(waiting > 0, "the drop never reached the environment's lock");
+            change
+                .execute_unprepared(
+                    "INSERT INTO approval_settings (id, enabled) VALUES (1, true) \
+                     ON CONFLICT (id) DO UPDATE SET enabled = true",
+                )
+                .await?;
+            change.commit().await?;
+
+            let error = drop.await?.expect_err("nobody approved it");
+            if protect {
+                assert!(
+                    matches!(&error, SourceDropError::ProtectedEnvironment { environment_id, .. }
+                        if *environment_id == environment.id),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&error, SourceDropError::SourcePromotionNeedsApproval { project_id }
+                        if *project_id == project.id),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(planner.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(queue.calls.load(Ordering::SeqCst), 0);
+            assert_source_drop_rolled_back(db.as_ref(), project.id, data_dir.path()).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn compensation_deletes_records_and_staged_archive() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1097,6 +1292,111 @@ mod tests {
         assert!(
             staged.path().exists(),
             "archive remains available for retry"
+        );
+    }
+
+    fn drop_environment(protected: bool) -> environments::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 9, "project_id": 5, "name": "production", "slug": "production",
+            "subdomain": "shop-production", "host": "shop.example.test", "upstreams": [],
+            "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
+            "is_preview": false, "protected": protected, "sleeping": false
+        }))
+        .unwrap()
+    }
+
+    fn approval_settings(enabled: bool) -> temps_entities::approval_settings::Model {
+        let now = chrono::Utc::now();
+        temps_entities::approval_settings::Model {
+            id: temps_entities::approval_settings::SETTINGS_ROW_ID,
+            enabled,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_drop_into_an_unprotected_environment_never_reads_the_settings() {
+        // No query results at all: a settings read would fail the call.
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        refuse_protected_environment(&db, 5, &drop_environment(false))
+            .await
+            .expect("an unprotected environment is not asked about");
+    }
+
+    #[tokio::test]
+    async fn a_source_drop_into_a_protected_environment_is_unchanged_while_approvals_are_off() {
+        for stored in [None, Some(false)] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([stored
+                    .map(approval_settings)
+                    .into_iter()
+                    .collect::<Vec<_>>()])
+                .into_connection();
+            refuse_protected_environment(&db, 5, &drop_environment(true))
+                .await
+                .expect("approvals off");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_drop_into_a_protected_environment_is_refused_while_approvals_are_on() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![approval_settings(true)]])
+            .into_connection();
+        let error = refuse_protected_environment(&db, 5, &drop_environment(true))
+            .await
+            .expect_err("cannot be held, so refused");
+        assert!(matches!(
+            &error,
+            SourceDropError::ProtectedEnvironment { project_id: 5, environment_id: 9, environment_name }
+                if environment_name == "production"
+        ));
+    }
+
+    #[tokio::test]
+    async fn giving_a_manual_project_an_uploaded_source_is_refused_while_approvals_are_on() {
+        let on = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![approval_settings(true)]])
+            .into_connection();
+        let error = refuse_source_promotion(&on, 5)
+            .await
+            .expect_err("a change of source cannot be held");
+        assert!(matches!(
+            error,
+            SourceDropError::SourcePromotionNeedsApproval { project_id: 5 }
+        ));
+
+        let off = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![approval_settings(false)]])
+            .into_connection();
+        refuse_source_promotion(&off, 5)
+            .await
+            .expect("with approvals off nothing changes");
+
+        let unreadable = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        assert!(matches!(
+            refuse_source_promotion(&unreadable, 5).await,
+            Err(SourceDropError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreadable_approval_settings_refuse_the_drop_instead_of_allowing_it() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let error = refuse_protected_environment(&db, 5, &drop_environment(true))
+            .await
+            .expect_err("an unreadable setting must not read as off");
+        assert!(
+            matches!(error, SourceDropError::Database { .. }),
+            "{error:?}"
         );
     }
 }

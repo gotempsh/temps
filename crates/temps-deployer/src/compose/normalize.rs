@@ -23,6 +23,13 @@
 //! A check an administrator disabled for the project is not rewritten —
 //! there is nothing to narrow in a file the policy already accepts.
 //!
+//! One rewrite belongs to no check and is always applied: `sh.temps.*`
+//! labels are removed from services. They are how Temps recognises a
+//! container and decides which network policy it is under, so a file may
+//! not set them. The ones that decide identity are also set on every
+//! container by the generated labels override, which wins over the file and
+//! over the image.
+//!
 //! A model that `docker compose config` had to merge (an inline project
 //! override, `include`, `extends`, merge tags) is narrowed inside that step
 //! instead, because it is validated there before `check_configuration` gets
@@ -59,8 +66,9 @@ const MAX_ALIAS_LENGTH: usize = 63;
 /// Compose check report notes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposeRewrite {
-    /// The check the original value would have been rejected by.
-    pub check: PolicyCheck,
+    /// The check the original value would have been rejected by; `None` for
+    /// a rewrite no check governs (a label only Temps may set).
+    pub check: Option<PolicyCheck>,
     pub service: String,
     /// Compose key that changed, e.g. `ports` or `container_name`.
     pub field: String,
@@ -78,9 +86,12 @@ impl ComposeRewrite {
         } else {
             format!("rewrote `{}` {} to {}", self.field, self.before, self.after)
         };
+        let check = self
+            .check
+            .map(|check| format!(" [check={}]", check.as_str()))
+            .unwrap_or_default();
         format!(
-            "Compose security rewrite [check={}]: service '{}' — {change}. {}",
-            self.check.as_str(),
+            "Compose security rewrite{check}: service '{}' — {change}. {}",
             self.service,
             self.rationale()
         )
@@ -92,27 +103,32 @@ impl ComposeRewrite {
     /// wrong direction.
     fn rationale(&self) -> &'static str {
         match (self.check, self.after.is_empty()) {
-            (PolicyCheck::PublishedPorts, _) => {
+            (None, _) => {
+                "Temps sets the sh.temps.* labels itself: they say which project and \
+                 environment a container belongs to and which network policy applies to it. \
+                 Use another prefix for your own labels."
+            }
+            (Some(PolicyCheck::PublishedPorts), _) => {
                 "A published port must bind to 127.0.0.1 so traffic cannot bypass the Temps \
                  proxy's TLS, authentication and IP rules; Docker now picks a free loopback \
                  host port instead of the fixed one. Select the service as public in the \
                  project settings so Temps routes traffic to it."
             }
-            (PolicyCheck::ContainerName, false) => {
+            (Some(PolicyCheck::ContainerName), false) => {
                 "A container name is daemon-global, so it collides with other environments and \
                  projects and can take another stack's DNS name. The name stays resolvable \
                  inside this stack as a network alias on the networks the project owns; it is \
                  never added on the shared Temps network or on an external one, where another \
                  project could reach it."
             }
-            (PolicyCheck::ContainerName, true) => {
+            (Some(PolicyCheck::ContainerName), true) => {
                 "A container name is daemon-global, so it collides with other environments and \
                  projects and can take another stack's DNS name. It could not be kept as a \
                  network alias here — the name is not a usable DNS label, or this service joins \
                  no network the project owns — so nothing in the stack can use it as a \
                  hostname. Address the service by its Compose service name instead."
             }
-            // Only the two rules above are rewritten today. A new rewrite
+            // Only the rules above are rewritten today. A new rewrite
             // adds its own sentence here rather than relying on this one.
             _ => {
                 "Temps narrowed this setting so the file satisfies the Compose security policy; \
@@ -149,7 +165,10 @@ impl ComposeExecutor {
         };
         let rewrite_ports = self.enforced(PolicyCheck::PublishedPorts);
         let rewrite_container_name = self.enforced(PolicyCheck::ContainerName);
-        if compose_content.trim().is_empty() || !(rewrite_ports || rewrite_container_name) {
+        let may_set_reserved_labels = compose_content.contains("sh.temps.");
+        if compose_content.trim().is_empty()
+            || !(rewrite_ports || rewrite_container_name || may_set_reserved_labels)
+        {
             return Ok(unchanged());
         }
 
@@ -184,6 +203,7 @@ impl ComposeExecutor {
             let Some(service) = service_value.as_mapping_mut() else {
                 continue;
             };
+            Self::remove_reserved_labels(&service_name, service, &mut rewrites);
             if rewrite_ports {
                 Self::rewrite_published_ports(&service_name, service, &mut rewrites);
             }
@@ -206,6 +226,42 @@ impl ComposeExecutor {
                 reason: format!("failed to render the normalized compose model: {error}"),
             })?;
         Ok(NormalizedCompose { content, rewrites })
+    }
+
+    /// Remove the labels only Temps may set, in both the mapping and the
+    /// `- key=value` form.
+    fn remove_reserved_labels(
+        service_name: &str,
+        service: &mut Mapping,
+        rewrites: &mut Vec<ComposeRewrite>,
+    ) {
+        let mut removed = Vec::new();
+        match service.get_mut(YamlValue::String("labels".to_string())) {
+            Some(YamlValue::Mapping(labels)) => labels.retain(|key, _| {
+                let reserved = key
+                    .as_str()
+                    .filter(|key| temps_workload::labels::is_reserved(key));
+                removed.extend(reserved.map(str::to_string));
+                reserved.is_none()
+            }),
+            Some(YamlValue::Sequence(labels)) => labels.retain(|entry| {
+                let reserved = entry
+                    .as_str()
+                    .map(|entry| entry.split_once('=').map_or(entry, |(key, _)| key))
+                    .filter(|key| temps_workload::labels::is_reserved(key));
+                removed.extend(reserved.map(str::to_string));
+                reserved.is_none()
+            }),
+            // Absent, or a shape Compose itself refuses.
+            _ => {}
+        }
+        rewrites.extend(removed.into_iter().map(|key| ComposeRewrite {
+            check: None,
+            service: service_name.to_string(),
+            field: "labels".to_string(),
+            before: key,
+            after: String::new(),
+        }));
     }
 
     /// Bind every published port to loopback, dropping the fixed host port so
@@ -263,7 +319,7 @@ impl ComposeExecutor {
                 _ => continue,
             };
             rewrites.push(ComposeRewrite {
-                check: PolicyCheck::PublishedPorts,
+                check: Some(PolicyCheck::PublishedPorts),
                 service: service_name.to_string(),
                 field: "ports".to_string(),
                 before,
@@ -386,7 +442,7 @@ impl ComposeExecutor {
             }
         }
         rewrites.push(ComposeRewrite {
-            check: PolicyCheck::ContainerName,
+            check: Some(PolicyCheck::ContainerName),
             service: service_name.to_string(),
             field: "container_name".to_string(),
             before,

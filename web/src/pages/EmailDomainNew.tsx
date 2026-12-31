@@ -38,6 +38,7 @@ import {
 } from '@/components/ui/select'
 import { SearchableSelect } from '@/components/ui/searchable-select'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { cn } from '@/lib/utils'
@@ -594,6 +595,7 @@ function ReviewStep({
 // ============================================================================
 
 export function EmailDomainNew() {
+  const isAdmin = useIsInstanceAdmin()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { setBreadcrumbs } = useBreadcrumbs()
@@ -648,12 +650,13 @@ export function EmailDomainNew() {
   const createMutation = useMutation({
     mutationFn: async (form: CreateDomainFormData) => {
       const created = await createEmailDomain(form)
-      if (selectedProviderType !== 'smtp') return created
+      if (selectedProviderType !== 'smtp' || !isAdmin) return created
       // Temps checks no DNS for SMTP domains (they are verified at the
       // upstream provider), but the server stores every new domain as
       // "pending", and sends from a pending domain are captured instead of
-      // delivered. Enable sending right away so there is no hidden step; if
-      // that fails the domain page offers "Enable sending" instead.
+      // delivered. An administrator's domain is enabled right away so there
+      // is no hidden step; if that fails the domain page offers "Enable
+      // sending" instead. Nobody else may enable it.
       const verified = await verifyDomain({ path: { id: created.domain.id } })
       return verified.data ?? created
     },
@@ -665,7 +668,9 @@ export function EmailDomainNew() {
           })
         } else {
           toast.warning('Domain added, but sending is paused', {
-            description: 'Enable sending on the domain page.',
+            description: isAdmin
+              ? 'Enable sending on the domain page.'
+              : 'An instance administrator enables it on the domain page.',
           })
         }
       } else {
@@ -730,6 +735,16 @@ export function EmailDomainNew() {
         }
       })
       setStep2Errors(errors)
+      return false
+    }
+
+    // Importing a domain puts it into use, which nobody but an administrator
+    // may do where Temps cannot check who owns it.
+    if (mode === 'import' && selectedProviderType === 'smtp' && !isAdmin) {
+      setStep2Errors({
+        provider_id:
+          'Only an instance administrator can import a domain on an SMTP provider',
+      })
       return false
     }
 

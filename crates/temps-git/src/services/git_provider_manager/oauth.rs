@@ -70,6 +70,7 @@ impl GitProviderManager {
         user_id: i32,
         host_override: Option<String>,
     ) -> Result<(String, String), GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         self.start_oauth_flow_bound(provider_id, user_id, host_override, None)
             .await
     }
@@ -244,6 +245,7 @@ impl GitProviderManager {
         user_id: i32,
         host_override: Option<String>,
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         let credentials = self
             .exchange_oauth_code(provider_id, code, host_override)
             .await?;

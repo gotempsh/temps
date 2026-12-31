@@ -14,6 +14,39 @@ pub struct SensitiveValueResponse {
     pub value: String,
 }
 
+/// What removing a cluster member, or a whole cluster, left in place.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct RemovalWithKeptVolumes {
+    pub kept_volumes: Vec<KeptVolumeInfo>,
+}
+
+/// A data volume Temps did not remove and no longer keeps track of.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KeptVolumeInfo {
+    #[schema(example = "postgres-orders-1_data")]
+    pub volume_name: String,
+    /// The worker node it is on; absent for the control plane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<i32>,
+    /// Why it was left, and how to remove it.
+    pub reason: String,
+}
+
+impl From<crate::services::KeptVolume> for KeptVolumeInfo {
+    fn from(volume: crate::services::KeptVolume) -> Self {
+        Self {
+            reason: format!(
+                "Another service has a container name that goes with this volume, so it may hold \
+                 that service's data. Once you have checked that no service uses it, remove it \
+                 there with `docker volume rm {}`.",
+                volume.volume_name
+            ),
+            volume_name: volume.volume_name,
+            node_id: volume.node_id,
+        }
+    }
+}
+
 use sea_orm::DatabaseConnection;
 use temps_auth::ApiKeyService;
 use temps_core::AuditLogger;
@@ -715,9 +748,11 @@ pub struct ClusterMemberRequest {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct RetryClusterRequest {
     /// Cluster member specifications (same format as create).
-    /// If omitted, the original member configuration is reconstructed from
-    /// the preserved service_members records, or, when none were recorded,
-    /// the default monitor + primary + replica layout is used.
+    /// If omitted, the cluster gets the members recorded for its failed
+    /// attempt. When it failed before any were recorded, it gets the members
+    /// that its creation or last retry asked for. Only when neither is known
+    /// is the default monitor + primary + replica layout used, on the control
+    /// plane.
     #[serde(default)]
     pub members: Vec<ClusterMemberRequest>,
 }
@@ -726,7 +761,9 @@ pub struct RetryClusterRequest {
 pub struct UpdateExternalServiceRequest {
     pub parameters: HashMap<String, serde_json::Value>,
     /// Docker image to use for the service (e.g., "gotempsh/postgres-walg:18-bookworm", "timescale/timescaledb-ha:pg18")
-    /// When provided, the service will be recreated with the new image while preserving data
+    /// On the control plane, the container is recreated with the new image and keeps its data; the
+    /// change is refused when it would not. On a worker node Temps does not replace a container that
+    /// exists: an image other than the one it runs is refused with a 409 and nothing is changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docker_image: Option<String>,
 }
@@ -1169,6 +1206,7 @@ impl temps_core::notifications::NotificationService for StaticNotificationServic
     async fn destination_count(
         &self,
         _severity: &str,
+        _scope: &temps_core::notifications::NotificationScope,
     ) -> Result<Option<usize>, temps_core::notifications::NotificationError> {
         Ok(self.destinations)
     }

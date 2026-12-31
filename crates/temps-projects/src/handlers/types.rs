@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use temps_core::docker_socket_grant::DockerSocketCapability;
 use temps_core::UtcDateTime;
 use temps_entities::deployment_config::DeploymentConfig;
+use temps_entities::project_deployment_api_access::{
+    DeploymentApiAccess, SetDeploymentApiAccessRequest,
+};
 use temps_entities::source_type::SourceType;
 use temps_presets::templates::{EnvVarTemplate, ServiceTemplateInstance, TemplateService};
 use utoipa::ToSchema;
@@ -50,6 +53,10 @@ pub struct AppState {
     /// in the handler, so the challenge cannot drift away from the guard it
     /// protects. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// The gate in front of the changes that can wait for a second person's
+    /// approval (ADR-136): creating a project, changing its source and
+    /// changing its Compose security policy.
+    pub approval_gate: temps_auth::ApprovalGate,
     /// Hooks run right after the deletion fence commits and before the
     /// project's rows are deleted, so features that serve project data
     /// publicly stop doing so before cleanup starts, and features that run
@@ -216,6 +223,23 @@ pub struct CreateProjectManagedService {
     pub env_aliases: std::collections::BTreeMap<String, String>,
 }
 
+impl From<&CreateProjectManagedService> for crate::services::types::NewManagedService {
+    fn from(service: &CreateProjectManagedService) -> Self {
+        Self {
+            request: temps_providers::CreateExternalServiceRequest {
+                name: service.name.clone(),
+                service_type: service.service_type.clone().into(),
+                version: service.version.clone(),
+                parameters: service.parameters.clone(),
+                node_id: None,
+                topology: "standalone".to_string(),
+                members: Vec::new(),
+            },
+            env_aliases: service.env_aliases.clone(),
+        }
+    }
+}
+
 /// Cloudflare availability and the default used by future project creation.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CloudflareProjectCapability {
@@ -226,6 +250,9 @@ pub struct CloudflareProjectCapability {
     pub bunny_configured: bool,
     pub bunny_default_enabled: bool,
     pub bunny_reason: Option<String>,
+    /// What a new project's apps may do in the Temps API when the creation
+    /// does not say.
+    pub default_deployment_api_access: DeploymentApiAccess,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -234,6 +261,12 @@ pub struct CreateProjectRequest {
     pub cloudflare_enabled: Option<bool>,
     /// Choose a delivery provider for this project. `none` disables the global default.
     pub delivery_provider: Option<String>,
+    /// What the project's apps may do in the Temps API with the
+    /// `TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's
+    /// default for new projects, which is full access unless changed. Giving any
+    /// needs `deployment_tokens:write` and every permission given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
     pub name: String,
     /// Optimistically reserved slug used by template creation to ensure the
     /// persisted project receives the URL shown during configuration.
@@ -1226,6 +1259,8 @@ impl From<UpdateProjectSettingsRequest> for crate::services::types::UpdateProjec
             image_retention_hours: request.image_retention_hours,
             log_ingest_lines_per_sec: request.log_ingest_lines_per_sec,
             log_ingest_kib_per_sec: request.log_ingest_kib_per_sec,
+            // Set by the handler from what its approval gate read.
+            checked_source: Default::default(),
         }
     }
 }
@@ -1446,6 +1481,7 @@ pub struct CreateEnvironmentRequest {
 impl From<ProjectError> for Problem {
     fn from(error: ProjectError) -> Self {
         match error {
+            ProjectError::SourceRefused(refusal) => Problem::from(refusal),
             ProjectError::PipelineEnvironmentNotFound { project_id, environment_id } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Environment Not Found").with_detail(format!("Active environment {environment_id} in project {project_id} was not found")),
             ProjectError::PipelineEnvironmentLookup { project_id, environment_id, source } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1467,6 +1503,24 @@ impl From<ProjectError> for Problem {
                     "The requested project could not be found: {}",
                     reason
                 )),
+            ProjectError::CreationNeedsSecondPerson { .. } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/approval-not-available")
+                    .title("Approval Not Available")
+                    .detail(error.to_string())
+                    .value("error_code", "APPROVAL_NOT_AVAILABLE")
+                    .value("action", "create_project")
+                    .build()
+            }
+            ProjectError::GitConnectionAccess(error) => Problem::from(error),
+            ProjectError::GitSourceChangedMeanwhile { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Project Changed Meanwhile")
+                    .with_detail(error.to_string())
+            }
+            ProjectError::GitChangeInProgress { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Another Git Change In Progress")
+                .with_detail(error.to_string()),
             ProjectError::GitProviderConnectionNotFound { connection_id } => {
                 problemdetails::new(StatusCode::NOT_FOUND)
                     .with_title("Git Provider Connection Not Found")
@@ -1492,6 +1546,22 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
+            err @ ProjectError::SourceChangedWhileSaving { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Project Source Changed While Saving")
+                    .with_detail(err.to_string())
+                    .with_value("error_code", "PROJECT_SOURCE_CHANGED")
+            }
+
+            ProjectError::Clearance(refused) => Problem::from(refused),
+
+            err @ ProjectError::SourceNeedsSecondPerson { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Change Now Needs Approval")
+                    .with_detail(err.to_string())
+                    .with_value("error_code", "APPROVAL_NOW_REQUIRED")
+            }
+
             ProjectError::SlugConflict { slug } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Slug Conflict")
                 .with_detail(format!(
@@ -1513,7 +1583,8 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
-            err @ ProjectError::ManagedServiceNameTaken { .. } => {
+            err @ (ProjectError::ManagedServiceNameTaken { .. }
+            | ProjectError::ManagedServiceContainerNameTaken { .. }) => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Managed Service Name Taken")
                     .with_detail(err.to_string())

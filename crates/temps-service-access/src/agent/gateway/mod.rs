@@ -18,13 +18,14 @@ pub mod listener;
 mod plan;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sea_orm::{DatabaseConnection, EntityTrait};
-use temps_core::{AuditLogger, EncryptionService};
+use temps_core::{source_networks::AllowedSources, AuditLogger, EncryptionService};
 use temps_service_access_runtime::{
     AuditSlot, SandboxBinding, SessionDelivery, WorkerAuthority, WorkerControl,
 };
@@ -73,6 +74,7 @@ struct Live {
     binding: Arc<SandboxBinding>,
     token_hash: String,
     api_key_id: i32,
+    sources: AllowedSources,
 }
 
 /// A revoked binding whose connections may still be closing: kept until it
@@ -84,12 +86,15 @@ struct Cutting {
 }
 
 /// What the listener looks a token up to: the binding that serves it, and
-/// whose session it is, so a key's sessions can be cut by key.
+/// whose session it is, so a key's sessions can be cut by key. A session is
+/// used where its key may be (ADR-137): `sources` holds the key's allowed
+/// networks.
 #[derive(Clone)]
 struct Route {
     binding: Arc<SandboxBinding>,
     session_id: String,
     api_key_id: i32,
+    sources: AllowedSources,
 }
 
 #[derive(Default)]
@@ -175,6 +180,25 @@ impl AgentGateway {
             .load()
             .get(token_hash)
             .map(|route| Arc::clone(&route.binding))
+    }
+
+    /// [`Self::route`] for a connection from `source`: a session whose key
+    /// lists allowed networks is not served to an address outside them, so a
+    /// session token is no way around the list its key is held to. In memory,
+    /// like the lookup: at most 32 prefix comparisons.
+    pub fn route_from(&self, token_hash: &str, source: IpAddr) -> Option<Arc<SandboxBinding>> {
+        let routes = self.routes.load();
+        let route = routes.get(token_hash)?;
+        if !route.sources.allows(Some(source)) {
+            tracing::warn!(
+                api_key_id = route.api_key_id,
+                session_id = %route.session_id,
+                %source,
+                "Agent session refused: its key does not allow this source network"
+            );
+            return None;
+        }
+        Some(Arc::clone(&route.binding))
     }
 
     /// Registers this process's worker boot once, and returns the interception
@@ -384,7 +408,7 @@ impl AgentGateway {
             .db
             .query_all(Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
-                "SELECT s.id FROM access_sessions s \
+                "SELECT s.id, k.allowed_cidrs FROM access_sessions s \
                  JOIN access_consumers c ON c.id = s.access_consumer_id AND c.kind = 'api_key' \
                  JOIN api_keys k ON k.id = c.api_key_id AND k.is_active \
                    AND (k.expires_at IS NULL OR k.expires_at > now()) \
@@ -397,10 +421,18 @@ impl AgentGateway {
                 operation: "read an agent key's live sessions",
                 source,
             })?;
-        let live: std::collections::HashSet<String> = rows
-            .iter()
-            .filter_map(|row| row.try_get::<String>("", "id").ok())
-            .collect();
+        let mut live = std::collections::HashSet::new();
+        let mut sources = AllowedSources::ANYWHERE;
+        for row in &rows {
+            let read = |source| plan::PlanError::Database {
+                operation: "decode an agent key's live sessions",
+                source,
+            };
+            live.insert(row.try_get::<String>("", "id").map_err(read)?);
+            // The same key on every row.
+            let cidrs: Option<Vec<String>> = row.try_get("", "allowed_cidrs").map_err(read)?;
+            sources = AllowedSources::from_stored(cidrs.as_deref());
+        }
         let ended = |key: i32, session_id: &str| key == api_key_id && !live.contains(session_id);
         let mut cut: Vec<Arc<SandboxBinding>> = Vec::new();
         state.live.retain(|session_id, held| {
@@ -429,6 +461,18 @@ impl AgentGateway {
         });
         for binding in &cut {
             self.retire_binding(api_key_id, binding);
+        }
+        // A changed list of allowed networks holds for the next connection of
+        // the sessions kept, not only after the next reconciliation.
+        for held in state.live.values_mut() {
+            if held.api_key_id == api_key_id {
+                held.sources = sources.clone();
+            }
+        }
+        for route in routes.values_mut() {
+            if route.api_key_id == api_key_id {
+                route.sources = sources.clone();
+            }
         }
         // Under the state lock, so no reconciliation publishes in between.
         self.routes.store(Arc::new(routes));
@@ -520,7 +564,12 @@ impl AgentGateway {
                 let incarnation = session.binding.plan.target().incarnation_id;
                 hashes.insert(
                     incarnation,
-                    (session.session_id, session.token_hash, session.api_key_id),
+                    (
+                        session.session_id,
+                        session.token_hash,
+                        session.api_key_id,
+                        session.sources,
+                    ),
                 );
                 session.binding
             })
@@ -552,7 +601,7 @@ impl AgentGateway {
             .await
             .map_err(|e| install(e.to_string()))?;
         let mut live = HashMap::new();
-        for (incarnation, (session_id, token_hash, api_key_id)) in hashes {
+        for (incarnation, (session_id, token_hash, api_key_id, sources)) in hashes {
             // Omitted for space by the issuer: not served this lease.
             let Ok(delivery) = issued.binding_delivery(incarnation, true) else {
                 continue;
@@ -569,6 +618,7 @@ impl AgentGateway {
                             binding,
                             token_hash,
                             api_key_id,
+                            sources,
                         },
                     );
                 }
@@ -674,6 +724,7 @@ impl AgentGateway {
                         binding: Arc::clone(&live.binding),
                         session_id: session_id.clone(),
                         api_key_id: live.api_key_id,
+                        sources: live.sources.clone(),
                     },
                 )
             })

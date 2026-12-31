@@ -31,13 +31,17 @@ pub enum WriteTable {
     Spans,
     Metrics,
     TraceRefs,
+    Logs,
 }
 
 impl WriteTable {
-    pub const ALL: [WriteTable; 3] = [
+    pub const COUNT: usize = 4;
+
+    pub const ALL: [WriteTable; Self::COUNT] = [
         WriteTable::Spans,
         WriteTable::Metrics,
         WriteTable::TraceRefs,
+        WriteTable::Logs,
     ];
 
     /// The ClickHouse table name.
@@ -46,6 +50,7 @@ impl WriteTable {
             WriteTable::Spans => "spans",
             WriteTable::Metrics => "metrics",
             WriteTable::TraceRefs => "cross_project_trace_refs",
+            WriteTable::Logs => "log_events",
         }
     }
 
@@ -55,6 +60,7 @@ impl WriteTable {
             WriteTable::Spans => 0,
             WriteTable::Metrics => 1,
             WriteTable::TraceRefs => 2,
+            WriteTable::Logs => 3,
         }
     }
 }
@@ -118,6 +124,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0009_metrics_retention_days",
         sql: include_str!("../../../migrations/clickhouse/0009_metrics_retention_days.sql"),
         writes_need: &[WriteTable::Metrics],
+    },
+    Migration {
+        name: "0010_log_events",
+        sql: include_str!("../../../migrations/clickhouse/0010_log_events.sql"),
+        writes_need: &[WriteTable::Logs],
     },
 ];
 
@@ -422,8 +433,21 @@ mod tests {
     }
 
     #[test]
-    fn every_write_is_ready_once_everything_applied() {
+    fn a_failed_log_table_migration_holds_log_writes_only() {
         let applied = applied_through("0009_metrics_retention_days");
+        assert!(!writes_ready(WriteTable::Logs, &applied));
+        for table in [
+            WriteTable::Spans,
+            WriteTable::Metrics,
+            WriteTable::TraceRefs,
+        ] {
+            assert!(writes_ready(table, &applied), "{table:?}");
+        }
+    }
+
+    #[test]
+    fn every_write_is_ready_once_everything_applied() {
+        let applied = applied_through("0010_log_events");
         for table in WriteTable::ALL {
             assert!(writes_ready(table, &applied), "{table:?}");
         }

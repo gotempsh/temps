@@ -413,7 +413,8 @@ function ComponentRowEditor({
             <p id={`${reachId}-help`} className="text-xs text-muted-foreground">
               The monitor checks that the app answers. With this on, the page
               also shows an outage while its address is not reachable (DNS, a
-              tunnel, a certificate).
+              tunnel, a certificate). An address that was only ever for your
+              network does not count.
             </p>
           </div>
         </div>

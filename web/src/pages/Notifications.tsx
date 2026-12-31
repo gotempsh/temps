@@ -5,22 +5,23 @@ import { PageHeader } from '@/components/layout/PageContainer'
 
 import { NotificationRoutesManagement } from '@/components/monitoring/NotificationRoutesManagement'
 import { ProvidersManagement } from '@/components/monitoring/ProvidersManagement'
+import { SecurityNotificationsManagement } from '@/components/monitoring/SecurityNotificationsManagement'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { Route, Webhook } from 'lucide-react'
+import { Route, ShieldAlert, Webhook } from 'lucide-react'
 import { useEffect } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { returnNavigation, safeReturnTo } from '@/lib/safe-return-to'
 import { ALERTS_URL } from '@/lib/server-navigation'
+import { channelsTab } from './notifications-tab'
 
 export function Notifications() {
   const { setBreadcrumbs } = useBreadcrumbs()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const activeTab =
-    searchParams.get('tab') === 'routes' ? 'routes' : 'providers'
+  const activeTab = channelsTab(searchParams.get('tab'))
   // Set when a task (an alert rule form) sent the user here to fix delivery.
   const returnTo = safeReturnTo(searchParams.get('returnTo'))
 
@@ -37,7 +38,7 @@ export function Notifications() {
     <div className="w-full min-w-0 space-y-6">
       <PageHeader
         title="Channels"
-        description="Providers and routes apply to all projects on this instance. Alert rules are set per project and deliver through these routes."
+        description="Providers apply to all projects on this instance; a route can forward only some projects and notification types. Alert rules are set per project and deliver through these routes."
         actions={
           returnTo ? (
             <Button onClick={() => navigate(returnTo, returnNavigation())}>
@@ -51,7 +52,7 @@ export function Notifications() {
           value={activeTab}
           onValueChange={(tab) =>
             setSearchParams({
-              ...(tab === 'routes' ? { tab: 'routes' } : {}),
+              ...(tab === 'providers' ? {} : { tab }),
               ...(returnTo ? { returnTo } : {}),
             })
           }
@@ -63,12 +64,18 @@ export function Notifications() {
             <TabsTrigger value="routes" icon={Route}>
               Routes
             </TabsTrigger>
+            <TabsTrigger value="security" icon={ShieldAlert}>
+              Security events
+            </TabsTrigger>
           </TabsList>
           <TabsContent value="providers">
             <ProvidersManagement returnTo={returnTo} />
           </TabsContent>
           <TabsContent value="routes">
             <NotificationRoutesManagement returnTo={returnTo} />
+          </TabsContent>
+          <TabsContent value="security">
+            <SecurityNotificationsManagement returnTo={returnTo} />
           </TabsContent>
         </Tabs>
       </div>

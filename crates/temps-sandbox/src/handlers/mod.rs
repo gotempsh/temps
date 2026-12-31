@@ -12,10 +12,13 @@ pub mod placement;
 pub mod preview_access;
 pub mod project_attach;
 pub mod public_access;
+#[cfg(test)]
+mod runtime_environment_tests;
 pub mod sandboxes;
 pub(crate) mod shared_streams;
 pub mod snapshots;
 pub mod terminal;
+pub(crate) mod terminal_session_env;
 pub mod version_header;
 
 use std::sync::Arc;

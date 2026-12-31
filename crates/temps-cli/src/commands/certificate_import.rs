@@ -5,9 +5,7 @@
 //! `temps domain import` and `temps setup --wildcard-domain-cert`.
 
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait};
 use temps_core::host_actor::HostCommandActor;
 use temps_entities::domains;
 
@@ -43,7 +41,7 @@ pub(super) async fn store(
     // Locked, so of two imports at once the second sees, and records, the
     // certificate of the first.
     let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
+        .filter(domains::live_named([domain]))
         .lock_exclusive()
         .one(&txn)
         .await?;
@@ -68,7 +66,10 @@ pub(super) async fn store(
         update.clear_certificate_failure();
         update.verification_method = Set("manual".to_string());
         update.updated_at = Set(now);
-        update.update(&txn).await?
+        let updated = update.update(&txn).await?;
+        // An order placed before this import is never finalized over it.
+        temps_entities::acme_orders::supersede_pending(&txn, updated.id).await?;
+        updated
     } else {
         domains::ActiveModel {
             domain: Set(domain.to_string()),

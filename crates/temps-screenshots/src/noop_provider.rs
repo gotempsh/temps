@@ -58,6 +58,31 @@ impl ScreenshotProvider for NoopScreenshotProvider {
     }
 }
 
+/// Stands in for the local provider where this process runs no workloads
+/// (`--profile control-plane`, ADR-134): a screenshot runs the application's
+/// page, scripts included, in a browser beside the installation key. It never
+/// downloads or launches Chromium, and every capture says what to select.
+pub(crate) struct RefusedLocalScreenshotProvider;
+
+#[async_trait]
+impl ScreenshotProvider for RefusedLocalScreenshotProvider {
+    async fn capture_screenshot(&self, url: &str) -> ScreenshotResult<Vec<u8>> {
+        Err(ScreenshotError::LocalBrowserRefused {
+            url: url.to_string(),
+        })
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "local (refused under --profile control-plane)"
+    }
+
+    async fn check_availability(&self) -> ScreenshotResult<()> {
+        Err(ScreenshotError::LocalBrowserRefused {
+            url: "any page".to_string(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

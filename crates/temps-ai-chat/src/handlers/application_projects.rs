@@ -34,6 +34,7 @@ pub(super) async fn create_starter_project(
             temps_projects::services::types::CreateProjectRequest {
                 cloudflare_enabled: None,
                 delivery_provider: None,
+                deployment_api_access: None,
                 name: request.name.trim().to_string(),
                 expected_slug: None,
                 repo_name: None,
@@ -215,6 +216,8 @@ pub(super) fn prepare_application_drop_archive(
     let mut source_bytes = 0_u64;
     let entries = walkdir::WalkDir::new(project_root)
         .follow_links(false)
+        // How deep the directories go is up to the workspace.
+        .max_open(10)
         .into_iter()
         .filter_entry(|entry| !drop_ignored_directory(entry));
     for entry in entries {
@@ -616,6 +619,8 @@ pub(super) fn source_drop_error_status(error: &temps_core::SourceDropError) -> S
         temps_core::SourceDropError::SourceNotAllowed { .. }
         | temps_core::SourceDropError::InvalidArchive { .. } => StatusCode::BAD_REQUEST,
         temps_core::SourceDropError::UnsupportedInStateless { .. } => StatusCode::CONFLICT,
+        temps_core::SourceDropError::ProtectedEnvironment { .. }
+        | temps_core::SourceDropError::SourcePromotionNeedsApproval { .. } => StatusCode::FORBIDDEN,
         temps_core::SourceDropError::ArchiveTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         temps_core::SourceDropError::Storage { .. }
         | temps_core::SourceDropError::Database { .. }

@@ -66,13 +66,17 @@ impl TempsPlugin for GitPlugin {
             context.register_service(repository_service.clone());
 
             // Create GitProviderManager with dependencies
-            let git_provider_manager = Arc::new(GitProviderManager::new(
-                db.clone(),
-                encryption_service.clone(),
-                queue_service.clone(),
-                config_service.clone(),
-                audit_service.clone(),
-            ));
+            let workload_sources = context.require_service::<temps_core::WorkloadSources>();
+            let git_provider_manager = Arc::new(
+                GitProviderManager::new(
+                    db.clone(),
+                    encryption_service.clone(),
+                    queue_service.clone(),
+                    config_service.clone(),
+                    audit_service.clone(),
+                )
+                .with_workload_sources(workload_sources.as_ref().clone()),
+            );
             context.register_service(git_provider_manager.clone());
 
             // Register as trait for other plugins to use

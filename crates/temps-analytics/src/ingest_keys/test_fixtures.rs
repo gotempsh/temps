@@ -97,6 +97,8 @@ pub fn project_model(id: i32) -> projects::Model {
         instantiation_token: None,
         cloud_telemetry_attribute_allowlist: Vec::new(),
         allowed_capabilities: Vec::new(),
+        read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
@@ -133,6 +135,7 @@ pub fn environment_model(
         last_activity_at: None,
         ingress_mode: Default::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }

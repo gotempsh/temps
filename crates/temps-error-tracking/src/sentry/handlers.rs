@@ -1626,7 +1626,8 @@ async fn process_parsed_envelope(
                     CronMonitorError::NotFound { .. } | CronMonitorError::ScopeNotFound { .. } => {
                         StatusCode::NOT_FOUND
                     }
-                    CronMonitorError::Conflict { .. } => StatusCode::CONFLICT,
+                    CronMonitorError::Conflict { .. }
+                    | CronMonitorError::AlreadyConfigured { .. } => StatusCode::CONFLICT,
                     CronMonitorError::Limit => StatusCode::TOO_MANY_REQUESTS,
                     CronMonitorError::Database(_) if retryable => StatusCode::SERVICE_UNAVAILABLE,
                     CronMonitorError::Database(_)
@@ -2213,6 +2214,8 @@ mod tests {
     use std::sync::Arc;
     use temps_entities::preset::Preset;
     use temps_test_utils::TestDatabase;
+
+    mod clickhouse_logs;
 
     struct ConformanceNotifications;
     #[async_trait::async_trait]
@@ -4553,6 +4556,11 @@ mod tests {
             preset: Set(Preset::NextJs),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
+            // Replay storage and forwarding need a stored visitor id; a new
+            // project would otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db.connection())
@@ -6749,6 +6757,12 @@ mod tests {
                 server,
             }
         }
+        fn releases(&self) -> crate::services::release_service::ReleaseService {
+            crate::services::release_service::ReleaseService::new(
+                self.ctx._db.connection_arc(),
+                self.ctx.app_state.otel_service.clone(),
+            )
+        }
         fn fixture(name: &str) -> String {
             let root = std::env::var("TEMPS_SENTRY_REPO_ROOT")
                 .unwrap_or_else(|_| format!("{}/../..", env!("CARGO_MANIFEST_DIR")));
@@ -7071,10 +7085,7 @@ mod tests {
             }
         }
         let releases = h
-            .ctx
-            .app_state
-            .error_tracking_service
-            .releases
+            .releases()
             .list(h.ctx.project_id, Some(run.clone()), 7, 1, 20)
             .await
             .unwrap();
@@ -7436,7 +7447,7 @@ mod tests {
                 0,
             )
             .await;
-        let service = &h.ctx.app_state.error_tracking_service.releases;
+        let service = h.releases();
         let observed = service
             .list(h.ctx.project_id, Some(release.clone()), 7, 1, 20)
             .await

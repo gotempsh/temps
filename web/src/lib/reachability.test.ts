@@ -10,6 +10,7 @@ import type {
   SetupField,
 } from '@/api/client'
 import {
+  bestAddress,
   addressAccessLabel,
   applyValues,
   idList,
@@ -18,6 +19,8 @@ import {
   toggleId,
   canResumeRun,
   canUndoRun,
+  undoResultsByOutcome,
+  undoneMessage,
   conflictChoices,
   conflictSubject,
   conflictsToDecide,
@@ -210,6 +213,149 @@ describe('runs', () => {
     created_at: '',
     updated_at: '',
     ...overrides,
+  })
+
+  test('undo results split into removed, kept on purpose, and failed', () => {
+    const certificate = {
+      type: 'certificate' as const,
+      domain: 'app.example.com',
+    }
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const record = {
+      type: 'dns_record' as const,
+      hostname: 'app.example.com',
+      label: 'app',
+      record_type: 'A',
+      content: '203.0.113.5',
+    }
+    // Undo removed some, kept one on purpose, and failed on one: the run
+    // keeps its state until a retry settles the rest.
+    const partly = run({
+      state: 'failed',
+      created: [],
+      undo: [
+        { resource: domain, label: 'Detached app.example.com', ok: true },
+        {
+          resource: certificate,
+          label: 'Kept the certificate record for app.example.com',
+          ok: true,
+          kept: 'recorded before ids were kept',
+        },
+        {
+          resource: record,
+          label: 'Removed the record',
+          ok: false,
+          error: 'the provider is down',
+        },
+      ],
+    })
+    const { removed, kept, failed } = undoResultsByOutcome(partly)
+    expect(removed.map((u) => u.label)).toEqual(['Detached app.example.com'])
+    expect(kept.map((u) => u.kept)).toEqual(['recorded before ids were kept'])
+    expect(failed.map((u) => u.error)).toEqual(['the provider is down'])
+    // A run undone with a record kept on purpose offers no second undo.
+    const undone = run({
+      state: 'undone',
+      created: [],
+      undo: partly.undo.filter((u) => u.ok),
+    })
+    expect(undoResultsByOutcome(undone).kept).toHaveLength(1)
+    expect(canUndoRun(undone)).toBe(false)
+  })
+
+  test('an undone run shows no failure an earlier attempt reported', () => {
+    const record = {
+      type: 'dns_record' as const,
+      hostname: 'app.example.com',
+      label: 'app',
+      record_type: 'A',
+      content: '203.0.113.5',
+    }
+    const failedFirst = {
+      resource: record,
+      label: 'Removed the record',
+      ok: false,
+      error: 'the provider timed out',
+    }
+    const stillFailing = run({
+      state: 'failed',
+      created: [],
+      undo: [failedFirst],
+    })
+    expect(undoResultsByOutcome(stillFailing).failed).toHaveLength(1)
+    const undone = run({ state: 'undone', created: [], undo: [failedFirst] })
+    expect(undoResultsByOutcome(undone).failed).toEqual([])
+  })
+
+  test('the undone toast says when something was kept on purpose', () => {
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const removed = {
+      resource: domain,
+      label: 'Detached app.example.com',
+      ok: true,
+    }
+    expect(
+      undoneMessage(run({ state: 'undone', created: [], undo: [removed] }))
+    ).toBe('Undone: everything it created is removed')
+    const kept = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        removed,
+        {
+          resource: {
+            type: 'custom_domain' as const,
+            id: 5,
+            domain: 'api.example.com',
+          },
+          label: 'Kept api.example.com',
+          ok: true,
+          kept: 'another setup still serves it',
+        },
+      ],
+    })
+    expect(undoneMessage(kept)).toBe(
+      'Undone. Some items were kept on purpose: see below'
+    )
+  })
+
+  test('a removal that failed and then succeeded shows only as removed', () => {
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const retried = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        {
+          resource: domain,
+          label: 'Removed custom domain app.example.com',
+          ok: false,
+          error: 'the database is down',
+        },
+        {
+          resource: domain,
+          label: 'Removed custom domain app.example.com',
+          ok: true,
+        },
+      ],
+    })
+    const { removed, kept, failed } = undoResultsByOutcome(retried)
+    expect(removed.map((u) => u.label)).toEqual([
+      'Removed custom domain app.example.com',
+    ])
+    expect(kept).toEqual([])
+    expect(failed).toEqual([])
   })
 
   test('undo is offered while something it created is left', () => {
@@ -613,6 +759,35 @@ describe('private addresses (ADR 064 D5)', () => {
     expect(wayInLabel('private:homelab')).toBe('Private listener on homelab')
   })
 
+  test('an address for listed tailnet users is private too, and a public one comes first', () => {
+    const listed = address({
+      address: 'app.tailnet.example.com',
+      audience: 'tailnet_users',
+      network: 'Tailscale',
+      state: 'reachable',
+      way_in: 'private:homelab',
+      extent: 'network',
+    })
+    expect(
+      reachabilityHeadline(
+        environment({ state: 'reachable', addresses: [listed] })
+      )
+    ).toEqual({
+      kind: 'private',
+      address: 'app.tailnet.example.com',
+      url: 'https://app.tailnet.example.com',
+      network: 'Listed tailnet users',
+    })
+    const open = address({
+      address: 'app-production.example.com',
+      source: 'generated',
+      state: 'reachable',
+    })
+    expect(
+      bestAddress([{ ...listed, source: 'generated' }, open])?.address
+    ).toBe('app-production.example.com')
+  })
+
   test('Domains names the network a private address is for', () => {
     expect(audienceLabel({ audience: 'private', network: 'Tailscale' })).toBe(
       'Private: Tailscale only'
@@ -932,5 +1107,126 @@ describe('what Temps will do, as answered', () => {
     ]) {
       expect(stepsWithAnswers(option, answers)).toBe(option.steps)
     }
+  })
+})
+
+describe('an address that only opens inside', () => {
+  const inside = (
+    extent: 'network' | 'this_computer',
+    overrides: Partial<AddressReachability> = {}
+  ) =>
+    address({
+      address: 'app.internal.example.com',
+      state: 'unknown',
+      extent,
+      internal: {
+        state: 'reachable',
+        extent,
+        url: 'http://app.internal.example.com:8080/',
+        reason: '',
+      },
+      ...overrides,
+    })
+
+  test('is where Visit goes, at the URL that opened', () => {
+    const lan = environment({ addresses: [inside('network')] })
+    expect(visitUrl(lan, 'http://app.localho.st', false)).toBe(
+      'http://app.internal.example.com:8080/'
+    )
+    // A public address still comes first.
+    const both = environment({
+      addresses: [
+        inside('network'),
+        address({ address: 'shop.example.com', state: 'reachable' }),
+      ],
+    })
+    expect(visitUrl(both, null, false)).toBe('https://shop.example.com')
+  })
+
+  test('is no link when it opens only on the server and the reader is elsewhere', () => {
+    const local = environment({
+      addresses: [
+        inside('this_computer', {
+          address: 'app.localho.st',
+          source: 'generated',
+        }),
+      ],
+    })
+    expect(visitUrl(local, 'http://app.localho.st:8080', false)).toBeUndefined()
+    expect(visitUrl(local, 'http://app.localho.st:8080', true)).toBe(
+      'http://app.internal.example.com:8080/'
+    )
+    // A configured domain that points at the server's loopback is not one
+    // either, whatever its name; one that is still to be set up is.
+    const domain = inside('this_computer', { address: 'shop.example.com' })
+    for (const state of ['unknown', 'not_reachable'] as const)
+      expect(
+        visitUrl(
+          environment({ state, addresses: [domain] }),
+          'https://shop.example.com',
+          false
+        )
+      ).toBeUndefined()
+    expect(
+      visitUrl(
+        environment({
+          addresses: [domain, address({ address: 'www.example.com' })],
+        }),
+        null,
+        false
+      )
+    ).toBe('https://www.example.com')
+    // It does not take the environment's own address with it.
+    expect(
+      visitUrl(
+        environment({ state: 'unknown', addresses: [domain] }),
+        'https://app.example.com',
+        false
+      )
+    ).toBe('https://app.example.com')
+    // Nor before the check has answered.
+    expect(
+      visitUrl(undefined, 'http://app.localho.st:8080', false)
+    ).toBeUndefined()
+    expect(visitUrl(undefined, 'http://app.localho.st:8080', true)).toBe(
+      'http://app.localho.st:8080'
+    )
+  })
+
+  test('is the headline, unless an address lost the internet', () => {
+    expect(
+      reachabilityHeadline(environment({ addresses: [inside('network')] }))
+    ).toEqual({
+      kind: 'inside',
+      address: 'app.internal.example.com',
+      url: 'http://app.internal.example.com:8080/',
+      extent: 'network',
+    })
+    expect(
+      reachabilityHeadline(
+        environment({
+          addresses: [
+            inside('network', { lost_internet_at: '2026-12-01T10:00:00Z' }),
+          ],
+        })
+      )
+    ).toMatchObject({ kind: 'lost_internet', opens: 'network' })
+    // A private address that works does not make up for it; a public one does.
+    const lost = inside('network', { lost_internet_at: '2026-12-01T10:00:00Z' })
+    const headline = (audience: AddressReachability['audience']) =>
+      reachabilityHeadline(
+        environment({
+          addresses: [
+            lost,
+            address({
+              address: 'tools.example.com',
+              state: 'reachable',
+              audience,
+            }),
+          ],
+        })
+      ).kind
+    expect(headline('private')).toBe('lost_internet')
+    expect(headline('public')).toBe('public')
   })
 })

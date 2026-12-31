@@ -24,7 +24,7 @@ use temps_deployer::compose_protocol::{
 };
 use temps_deployer::remote::RemoteNodeDeployer;
 use temps_deployer::{ContainerDeployer, Protocol};
-use temps_entities::compose_security::ComposeSecurityPolicy;
+use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy};
 
 /// The host a Compose stack is deployed to.
 #[derive(Clone)]
@@ -76,6 +76,19 @@ impl ComposeStackHost {
 
     pub fn is_control_plane(&self) -> bool {
         matches!(self, Self::ControlPlane)
+    }
+
+    /// This host, sent the project's policy without `checks`. The control
+    /// plane applies its own pins as it reads the files, so nothing is
+    /// withheld from it.
+    pub fn withholding(&self, checks: &[ComposeSecurityCheck]) -> Self {
+        let mut host = self.clone();
+        if let Self::Worker { policy, .. } = &mut host {
+            policy
+                .disabled_checks
+                .retain(|check| !checks.contains(check));
+        }
+        host
     }
 
     pub async fn prepare(
@@ -163,13 +176,7 @@ impl ComposeStackHost {
                 Some(generation) => executor.stop_for_generation(project_name, generation).await,
                 None => {
                     executor
-                        .teardown_at(
-                            project_name,
-                            repo_dir,
-                            compose_path,
-                            environment_vars,
-                            remove_secrets,
-                        )
+                        .teardown_at(project_name, repo_dir, environment_vars, remove_secrets)
                         .await
                 }
             },
@@ -190,12 +197,11 @@ impl ComposeStackHost {
         &self,
         executor: &ComposeExecutor,
         project_name: &str,
-        repo_dir: Option<&Path>,
         compose_path: Option<&str>,
         generation: Option<&str>,
     ) -> Result<(), ComposeError> {
         match self {
-            Self::ControlPlane => executor.stop_at(project_name, repo_dir, compose_path).await,
+            Self::ControlPlane => executor.stop(project_name).await,
             Self::Worker { deployer, .. } => {
                 deployer
                     .compose_stop(&ComposeStackRequest {

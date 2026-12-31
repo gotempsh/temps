@@ -621,7 +621,10 @@ async fn a_plugin_reads_no_more_than_the_person_it_acts_for() {
     let refused = world
         .read_as(
             ADMIN,
-            ActorPrincipal::ApiKey { key_id: key },
+            ActorPrincipal::ApiKey {
+                key_id: key,
+                source: None,
+            },
             &format!("/projects/{}/vulnerability-scans", world.a.project),
         )
         .await

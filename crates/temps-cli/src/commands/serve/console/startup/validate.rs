@@ -87,6 +87,9 @@ pub(super) async fn validate_deps(
     // The license key is an admin setting on the `settings` row, not an env
     // var, so a startup download uses whatever the admin configured through
     // the UI -- the same value the scheduled refresh job reads each tick.
+    // The settings cache has not loaded yet, so publish the private server
+    // setting first: the download asks for it.
+    temps_config::private_server::publish_stored(db).await?;
     let maxmind_license_key = configured_maxmind_license_key(db, encryption_service).await;
     ensure_geolite2_databases(&config.data_dir, maxmind_license_key).await;
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { INPUT_ELSEWHERE } from '@/lib/session-activity'
 import { PluginConnectAgent } from '@/components/plugins/PluginConnectAgent'
 import { PluginAiTools } from '@/components/plugins/PluginAiTools'
 import { PluginUnavailable } from '@/components/plugins/PluginUnavailable'
@@ -52,7 +53,8 @@ import {
  * channel between origins: the plugin posts
  * `{ type: 'temps:route', path: 'app/21' }` when its route changes and
  * receives `{ type: 'temps:navigate', path }` when the user goes back or
- * forward.
+ * forward. It posts `{ type: 'temps:input' }` while somebody types or clicks
+ * in it, which the console cannot see and an idle limit would otherwise miss.
  *
  * Both directions are guarded against feedback loops by `syncedPathRef`:
  * whichever side moved last records the path, and the opposite direction
@@ -146,6 +148,10 @@ function PluginFrame() {
       if (event.source !== iframeRef.current?.contentWindow) return
 
       const data = event.data as { type?: string; path?: string } | null
+      if (data?.type === 'temps:input') {
+        window.dispatchEvent(new Event(INPUT_ELSEWHERE))
+        return
+      }
       if (data?.type !== 'temps:route' || typeof data.path !== 'string') return
 
       adoptPluginPath(data.path.replace(/^\/+/, ''))

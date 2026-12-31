@@ -134,6 +134,32 @@ describe('NetworkPolicyPage', () => {
     client.clear()
   })
 
+  // Rules apply under either default, so what Enforce does not cover is always
+  // one click away, and is spelled out next to the choice it qualifies.
+  test.each([
+    ['open', false],
+    ['restricted', true],
+    [null, false],
+  ] as const)(
+    'offers the enforcement limits with the default egress %p',
+    (default_environment_egress, spelledOut) => {
+      const client = createClient()
+      client.setQueryData(networkPolicyKeys.nodes, nodes)
+      if (default_environment_egress) {
+        client.setQueryData(networkPolicyKeys.settings, {
+          default_environment_egress,
+          updated_at: '2026-01-01T00:00:00Z',
+          enforcement: null,
+        })
+      }
+      const html = render(client, 'admin')
+
+      expect(html).toContain('What Enforce mode does not cover yet')
+      expect(html.includes('15 seconds after it starts')).toBe(spelledOut)
+      client.clear()
+    }
+  )
+
   test('a non-admin sees the rules without add or delete controls', () => {
     const client = createClient()
     client.setQueryData(networkPolicyKeys.nodes, nodes)
@@ -163,7 +189,10 @@ describe('NetworkPolicyPage', () => {
     const html = render(client, 'admin')
 
     expect(html).toContain('No network policy rules yet')
-    expect(html).toContain('sandboxes reach only what a link allows')
+    expect(html).toContain('each workload follows its profile')
+    // A restricted environment exists without any rule, so the text must not
+    // say that everything but a sandbox is open.
+    expect(html).not.toContain('jobs reach anything')
     expect(html).toContain('Add rule')
     expect(html).not.toContain('Network policy rules pagination')
     client.clear()

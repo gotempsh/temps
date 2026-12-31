@@ -75,6 +75,7 @@ fn classify(error: CloudError, request: &ScopedS3CredentialRequest) -> ScopedS3C
             reason: detail,
         },
         error @ (CloudError::CredentialRejected
+        | CloudError::LinkReplaced
         | CloudError::ConfigurationBlocked { .. }
         | CloudError::FeatureDisabled { .. }
         | CloudError::EnrollmentRefused { .. }

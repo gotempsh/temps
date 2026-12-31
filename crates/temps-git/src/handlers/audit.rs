@@ -295,6 +295,82 @@ impl AuditOperation for GitProviderCredentialAudit {
     }
 }
 
+/// A git provider was activated, deactivated or deleted.
+#[derive(Debug, Clone, Serialize)]
+pub struct GitProviderChangedAudit {
+    #[serde(skip)]
+    pub action: &'static str,
+    pub context: AuditContext,
+    pub provider_id: i32,
+    pub provider_name: String,
+    pub provider_type: String,
+    pub auth_method: String,
+    pub base_url: Option<String>,
+    /// Connections deleted with the provider; empty for any other change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted_connection_ids: Vec<i32>,
+}
+
+impl AuditOperation for GitProviderChangedAudit {
+    fn operation_type(&self) -> String {
+        self.action.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// A connection to an account on a git provider was created, activated,
+/// deactivated or deleted, or had its credential replaced. Never a token:
+/// `credentials_set` holds field names only.
+#[derive(Debug, Clone, Serialize)]
+pub struct GitConnectionChangedAudit {
+    #[serde(skip)]
+    pub action: &'static str,
+    pub context: AuditContext,
+    pub connection_id: i32,
+    pub provider_id: i32,
+    pub account_name: String,
+    pub account_type: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub credentials_set: Vec<&'static str>,
+}
+
+impl AuditOperation for GitConnectionChangedAudit {
+    fn operation_type(&self) -> String {
+        self.action.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 #[cfg(test)]
 mod credential_audit_tests {
     use super::*;
@@ -345,5 +421,38 @@ mod credential_audit_tests {
         assert_eq!(json["credentials_set"][0], "token");
         assert_eq!(json["via_ai_assistant"], true);
         assert!(json.get("action").is_none());
+    }
+}
+
+/// Who may use a git connection changed: shared with the team, or taken back
+/// to its owner only.
+#[derive(Debug, Clone, Serialize)]
+pub struct GitConnectionScopeChangedAudit {
+    pub context: AuditContext,
+    pub connection_id: i32,
+    pub account_name: String,
+    pub previous_scope: String,
+    pub scope: String,
+}
+
+impl AuditOperation for GitConnectionScopeChangedAudit {
+    fn operation_type(&self) -> String {
+        "GIT_CONNECTION_SCOPE_CHANGED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }

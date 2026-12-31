@@ -65,6 +65,7 @@ import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useAuth } from '@/contexts/AuthContext'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { errorWithStatus } from '@/lib/http-error-status'
 import { isVerifiedNotFound } from '@/lib/read-failure'
@@ -102,6 +103,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { problemMessage } from '@/components/email/sharedUtils'
+import { SmtpDomainReviewNotice } from '@/components/email/SmtpDomainReviewNotice'
 
 async function fetchDomain(id: number): Promise<EmailDomainWithDnsResponse> {
   const response = await getDomain({ path: { id } })
@@ -336,6 +338,7 @@ export function EmailDomainDetail() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const { user } = useAuth()
+  const isAdmin = useIsInstanceAdmin()
   const canManageAuthorizations = user?.role === 'admin' || user?.role === 'platform_admin'
 
   const [selectedDnsProviderId, setSelectedDnsProviderId] = useState<number | null>(null)
@@ -497,17 +500,16 @@ export function EmailDomainDetail() {
     onSuccess: (data) => {
       setDnsSetupResult(data)
       if (data.success) {
-        toast.success('DNS records created', {
-          description: `${data.records_created} of ${data.total_records} records were created automatically.`,
-        })
-        verifyMutation.mutate()
+        toast.success('DNS records are in place', { description: data.message })
       } else if (data.records_created > 0) {
-        toast.warning('Some DNS records created', {
-          description: `${data.records_created} of ${data.total_records} records were created.`,
-        })
+        toast.warning('Some DNS records created', { description: data.message })
       } else {
-        toast.error('Failed to create DNS records', { description: data.message })
+        toast.error('DNS setup is incomplete', { description: data.message })
       }
+      // An advisory record (MX) that could not be added doesn't keep the
+      // domain from being verified, so it must not leave it pending.
+      const required = data.results.filter((r) => !isAdvisoryDnsRecord(r))
+      if (required.every((r) => r.success)) verifyMutation.mutate()
     },
     onError: (err: Error) => {
       toast.error('Failed to setup DNS records', { description: err.message })
@@ -536,8 +538,9 @@ export function EmailDomainDetail() {
     onSuccess: () => {
       setProjectToAuthorize(null)
       queryClient.invalidateQueries({ queryKey: ['email-domain-projects', id] })
+      queryClient.invalidateQueries({ queryKey: ['email-domain-linked-projects'] })
       toast.success('Service authorized', {
-        description: 'Deployments in this service can now send from this domain.',
+        description: 'This service can now send from this domain and receive at addresses on it.',
       })
     },
     onError: (error: Error) => toast.error('Failed to authorize service', { description: error.message }),
@@ -553,6 +556,7 @@ export function EmailDomainDetail() {
     onSuccess: () => {
       setProjectToRevoke(null)
       queryClient.invalidateQueries({ queryKey: ['email-domain-projects', id] })
+      queryClient.invalidateQueries({ queryKey: ['email-domain-linked-projects'] })
       toast.success('Service access revoked')
     },
     onError: (error: Error) => toast.error('Failed to revoke service', { description: error.message }),
@@ -596,11 +600,17 @@ export function EmailDomainDetail() {
   }
 
   const hasDnsProviders = dnsProviders && dnsProviders.length > 0
-  const status = isSmtp
-    ? storedDomains?.find((d) => d.id === domain.id)?.status
-    : domain.status
+  const storedDomain = storedDomains?.find((d) => d.id === domain.id)
+  const status = isSmtp ? storedDomain?.status : domain.status
   const isSmtpStatusUnknown = isSmtp && status === undefined
   const isVerified = status === 'verified'
+  // What setup left out and can still be missing. The required records of a
+  // verified domain are in place, whoever added them. A refused advisory one
+  // stays explained: an MX is verified once it is there, also when the other
+  // MX values it was refused for still are, and the reason is nowhere else.
+  const leftOut = (dnsSetupResult?.results ?? []).filter(
+    (r) => !r.success && (isAdvisoryDnsRecord(r) || !isVerified)
+  )
   const noAuthorizedProjects =
     !isLoadingAuthorizations && !authorizationsError && authorizedProjects.length === 0
   // Advisory records (MX, DMARC) are excluded from the "N of M verified"
@@ -663,22 +673,28 @@ export function EmailDomainDetail() {
               </Callout>
             )}
 
+            {storedDomain && <SmtpDomainReviewNotice domains={[storedDomain]} />}
+
             {isSmtp && !isSmtpStatusUnknown && !isVerified && (
               <Callout tone="warning" title="Sending is paused">
                 <p>
                   Emails from {domain.domain} are captured, not delivered. Temps doesn&apos;t check DNS
-                  for SMTP domains — make sure the domain is verified at your SMTP provider, then
-                  enable sending.
+                  for SMTP domains{' '}
+                  {isAdmin
+                    ? '— make sure the domain is verified at your SMTP provider, then enable sending.'
+                    : 'and cannot tell who owns them, so an instance administrator enables sending.'}
                 </p>
-                <Button
-                  size="sm"
-                  className="mt-2"
-                  onClick={() => verifyMutation.mutate()}
-                  busy={verifyMutation.isPending}
-                  busyLabel="Enabling…"
-                >
-                  Enable sending
-                </Button>
+                {isAdmin && (
+                  <Button
+                    size="sm"
+                    className="mt-2"
+                    onClick={() => verifyMutation.mutate()}
+                    busy={verifyMutation.isPending}
+                    busyLabel="Enabling…"
+                  >
+                    Enable sending
+                  </Button>
+                )}
               </Callout>
             )}
 
@@ -805,7 +821,7 @@ export function EmailDomainDetail() {
             </Card>
             )}
 
-            {!isSmtp && !isVerified && (
+            {!isSmtp && (!isVerified || leftOut.length > 0) && (
               <>
                 {hasDnsProviders && (
                   <Card>
@@ -871,11 +887,13 @@ export function EmailDomainDetail() {
                           </Callout>
 
                           <div className="space-y-2">
-                            {dnsSetupResult.results.map((result, index) => (
+                            {dnsSetupResult.results
+                              .filter((r) => r.success || leftOut.includes(r))
+                              .map((result, index) => (
                               <div
                                 key={index}
                                 className={cn(
-                                  'flex items-center gap-2 rounded-md p-2 text-sm',
+                                  'flex flex-wrap items-center gap-2 rounded-md p-2 text-sm',
                                   result.success
                                     ? 'bg-success/10 text-success'
                                     : 'bg-destructive/10 text-destructive'
@@ -889,10 +907,10 @@ export function EmailDomainDetail() {
                                 <Badge variant="outline" className="text-xs">
                                   {result.record_type}
                                 </Badge>
-                                <span className="truncate font-mono text-xs">
+                                <span className="min-w-0 flex-1 font-mono text-xs [overflow-wrap:anywhere]">
                                   {result.name}
                                 </span>
-                                <span className="ml-auto text-xs">
+                                <span className="w-full text-xs [overflow-wrap:anywhere]">
                                   {result.message}
                                 </span>
                               </div>
@@ -904,31 +922,47 @@ export function EmailDomainDetail() {
                   </Card>
                 )}
 
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Manual DNS configuration</CardTitle>
-                    <CardDescription>
-                      Prefer to do it yourself? Add the records above in your DNS
-                      provider, then click <span className="font-medium">Verify DNS</span>.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent>
-                    <ol className="list-inside list-decimal space-y-1.5 text-sm text-muted-foreground">
-                      <li>
-                        Log in to your domain registrar or DNS provider (Cloudflare,
-                        Route53, GoDaddy, etc.)
-                      </li>
-                      <li>Navigate to the DNS management section</li>
-                      <li>Add each record shown above with the exact values</li>
-                      <li>
-                        Wait for DNS propagation (usually a few minutes, up to 48 hours)
-                      </li>
-                      <li>
-                        Come back here and click <span className="font-medium">Verify DNS</span>
-                      </li>
-                    </ol>
-                  </CardContent>
-                </Card>
+                {!isVerified && (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Manual DNS configuration</CardTitle>
+                      <CardDescription>
+                        Prefer to do it yourself? Set up the records above in your DNS
+                        provider, then click <span className="font-medium">Verify DNS</span>.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <ol className="list-inside list-decimal space-y-1.5 text-sm text-muted-foreground">
+                        <li>
+                          Log in to your domain registrar or DNS provider (Cloudflare,
+                          Route53, GoDaddy, etc.)
+                        </li>
+                        <li>Navigate to the DNS management section</li>
+                        <li>
+                          Add each record shown above that is missing, with the exact values
+                        </li>
+                        <li>
+                          If a name already has an SPF record (it starts with{' '}
+                          <code className="font-mono text-xs">v=spf1</code>), don&apos;t add
+                          a second one, which makes both invalid. Merge the value above into
+                          the existing record instead
+                        </li>
+                        {leftOut.length > 0 && (
+                          <li>
+                            For a record automatic setup could not add, follow its message
+                            above instead of adding it as shown
+                          </li>
+                        )}
+                        <li>
+                          Wait for DNS propagation (usually a few minutes, up to 48 hours)
+                        </li>
+                        <li>
+                          Come back here and click <span className="font-medium">Verify DNS</span>
+                        </li>
+                      </ol>
+                    </CardContent>
+                  </Card>
+                )}
               </>
             )}
 
@@ -943,7 +977,7 @@ export function EmailDomainDetail() {
                 Authorized services
               </CardTitle>
               <CardDescription>
-                Choose which service deployment tokens may send email from {domain.domain}.
+                Choose which services may send email from {domain.domain} and add receiving addresses on it.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">

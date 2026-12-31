@@ -324,3 +324,24 @@ test('the highlight leaves classes the element already had', () => {
   }
   expect(card.className).toBe('rounded-lg border')
 })
+
+test('a linked setting inside a folded group opens the group around it', () => {
+  const outer = document.createElement('details')
+  const inner = document.createElement('details')
+  const setting = document.createElement('div')
+  setting.id = 'folded-setting'
+  inner.append(setting)
+  outer.append(inner)
+  const other = document.createElement('details')
+  document.body.append(outer, other)
+  try {
+    expect(openSettingsSection('folded-setting')).toBe(true)
+    expect(outer.open).toBe(true)
+    expect(inner.open).toBe(true)
+    // A fold that does not hold the setting is left alone.
+    expect(other.open).toBe(false)
+  } finally {
+    outer.remove()
+    other.remove()
+  }
+})

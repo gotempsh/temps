@@ -152,6 +152,11 @@ impl AnalyticsTestUtils {
             preset: Set(temps_entities::preset::Preset::NextJs),
             deleted_at: Set(None),
             last_deployment: Set(None),
+            // The fixtures store visitor ids; a new project would otherwise
+            // start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         };
         let test_project = test_project.insert(db).await?; // Ignore if exists

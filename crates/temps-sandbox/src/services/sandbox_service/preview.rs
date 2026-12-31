@@ -14,7 +14,70 @@ pub struct PreviewAccessChange {
     pub sandbox: sandboxes::Model,
 }
 
+/// How many ports of one sandbox may get a preview certificate. Every one is
+/// an order against the certificate authority's weekly limit for the domain.
+pub(super) const MAX_PREVIEW_HOSTS_PER_SANDBOX: i64 = 20;
+
 impl SandboxService {
+    /// Note that someone with access asked for the preview of `port`, so the
+    /// proxy may get a certificate for its hostname (ADR-018). Only with
+    /// on-demand TLS enabled; anywhere else a certificate the operator
+    /// installed covers previews.
+    ///
+    /// Never fails the caller: the URL is right with or without it, and the
+    /// next one asked for tries again.
+    pub(super) async fn allow_preview_certificate(&self, sandbox_id: i32, port: u16) {
+        match self.platform_config.get_settings().await {
+            Ok(settings) if settings.on_demand_tls.enabled => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(
+                    sandbox_id,
+                    port,
+                    %error,
+                    "could not read whether on-demand TLS is enabled; the preview gets no \
+                     certificate from this request"
+                );
+                return;
+            }
+        }
+        if let Err(error) = self.record_preview_host(sandbox_id, port).await {
+            tracing::warn!(
+                sandbox_id,
+                port,
+                %error,
+                "could not record the preview hostname; it gets no certificate until its URL is \
+                 asked for again"
+            );
+        }
+    }
+
+    /// Insert the row, unless the sandbox has [`MAX_PREVIEW_HOSTS_PER_SANDBOX`]
+    /// already. The lock on the sandbox's row makes the count hold: two
+    /// requests for different ports would otherwise both read one below the
+    /// limit and both insert.
+    async fn record_preview_host(&self, sandbox_id: i32, port: u16) -> Result<(), sea_orm::DbErr> {
+        let txn = self.db.begin().await?;
+        sandboxes::Entity::find_by_id(sandbox_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO sandbox_preview_hosts (sandbox_id, port) \
+             SELECT $1, $2 \
+             WHERE (SELECT count(*) FROM sandbox_preview_hosts WHERE sandbox_id = $1) < $3 \
+             ON CONFLICT (sandbox_id, port) DO NOTHING",
+            [
+                sandbox_id.into(),
+                i32::from(port).into(),
+                MAX_PREVIEW_HOSTS_PER_SANDBOX.into(),
+            ],
+        ))
+        .await?;
+        txn.commit().await
+    }
+
     /// Compute preview URL parts once per call. Platform settings can
     /// change while the server is live (admin edits), so we don't cache.
     pub async fn preview_parts(&self) -> PreviewUrlParts {
@@ -199,10 +262,11 @@ impl SandboxService {
         // Ownership + validity check. The numeric id is intentionally
         // discarded — the preview URL never embeds it. No wake: building a
         // URL string does not need the container running.
-        let _ = self
+        let (_, sandbox_id) = self
             .resolve_for_no_wake(public_id_value, caller, SandboxAction::Read)
             .await?;
         let parts = self.preview_parts().await;
+        self.allow_preview_certificate(sandbox_id, port).await;
         self.report_first_preview_url();
         Ok(parts.url_for(public_id_value, port))
     }
@@ -285,6 +349,7 @@ impl SandboxService {
             })),
         )
         .await;
+        self.allow_preview_certificate(row.id, port).await;
         self.report_first_preview_url();
         Ok((url, expires_at))
     }

@@ -109,7 +109,9 @@ fn secret_mount_frontend_options(
         .as_ref()
         .and_then(|path| path.strip_prefix(&request.context_path).ok())
         .unwrap_or_else(|| Path::new("Dockerfile"));
-    let mut options = ImageBuildFrontendOptions::builder().dockerfile(dockerfile);
+    let mut options = ImageBuildFrontendOptions::builder()
+        .dockerfile(dockerfile)
+        .pull(request.pull_base_images);
     // The same labels as a build without secrets: ownership labels included,
     // so the orphan sweep can still recognise the image. Sorted, so the same
     // request always renders the same options.
@@ -172,21 +174,8 @@ async fn build_host_gateway(
     if desktop {
         return None;
     }
-    let gateway = match docker
-        .inspect_network(
-            "bridge",
-            None::<bollard::query_parameters::InspectNetworkOptions>,
-        )
-        .await
-    {
-        Ok(network) => network
-            .ipam
-            .and_then(|ipam| ipam.config)
-            .into_iter()
-            .flatten()
-            .filter_map(|config| config.gateway)
-            .filter_map(|gateway| gateway.parse::<std::net::IpAddr>().ok())
-            .find(std::net::IpAddr::is_ipv4),
+    let gateway = match super::network::default_bridge_gateway(docker).await {
+        Ok(gateway) => gateway,
         Err(error) => {
             debug!(image = %image_name, error = %error, "Could not inspect Docker's default bridge network");
             None
@@ -426,6 +415,7 @@ fn spawn_solve(
     image_name: String,
     options: bollard::grpc::build::ImageBuildFrontendOptions,
     context: bytes::Bytes,
+    registry_credentials: Option<HashMap<String, bollard::auth::DockerCredentials>>,
     build_ref: bollard::grpc::BuildRef,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
@@ -438,12 +428,18 @@ fn spawn_solve(
             .build()
             .map_err(|error| format!("could not start the build's runtime: {error}"))?;
         let outcome = runtime.block_on(async move {
+            let credentials = registry_credentials.as_ref().map(|credentials| {
+                credentials
+                    .iter()
+                    .map(|(registry, credential)| (registry.as_str(), credential.clone()))
+                    .collect::<HashMap<_, _>>()
+            });
             let build = bollard::grpc::driver::Build::docker_build(
                 bollard::grpc::driver::moby::Moby::new(&docker),
                 &image_name,
                 options,
                 bollard::grpc::build::ImageBuildLoadInput::Upload(context),
-                None,
+                credentials,
                 Some(build_ref),
             );
             tokio::select! {
@@ -569,6 +565,7 @@ impl DockerRuntime {
             request.image_name.clone(),
             options,
             context,
+            request.registry_credentials.docker_credentials(),
             build_ref,
         );
         tokio::pin!(solve);

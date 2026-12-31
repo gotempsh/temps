@@ -1,69 +1,43 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Getting a dump file out of a one-shot backup container without a host
-//! bind mount.
+//! Running a logical dump and storing it in S3.
 //!
-//! ## Why not a bind mount
+//! A dump that runs in a one-shot container is streamed: its command writes
+//! the compressed dump to standard output, which goes straight into the
+//! object one upload part at a time ([`stream_dump_to_s3`]). The dump is
+//! never a file, neither in the container nor on the Temps host, so its size
+//! costs no disk and no memory, and Docker may run in a VM or on another
+//! host.
 //!
-//! The logical-dump engines used to bind-mount a directory under
-//! `std::env::temp_dir()` into the sidecar and read the dump back from the
-//! same host path. That only works when the Docker daemon sees the host's
-//! filesystem. When Docker runs in a VM (Colima, Docker Desktop, Lima) or on
-//! a remote host, the bind source is created *inside the VM*: the sidecar
-//! writes its dump there, exits 0, and the Temps host finds nothing at the
-//! path. The leftover file then also breaks the next retry (`gzip: File
-//! exists`), because the host cannot delete a file that lives in the VM.
-//!
-//! ## What this module does instead
-//!
-//! - The sidecar writes into its **own** filesystem, under an
-//!   attempt-scoped directory ([`DumpAttempt::container_dir`]).
-//! - The container is created without `auto_remove`
-//!   ([`run_retained_one_shot`]), so its filesystem survives the command.
-//! - The dump is streamed out through the Docker archive API
-//!   (`GET /containers/{id}/archive`), un-tarred on the fly and written to an
-//!   attempt-scoped host file. Memory stays constant: chunks flow through a
-//!   bounded channel into a blocking tar reader that copies straight to disk
-//!   ([`copy_file_out_of_container`], shared with the provider crate).
-//! - The container is removed on every path; the host working directory is a
-//!   [`tempfile::TempDir`] owned by exactly one attempt and deleted on drop.
+//! A dump that runs as host processes, on a server without Docker, still
+//! goes through files in a [`DumpAttempt`]: a [`tempfile::TempDir`] owned by
+//! exactly one attempt and deleted on drop.
 //!
 //! Every attempt gets a fresh random id, so two attempts of the same backup
-//! never share a container name, a container path or a host path, and a file
-//! left behind by an earlier attempt (or by an older binary that used the
-//! bind mount) cannot collide with a new one.
+//! never share a container name or a host path, and nothing left behind by an
+//! earlier attempt can collide with a new one.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::execution::engine_v2::BackupError;
 use bollard::Docker;
-use temps_providers::externalsvc::container_download::read_file_tail;
-pub use temps_providers::externalsvc::container_download::{
-    copy_file_out_of_container, CopyOutFailure,
-};
+use temps_providers::externalsvc::container_dump::{upload_container_dump, ContainerDumpError};
+use temps_providers::externalsvc::s3_multipart::UploadTarget;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
-use super::oneshot::{run_retained_one_shot, OneShotError, OneShotSpec, RetainedOneShot};
-
-/// Root directory, inside the sidecar's own filesystem, under which each
-/// attempt writes its output. Never bind-mounted.
-const CONTAINER_WORK_ROOT: &str = "/tmp/temps-backup";
-/// Upper bound on the diagnostics carried in an error message.
-const MAX_DIAGNOSTIC_BYTES: usize = 4_000;
+use super::oneshot::{container_body, OneShotSpec};
 
 /// Failure of a logical dump that runs in a one-shot sidecar.
 ///
 /// The variants separate *where* the failure happened, because each has a
 /// different fix: the database tool failing ([`Self::Export`]), the dump not
-/// being readable by Temps after the tool succeeded ([`Self::DumpUnreadable`]),
-/// and the object-storage upload failing ([`Self::Upload`]).
+/// reaching Temps whole ([`Self::Stream`]), and the object-storage upload
+/// failing ([`Self::Upload`]).
 #[derive(Debug, thiserror::Error)]
 pub enum DumpCaptureError {
-    /// The backup was cancelled while the sidecar ran or the dump was being
-    /// copied out.
+    /// The backup was cancelled while the dump ran.
     #[error("{tool} backup cancelled")]
     Cancelled { tool: &'static str },
 
@@ -77,17 +51,6 @@ pub enum DumpCaptureError {
         backup_uuid: String,
         parent: String,
         reason: String,
-    },
-
-    /// Docker could not create, start or wait on the sidecar.
-    #[error("{tool} backup container '{container}' did not run to completion: {source}")]
-    Container {
-        tool: &'static str,
-        container: String,
-        /// Boxed: `OneShotError` carries a bollard error and would make every
-        /// `Result<_, DumpCaptureError>` large.
-        #[source]
-        source: Box<OneShotError>,
     },
 
     /// A dump that runs through `docker exec` in the service's own container
@@ -114,36 +77,16 @@ pub enum DumpCaptureError {
         stderr: String,
     },
 
-    /// The dump tool succeeded, but Temps could not read the file it wrote.
-    #[error(
-        "{tool} exported the backup, but Temps could not read the temporary file written by \
-         Docker. Copying '{container_path}' out of backup container '{container}' through the \
-         Docker API into '{host_path}' failed: {reason}. Check that the Docker daemon is \
-         reachable and that the Temps host has free space in its temporary directory, then retry."
-    )]
-    DumpUnreadable {
+    /// Docker could not run the sidecar, or its output did not arrive whole.
+    #[error("{tool} backup could not be streamed out of its container: {source}")]
+    Stream {
         tool: &'static str,
-        container: String,
-        container_path: String,
-        host_path: String,
-        reason: String,
+        #[source]
+        source: ContainerDumpError,
     },
 
-    /// The dump tool succeeded and the file was read, but it is empty.
-    #[error(
-        "{tool} exited successfully but wrote an empty dump to '{container_path}' in backup \
-         container '{container}'"
-    )]
-    EmptyDump {
-        tool: &'static str,
-        container: String,
-        container_path: String,
-    },
-
-    /// The dump was captured, but uploading it to object storage failed.
-    #[error(
-        "{tool} backup was captured, but uploading it to s3://{bucket}/{key} failed: {reason}"
-    )]
+    /// Uploading the dump to object storage failed.
+    #[error("{tool} backup failed: uploading it to s3://{bucket}/{key} failed: {reason}")]
     Upload {
         tool: &'static str,
         bucket: String,
@@ -213,10 +156,8 @@ impl From<DumpCaptureError> for BackupError {
                 permanent: false, ..
             }
             | DumpCaptureError::HostWorkdir { .. }
-            | DumpCaptureError::Container { .. }
             | DumpCaptureError::Export { .. }
-            | DumpCaptureError::DumpUnreadable { .. }
-            | DumpCaptureError::EmptyDump { .. } => BackupError::Failed {
+            | DumpCaptureError::Stream { .. } => BackupError::Failed {
                 reason: error.to_string(),
             },
         }
@@ -232,8 +173,6 @@ impl From<DumpCaptureError> for BackupError {
 /// postpones that deletion until the guard drops too.
 #[derive(Debug)]
 pub struct DumpAttempt {
-    backup_uuid: String,
-    attempt_id: String,
     host_dir: Arc<tempfile::TempDir>,
 }
 
@@ -250,17 +189,6 @@ pub struct WorkdirGuard {
 }
 
 impl DumpAttempt {
-    /// Start an attempt with its host directory under the OS temp dir. The
-    /// directory is only ever written by Temps itself (never bind-mounted),
-    /// so it does not need to be visible to Docker.
-    pub fn new(
-        tool: &'static str,
-        engine: &str,
-        backup_uuid: &str,
-    ) -> Result<Self, DumpCaptureError> {
-        Self::new_in(&std::env::temp_dir(), tool, engine, backup_uuid)
-    }
-
     /// Start an attempt with its host directory under `parent`.
     pub fn new_in(
         parent: &Path,
@@ -268,7 +196,7 @@ impl DumpAttempt {
         engine: &str,
         backup_uuid: &str,
     ) -> Result<Self, DumpCaptureError> {
-        let attempt_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let attempt_id = new_attempt_id();
         let host_dir = tempfile::Builder::new()
             .prefix(&format!(
                 "temps-{engine}-backup-{backup_uuid}-{attempt_id}-"
@@ -281,32 +209,8 @@ impl DumpAttempt {
                 reason: e.to_string(),
             })?;
         Ok(Self {
-            backup_uuid: backup_uuid.to_string(),
-            attempt_id,
             host_dir: Arc::new(host_dir),
         })
-    }
-
-    /// Random id of this attempt.
-    pub fn attempt_id(&self) -> &str {
-        &self.attempt_id
-    }
-
-    /// Container name for this attempt: unique per attempt, so a container
-    /// left over from a crashed attempt can never block the next one with a
-    /// "name already in use" conflict.
-    pub fn container_name(&self, prefix: &str) -> String {
-        format!("{prefix}-{}-{}", self.backup_uuid, self.attempt_id)
-    }
-
-    /// Directory inside the sidecar's own filesystem for this attempt.
-    pub fn container_dir(&self) -> String {
-        format!("{CONTAINER_WORK_ROOT}/{}", self.attempt_id)
-    }
-
-    /// Path of `file_name` inside [`Self::container_dir`].
-    pub fn container_path(&self, file_name: &str) -> String {
-        format!("{}/{file_name}", self.container_dir())
     }
 
     /// This attempt's host working directory.
@@ -333,163 +237,93 @@ impl DumpAttempt {
     }
 }
 
-/// What [`capture_dump`] should run and read back.
-#[derive(Debug)]
-pub struct CaptureRequest {
-    /// Human name of the dump tool's database, used in user-facing errors
-    /// (`"Redis"`, `"MongoDB"`, `"PostgreSQL"`).
-    pub tool: &'static str,
-    /// The sidecar. It must write its dump to `container_path`; it must not
-    /// rely on bind mounts for its output.
-    pub spec: OneShotSpec,
-    /// Absolute path of the dump inside the sidecar.
-    pub container_path: String,
-    /// Host path the dump is copied to. Must not exist yet.
-    pub host_path: PathBuf,
-    /// Optional `(container path, host path)` of a small diagnostics file the
-    /// command writes (for example a redirected stderr). Copied out only when
-    /// the command fails, and appended to the [`DumpCaptureError::Export`]
-    /// message.
-    pub failure_log: Option<(String, PathBuf)>,
+fn new_attempt_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
-/// Run the sidecar, then stream its dump out through the Docker archive API.
+/// Container name for one attempt of a backup: unique per attempt, so a
+/// container left over from a crashed attempt can never block the next one
+/// with a "name already in use" conflict.
+pub fn attempt_container_name(prefix: &str, backup_uuid: &str) -> String {
+    format!("{prefix}-{backup_uuid}-{}", new_attempt_id())
+}
+
+/// Run `spec` and stream its standard output into `bucket`/`key`; return the
+/// size. Its command must be a
+/// [`gzip_stdout_script`](temps_docker_util::dump_script::gzip_stdout_script).
 ///
-/// Returns the size of the host copy in bytes. The sidecar container is
-/// removed on every path, including cancellation.
-pub async fn capture_dump(
+/// A dump that fails, is cut short or is cancelled leaves no object, and the
+/// container is removed on every path.
+pub async fn stream_dump_to_s3(
     docker: &Docker,
-    request: CaptureRequest,
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    tool: &'static str,
+    spec: OneShotSpec,
     cancel: &CancellationToken,
 ) -> Result<u64, DumpCaptureError> {
-    let CaptureRequest {
-        tool,
-        spec,
-        container_path,
-        host_path,
-        failure_log,
-    } = request;
-    let container_name = spec.name.clone();
-
-    let RetainedOneShot { result, container } =
-        match run_retained_one_shot(docker, spec, cancel).await {
-            Ok(run) => run,
-            Err(OneShotError::Cancelled) => return Err(DumpCaptureError::Cancelled { tool }),
-            Err(source) => {
-                return Err(DumpCaptureError::Container {
-                    tool,
-                    container: container_name,
-                    source: Box::new(source),
-                })
-            }
-        };
-
-    let outcome = async {
-        if result.exit_code != 0 {
-            let mut stderr = bounded_tail(&result.stderr_tail, MAX_DIAGNOSTIC_BYTES);
-            if let Some((log_container_path, log_host_path)) = failure_log.as_ref() {
-                if let Some(log) = read_failure_log(
-                    docker,
-                    container.name(),
-                    log_container_path,
-                    log_host_path,
-                    cancel,
-                )
-                .await
-                {
-                    stderr = if stderr.is_empty() {
-                        log
-                    } else {
-                        format!("{log} (container stderr: {stderr})")
-                    };
-                }
-            }
-            return Err(DumpCaptureError::Export {
-                tool,
-                container: container_name.clone(),
-                exit_code: result.exit_code,
-                stderr,
-            });
+    let target = UploadTarget {
+        bucket,
+        key,
+        service: tool,
+        content_type: "application/x-gzip",
+    };
+    // Dropping the upload aborts it and removes the container.
+    tokio::select! {
+        _ = cancel.cancelled() => Err(DumpCaptureError::Cancelled { tool }),
+        stored = upload_container_dump(docker, client, target, &spec.name, container_body(&spec), None) => {
+            stored.map_err(|error| dump_error(tool, error))
         }
-
-        let size = copy_file_out_of_container(
-            docker,
-            container.name(),
-            &container_path,
-            &host_path,
-            cancel,
-        )
-        .await
-        .map_err(|failure| match failure {
-            CopyOutFailure::Cancelled => DumpCaptureError::Cancelled { tool },
-            CopyOutFailure::Failed(reason) => DumpCaptureError::DumpUnreadable {
-                tool,
-                container: container_name.clone(),
-                container_path: container_path.clone(),
-                host_path: host_path.display().to_string(),
-                reason,
-            },
-        })?;
-        if size == 0 {
-            return Err(DumpCaptureError::EmptyDump {
-                tool,
-                container: container_name.clone(),
-                container_path: container_path.clone(),
-            });
-        }
-        Ok(size)
     }
-    .await;
-
-    container.remove().await;
-    outcome
 }
 
-/// Copy the diagnostics file of a failed command, returning its bounded
-/// tail. Best effort: a missing file just means there is nothing to add.
-async fn read_failure_log(
+/// Run `spec` as [`stream_dump_to_s3`] does, keeping the dump in memory.
+#[cfg(test)]
+pub(super) async fn collect_dump(
     docker: &Docker,
-    container: &str,
-    container_path: &str,
-    host_path: &Path,
-    cancel: &CancellationToken,
-) -> Option<String> {
-    match copy_file_out_of_container(docker, container, container_path, host_path, cancel).await {
-        Ok(_) => match read_file_tail(host_path, MAX_DIAGNOSTIC_BYTES).await {
-            Ok(bytes) => Some(bounded_tail(
-                &String::from_utf8_lossy(&bytes),
-                MAX_DIAGNOSTIC_BYTES,
-            ))
-            .filter(|log| !log.is_empty()),
-            Err(e) => {
-                debug!(path = %host_path.display(), error = %e, "dump_capture: could not read copied failure log");
-                None
-            }
-        },
-        Err(failure) => {
-            debug!(
-                container,
-                container_path,
-                ?failure,
-                "dump_capture: no failure log to copy"
-            );
-            None
+    tool: &'static str,
+    spec: OneShotSpec,
+) -> Result<Vec<u8>, DumpCaptureError> {
+    use temps_providers::externalsvc::container_dump::stream_container_dump;
+    let (chunks, mut received) = tokio::sync::mpsc::channel(4);
+    let body = container_body(&spec);
+    let database_bytes = std::sync::atomic::AtomicU64::new(0);
+    let stream = stream_container_dump(docker, &spec.name, body, chunks, &database_bytes);
+    let collect = async {
+        let mut dump = Vec::new();
+        while let Some(chunk) = received.recv().await {
+            dump.extend_from_slice(&chunk);
         }
-    }
+        dump
+    };
+    let (size, dump) = tokio::join!(stream, collect);
+    let size = size.map_err(|error| dump_error(tool, error))?;
+    assert_eq!(size, dump.len() as u64);
+    Ok(dump)
 }
 
-/// Trim `value` and keep at most its last `max_bytes` bytes, on a UTF-8
-/// boundary.
-pub fn bounded_tail(value: &str, max_bytes: usize) -> String {
-    let trimmed = value.trim();
-    if trimmed.len() <= max_bytes {
-        return trimmed.to_string();
+fn dump_error(tool: &'static str, error: ContainerDumpError) -> DumpCaptureError {
+    match error {
+        ContainerDumpError::Failed {
+            container,
+            exit_code,
+            stderr,
+        } => DumpCaptureError::Export {
+            tool,
+            container,
+            exit_code,
+            stderr,
+        },
+        ContainerDumpError::Upload(error) => DumpCaptureError::Upload {
+            tool,
+            bucket: error.bucket,
+            key: error.key,
+            reason: error.reason,
+            permanent: false,
+        },
+        source => DumpCaptureError::Stream { tool, source },
     }
-    let mut start = trimmed.len() - max_bytes;
-    while !trimmed.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("…{}", &trimmed[start..])
 }
 
 #[cfg(test)]
@@ -524,23 +358,18 @@ mod tests {
         let second =
             DumpAttempt::new_in(parent.path(), "Redis", "redis", "b-uuid").expect("second");
 
-        assert_ne!(first.attempt_id(), second.attempt_id());
         assert_ne!(
-            first.container_name("temps-redis-backup"),
-            second.container_name("temps-redis-backup")
+            attempt_container_name("temps-pgdump", "b-uuid"),
+            attempt_container_name("temps-pgdump", "b-uuid")
         );
-        assert_ne!(first.container_dir(), second.container_dir());
         assert_ne!(first.host_dir(), second.host_dir());
         assert_ne!(
             first.host_path("dump.rdb.gz"),
             second.host_path("dump.rdb.gz")
         );
 
-        let name = first.container_name("temps-redis-backup");
-        assert!(name.starts_with("temps-redis-backup-b-uuid-"), "{name}");
-        assert!(first
-            .container_path("dump.rdb.gz")
-            .starts_with("/tmp/temps-backup/"));
+        let name = attempt_container_name("temps-pgdump", "b-uuid");
+        assert!(name.starts_with("temps-pgdump-b-uuid-"), "{name}");
         assert!(first.host_dir().starts_with(parent.path()));
     }
 
@@ -591,29 +420,22 @@ mod tests {
     // ── Error classification ─────────────────────────────────────────────
 
     #[test]
-    fn unreadable_dump_is_reported_as_a_readback_failure_not_a_redis_failure() {
-        let error = DumpCaptureError::DumpUnreadable {
-            tool: "Redis",
-            container: "temps-redis-backup-b-a".into(),
-            container_path: "/tmp/temps-backup/a/dump.rdb.gz".into(),
-            host_path: "/host/tmp/dump.rdb.gz".into(),
-            reason: "the Docker archive download failed: 404".into(),
-        };
+    fn a_dump_cut_short_is_a_retryable_stream_failure() {
+        let error = dump_error(
+            "PostgreSQL",
+            ContainerDumpError::Incomplete {
+                container: "temps-pgdump-b-a".into(),
+                received: 42,
+                expected: Some(100),
+            },
+        );
         let message = error.to_string();
-        assert!(message.starts_with(
-            "Redis exported the backup, but Temps could not read the temporary file written by Docker."
-        ));
-        for detail in [
-            "temps-redis-backup-b-a",
-            "/tmp/temps-backup/a/dump.rdb.gz",
-            "/host/tmp/dump.rdb.gz",
-            "404",
-        ] {
+        for detail in ["PostgreSQL", "temps-pgdump-b-a", "only 42 bytes", "of 100"] {
             assert!(message.contains(detail), "missing {detail}: {message}");
         }
         assert!(matches!(
             BackupError::from(error),
-            BackupError::Failed { reason } if reason.starts_with("Redis exported the backup")
+            BackupError::Failed { .. }
         ));
     }
 
@@ -629,7 +451,6 @@ mod tests {
         assert!(message.starts_with("Redis export failed"), "{message}");
         assert!(message.contains("exit code 1"));
         assert!(message.contains("Could not connect"));
-        assert!(!message.contains("could not read the temporary file"));
         assert!(matches!(
             BackupError::from(error),
             BackupError::Failed { .. }
@@ -681,32 +502,195 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn failure_log_tail_is_read_without_loading_the_whole_file() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("failure.log");
-        let mut log = "x".repeat(MAX_DIAGNOSTIC_BYTES * 50);
-        log.push_str("the real error");
-        std::fs::write(&path, &log).expect("write log");
+    // ── Streaming into a real S3 server ──────────────────────────────────
 
-        let tail = read_file_tail(&path, MAX_DIAGNOSTIC_BYTES)
-            .await
-            .expect("read tail");
-        assert!(tail.len() <= MAX_DIAGNOSTIC_BYTES + 4, "{}", tail.len());
-        assert!(String::from_utf8_lossy(&tail).ends_with("the real error"));
+    const TEST_IMAGE: &str = "gotempsh/postgres-walg:18-bookworm";
+    const BUCKET: &str = "dumps";
 
-        std::fs::write(&path, "short log").expect("write short log");
-        let short = read_file_tail(&path, MAX_DIAGNOSTIC_BYTES)
-            .await
-            .expect("read short");
-        assert_eq!(short, b"short log");
+    fn streamed_spec(image: &str, command: &str) -> OneShotSpec {
+        OneShotSpec {
+            image: image.to_string(),
+            name: attempt_container_name("temps-test-dump", "stream"),
+            engine: "test",
+            backup_id: 0,
+            entrypoint: vec!["sh".to_string(), "-c".to_string()],
+            cmd: vec![temps_docker_util::dump_script::gzip_stdout_script(command)],
+            env: vec![],
+            binds: vec![],
+            network_mode: None,
+            user: Some("root".to_string()),
+            stderr_watch: None,
+        }
     }
 
-    #[test]
-    fn bounded_tail_keeps_the_end_on_a_char_boundary() {
-        assert_eq!(bounded_tail("  short  ", 100), "short");
-        let tail = bounded_tail(&format!("{}END", "é".repeat(100)), 11);
-        assert!(tail.starts_with('…'));
-        assert!(tail.ends_with("END"));
+    /// What `key` left in the bucket: its object, and any unfinished upload.
+    async fn stored(client: &aws_sdk_s3::Client, key: &str) -> (Option<Vec<u8>>, usize) {
+        let object = match client.get_object().bucket(BUCKET).key(key).send().await {
+            Ok(object) => Some(object.body.collect().await.expect("body").to_vec()),
+            Err(error) => {
+                assert!(
+                    error.as_service_error().is_some_and(|e| e.is_no_such_key()),
+                    "{error:?}"
+                );
+                None
+            }
+        };
+        let uploads = client
+            .list_multipart_uploads()
+            .bucket(BUCKET)
+            .prefix(key)
+            .send()
+            .await
+            .expect("list uploads");
+        (object, uploads.uploads().len())
+    }
+
+    /// Only Docker's 404 proves that the container is gone.
+    async fn container_exists(docker: &Docker, name: &str) -> bool {
+        let inspected = docker
+            .inspect_container(
+                name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await;
+        match inspected {
+            Ok(_) => true,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => false,
+            Err(error) => panic!("inspecting container '{name}' failed: {error}"),
+        }
+    }
+
+    /// A dump larger than all the disk its container has is stored whole, and
+    /// one that fails or is cancelled part-way leaves nothing. Skips without
+    /// Docker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_streams_to_s3_without_touching_a_disk() {
+        use temps_providers::externalsvc::container_dump::DUMP_PART_SIZE;
+
+        use crate::test_rustfs::{
+            rustfs_container_request, wait_for_rustfs_ready, RUSTFS_ACCESS_KEY, RUSTFS_S3_PORT,
+            RUSTFS_SECRET_KEY,
+        };
+        use testcontainers::runners::AsyncRunner;
+
+        let docker = match Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                println!("Docker not available, skipping");
+                return;
+            }
+        };
+        let image = super::super::image_pull::ensure_image_pulled_v2(TEST_IMAGE, "test")
+            .await
+            .expect("pull")
+            .into_reference();
+        let server = rustfs_container_request().start().await.expect("RustFS");
+        let port = server
+            .get_host_port_ipv4(RUSTFS_S3_PORT)
+            .await
+            .expect("port");
+        wait_for_rustfs_ready(port).await.expect("ready");
+        let client = aws_sdk_s3::Client::from_conf(
+            super::super::v2_common::s3_config_builder(
+                "us-east-1",
+                true,
+                aws_sdk_s3::config::Credentials::new(
+                    RUSTFS_ACCESS_KEY,
+                    RUSTFS_SECRET_KEY,
+                    None,
+                    None,
+                    "test",
+                ),
+                Some(&format!("http://127.0.0.1:{port}")),
+            )
+            .build(),
+        );
+        client
+            .create_bucket()
+            .bucket(BUCKET)
+            .send()
+            .await
+            .expect("bucket");
+
+        // More than two upload parts of data that does not compress, in a
+        // container that can store 1 MiB.
+        const DUMP_BYTES: usize = 2 * DUMP_PART_SIZE + 5_000_000;
+        let spec = streamed_spec(&image, &format!("head -c {DUMP_BYTES} /dev/urandom"));
+        let mut body = container_body(&spec);
+        let host_config = body.host_config.as_mut().expect("host config");
+        host_config.readonly_rootfs = Some(true);
+        host_config.tmpfs = Some(std::collections::HashMap::from([(
+            "/tmp".to_string(),
+            "size=1m".to_string(),
+        )]));
+        let target = UploadTarget {
+            bucket: BUCKET,
+            key: "whole",
+            service: "test",
+            content_type: "application/x-gzip",
+        };
+        let size = upload_container_dump(&docker, &client, target, &spec.name, body, None)
+            .await
+            .expect("a dump needs no disk");
+        let (object, uploads) = stored(&client, "whole").await;
+        let object = object.expect("stored");
+        assert_eq!(object.len() as u64, size);
+        assert_eq!(uploads, 0);
+        let mut dump = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(object.as_slice()),
+            &mut dump,
+        )
+        .expect("a whole gzip stream");
+        assert_eq!(dump.len(), DUMP_BYTES);
+        assert!(!container_exists(&docker, &spec.name).await);
+
+        // Fails after parts of it were uploaded.
+        let spec = streamed_spec(
+            &image,
+            &format!(
+                "{{ head -c {DUMP_BYTES} /dev/urandom; echo 'server went away' >&2; (exit 3); }}"
+            ),
+        );
+        let name = spec.name.clone();
+        let cancel = CancellationToken::new();
+        let error = stream_dump_to_s3(&docker, &client, BUCKET, "failed", "Test", spec, &cancel)
+            .await
+            .expect_err("the dump failed");
+        assert!(
+            matches!(&error, DumpCaptureError::Export { exit_code: 3, stderr, .. }
+                if stderr.contains("server went away")),
+            "{error}"
+        );
+        assert_eq!(stored(&client, "failed").await, (None, 0));
+        assert!(!container_exists(&docker, &name).await);
+
+        // Cancelled while it runs: a dump that never ends on its own.
+        let spec = streamed_spec(&image, "cat /dev/urandom");
+        let name = spec.name.clone();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            stop.cancel();
+        });
+        let error = stream_dump_to_s3(&docker, &client, BUCKET, "cancelled", "Test", spec, &cancel)
+            .await
+            .expect_err("cancelled");
+        assert!(
+            matches!(error, DumpCaptureError::Cancelled { .. }),
+            "{error}"
+        );
+        // Both are cleaned up in the background.
+        for _ in 0..40 {
+            if !container_exists(&docker, &name).await
+                && stored(&client, "cancelled").await == (None, 0)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        panic!("a cancelled dump left its container or its upload behind");
     }
 }

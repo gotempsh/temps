@@ -138,6 +138,13 @@ pub async fn import_host_credentials(
     encryption: Arc<EncryptionService>,
     manager: Arc<GitProviderManager>,
 ) -> Result<(), HostImportError> {
+    if let Err(refusal) = manager.ensure_git_is_accepted().await {
+        tracing::info!(
+            event = "host_git_import_skipped",
+            reason = %refusal,
+        );
+        return Ok(());
+    }
     let Some(owner) = eligible_owner(db.as_ref()).await? else {
         tracing::info!(
             event = "host_git_import_skipped",

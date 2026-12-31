@@ -104,8 +104,17 @@ export class BlobError extends Error {
    * Create a BlobError for missing configuration
    */
   static missingConfig(field: string): BlobError {
+    const variables: Record<string, string> = {
+      apiUrl: 'TEMPS_API_URL',
+      projectId: 'TEMPS_PROJECT_ID',
+    };
+    const hint = field === 'projectId' ? ', or read the blob by the URL that put() and list() return' : '';
+    // The usual reason on Temps: the project has not allowed Blob.
+    const access = field in variables
+      ? ''
+      : ' On Temps, a project\'s apps get this token when Blob is allowed in its Settings, under Deployment tokens, and the token there is active; then deploy again.';
     return new BlobError(
-      `Missing required configuration: ${field}. Set ${field === 'apiUrl' ? 'TEMPS_API_URL' : 'TEMPS_API_TOKEN (or TEMPS_TOKEN)'} environment variable or pass it in config.`,
+      `Missing required configuration: ${field}. Set ${variables[field] ?? 'TEMPS_API_TOKEN (or TEMPS_TOKEN)'} environment variable or pass it in config${hint}.${access}`,
       { code: 'MISSING_CONFIG' }
     );
   }

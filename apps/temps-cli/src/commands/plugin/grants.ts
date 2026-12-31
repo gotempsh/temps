@@ -3,10 +3,15 @@
 import type { Command } from "commander";
 import { requireAuth } from "../../config/store.js";
 import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
+import { CliError } from "../../utils/errors.js";
+import { EXIT_FAILURE } from "../../utils/exit-status.js";
 
 /** A plugin command that cannot run as asked, with the reason to show. */
-export class PluginCommandError extends Error {
-  override name = "PluginCommandError";
+export class PluginCommandError extends CliError {
+  constructor(message: string, exitCode: number = EXIT_FAILURE) {
+    super(message, "PLUGIN_ERROR", exitCode);
+    this.name = "PluginCommandError";
+  }
 }
 
 /** A plugin name as Temps accepts it. */

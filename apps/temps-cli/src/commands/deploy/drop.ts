@@ -20,7 +20,7 @@ import {
 import type { EnvironmentResponse, ProjectResponse, SourceType } from '../../api/types.gen.js'
 import { requireAuth, config, credentials } from '../../config/store.js'
 import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
 import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
@@ -492,7 +492,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
         projectName: target.slug,
         staticFiles: candidate.isStatic,
       })
-      if (!result.success) process.exitCode = 1
+      markDeploymentResult(result)
     } else {
       success('Source deployment is running in the background.')
     }

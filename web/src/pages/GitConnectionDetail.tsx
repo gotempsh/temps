@@ -49,6 +49,7 @@ import type {
   ProviderResponse,
   RepositoryResponse,
 } from '@/api/client/types.gen'
+import { ConnectionScopeControl } from '@/components/git/ConnectionScopeControl'
 import { ProviderLogo } from '@/components/git/ProviderLogo'
 import {
   authorizationRejectedMessage,
@@ -420,6 +421,15 @@ export default function GitConnectionDetail() {
       ),
     },
     { label: 'Account type', value: connection.account_type || 'Unknown' },
+    {
+      label: 'Who can use it',
+      value: (
+        <ConnectionScopeControl
+          connection={connection}
+          onChanged={refreshConnection}
+        />
+      ),
+    },
     {
       label: 'Health',
       value: <HealthValue connection={connection} />,

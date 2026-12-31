@@ -8,8 +8,14 @@ import {
   wildcardBaseDomain,
   isProvisionedStatus,
   pendingProvisionHint,
+  removeTarget,
+  storedDomainName,
+  domainListColumns,
+  duplicateOfLabel,
+  removeByNameErrorMessage,
 } from './index.js'
-import type { AddressRecordPlan } from '../../api/types.gen.js'
+import type { AddressRecordPlan, DomainResponse } from '../../api/types.gen.js'
+import { createTable } from '../../ui/table.js'
 
 describe('wildcardBaseDomain', () => {
   test('strips the wildcard prefix', () => {
@@ -22,6 +28,18 @@ describe('wildcardBaseDomain', () => {
 
   test('only strips a leading wildcard, not one that appears elsewhere', () => {
     expect(wildcardBaseDomain('sub.*.example.com')).toBe('sub.*.example.com')
+  })
+})
+
+describe('storedDomainName', () => {
+  test('follow-up commands use the name the server stored, not the submitted spelling', () => {
+    expect(storedDomainName('App.Example.TEST.', { domain: 'app.example.test' })).toBe('app.example.test')
+    expect(storedDomainName('*.Example.TEST', { domain: '*.example.test' })).toBe('*.example.test')
+  })
+
+  test('falls back to the submitted name when the response carries none', () => {
+    expect(storedDomainName('app.example.test', undefined)).toBe('app.example.test')
+    expect(storedDomainName('app.example.test', { domain: '' })).toBe('app.example.test')
   })
 })
 
@@ -94,5 +112,98 @@ describe('pendingProvisionHint', () => {
     const hint = pendingProvisionHint('app.example.com', 2)
     expect(hint).toContain('DNS records')
     expect(hint).not.toContain('finalize')
+  })
+})
+
+describe('removeTarget', () => {
+  test('an id removes that row, a duplicate included', () => {
+    expect(removeTarget({ id: '13' })).toEqual({ kind: 'id', id: 13 })
+  })
+
+  test('a name removes the live domain of that name', () => {
+    expect(removeTarget({ domain: ' app.example.test ' })).toEqual({
+      kind: 'name',
+      domain: 'app.example.test',
+    })
+  })
+
+  test('exactly one of --domain and --id, and an id is a positive whole number', () => {
+    expect(() => removeTarget({})).toThrow('Pass --domain <name> or --id <id>')
+    expect(() => removeTarget({ domain: 'a.example.test', id: '1' })).toThrow('not both')
+    for (const id of ['0', '-1', '1.5', 'abc', '99999999999999999999']) {
+      expect(() => removeTarget({ id })).toThrow('--id must be a positive whole number')
+    }
+  })
+})
+
+describe('domains list', () => {
+  const domain = (overrides: Partial<DomainResponse>): DomainResponse =>
+    ({
+      id: 1,
+      domain: 'app.example.test',
+      status: 'active',
+      is_wildcard: false,
+      verification_method: 'http-01',
+      ...overrides,
+    }) as DomainResponse
+
+  const cells = (row: DomainResponse) =>
+    Object.fromEntries(
+      domainListColumns().map((column) => [
+        column.header,
+        String(column.accessor ? column.accessor(row) : row[column.key as keyof DomainResponse]),
+      ])
+    )
+
+  test('shows each ID and what a duplicate duplicates', () => {
+    const live = domain({ id: 7 })
+    const duplicate = domain({
+      id: 9,
+      domain: 'App.example.test',
+      status: 'failed',
+      superseded_at: '2026-12-01T00:00:00Z',
+      duplicate_of: 'app.example.test',
+      duplicate_of_id: 7,
+    })
+
+    expect(cells(live)).toMatchObject({ ID: '7', Domain: 'app.example.test', 'Duplicate of': '-' })
+    expect(cells(duplicate)).toMatchObject({
+      ID: '9',
+      Domain: 'App.example.test',
+      'Duplicate of': 'app.example.test (ID 7)',
+    })
+  })
+
+  test('prints a long ID in full, since `domains remove --id` takes it', () => {
+    const table = createTable([domain({ id: 1234567 })], domainListColumns(), { style: 'minimal' })
+    expect(table).toContain('1234567')
+  })
+
+  test('a duplicate whose live domain was deleted still reads as a duplicate', () => {
+    expect(duplicateOfLabel(domain({ superseded_at: '2026-12-01T00:00:00Z' }))).toBe('deleted domain')
+  })
+})
+
+describe('removeByNameErrorMessage', () => {
+  test('lists every row a name matches with the --id hint', () => {
+    const message = removeByNameErrorMessage('app.example.test', {
+      title: 'Domain Name Has Duplicates',
+      detail: 'app.example.test matches 2 domain rows',
+      rows: [
+        { id: 7, domain: 'app.example.test', status: 'active', live: true },
+        { id: 9, domain: 'App.example.test', status: 'failed', live: false },
+      ],
+    })
+
+    expect(message).toContain('nothing was removed')
+    expect(message).toContain('ID 7  app.example.test  active  live')
+    expect(message).toContain('ID 9  App.example.test  failed  duplicate')
+    expect(message).toContain('temps domains remove --id <id>')
+  })
+
+  test('any other error reads as the server sent it', () => {
+    expect(removeByNameErrorMessage('app.example.test', { detail: 'Domain not found' })).toBe(
+      'Domain not found'
+    )
   })
 })

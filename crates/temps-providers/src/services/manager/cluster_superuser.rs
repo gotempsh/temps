@@ -27,13 +27,13 @@
 //! error message or a command line.
 
 use crate::externalsvc::postgres_cluster::{
-    PostgresClusterService, SUPERUSER_APPLY_FAILED_EXIT, SUPERUSER_APPLY_STANDBY_EXIT,
-    SUPERUSER_APPLY_UNREACHABLE_EXIT,
+    SUPERUSER_APPLY_FAILED_EXIT, SUPERUSER_APPLY_STANDBY_EXIT, SUPERUSER_APPLY_UNREACHABLE_EXIT,
 };
 use crate::services::*;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use temps_service_protocol::ServiceOperation;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -816,15 +816,13 @@ impl SuperuserCredentials for ManagedClusterSuperuser<'_> {
             })?;
         let exec = tokio::time::timeout(
             REPAIR_TIMEOUT,
-            self.manager.exec_in_member_with_env(
+            self.manager.run_operation_in_member(
                 target,
-                PostgresClusterService::superuser_repair_command(),
-                None,
-                PostgresClusterService::superuser_repair_env(
-                    &self.login.username,
-                    &self.login.password,
-                    &self.login.database,
-                ),
+                &ServiceOperation::RepairClusterSuperuser {
+                    username: self.login.username.clone(),
+                    password: self.login.password.clone(),
+                    database: self.login.database.clone(),
+                },
             ),
         )
         .await

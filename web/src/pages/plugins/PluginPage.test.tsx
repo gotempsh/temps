@@ -21,6 +21,7 @@ import {
 } from 'react-router'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { PluginsContext } from '@/contexts/PluginsContext-shared'
+import { createSessionActivity, watchInput } from '@/lib/session-activity'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import type { PluginManifest } from '@/types/plugins'
 import { PluginPage } from './PluginPage'
@@ -190,6 +191,34 @@ test('a renewed address opens the plugin at the route it was last at', async () 
       '/api/x/reports/~renewed-ticket/ui/#/app/34/logs'
     )
   )
+})
+
+test('input inside the page counts as use of the console, from its own frame only', async () => {
+  const { container } = page({
+    'POST /x/plugins/reports/page': () => jsonResponse({ path: REPORTS_PAGE }),
+  })
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  let inputs = 0
+  const activity = createSessionActivity({ keepAlive: () => {} })
+  const stop = watchInput({ ...activity, input: () => (inputs += 1) })
+  const post = (source: MessageEventSource | null) =>
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'temps:input' },
+          origin: 'null',
+          source,
+        })
+      )
+    })
+  try {
+    post(window)
+    expect(inputs).toBe(0)
+    post(frameOf(container)?.contentWindow ?? null)
+    expect(inputs).toBe(1)
+  } finally {
+    stop()
+  }
 })
 
 test("one plugin's unavailable notice is not shown for the plugin opened next", async () => {

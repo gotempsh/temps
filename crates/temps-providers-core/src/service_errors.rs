@@ -8,6 +8,48 @@ use temps_core::problemdetails::Problem;
 use temps_core::DockerUnavailable;
 use thiserror::Error;
 
+/// What has a Docker container name that a service would take. For the server's
+/// log: whoever asked for the name may not be allowed to see that service, so no
+/// error message names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerNameOwner {
+    Service {
+        id: i32,
+        name: String,
+    },
+    /// A restore that is creating a new service, which has no row yet.
+    Restore {
+        restore_run_id: i32,
+        service_name: String,
+    },
+}
+
+impl std::fmt::Display for ContainerNameOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Service { id, name } => write!(f, "service '{name}' (id {id})"),
+            Self::Restore {
+                restore_run_id,
+                service_name,
+            } => write!(
+                f,
+                "service '{service_name}', which restore run {restore_run_id} is creating"
+            ),
+        }
+    }
+}
+
+/// What to do about a container name that is taken, for a service that has no
+/// container yet.
+pub const CHOOSE_ANOTHER_NAME: &str = "Choose another name";
+/// The same for a cluster that exists: it cannot be renamed.
+pub const RECREATE_WITH_ANOTHER_NAME: &str =
+    "Nothing was changed. Delete this cluster and create it again with another name";
+
+/// The same for the own name of a container that is being imported.
+pub const RENAME_THE_CONTAINER: &str = "It is the name of the container to import: rename that \
+     container with `docker rename`, or import another one";
+
 /// A short database reservation shared by every service-name writer,
 /// including restore admission and final clone registration.
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +63,12 @@ pub enum ServiceIdentityReservationError {
     },
     #[error("Service name '{name}' is reserved by restore run {restore_run_id}. Wait for that restore to finish or choose a unique name.")]
     Restoring { name: String, restore_run_id: i32 },
+    #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {CHOOSE_ANOTHER_NAME}.")]
+    ContainerNameTaken {
+        name: String,
+        container: String,
+        owner: ContainerNameOwner,
+    },
 }
 
 #[derive(Error, Debug)]
@@ -37,6 +85,10 @@ pub enum ExternalServiceError {
         source: Box<EngineError>,
     },
 
+    /// A plugin refuses the image named for a service, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
+
     #[error("Service {id} not found")]
     ServiceNotFound { id: i32 },
 
@@ -48,6 +100,24 @@ pub enum ExternalServiceError {
 
     #[error("Service name '{name}' is reserved by restore run {restore_run_id}. Wait for that restore to finish or choose a unique name.")]
     ServiceNameRestoreConflict { name: String, restore_run_id: i32 },
+
+    /// The replay of a dump writes into the service, or its end is unknown.
+    #[error("Restore run {restore_run_id} may still be writing into service {service_id}, so nothing was changed. Temps checks every minute whether it ended; try again then. Restarting the service also ends it.")]
+    RestoreMayBeWriting {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
+    /// Two services with different names can still derive the same container
+    /// name: `orders-1`, and member 1 of the cluster `orders`.
+    #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {advice}.")]
+    ServiceContainerNameConflict {
+        name: String,
+        container: String,
+        /// Boxed, like [`Self::Engine`]'s source.
+        owner: Box<ContainerNameOwner>,
+        advice: &'static str,
+    },
 
     #[error("Docker container '{container}' is being created by restore run {restore_run_id}. Wait for that restore to finish before importing an unowned container.")]
     ServiceContainerRestoreConflict {
@@ -70,6 +140,11 @@ pub enum ExternalServiceError {
         container: String,
         existing_service_id: i32,
     },
+
+    /// Also the answer for a container of something the caller may not see, so
+    /// that it does not tell one from the other.
+    #[error("There is no container '{container}' that you can import. Check its ID or name; if it belongs to a project you cannot open, or was created by Temps, ask an instance administrator")]
+    ImportContainerNotFound { container: String },
 
     #[error("Service with name '{name}' not found")]
     ServiceNotFoundByName { name: String },
@@ -221,6 +296,11 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// The service needs a certificate, and with this server's encryption key
+    /// the CA that signs it can neither be read nor made.
+    #[error("External service '{name}' cannot get its TLS certificate: {reason}")]
+    EncryptionKeyDoesNotFit { name: String, reason: String },
+
     /// A change was refused because carrying it out would leave the service
     /// running without the data it has: its container would be replaced by
     /// one on other storage, or a rename would start it on a new, empty
@@ -230,6 +310,23 @@ pub enum ExternalServiceError {
         service_id: i32,
         name: String,
         reason: String,
+    },
+
+    /// A change of settings was refused because it needs a new container and
+    /// the service runs on a worker node, whose container Temps does not
+    /// replace. Nothing was stored, and the service was not stopped.
+    #[error(
+        "Service {service_id} ('{name}') runs on worker node {node_id}, where Temps does not \
+         replace a service's container, and changing {settings} needs a new one. Nothing was \
+         changed and the service was not stopped. To use other values, take a backup, create a \
+         service with them on the node and restore into it"
+    )]
+    WorkerContainerFixed {
+        service_id: i32,
+        name: String,
+        node_id: i32,
+        /// The changed settings by name, never their values.
+        settings: String,
     },
 
     /// The service's container has no cluster resolver, so it cannot
@@ -354,6 +451,23 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// The removal of a member whose node is reachable was not admitted
+    /// because the failover monitor could not be read. The stored role is
+    /// `replica` for every data member, so only the monitor tells whether
+    /// this one is the primary. Nothing was changed.
+    #[error(
+        "Cannot remove member '{container_name}' (id {member_id}) of cluster service {service_id} \
+         while its failover monitor cannot be read: only the monitor can tell whether this member \
+         is the primary. Nothing was changed. Bring the monitor back, then remove the member. \
+         The monitor's error: {reason}"
+    )]
+    ClusterMemberRemovalNeedsMonitor {
+        service_id: i32,
+        member_id: i32,
+        container_name: String,
+        reason: String,
+    },
+
     /// The removal of a member was not admitted because the failover
     /// monitor could not be read again, under the removal's lock, to
     /// confirm the peers still protecting the cluster. Nothing was changed.
@@ -427,6 +541,9 @@ pub enum ExternalServiceError {
         timeout_secs: u64,
     },
 
+    #[error(transparent)]
+    SettingsRefused(#[from] temps_core::settings_refusal::SettingsWriteRefusal),
+
     #[error("Failed to delete service {id}: {reason}")]
     DeletionFailed { id: i32, reason: String },
 
@@ -471,6 +588,53 @@ pub enum ExternalServiceError {
         detail: String,
     },
 
+    /// The host policy of the worker the service runs on refused what was
+    /// asked of its agent (ADR-135). Nothing ran.
+    #[error("{source}")]
+    HostPolicyDenied {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
+
+    /// The node's agent has no such managed-service operation: it is older
+    /// than this control plane. This operation did not run (earlier steps of
+    /// the same request, on other nodes, may have), and the control plane has no
+    /// other way to ask: a command line of its own would bypass what the node
+    /// verifies.
+    #[error(
+        "Node '{node}' cannot run managed-service operation '{operation}': its agent is older \
+         than this control plane, and did not run it. Update the node's agent to this version and \
+         try again"
+    )]
+    ServiceOperationUnsupported {
+        node: String,
+        operation: &'static str,
+    },
+
+    /// A member's node does not run a step a switchover needs, and an earlier
+    /// step had already lifted an older fence from the target: unlike
+    /// [`Self::HostPolicyDenied`] and [`Self::ServiceOperationUnsupported`]
+    /// (one of which is the `source`), something ran.
+    #[error(
+        "The switchover to '{target}' did not start: {refusal}. The primary was not changed, but \
+         the read-only fence '{target}' kept from an earlier switchover was lifted"
+    )]
+    SwitchoverRefusedAfterLift {
+        target: String,
+        refusal: String,
+        #[source]
+        source: Box<ExternalServiceError>,
+    },
+
+    /// A stored value cannot be used in the command an operation runs in the
+    /// service's container. Nothing ran.
+    #[error("Container '{container}' was not touched: {source}")]
+    InvalidServiceOperation {
+        container: String,
+        #[source]
+        source: temps_service_protocol::ServiceOperationRefusal,
+    },
+
     /// The node a service (or one of its cluster members) runs on stopped
     /// sending heartbeats, so its data cannot be reached and nothing is sent
     /// to its agent. Raised instead of waiting for the agent to time out, so
@@ -500,6 +664,18 @@ pub enum ExternalServiceError {
     AgentUnanswered {
         node: String,
         route: String,
+        detail: String,
+    },
+
+    /// The node's agent turned a managed-service operation down for something
+    /// about the request itself: a parameter, the control plane's token, or a
+    /// container it does not have. Asking again gets the same answer.
+    #[error("Node '{node}' rejected '{operation}' ({status}): {detail}")]
+    ServiceOperationRejected {
+        node: String,
+        operation: &'static str,
+        /// The HTTP status of the agent's answer.
+        status: u16,
         detail: String,
     },
 
@@ -602,6 +778,31 @@ pub enum ExternalServiceError {
     },
 }
 
+impl ExternalServiceError {
+    /// Whether a managed-service operation was turned down before anything
+    /// ran in the container, for a reason another attempt will not change:
+    /// the worker's host policy, an agent without the operation, or a stored
+    /// value it cannot use. [`service_operation_refused`] is its HTTP answer.
+    pub fn refused_service_operation(&self) -> bool {
+        matches!(
+            self,
+            Self::HostPolicyDenied { .. }
+                | Self::ServiceOperationUnsupported { .. }
+                | Self::InvalidServiceOperation { .. }
+        )
+    }
+}
+
+impl ExternalServiceError {
+    /// Whether the answer to a managed-service operation says it did not run
+    /// and will not if asked again: it was refused (see
+    /// [`Self::refused_service_operation`]), or the agent rejected the request
+    /// itself. Unlike no answer, which leaves it open whether it ran.
+    pub fn answered_without_running(&self) -> bool {
+        self.refused_service_operation() || matches!(self, Self::ServiceOperationRejected { .. })
+    }
+}
+
 fn more_services(others: usize) -> String {
     match others {
         0 => String::new(),
@@ -634,6 +835,16 @@ impl From<ServiceIdentityReservationError> for ExternalServiceError {
             } => Self::ServiceNameRestoreConflict {
                 name,
                 restore_run_id,
+            },
+            ServiceIdentityReservationError::ContainerNameTaken {
+                name,
+                container,
+                owner,
+            } => Self::ServiceContainerNameConflict {
+                name,
+                container,
+                owner: Box::new(owner),
+                advice: CHOOSE_ANOTHER_NAME,
             },
         }
     }
@@ -699,6 +910,50 @@ impl From<sea_orm::TransactionError<ExternalServiceError>> for ExternalServiceEr
     }
 }
 
+/// The answer for a managed-service operation that was turned down before
+/// anything ran in the container (ADR-135 §5): the worker's host policy denies
+/// it (the same `403` a control plane denial gives), its agent is too old to
+/// have it, or a stored value cannot be used in it. Shared, so every endpoint
+/// that needs one of these operations answers alike.
+///
+/// Returns `None` for every other variant.
+pub fn service_operation_refused(error: &ExternalServiceError) -> Option<Problem> {
+    use temps_core::error_builder::{bad_request, conflict};
+    use ExternalServiceError as E;
+    if let E::HostPolicyDenied { source } = error {
+        return Some(Problem::from(source.clone()));
+    }
+    if let E::ServiceOperationUnsupported { node, operation } = error {
+        return Some(
+            conflict()
+                .title("Node Agent Update Required")
+                .detail(error.to_string())
+                .value("error_code", "NODE_AGENT_UPDATE_REQUIRED")
+                .value("node", node.as_str())
+                .value("operation", *operation)
+                .build(),
+        );
+    }
+    // The refusal's own answer, except that it cannot say nothing ran.
+    if let E::SwitchoverRefusedAfterLift { target, source, .. } = error {
+        return service_operation_refused(source).map(|problem| {
+            problem
+                .with_detail(error.to_string())
+                .with_value("fence_lifted_from", target.as_str())
+        });
+    }
+    if let E::InvalidServiceOperation { container, .. } = error {
+        return Some(
+            bad_request()
+                .title("Invalid Service Parameter")
+                .detail(error.to_string())
+                .value("container", container.as_str())
+                .build(),
+        );
+    }
+    None
+}
+
 /// The shared, uniform mapping for the two `ExternalServiceError` variants
 /// that both mean "this process cannot run containers here".
 ///
@@ -723,10 +978,12 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         }
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
+        | E::RestoreMayBeWriting { .. }
         | E::ServiceContainerRestoreConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }
@@ -734,6 +991,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -750,6 +1008,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -763,9 +1022,15 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
@@ -774,6 +1039,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
@@ -781,11 +1047,13 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
+        | E::SettingsRefused(_)
         | E::Engine { .. } => None,
     }
 }

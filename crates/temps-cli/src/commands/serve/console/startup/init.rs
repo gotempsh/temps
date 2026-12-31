@@ -34,6 +34,14 @@ pub(super) async fn initialize_plugins(
     }
     debug!("All plugins initialized successfully");
 
+    // Every plugin has reported what it enforces.
+    if let Some(rules) = plugin_manager
+        .service_context()
+        .get_service::<temps_config::plugin_rules::PluginRulesService>()
+    {
+        rules.log_unenforced().await;
+    }
+
     // Every plugin has had its chance to claim the DNS automation policy
     // slot. One nobody claimed gets the default policy (a zone the operator
     // put under automatic DNS may have its ACME DNS-01 records written

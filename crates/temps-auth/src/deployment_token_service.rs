@@ -397,11 +397,14 @@ mod tests {
                 permissions: Some(serde_json::json!(["visitors:enrich"])),
                 is_active: false, // Inactive!
                 expires_at: Some(expires_at),
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             .into_connection();
@@ -438,11 +441,14 @@ mod tests {
                 permissions: Some(serde_json::json!(["visitors:enrich"])),
                 is_active: true,
                 expires_at: Some(expired_at),
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             .into_connection();
@@ -478,11 +484,14 @@ mod tests {
             permissions: Some(serde_json::json!(["visitors:enrich", "emails:send"])),
             is_active: true,
             expires_at: Some(expires_at),
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,
             created_by: Some(1),
             sandbox_id: None,
+            auto_injected: false,
+            managed_purpose: None,
             encrypted_token: None,
         };
 
@@ -528,11 +537,14 @@ mod tests {
             permissions: Some(serde_json::json!(["visitors:enrich", "emails:send"])),
             is_active: true,
             expires_at: Some(expires_at),
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,
             created_by: Some(1),
             sandbox_id: None,
+            auto_injected: false,
+            managed_purpose: None,
             encrypted_token: None,
         };
 
@@ -593,11 +605,14 @@ mod tests {
                 permissions: Some(serde_json::json!(["*"])), // Full access
                 is_active: true,
                 expires_at: None, // No expiry
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             // For finding token again to update last_used_at
@@ -612,11 +627,14 @@ mod tests {
                 permissions: Some(serde_json::json!(["*"])),
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             // For the update
@@ -663,11 +681,14 @@ mod tests {
                 permissions: None, // Null permissions
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             // For finding token again to update last_used_at
@@ -682,11 +703,14 @@ mod tests {
                 permissions: None,
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             // For the update
@@ -732,11 +756,14 @@ mod tests {
                 permissions: Some(serde_json::json!(["*"])), // Explicit FullAccess
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             .append_query_results(vec![vec![temps_entities::deployment_tokens::Model {
@@ -750,11 +777,14 @@ mod tests {
                 permissions: Some(serde_json::json!(["*"])),
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             .append_exec_results(vec![MockExecResult {
@@ -799,11 +829,14 @@ mod tests {
                 permissions: None, // NULL
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             .append_query_results(vec![vec![temps_entities::deployment_tokens::Model {
@@ -817,11 +850,14 @@ mod tests {
                 permissions: None,
                 is_active: true,
                 expires_at: None,
+                rotated_at: None,
                 last_used_at: None,
                 created_at: now,
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
+                managed_purpose: None,
                 encrypted_token: None,
             }]])
             .append_exec_results(vec![MockExecResult {

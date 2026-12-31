@@ -59,6 +59,15 @@ pub enum DatabaseBackupError {
     RestoreAlreadyActive { service_id: i32, database: String },
 
     #[error(
+        "Restore run {restore_run_id} is writing into external service {service_id}, or may still \
+         be, so nothing was restored. Try again once that run says that it ended"
+    )]
+    ServiceBeingRestored {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
+    #[error(
         "A schedule already backs up database '{database}' on external service {service_id} for \
          project {project_id}; change that schedule instead"
     )]

@@ -87,6 +87,9 @@ fn access_problem(error: AccessProviderError) -> Problem {
         AccessProviderError::InUse { .. } | AccessProviderError::NeededToUndo { .. } => {
             (StatusCode::CONFLICT, "Cloudflare Access Token In Use")
         }
+        AccessProviderError::Unreadable { .. } => {
+            (StatusCode::BAD_GATEWAY, "Cloudflare Access Not Readable")
+        }
         AccessProviderError::Encryption { .. } | AccessProviderError::Database { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Cloudflare Access Token Error",

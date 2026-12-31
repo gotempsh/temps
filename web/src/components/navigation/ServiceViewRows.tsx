@@ -78,7 +78,7 @@ export function ServiceViewRows({
     retry: false,
     enabled: servedHere,
   })
-  const reach = health.data?.projects[String(service.id ?? 0)]?.reachable
+  const reach = health.data?.projects?.[String(service.id ?? 0)]?.reachable
   const domainsUrl = `${projectRoot(service.slug)}/domains`
   // Like every view's link, it keeps the environment chosen in the bar.
   const [searchParams] = useSearchParams()

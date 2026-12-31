@@ -113,6 +113,13 @@ pub(crate) struct StubLifecycle;
 
 #[async_trait]
 impl PostgresContainerLifecycle for StubLifecycle {
+    async fn check_target_image(
+        &self,
+        _image: &str,
+    ) -> Result<(), temps_core::WorkloadSourceError> {
+        Ok(())
+    }
+
     async fn container_name(&self, service_id: i32) -> Result<String, String> {
         Ok(format!("postgres-{service_id}"))
     }
@@ -169,6 +176,46 @@ pub(crate) fn server_config() -> temps_config::ServerConfig {
         clickhouse_user: None,
         clickhouse_password: None,
         docker_extra_networks: Vec::new(),
+    }
+}
+
+/// PostgreSQL cluster `id`, running, with nothing else set.
+pub(crate) fn postgres_cluster(id: i32) -> temps_entities::external_services::Model {
+    temps_entities::external_services::Model {
+        id,
+        name: "orders".to_string(),
+        service_type: "postgres".to_string(),
+        topology: "cluster".to_string(),
+        status: "running".to_string(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        node_id: None,
+        version: None,
+        slug: None,
+        config: None,
+        error_message: None,
+        health_status: None,
+        last_health_check_at: None,
+        last_health_error: None,
+        consecutive_health_failures: 0,
+        health_metadata: None,
+        metrics_enabled: false,
+        default_backup_provisioned: false,
+        created_by_user_id: None,
+        container_name: None,
+        continuous_archive_s3_source_id: None,
+        continuous_archive_pinned_at: None,
+        workload_mode: Default::default(),
+        log_ingest_lines_per_sec: None,
+        log_ingest_kib_per_sec: None,
+        healthcheck_interval_secs: None,
+        healthcheck_start_interval_secs: None,
+        healthcheck_start_period_secs: None,
+        healthcheck_timeout_secs: None,
+        healthcheck_retries: None,
+        claim_token: None,
+        claim_heartbeat_at: None,
+        requested_members: None,
     }
 }
 

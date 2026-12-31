@@ -4,18 +4,12 @@
 //! The `ImageBuilder` impl of [`DockerRuntime`] and the build-context packing
 //! it relies on.
 
-use super::build_dns::BuildDnsWatch;
-use super::build_failure::build_stream_error_text;
-use super::build_history::SecretHistoryCleanup;
 use super::build_limits::describe_build_memory_request;
-use super::build_output::{BuildOutput, StreamKey};
 use super::guards::{combine_extraction_and_cleanup, DockerContainerCleanupGuard};
-use super::secret_mounts::emit_buildkit_status;
 use super::static_archive::{
     static_archive_root, unpack_static_archive_stream, MAX_STATIC_ARCHIVE_STREAM_BYTES,
 };
 use super::DockerRuntime;
-use crate::build_timings::BuildStepTimer;
 use crate::{BuildRequest, BuildResult, BuilderError, ImageBuilder, ImageImportStream};
 use async_trait::async_trait;
 use bollard::{
@@ -29,9 +23,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
+use temps_docker_util::image_archive::{file_stream, load_under_one_name};
 use temps_network::primary_endpoint::NODE_ENDPOINT_HOST;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Write the build context under `root` into `archive` the way the Docker
 /// CLI sends it: paths the Dockerfile's ignore rules exclude are left out,
@@ -115,20 +110,52 @@ fn append_root_owned_entry<W: Write>(
     }
 }
 
+/// Makes BuildKit store what a later build can reuse in the image itself.
+const INLINE_CACHE_ARG: &str = "BUILDKIT_INLINE_CACHE";
+
 pub(super) fn docker_build_args(
     request: &BuildRequest,
     use_buildkit: bool,
 ) -> HashMap<String, String> {
-    let mut args = request.build_args.clone();
+    merged_build_args(
+        &request.build_args,
+        &request.build_args_buildkit,
+        use_buildkit,
+    )
+}
+
+fn merged_build_args(
+    build_args: &HashMap<String, String>,
+    buildkit_args: &HashMap<String, String>,
+    use_buildkit: bool,
+) -> HashMap<String, String> {
+    let mut args = build_args.clone();
     if use_buildkit {
-        args.extend(request.build_args_buildkit.clone());
+        args.extend(buildkit_args.clone());
         // Make images usable as cache_from seeds on another builder. Inline
         // metadata travels with the image; cache mounts remain local.
-        args.entry("BUILDKIT_INLINE_CACHE".to_string())
+        args.entry(INLINE_CACHE_ARG.to_string())
             .or_insert_with(|| "1".to_string());
     }
     args.retain(|_, value| !value.is_empty());
     args
+}
+
+/// Every set of arguments Docker may be given for a build with `build_args`
+/// and `buildkit_args`. Which one it is depends on the machine that builds:
+/// with BuildKit (the first), without it, or on a worker without it, which
+/// is sent both maps as one.
+pub fn possible_build_args(
+    build_args: &HashMap<String, String>,
+    buildkit_args: &HashMap<String, String>,
+) -> [HashMap<String, String>; 3] {
+    let mut as_one = build_args.clone();
+    as_one.extend(buildkit_args.clone());
+    [
+        merged_build_args(build_args, buildkit_args, true),
+        merged_build_args(build_args, buildkit_args, false),
+        merged_build_args(&as_one, &HashMap::new(), false),
+    ]
 }
 
 /// Label every image Temps builds carries, whoever asked for the build.
@@ -245,68 +272,19 @@ fn image_archive_client(docker: &Docker) -> Docker {
     docker.clone().with_timeout(IMAGE_ARCHIVE_CLIENT_TIMEOUT)
 }
 
+/// Every import into this server's Docker goes through here: an archive's own
+/// names never reach the image store, which all projects share.
 async fn import_stream_into_docker(
     docker: &Docker,
     image_stream: ImageImportStream,
     tag: &str,
 ) -> Result<String, BuilderError> {
-    let import_stream = image_archive_client(docker).import_image_stream(
-        bollard::query_parameters::ImportImageOptions {
-            quiet: false,
-            ..Default::default()
-        },
-        image_stream,
-        None,
-    );
-
-    let mut image_id = None;
-    let mut stream = std::pin::Pin::new(Box::new(import_stream));
-
-    while let Some(result) = futures::StreamExt::next(&mut stream).await {
-        match result {
-            Ok(info) => {
-                if let Some(stream_msg) = info.stream {
-                    info!(message = %stream_msg.trim(), "Docker image import progress");
-                    if stream_msg.contains("Loaded image:") {
-                        image_id = stream_msg
-                            .split("Loaded image: ")
-                            .nth(1)
-                            .map(|value| value.trim().to_string());
-                    }
-                }
-            }
-            Err(error) => {
-                return Err(BuilderError::Other(format!(
-                    "Failed to import image '{tag}' into Docker: {error}"
-                )));
-            }
-        }
-    }
-
-    let image_id = image_id.ok_or_else(|| {
-        BuilderError::Other(format!(
-            "Docker completed the import for image '{tag}' without reporting an image ID"
-        ))
-    })?;
-
-    let (repository, image_tag) = split_repository_and_tag(tag);
-
-    docker
-        .tag_image(
-            &image_id,
-            Some(TagImageOptions {
-                repo: Some(repository.to_string()),
-                tag: Some(image_tag.to_string()),
-            }),
-        )
+    load_under_one_name(&image_archive_client(docker), image_stream, tag)
         .await
-        .map_err(|error| {
-            BuilderError::Other(format!(
-                "Failed to tag imported Docker image '{tag}' from ID '{image_id}': {error}"
-            ))
-        })?;
-
-    Ok(image_id)
+        .map_err(|source| BuilderError::ImageArchive {
+            image: tag.to_string(),
+            source,
+        })
 }
 
 /// Stream `file` in fixed-size chunks, keeping `dir` (which contains it)
@@ -367,22 +345,6 @@ impl DockerRuntime {
             .and_then(|summary| summary.manifests.as_deref())
             .map(|manifests| manifest_platforms(manifests, scope))
             .unwrap_or_default()
-    }
-
-    async fn create_tar_context_body(
-        &self,
-        context_path: PathBuf,
-        dockerfile_path: Option<PathBuf>,
-    ) -> Result<ImageImportStream, BuilderError> {
-        let file = self
-            .write_tar_context_file(context_path, dockerfile_path)
-            .await?;
-        // Read back in bounded chunks rather than a Vec.
-        let file = tokio::fs::File::from_std(file);
-        Ok(Box::pin(
-            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
-                .map(|result| result.map(|chunk| chunk.freeze())),
-        ))
     }
 
     /// The build context as a tar, in a file without a name: the kernel frees
@@ -475,6 +437,168 @@ impl DockerRuntime {
             source_path,
         ))
     }
+
+    /// Build an image, on the BuildKit network mode `buildkit_network`
+    /// ("default", "host" or "none", the only ones BuildKit supports).
+    async fn run_build(
+        &self,
+        request_with_callback: crate::BuildRequestWithCallback,
+        buildkit_network: &str,
+    ) -> Result<BuildResult, BuilderError> {
+        // Cheap when already known (a `OnceLock` read); one `docker info` when
+        // discovery failed earlier. Doing it here means a daemon that wasn't up
+        // at boot — or a `DOCKER_HOST` pointing at another architecture — is
+        // reflected in the platform this build defaults to.
+        let _ = self.refresh_daemon_platform().await;
+
+        let request = request_with_callback.request;
+        let log_callback = request_with_callback.log_callback;
+        let output_secrets = request_with_callback.output_secrets;
+
+        // BuildKit is automatically detected and enabled if supported by Docker daemon
+        // The standard Docker build API will use BuildKit when available (Docker 18.09+)
+        info!(
+            "Building image {} (BuildKit: {})",
+            request.image_name,
+            if self.use_buildkit {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+
+        // Gate on the build concurrency semaphore when one is configured.
+        // The permit is held for the entire build duration — dropped at end
+        // of function via `_build_permit` so the next queued build can
+        // start as soon as this one finishes (success OR failure). When no
+        // semaphore is set (worker nodes, tests), builds run unbounded as
+        // before.
+        let _build_permit = if let Some(gate) = self.build_limits.gate() {
+            if gate.is_full() {
+                info!(
+                    "Build for {} queued: all build slots in use, waiting for a slot",
+                    request.image_name
+                );
+                if let Some(ref cb) = log_callback {
+                    cb("[BUILD QUEUED] Waiting for an available build slot...".to_string()).await;
+                }
+            }
+            Some(gate.acquire().await)
+        } else {
+            None
+        };
+
+        let start_time = Instant::now();
+
+        self.ensure_network_exists()
+            .await
+            .map_err(|e| BuilderError::Other(format!("Network setup failed: {}", e)))?;
+
+        info!(
+            "Building image {} from context: {:?}",
+            request.image_name, request.context_path
+        );
+
+        if !request.build_secrets.is_empty() {
+            return self
+                .build_image_with_secret_mounts(request, log_callback, output_secrets, start_time)
+                .await;
+        }
+
+        // Prepare build options using Bollard
+        let build_args = docker_build_args(&request, self.use_buildkit);
+
+        // Resolve effective build caps from settings (or fall back to the
+        // legacy 50%-of-host heuristic when no override is set). The memory
+        // value is reduced to what the API accepts, with a warning, in
+        // `effective_build_memory`.
+        let configured_caps = self.build_limits.resource_caps();
+        let (memory_bytes, cpu_quota_us, cpu_period_us) =
+            Self::resolve_build_resource_caps_for(configured_caps);
+        let memory_i32 = self.effective_build_memory(
+            memory_bytes,
+            configured_caps.is_some(),
+            &request.image_name,
+        );
+        info!(
+            "{}",
+            describe_build_memory_request(&request.image_name, memory_i32, self.use_buildkit)
+        );
+
+        let labels = image_labels(&request);
+
+        let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
+        let build_options = bollard::query_parameters::BuildImageOptions {
+            dockerfile: request
+                .dockerfile_path
+                .as_ref()
+                .and_then(|p| p.strip_prefix(&request.context_path).ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Dockerfile".to_string()),
+            t: Some(request.image_name.clone()),
+            buildargs: Some(build_args),
+            cachefrom: Some(request.cache_from.clone()),
+            pull: request.pull_base_images.then(|| "true".to_string()),
+            labels: Some(labels),
+            extrahosts,
+            networkmode: if self.use_buildkit {
+                Some(buildkit_network.to_string())
+            } else {
+                // Legacy builder supports custom networks
+                Some(self.network_name.clone())
+            },
+            platform: request
+                .platform
+                .clone()
+                .unwrap_or_else(|| self.detect_native_platform()),
+            memory: Some(memory_i32),
+            cpuquota: Some(cpu_quota_us),
+            cpuperiod: Some(cpu_period_us),
+            version: if self.use_buildkit {
+                BuilderVersion::BuilderBuildKit
+            } else {
+                BuilderVersion::BuilderV1
+            },
+            ..Default::default()
+        };
+
+        self.run_docker_build(
+            &docker,
+            build_options,
+            &request,
+            &output_secrets,
+            log_callback,
+            start_time,
+        )
+        .await?;
+
+        let build_duration = start_time.elapsed().as_millis() as u64;
+
+        // Get image info
+        let images = docker
+            .list_images(Some(bollard::query_parameters::ListImagesOptions {
+                filters: {
+                    let mut filters = HashMap::new();
+                    filters.insert("reference".to_string(), vec![request.image_name.clone()]);
+                    Some(filters)
+                },
+                ..Default::default()
+            }))
+            .await
+            .map_err(|e| BuilderError::Other(format!("Failed to get image info: {}", e)))?;
+
+        let image = images
+            .first()
+            .ok_or_else(|| BuilderError::Other("Built image not found".to_string()))?;
+
+        Ok(BuildResult {
+            image_id: image.id.clone(),
+            image_name: request.image_name,
+            size_bytes: image.size as u64,
+            build_duration_ms: build_duration,
+        })
+    }
 }
 
 #[async_trait]
@@ -511,523 +635,28 @@ impl ImageBuilder for DockerRuntime {
                 )));
             }
         }
-        let (repo, image_tag) = split_repository_and_tag(tag);
-        docker
-            .tag_image(
-                reference,
-                Some(TagImageOptions {
-                    repo: Some(repo.into()),
-                    tag: Some(image_tag.into()),
-                }),
-            )
-            .await
-            .map_err(|error| {
-                BuilderError::Other(format!(
-                    "Cannot tag registry image '{reference}' as '{tag}': {error}"
-                ))
-            })?;
-        Ok(())
+        // The pull itself stored the image under `reference`. A digest cannot
+        // be used as a tag, so tagging it as itself would fail.
+        if tag == reference {
+            return Ok(());
+        }
+        self.tag_image(reference, tag).await
     }
 
     async fn build_image(&self, request: BuildRequest) -> Result<BuildResult, BuilderError> {
-        // Cheap when already known (a `OnceLock` read); one `docker info` when
-        // discovery failed earlier. Doing it here means a daemon that wasn't up
-        // at boot — or a `DOCKER_HOST` pointing at another architecture — is
-        // reflected in the platform this build defaults to.
-        let _ = self.refresh_daemon_platform().await;
-
-        // BuildKit is automatically detected and enabled if supported by Docker daemon
-        // The standard Docker build API will use BuildKit when available (Docker 18.09+)
-        info!(
-            "Building image {} (BuildKit: {})",
-            request.image_name,
-            if self.use_buildkit {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-
-        // Gate on the build concurrency semaphore when one is configured.
-        // The permit is held for the entire build duration — dropped at end
-        // of function via `_build_permit` so the next queued build can
-        // start as soon as this one finishes (success OR failure). When no
-        // semaphore is set (worker nodes, tests), builds run unbounded as
-        // before.
-        let _build_permit = if let Some(gate) = self.build_limits.gate() {
-            if gate.is_full() {
-                info!(
-                    "Build for {} queued: all build slots in use, waiting for a slot",
-                    request.image_name
-                );
-            }
-            Some(gate.acquire().await)
-        } else {
-            None
+        let request = crate::BuildRequestWithCallback {
+            request,
+            log_callback: None,
+            output_secrets: Default::default(),
         };
-
-        let start_time = Instant::now();
-
-        self.ensure_network_exists()
-            .await
-            .map_err(|e| BuilderError::Other(format!("Network setup failed: {}", e)))?;
-
-        info!(
-            "Building image {} from context: {:?}",
-            request.image_name, request.context_path
-        );
-
-        if !request.build_secrets.is_empty() {
-            return self
-                .build_image_with_secret_mounts(request, None, Default::default(), start_time)
-                .await;
-        }
-
-        // Create tar archive body from build context
-        let tar_body = self
-            .create_tar_context_body(
-                request.context_path.clone(),
-                request.dockerfile_path.clone(),
-            )
-            .await?;
-
-        // Prepare build options using Bollard
-        let build_args = docker_build_args(&request, self.use_buildkit);
-
-        // Resolve effective build caps from settings (or fall back to the
-        // legacy 50%-of-host heuristic when no override is set). The memory
-        // value is reduced to what the API accepts, with a warning, in
-        // `effective_build_memory`.
-        let configured_caps = self.build_limits.resource_caps();
-        let (memory_bytes, cpu_quota_us, cpu_period_us) =
-            Self::resolve_build_resource_caps_for(configured_caps);
-        let memory_i32 = self.effective_build_memory(
-            memory_bytes,
-            configured_caps.is_some(),
-            &request.image_name,
-        );
-        info!(
-            "{}",
-            describe_build_memory_request(&request.image_name, memory_i32, self.use_buildkit)
-        );
-
-        let labels = image_labels(&request);
-        let docker = self.require_docker_for_build()?;
-        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
-        let build_options = bollard::query_parameters::BuildImageOptions {
-            dockerfile: request
-                .dockerfile_path
-                .as_ref()
-                .and_then(|p| p.strip_prefix(&request.context_path).ok())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Dockerfile".to_string()),
-            t: Some(request.image_name.clone()),
-            buildargs: Some(build_args),
-            cachefrom: Some(request.cache_from.clone()),
-            labels: Some(labels),
-            extrahosts,
-            networkmode: if self.use_buildkit {
-                // BuildKit only supports "default", "host", or "none"
-                Some("host".to_string())
-            } else {
-                // Legacy builder supports custom networks
-                Some(self.network_name.clone())
-            },
-            platform: request
-                .platform
-                .clone()
-                .unwrap_or_else(|| self.detect_native_platform()),
-            memory: Some(memory_i32),
-            cpuquota: Some(cpu_quota_us),
-            cpuperiod: Some(cpu_period_us),
-            version: if self.use_buildkit {
-                BuilderVersion::BuilderBuildKit
-            } else {
-                BuilderVersion::BuilderV1
-            },
-            session: if self.use_buildkit {
-                // Generate unique session ID for BuildKit to avoid conflicts
-                Some(uuid::Uuid::new_v4().to_string())
-            } else {
-                None
-            },
-            ..Default::default()
-        };
-
-        // Open log file for streaming
-        let mut log_file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&request.log_path)
-            .await
-            .map_err(BuilderError::IoError)?;
-
-        let build_start = self.sample_build_start();
-        let mut build_stream = docker.build_image(
-            build_options,
-            None,
-            Some(bollard::body_try_stream(tar_body)),
-        );
-
-        // Stream build output and write to log
-        let mut step_timer = BuildStepTimer::new();
-        let mut dns_watch = BuildDnsWatch::default();
-        let mut build_error = None;
-        while let Some(build_info) = build_stream.next().await {
-            match build_info {
-                Ok(info) => {
-                    if let Some(stream) = info.stream {
-                        let _ = log_file.write_all(stream.as_bytes()).await;
-                        debug!("Build: {}", stream.trim());
-                        dns_watch.observe_stream(&stream);
-                    }
-                    if let Some(bollard::models::BuildInfoAux::BuildKit(ref res)) = info.aux {
-                        step_timer.observe_vertices(&res.vertexes);
-                        for log in &res.logs {
-                            dns_watch.observe(
-                                &log.vertex,
-                                log.stream,
-                                &String::from_utf8_lossy(&log.msg),
-                            );
-                        }
-                    }
-                    if let Some(error_detail) = info.error_detail {
-                        let error = error_detail
-                            .message
-                            .unwrap_or_else(|| "Unknown build error".to_string());
-                        error!("Build error: {}", error);
-                        let _ = log_file
-                            .write_all(format!("ERROR: {}\n", error).as_bytes())
-                            .await;
-                        let (err, log_notes) = self.classify_build_failure(
-                            error,
-                            &build_start,
-                            i64::from(memory_i32),
-                            &dns_watch,
-                        );
-                        if let Some(line) = log_notes {
-                            let _ = log_file.write_all(line.as_bytes()).await;
-                        }
-                        build_error = Some(err);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    // `BuilderError::BuildFailed` adds the "Build failed:"
-                    // prefix itself; passing it in too doubled it.
-                    let error_text = build_stream_error_text(&e);
-                    error!("Build failed: {}", error_text);
-                    let _ = log_file
-                        .write_all(format!("ERROR: Build failed: {}\n", error_text).as_bytes())
-                        .await;
-                    let (err, log_notes) = self.classify_build_failure(
-                        error_text,
-                        &build_start,
-                        i64::from(memory_i32),
-                        &dns_watch,
-                    );
-                    if let Some(line) = log_notes {
-                        let _ = log_file.write_all(line.as_bytes()).await;
-                    }
-                    build_error = Some(err);
-                    break;
-                }
-            }
-        }
-
-        if let Some(summary) = step_timer.summary(start_time.elapsed()) {
-            info!(image = %request.image_name, "Build step timings\n{}", summary.trim_end());
-            let _ = log_file.write_all(summary.as_bytes()).await;
-        }
-        let _ = log_file.flush().await;
-
-        if let Some(error) = build_error {
-            return Err(error);
-        }
-
-        let build_duration = start_time.elapsed().as_millis() as u64;
-
-        // Get image info for size
-        let images = docker
-            .list_images(Some(bollard::query_parameters::ListImagesOptions {
-                filters: {
-                    let mut filters = HashMap::new();
-                    filters.insert("reference".to_string(), vec![request.image_name.clone()]);
-                    Some(filters)
-                },
-                ..Default::default()
-            }))
-            .await
-            .map_err(|e| BuilderError::Other(format!("Failed to get image info: {}", e)))?;
-
-        let image = images
-            .first()
-            .ok_or_else(|| BuilderError::Other("Built image not found".to_string()))?;
-
-        Ok(BuildResult {
-            image_id: image.id.clone(),
-            image_name: request.image_name,
-            size_bytes: image.size as u64,
-            build_duration_ms: build_duration,
-        })
+        self.run_build(request, "host").await
     }
 
     async fn build_image_with_callback(
         &self,
         request_with_callback: crate::BuildRequestWithCallback,
     ) -> Result<BuildResult, BuilderError> {
-        // See `build_image`: refresh before defaulting to a platform.
-        let _ = self.refresh_daemon_platform().await;
-
-        let request = request_with_callback.request;
-        let log_callback = request_with_callback.log_callback;
-        let output_secrets = request_with_callback.output_secrets;
-
-        // BuildKit is automatically detected and enabled if supported by Docker daemon
-        // The standard Docker build API will use BuildKit when available (Docker 18.09+)
-        info!(
-            "Building image {} with callback (BuildKit: {})",
-            request.image_name,
-            if self.use_buildkit {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-
-        // Gate on the build concurrency semaphore (see build_image above for
-        // the rationale). This is the path the workflow executor actually
-        // uses, so the semaphore would be ineffective without this branch.
-        let _build_permit = if let Some(gate) = self.build_limits.gate() {
-            if gate.is_full() {
-                info!(
-                    "Build for {} queued: all build slots in use, waiting for a slot",
-                    request.image_name
-                );
-                if let Some(ref cb) = log_callback {
-                    cb("[BUILD QUEUED] Waiting for an available build slot...".to_string()).await;
-                }
-            }
-            Some(gate.acquire().await)
-        } else {
-            None
-        };
-
-        let start_time = Instant::now();
-
-        self.ensure_network_exists()
-            .await
-            .map_err(|e| BuilderError::Other(format!("Network setup failed: {}", e)))?;
-
-        info!(
-            "Building image {} from context: {:?} with log callback",
-            request.image_name, request.context_path
-        );
-
-        if !request.build_secrets.is_empty() {
-            return self
-                .build_image_with_secret_mounts(request, log_callback, output_secrets, start_time)
-                .await;
-        }
-
-        // Create tar archive body from build context
-        let tar_body = self
-            .create_tar_context_body(
-                request.context_path.clone(),
-                request.dockerfile_path.clone(),
-            )
-            .await?;
-
-        // Prepare build options using Bollard
-        let build_args = docker_build_args(&request, self.use_buildkit);
-
-        let configured_caps = self.build_limits.resource_caps();
-        let (memory_bytes, cpu_quota_us, cpu_period_us) =
-            Self::resolve_build_resource_caps_for(configured_caps);
-        let memory_i32 = self.effective_build_memory(
-            memory_bytes,
-            configured_caps.is_some(),
-            &request.image_name,
-        );
-        info!(
-            "{}",
-            describe_build_memory_request(&request.image_name, memory_i32, self.use_buildkit)
-        );
-
-        let labels = image_labels(&request);
-
-        let docker = self.require_docker_for_build()?;
-        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
-        let build_options = bollard::query_parameters::BuildImageOptions {
-            dockerfile: request
-                .dockerfile_path
-                .as_ref()
-                .and_then(|p| p.strip_prefix(&request.context_path).ok())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Dockerfile".to_string()),
-            t: Some(request.image_name.clone()),
-            buildargs: Some(build_args),
-            cachefrom: Some(request.cache_from.clone()),
-            labels: Some(labels),
-            extrahosts,
-            networkmode: if self.use_buildkit {
-                // BuildKit only supports "default", "host", or "none"
-                Some("default".to_string())
-            } else {
-                // Legacy builder supports custom networks
-                Some(self.network_name.clone())
-            },
-            platform: request
-                .platform
-                .clone()
-                .unwrap_or_else(|| self.detect_native_platform()),
-            memory: Some(memory_i32),
-            cpuquota: Some(cpu_quota_us),
-            cpuperiod: Some(cpu_period_us),
-            version: if self.use_buildkit {
-                BuilderVersion::BuilderBuildKit
-            } else {
-                BuilderVersion::BuilderV1
-            },
-            session: if self.use_buildkit {
-                // Generate unique session ID for BuildKit to avoid conflicts
-                Some(uuid::Uuid::new_v4().to_string())
-            } else {
-                None
-            },
-            ..Default::default()
-        };
-
-        // Every sink of the build's output masks its secret values.
-        let mut output = BuildOutput::open(
-            &request.log_path,
-            log_callback,
-            output_secrets.redactor.clone(),
-        )
-        .await?;
-        let legacy_stream: StreamKey = (String::new(), 0);
-
-        // Execute build using Bollard
-        let build_start = self.sample_build_start();
-        let history_cleanup = self
-            .use_buildkit
-            .then(|| SecretHistoryCleanup::new(&request, &output_secrets));
-        let mut build_stream = docker.build_image(
-            build_options,
-            None,
-            Some(bollard::body_try_stream(tar_body)),
-        );
-
-        // Stream build output and write to log and callback
-        let mut step_timer = BuildStepTimer::redacting(output_secrets.redactor.clone());
-        let mut dns_watch = BuildDnsWatch::default();
-        let mut build_error = None;
-        while let Some(build_info) = build_stream.next().await {
-            match build_info {
-                Ok(info) => {
-                    if let Some(stream) = info.stream {
-                        dns_watch.observe_stream(&stream);
-                        output.chunk(legacy_stream.clone(), &stream).await;
-                    }
-                    if let Some(bollard::models::BuildInfoAux::BuildKit(ref res)) = info.aux {
-                        step_timer.observe_vertices(&res.vertexes);
-                    }
-                    if let Some(error_detail) = info.error_detail {
-                        output.finish().await;
-                        let error = output
-                            .redact(
-                                &error_detail
-                                    .message
-                                    .unwrap_or_else(|| "Unknown build error".to_string()),
-                            )
-                            .into_owned();
-                        error!("Build error: {}", error);
-                        output.line(&format!("ERROR: {}\n", error)).await;
-
-                        let (err, log_notes) = self.classify_build_failure(
-                            error,
-                            &build_start,
-                            i64::from(memory_i32),
-                            &dns_watch,
-                        );
-                        if let Some(line) = log_notes {
-                            output.line(&line).await;
-                        }
-                        build_error = Some(err);
-                        break;
-                    }
-                    if let Some(bollard::models::BuildInfoAux::BuildKit(res)) = info.aux {
-                        step_timer.observe_vertices(&res.vertexes);
-                        emit_buildkit_status(&res, &mut output, &mut dns_watch).await;
-                    }
-                }
-                Err(e) => {
-                    // `BuilderError::BuildFailed` adds the "Build failed:"
-                    // prefix itself; passing it in too doubled it.
-                    output.finish().await;
-                    let error_text = output.redact(&build_stream_error_text(&e)).into_owned();
-                    error!("Build failed: {}", error_text);
-                    output
-                        .line(&format!("ERROR: Build failed: {}\n", error_text))
-                        .await;
-
-                    let (err, log_notes) = self.classify_build_failure(
-                        error_text,
-                        &build_start,
-                        i64::from(memory_i32),
-                        &dns_watch,
-                    );
-                    if let Some(line) = log_notes {
-                        output.line(&line).await;
-                    }
-                    build_error = Some(err);
-                    break;
-                }
-            }
-        }
-        drop(build_stream);
-        output.finish().await;
-
-        if let Some(summary) = step_timer.summary(start_time.elapsed()) {
-            let summary = output.redact(&summary).into_owned();
-            info!(image = %request.image_name, "Build step timings\n{}", summary.trim_end());
-            // One deployment log entry per line, like the build output.
-            output.lines(&summary).await;
-        }
-        if let Some(history_cleanup) = history_cleanup {
-            history_cleanup.report(&mut output).await;
-        }
-        output.finish().await;
-
-        if let Some(error) = build_error {
-            return Err(error);
-        }
-
-        let build_duration = start_time.elapsed().as_millis() as u64;
-
-        // Get image info
-        let images = docker
-            .list_images(Some(bollard::query_parameters::ListImagesOptions {
-                filters: {
-                    let mut filters = HashMap::new();
-                    filters.insert("reference".to_string(), vec![request.image_name.clone()]);
-                    Some(filters)
-                },
-                ..Default::default()
-            }))
-            .await
-            .map_err(|e| BuilderError::Other(format!("Failed to get image info: {}", e)))?;
-
-        let image = images
-            .first()
-            .ok_or_else(|| BuilderError::Other("Built image not found".to_string()))?;
-
-        Ok(BuildResult {
-            image_id: image.id.clone(),
-            image_name: request.image_name,
-            size_bytes: image.size as u64,
-            build_duration_ms: build_duration,
-        })
+        self.run_build(request_with_callback, "default").await
     }
 
     async fn import_image(&self, image_path: PathBuf, tag: &str) -> Result<String, BuilderError> {
@@ -1037,13 +666,8 @@ impl ImageBuilder for DockerRuntime {
             .await
             .map_err(BuilderError::IoError)?;
 
-        let byte_stream: ImageImportStream = Box::pin(
-            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
-                .map(|result| result.map(|bytes| bytes.freeze())),
-        );
-
         let docker = self.require_docker_for_build()?;
-        import_stream_into_docker(&docker, byte_stream, tag).await
+        import_stream_into_docker(&docker, file_stream(file), tag).await
     }
 
     async fn import_image_stream(
@@ -1085,6 +709,22 @@ impl ImageBuilder for DockerRuntime {
                     })
                 }),
         ))
+    }
+
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), BuilderError> {
+        let (repo, image_tag) = split_repository_and_tag(tag);
+        self.require_docker_for_build()?
+            .tag_image(
+                source,
+                Some(TagImageOptions {
+                    repo: Some(repo.into()),
+                    tag: Some(image_tag.into()),
+                }),
+            )
+            .await
+            .map_err(|error| {
+                BuilderError::Other(format!("Cannot tag image '{source}' as '{tag}': {error}"))
+            })
     }
 
     async fn save_image(&self, image_name: &str, output_path: &Path) -> Result<(), BuilderError> {
@@ -1421,6 +1061,7 @@ impl ImageBuilder for DockerRuntime {
             created,
             working_dir,
             config,
+            repo_digests: inspect.repo_digests.unwrap_or_default(),
         })
     }
 

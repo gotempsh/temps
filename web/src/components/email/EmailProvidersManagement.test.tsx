@@ -13,6 +13,7 @@ import {
 } from '@testing-library/react'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { installBrowserWindow } from '@/test/dom'
+import { SignedIn } from '@/test/signed-in'
 import { EmailProvidersManagement } from './EmailProvidersManagement'
 
 installBrowserWindow()
@@ -29,18 +30,23 @@ const PROVIDER = {
   updated_at: '2026-10-12T00:00:00Z',
 }
 
-function renderProviders() {
+function renderProviders(role = 'admin') {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/email']}>
-        <Routes>
-          <Route path="/email" element={<EmailProvidersManagement />} />
-          <Route path="/email/providers/:id" element={<p>provider detail</p>} />
-        </Routes>
-      </MemoryRouter>
+      <SignedIn role={role}>
+        <MemoryRouter initialEntries={['/email']}>
+          <Routes>
+            <Route path="/email" element={<EmailProvidersManagement />} />
+            <Route
+              path="/email/providers/:id"
+              element={<p>provider detail</p>}
+            />
+          </Routes>
+        </MemoryRouter>
+      </SignedIn>
     </QueryClientProvider>
   )
 }
@@ -63,7 +69,9 @@ test('deleting an email provider asks first, naming it, and sends nothing until 
   const view = renderProviders()
   await openDeleteDialog(view)
 
-  expect(await view.findByText(`Delete email provider ${PROVIDER.name}?`)).toBeTruthy()
+  expect(
+    await view.findByText(`Delete email provider ${PROVIDER.name}?`)
+  ).toBeTruthy()
   expect(api.called('DELETE', '/email-providers/5')).toBe(false)
 
   await act(async () => {
@@ -83,3 +91,36 @@ test('deleting an email provider asks first, naming it, and sends nothing until 
   expect(view.queryByText('provider detail')).toBeNull()
   api.restore()
 })
+
+for (const [role, allowed] of [
+  ['admin', true],
+  ['platform_admin', true],
+  ['user', false],
+] as const) {
+  test(`${role}: testing a provider and changing its SMTP connection is ${allowed ? 'offered' : 'not offered'}`, async () => {
+    const api = mockApi({
+      'GET /email-providers': () => jsonResponse([PROVIDER]),
+      'PATCH /email-providers/5': () => jsonResponse(PROVIDER),
+    })
+    const view = renderProviders(role)
+    const trigger = await view.findByLabelText('Open menu')
+    await act(async () => {
+      fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false })
+    })
+    const edit = await view.findByText('Edit')
+    expect(view.queryByText('Send test email') !== null).toBe(allowed)
+
+    await act(async () => {
+      fireEvent.click(edit)
+    })
+    const host = await view.findByLabelText('SMTP host')
+    expect(host.closest('fieldset')?.disabled).toBe(!allowed)
+    expect(
+      view.queryByText(/An instance administrator can change how Temps/) !==
+        null
+    ).toBe(!allowed)
+    // Everything else about the provider stays editable.
+    expect(view.getByLabelText('Name').closest('fieldset')).toBeNull()
+    api.restore()
+  })
+}

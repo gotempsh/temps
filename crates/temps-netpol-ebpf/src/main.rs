@@ -20,6 +20,8 @@
 //! - **Ingress** (`cgroup_skb/ingress`) only judges packets that open
 //!   something: a TCP SYN without ACK, or a UDP datagram that is not for a
 //!   connected socket. Everything else returns before any map lookup.
+//! - **`none` egress opens nothing**, not even to the host; decided before any
+//!   lookup.
 //! - **Lookup order** (§4.9): entries for every subject (`SUBJECT_ANY`:
 //!   system allows, the metadata block), then the subject's own entries
 //!   (exact port, then any port; denies already folded in by the compiler),
@@ -134,6 +136,9 @@ fn lookup(active: u32, flow: &Flow, subject: u32) -> Option<PolicyValue> {
 /// (allowed, deciding rule).
 #[inline(always)]
 fn decide(ep: &Endpoint, flow: &Flow) -> (bool, u32) {
+    if opens_nothing(flow.dir, ep.egress) {
+        return (false, 0);
+    }
     let active = cfg(CFG_ACTIVE_POLICY);
     if let Some(value) = lookup(active, flow, SUBJECT_ANY) {
         return (value.verdict == VERDICT_ALLOW, value.rule);

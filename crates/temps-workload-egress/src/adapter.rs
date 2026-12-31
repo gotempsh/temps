@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use temps_workload::{WorkloadKind, WorkloadRef};
 
 use crate::error::EgressRecordingError;
+use crate::proposal::ProposalWarning;
 
 /// One workload as its own product's tables describe it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +76,15 @@ pub trait WorkloadEgressAdapter: Send + Sync {
     /// traffic does not follow the change yet, when it does not. Nothing by
     /// default.
     async fn changed(&self, _workload: &RecordedWorkload) -> Option<String> {
+        None
+    }
+
+    /// What an operator must know before restricting `workload` to an
+    /// allow-list proposed from its records: what the records miss, and what
+    /// recording and restricting do to each other. `None` (the default) when
+    /// address rules do not decide what this kind reaches, so no list is
+    /// proposed.
+    fn allow_list_notes(&self, _workload: &RecordedWorkload) -> Option<Vec<ProposalWarning>> {
         None
     }
 

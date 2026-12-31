@@ -688,6 +688,15 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let alert_rules_routes =
             crate::handlers::alert_rules_handler::configure_alert_rules_routes()
                 .with_state(error_tracking_state);
+        let release_routes = crate::handlers::release_handler::routes().with_state(Arc::new(
+            crate::handlers::release_handler::ReleaseState {
+                releases: Arc::new(crate::services::release_service::ReleaseService::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    context.require_service::<temps_otel::OtelService>(),
+                )),
+                project_access_checker: project_access_checker.clone(),
+            },
+        ));
 
         // Admin: DSN management
         let forwarding = Arc::new(crate::sentry::forwarding::DsnForwardingService::new(
@@ -749,6 +758,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
 
         let routes = error_tracking_routes
             .merge(ingest_status_routes)
+            .merge(release_routes)
             .merge(alert_rules_routes)
             .merge(dsn_routes)
             .merge(source_map_routes)
@@ -961,7 +971,9 @@ fn alert_notification(
         .with_metadata("occurrences", alert.total_count.to_string())
         .with_metadata("first_seen", alert.first_seen.clone())
         .with_metadata("last_seen", alert.last_seen.clone())
-        .with_metadata("group_id", alert.group_id.to_string());
+        .with_metadata("group_id", alert.group_id.to_string())
+        .with_project(alert.project_id, alert.environment_id)
+        .with_source(temps_core::notifications::NotificationSource::ErrorTracking);
 
     // Identify the project by slug, matching the alarm notifications and the
     // console URLs. Enrichment has no slug when the project row can't be
@@ -1048,6 +1060,19 @@ mod tests {
             Some("Shop")
         );
         assert!(!unlinked.metadata.contains_key("_action_url"));
+    }
+
+    #[test]
+    fn an_alert_notification_carries_its_project_and_source_for_routing() {
+        let mut scoped = alert(Some("shop"));
+        scoped.environment_id = Some(9);
+        let n = alert_notification(&scoped, None);
+        assert_eq!(n.project_id, Some(7));
+        assert_eq!(n.environment_id, Some(9));
+        assert_eq!(
+            n.source,
+            Some(temps_core::notifications::NotificationSource::ErrorTracking)
+        );
     }
 
     #[tokio::test]

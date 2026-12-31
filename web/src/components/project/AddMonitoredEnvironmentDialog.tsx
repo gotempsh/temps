@@ -31,6 +31,7 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { unlessHeldForApproval } from '@/lib/approvals'
 import { getErrorMessage } from '@/utils/errorHandling'
 import { monitoredEnvironmentBranch } from '@/lib/monitored-environment'
 
@@ -78,8 +79,10 @@ export function AddMonitoredEnvironmentDialog({
       })
       onCreated?.(environment)
     },
-    onError: (error) =>
-      toast.error(getErrorMessage(error, 'Failed to create environment')),
+    // Bringing back a deleted environment on another branch may wait.
+    onError: unlessHeldForApproval((error) =>
+      toast.error(getErrorMessage(error, 'Failed to create environment'))
+    ),
   })
 
   const createDsn = useMutation({

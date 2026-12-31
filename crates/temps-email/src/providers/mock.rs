@@ -360,6 +360,9 @@ mod tests {
             html: Some("<p>Test</p>".to_string()),
             text: None,
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         let response = provider.send(&request).await.unwrap();
@@ -383,6 +386,9 @@ mod tests {
             html: Some("<p>Test</p>".to_string()),
             text: None,
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         let result = provider.send(&request).await;
@@ -421,6 +427,9 @@ mod tests {
             html: None,
             text: Some("hi".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         let err = provider.send(&request).await.unwrap_err();
@@ -453,6 +462,9 @@ mod tests {
             html: None,
             text: Some("hi".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         let err = provider.send(&request).await.unwrap_err();
@@ -483,6 +495,9 @@ mod tests {
             html: None,
             text: Some("hi".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         let err = provider.send(&request).await.unwrap_err();
@@ -510,6 +525,9 @@ mod tests {
             html: None,
             text: Some("hi".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         // First call: fails

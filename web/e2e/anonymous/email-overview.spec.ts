@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 const provider = {
   id: 5,
@@ -81,7 +82,7 @@ async function mockEmail(page: Page, width: number, setup: Setup = {}) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^\/api/, '')
-    let body: unknown = []
+    let body: unknown = emptyShellBody(url) ?? []
     if (path === '/user/me')
       body = {
         id: 1,
@@ -156,7 +157,7 @@ test('a new install is walked through setup on one page', async ({ page }) => {
   const setup = page.getByRole('region', { name: 'Set up sending' })
   await expect(setup.getByText('0 of 3 done')).toBeVisible()
   await expect(setup.getByRole('link')).toHaveText(['Add provider'])
-  await expect(page.getByRole('tab')).toHaveText(['Overview', 'SDK'])
+  await expect(page.getByRole('tab')).toHaveText(['Overview', 'Inbound', 'SDK'])
 
   await setup.getByRole('link', { name: 'Add provider' }).click()
   await expect(page).toHaveURL(/\/email\/providers\/new$/)

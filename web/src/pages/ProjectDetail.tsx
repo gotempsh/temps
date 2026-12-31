@@ -89,6 +89,7 @@ import { AlertRuleForm } from '@/pages/AlertRuleForm'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { PendingApprovalsBanner } from '@/components/approvals/PendingApprovalsBanner'
 import { ReachabilityWarningBanner } from '@/components/reachability/ReachabilityWarningBanner'
 import { selectLastDeployment } from '@/lib/empty-state-selectors'
 import { legacyDatabasesRedirectPath } from '@/lib/project-detail-routes'
@@ -115,6 +116,7 @@ import Traces from './Traces'
 import LogsList from './LogsList'
 import Metrics from './Metrics'
 import { ProjectTour } from '@/components/project/ProjectTour'
+import { useFirstDeployment } from '@/hooks/useFirstDeployment'
 import { ProjectAgentActivity } from './AiGateway'
 import { ErrorGroupAutofixRedirect } from '@/components/autofix/ErrorGroupAutofixRedirect'
 import { AutopilotRunDetail } from '@/components/agents/AutopilotRunDetail'
@@ -809,7 +811,8 @@ export function ProjectDetail() {
               projectId={project.id}
               className="mb-4"
             />
-            <ProjectTour />
+            <PendingApprovalsBanner projectId={project.id} className="mb-4" />
+            <ProjectTourWhenSettled project={project} />
             <ProjectSectionChrome project={project}>
               <Routes>
                 <Route index element={<RedirectWithQuery to="project" />} />
@@ -1227,4 +1230,19 @@ export function ProjectDetail() {
       </ProjectDeployContext.Provider>
     </ProjectFrame>
   )
+}
+
+/**
+ * The tour waits for a new project's first deployment to be out of the way,
+ * so it never covers the progress, the failure or the link to the app.
+ */
+function ProjectTourWhenSettled({
+  project,
+}: {
+  project: Parameters<typeof useFirstDeployment>[0]
+}) {
+  const { isPending, deployment } = useFirstDeployment(project)
+  const external =
+    project.hosting === 'external' || project.source_type === 'external'
+  return <ProjectTour hold={!external && (isPending || !!deployment)} />
 }

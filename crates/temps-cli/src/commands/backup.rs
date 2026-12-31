@@ -93,6 +93,7 @@ struct ExternalServiceRestoreInput<'a> {
     service_model: &'a temps_entities::external_services::Model,
     database: &'a sea_orm::DatabaseConnection,
     decrypted_config: &'a str,
+    records: temps_providers::services::RestoreRecords,
 }
 
 #[derive(Args)]
@@ -1900,6 +1901,16 @@ impl BackupCommand {
             EncryptionService::new(encryption_key)
                 .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
         );
+        // The backup carries the installation key, which opens its data keys
+        // whatever provider the source installation used.
+        temps_config::data_keys::open_data_keys(
+            db.as_ref(),
+            &encryption_service,
+            &encryption_service.local_key_provider(),
+            // A value whose key is not here fails on its own.
+            temps_config::data_keys::Unopened::Report,
+        )
+        .await?;
 
         // Create Docker client and ExternalServiceManager
         let docker = Arc::new(
@@ -2072,6 +2083,7 @@ impl BackupCommand {
                 service_model: service,
                 database: db.as_ref(),
                 decrypted_config: &decrypted_config,
+                records: temps_providers::services::RestoreRecords::FromBackup,
             })
             .await?;
         }
@@ -2119,6 +2131,7 @@ impl BackupCommand {
             service_model,
             database: db,
             decrypted_config,
+            records,
         } = input;
 
         println!(
@@ -2187,6 +2200,12 @@ impl BackupCommand {
             backing_service_id: None,
         };
 
+        // This restore takes no restore run: refuse while one is restoring the
+        // service in place, or its replay may still be writing.
+        manager
+            .refuse_command_line_restore(service_model, records)
+            .await
+            .map_err(|error| anyhow::anyhow!("Cannot restore the service now: {}", error))?;
         if service_model.topology == "cluster" && service_model.service_type == "postgres" {
             let metadata = serde_json::from_str::<serde_json::Value>(&backup_model.metadata)
                 .map_err(|error| anyhow::anyhow!("Invalid cluster backup metadata: {}", error))?;
@@ -2195,13 +2214,6 @@ impl BackupCommand {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("Invalid WAL-G snapshot selector: {}", error))?;
-            // This restore takes no restore run: refuse while one is
-            // restoring the cluster in place, whose members and scratch copy
-            // this one would remove.
-            manager
-                .refuse_restore_during_in_place_run(service_model.id)
-                .await
-                .map_err(|error| anyhow::anyhow!("Cannot restore the cluster now: {}", error))?;
             manager
                 .restore_postgres_cluster(
                     service_model,
@@ -2421,6 +2433,13 @@ impl BackupCommand {
             EncryptionService::new(&args.encryption_key)
                 .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
         );
+        rt.block_on(temps_config::data_keys::open_data_keys(
+            &db,
+            &encryption_service,
+            &encryption_service.local_key_provider(),
+            // A value whose key is not here fails on its own.
+            temps_config::data_keys::Unopened::Report,
+        ))?;
 
         let decrypted_config = if let Some(config) = &service.config {
             encryption_service
@@ -2476,6 +2495,7 @@ impl BackupCommand {
             service_model: &service,
             database: db_arc.as_ref(),
             decrypted_config: &decrypted_config,
+            records: temps_providers::services::RestoreRecords::Live,
         }))?;
 
         println!();

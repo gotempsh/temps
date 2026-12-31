@@ -10,6 +10,7 @@ View platform and server information
 
 **Subcommands:**
 
+- `topology` - Show which roles run on which machines, and whether applications and builds are placed on the machine that holds the installation key
 - `host-facts` - What Temps reads about the control plane's machine: processor, memory, swap, disk, Docker, ports 80 and 443, its addresses and Tailscale
 - `operations` (`ops`) - List recent and in-flight operations: deployments, rollbacks, promotions, restores, backups, autofixes
 - `maturity` - Show the compatibility promise (stable, beta, experimental) for every feature
@@ -18,12 +19,23 @@ View platform and server information
 - `info` - Get platform information
 - `version` - Show the version of the Temps server you are signed in to
 - `features` - Show which capabilities the server process actually provides
+- `images` - List the database and helper images this release runs, by digest
 - `access` - Get access and networking information
 - `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 - `private-ip` - Get the server private IP address
 - `public-ip` - Get the server public IP address
 - `update` - Check for and apply temps releases on the server
 - `alert-rules` - Inspect and retune the control-plane's own monitoring alert rules
+
+### `platform topology`
+
+Show which roles run on which machines, and whether applications and builds are placed on the machine that holds the installation key
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
 
 ### `platform host-facts`
 
@@ -112,6 +124,17 @@ Show which capabilities the server process actually provides
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform images`
+
+List the database and helper images this release runs, by digest
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--plain` | Print one image reference per line, to feed a mirroring script | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `platform access`

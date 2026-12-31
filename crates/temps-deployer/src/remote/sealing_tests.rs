@@ -116,6 +116,7 @@ fn deploy_request(values: bool) -> DeployRequest {
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        read_only_root: None,
         cluster_dns_hosts: Vec::new(),
     }
 }
@@ -287,7 +288,9 @@ fn build_request(source: &std::path::Path, value: Option<&str>) -> crate::BuildR
     .unwrap();
     std::fs::write(source.join("app"), "hello").unwrap();
     crate::BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "web:worker".to_string(),
@@ -410,11 +413,11 @@ async fn registry_credentials_cross_the_wire_encrypted() {
     let (private, public) = node_keypair();
     let (url, agent) = recording_agent("200 OK", PULLED).await;
 
-    let image_id = deployer(url, NodeSealing::Key(public))
+    let pulled = deployer(url, NodeSealing::Key(public))
         .pull_image_from_registry("registry.example/app:v1", Some(credentials()))
         .await
         .unwrap();
-    assert_eq!(image_id, "sha256:abc");
+    assert_eq!(pulled.image_id, "sha256:abc");
 
     let request = agent.await.unwrap();
     assert!(request.is_sealed(), "{}", request.head);

@@ -87,6 +87,32 @@ fn a_successor_does_not_pass_its_own_finished_handoff_directory_on() {
     }
 }
 
+/// What an operator allowed once does not become the way every update starts.
+#[test]
+fn a_successor_does_not_inherit_the_permission_to_start_without_the_keys() {
+    use clap::Args;
+
+    let command = crate::key_providers::DataKeyArgs::augment_args(clap::Command::new("serve"));
+    let flag = command
+        .get_arguments()
+        .find_map(|argument| argument.get_long())
+        .map(|name| format!("--{name}"))
+        .expect("the flag has a name");
+    let rewritten = successor_args(
+        args(&["serve", &flag, "--address=:80"]),
+        Path::new("/srv/temps/handoff/new"),
+    );
+    assert_eq!(
+        rewritten,
+        args(&[
+            "serve",
+            "--address=:80",
+            "--successor",
+            "/srv/temps/handoff/new"
+        ])
+    );
+}
+
 #[test]
 fn both_sockets_live_under_an_owner_only_directory() {
     let data_dir = scratch("paths");
@@ -279,6 +305,7 @@ mod successor_mode {
         // spawned exactly as startup spawns it — behind `start` — so this
         // asserts the gate, not a copy of it.
         let started = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
         for name in ["console listeners", "job scheduler", "leader election"] {
             let gates = gates.clone();
             let started = started.clone();
@@ -294,7 +321,17 @@ mod successor_mode {
             let paths = paths.clone();
             let gates = gates.clone();
             let at_the_socket = at_the_socket.clone();
-            async move { run_successor(&paths, &gates, at_the_socket, std::future::ready(())).await }
+            let (started, wrote) = (started.clone(), wrote.clone());
+            async move {
+                let first_writes = async {
+                    // Long enough for a task that does not wait to get ahead.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    assert!(!started.load(Ordering::SeqCst), "nothing gets ahead of it");
+                    wrote.store(true, Ordering::SeqCst);
+                };
+                let serving = std::future::ready(());
+                run_successor(&paths, &gates, at_the_socket, first_writes, serving).await
+            }
         });
 
         // The predecessor connects, as the real one does once the socket exists.
@@ -319,6 +356,10 @@ mod successor_mode {
             !started.load(Ordering::SeqCst),
             "a successor must not bind a listener or start a task before it is released"
         );
+        assert!(
+            !wrote.load(Ordering::SeqCst),
+            "the previous version may still write"
+        );
         assert!(gates.is_successor());
 
         predecessor
@@ -333,6 +374,7 @@ mod successor_mode {
             started.load(Ordering::SeqCst),
             "the release is what starts them"
         );
+        assert!(wrote.load(Ordering::SeqCst));
         assert!(!gates.is_successor());
 
         // The predecessor exits, which is what ends the successor's driver.
@@ -360,7 +402,10 @@ mod successor_mode {
             let paths = paths.clone();
             let gates = gates.clone();
             let at_the_socket = at_the_socket.clone();
-            async move { run_successor(&paths, &gates, at_the_socket, std::future::ready(())).await }
+            async move {
+                let (first_writes, serving) = (std::future::ready(()), std::future::ready(()));
+                run_successor(&paths, &gates, at_the_socket, first_writes, serving).await
+            }
         });
 
         let mut predecessor = loop {

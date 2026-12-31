@@ -77,6 +77,20 @@ pub(crate) struct SettingsUpdatedAudit {
 }
 impl_host_operation!(SettingsUpdatedAudit, |_| "SETTINGS_UPDATED");
 
+impl SettingsUpdatedAudit {
+    /// The sign-in rules `temps_config::store_new_installation_rules` stores
+    /// with the first account.
+    pub(crate) fn new_installation_rules(actor: HostCommandActor) -> Self {
+        Self {
+            actor,
+            changed_settings: vec![
+                "second_factor_awaits_administrator".to_string(),
+                "session_idle_minutes".to_string(),
+            ],
+        }
+    }
+}
+
 /// A user account was created, as the first administrator.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UserCreatedAudit {

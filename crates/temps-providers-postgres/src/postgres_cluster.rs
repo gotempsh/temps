@@ -311,10 +311,10 @@ fn is_valid_cluster_secret(value: &str) -> bool {
 // switched to SCRAM, so no connection that is needed for replication or
 // failover ever presents without a password.
 
-/// Shell functions the prepare snippets use to change a member's pg_autoctl
-/// configuration: `autoctl_config_run` (one `config get|set` that survives
-/// the keeper rewriting the file under it) and `autoctl_config_set` (store a
-/// value and read it back). Expect `PGDATA`.
+/// Shell functions every member script uses to read and change its pg_autoctl
+/// configuration while the keeper runs: `autoctl_config_run` (one
+/// `config get|set` that survives the keeper rewriting the file under it) and
+/// `autoctl_config_set` (store a value and read it back). Expect `PGDATA`.
 ///
 /// pg_autoctl rewrites `pg_autoctl.cfg` in place -- truncate, then write, no
 /// lock -- every time a running keeper reloads (`keeper_ensure_configuration`
@@ -324,10 +324,13 @@ fn is_valid_cluster_secret(value: &str) -> bool {
 /// fails with "Failed to find section pg_autoctl" (exit status 1, 2 or 12);
 /// its own write can also be overwritten by the keeper's older copy. The
 /// in-place upgrade runs several of these back to back against a live
-/// keeper, so a single failure proves nothing: retry while the file exists,
+/// keeper, so that failure alone proves nothing: retry it, at most 20 times,
 /// verify what was stored, and only then report -- with pg_autoctl's own
-/// message. `config set` echoes the value it stored, which can be a
-/// password, so stdout is captured into `AUTOCTL_OUT` and never printed.
+/// message. pg_autoctl says "Failed to parse configuration file" whenever it
+/// read an empty or cut file, and not for an unknown setting, a missing file
+/// or one it may not read, which are reported at once. `config set` echoes
+/// the value it stored, which can be a password, so stdout is captured into
+/// `AUTOCTL_OUT` and never printed.
 macro_rules! autoctl_config_helpers {
     () => {
         r#"autoctl_config_run() {
@@ -340,7 +343,7 @@ macro_rules! autoctl_config_helpers {
       rm -f "$err_file"
       return 0
     fi
-    if [ "$attempt" -ge 20 ] || [ ! -f "$(gosu postgres pg_autoctl show file --pgdata "$PGDATA" --config 2>/dev/null)" ]; then
+    if [ "$attempt" -ge 20 ] || ! grep -q "Failed to parse configuration file" "$err_file"; then
       echo "temps: pg_autoctl config $1 ${2:-} exited $status after $attempt attempt(s) on $PGDATA:" >&2
       cat "$err_file" >&2
       rm -f "$err_file"
@@ -369,6 +372,10 @@ autoctl_config_set() {
 "#
     };
 }
+
+/// The functions of `autoctl_config_helpers!`, for scripts assembled outside
+/// this module.
+pub(crate) const AUTOCTL_CONFIG_HELPERS: &str = autoctl_config_helpers!();
 
 /// Monitor, prepare: record `scram-sha-256` as the auth method pg_autoctl
 /// uses for rules it adds later, and set the `autoctl_node` password once
@@ -935,7 +942,9 @@ impl PostgresClusterService {
 
     /// Container name for the monitor member.
     fn monitor_container_name(&self) -> String {
-        format!("postgres-{}-monitor", self.name)
+        temps_providers_core::externalsvc::naming::postgres_cluster_monitor_container_name(
+            &self.name,
+        )
     }
 
     /// Container name for a data node member by ordinal.
@@ -2139,6 +2148,7 @@ case "$*" in
     echo "$CALLS" > "$CONFIG_STORE.calls"
     if [ "$CALLS" -le "${FLAKY_CONFIG_CALLS:-0}" ]; then
       echo "ERROR Failed to find section pg_autoctl in \"$CONFIG_FILE\"" >&2
+      echo "ERROR Failed to parse configuration file \"$CONFIG_FILE\"" >&2
       exit 1
     fi
     # gosu postgres pg_autoctl config <verb> --pgdata <dir> <key> [value]
@@ -4103,6 +4113,28 @@ cat "$L"/* 2>/dev/null || true"#,
             }
         }
 
+        /// Wait until `login`, a `psql` run in `from`, is let in by `node`.
+        /// The managed superuser's password is set by a background loop of
+        /// `node`'s entrypoint, some time after the monitor calls it primary.
+        async fn wait_for_login(&self, from: &str, login: &str, node: &str, timeout: Duration) {
+            let start = Instant::now();
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                let (code, out) = self.sh(from, login).await;
+                if code == 0 && out.contains('1') {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < timeout,
+                    "{node} never let the managed superuser in ({attempts} logins from {from} in \
+                     {timeout:?}); the last one exited {code}: {out}\n{}",
+                    self.describe(node).await
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+
         async fn cleanup(&self) {
             for name in &self.containers {
                 let _ = self
@@ -4354,6 +4386,20 @@ cat "$L"/* 2>/dev/null || true"#,
             assert_infrastructure_roles_require_passwords(&fx, &n2, &monitor, &[&n1, &n2], &auth)
                 .await;
 
+            // The first primary sets the application user's password in the
+            // background. Failing over before it did leaves the promoted node
+            // to set it, up to 15 s later (covered by the next test); here
+            // the user must reach it through replication.
+            let login = |host: &str| {
+                format!(
+                    "PGPASSWORD=AppUserSecret123 psql -X -At \
+                     \"host={host} port=5432 user=appuser dbname=appdb sslmode=require\" \
+                     -c 'SELECT 1' 2>&1"
+                )
+            };
+            fx.wait_for_login(&n2, &login(&n1), &n1, Duration::from_secs(120))
+                .await;
+
             controlled_failover(&fx, &monitor).await;
             fx.wait_for(&monitor, &n2, "primary", Duration::from_secs(180))
                 .await;
@@ -4398,16 +4444,7 @@ cat "$L"/* 2>/dev/null || true"#,
                 );
             }
             // The application user still authenticates over TCP afterwards.
-            let (code, out) = fx
-                .sh(
-                    &n2,
-                    &format!(
-                        "PGPASSWORD=AppUserSecret123 psql -X -At \
-                         \"host={n2} port=5432 user=appuser dbname=appdb sslmode=require\" \
-                         -c 'SELECT 1'"
-                    ),
-                )
-                .await;
+            let (code, out) = fx.sh(&n2, &login(&n2)).await;
             assert!(code == 0 && out.contains('1'), "app user login after upgrade: {out}");
         })
         .catch_unwind()
@@ -4502,19 +4539,8 @@ cat "$L"/* 2>/dev/null || true"#,
             controlled_failover(&fx, &monitor).await;
             fx.wait_for(&monitor, &n2, "primary", Duration::from_secs(240))
                 .await;
-            let start = Instant::now();
-            loop {
-                let (code, out) = fx.sh(&n1, &login(&n2)).await;
-                if code == 0 && out.contains('1') {
-                    break;
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(120),
-                    "the promoted primary never set the managed superuser: {out}\n{}",
-                    fx.describe(&n2).await
-                );
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
+            fx.wait_for_login(&n1, &login(&n2), &n2, Duration::from_secs(120))
+                .await;
 
             // The control plane's repair refuses on the demoted member...
             fx.wait_for(&monitor, &n1, "secondary", Duration::from_secs(240))

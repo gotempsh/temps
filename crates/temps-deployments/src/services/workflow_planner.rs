@@ -16,6 +16,9 @@ use temps_providers::ExternalServiceError;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
+use super::credential_delivery::{
+    insert_secret_variables, GatherSecretsError, GatheredSecrets, RuntimeVariables, SecretVariables,
+};
 use super::env_resolver::merge_managed_service_environment;
 use super::linked_service_addresses::{plan_linked_service_addresses, LinkedServiceAddressPlan};
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
@@ -317,6 +320,13 @@ fn control_plane_deploy_variables(
     variables
 }
 
+mod variables;
+mod worker_addresses;
+use variables::{DeploymentTokenAccess, DeploymentVariables, GatheredVariables, PublicBuildValues};
+use worker_addresses::rewrite_control_plane_addresses_for_worker;
+#[cfg(test)]
+use worker_addresses::with_private_host;
+
 /// Shared slot type for the optional [`temps_core::SecretsManagerResolver`].
 ///
 /// Mirrors the two-phase wiring pattern of
@@ -346,62 +356,6 @@ const BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG: &str = "BUILDKIT_CACHE_MOUNT_NS";
 /// be sent to a worker build. Names only, like `build_args_keys`.
 pub(crate) const WORKER_BUILD_ARG_KEYS_FIELD: &str = "worker_build_arg_keys";
 
-/// Values the planner knows to be public: the project's variables that are
-/// not marked secret, and the platform's own non-secret values (the bind
-/// address, the browser Sentry DSN and tunnel, the API and OTLP endpoints,
-/// asset prefixes). A build argument may be sent to a worker build only when
-/// its final value is the one recorded here, so a secret source that sets the
-/// same name later -- a secrets-manager binding, a linked service, a platform
-/// token -- keeps it on the control plane.
-///
-/// Deliberately not `Debug`: it holds values.
-#[derive(Default)]
-pub(crate) struct PublicBuildValues(std::collections::HashMap<String, String>);
-
-impl PublicBuildValues {
-    pub(crate) fn record(&mut self, name: impl Into<String>, value: impl Into<String>) {
-        self.0.insert(name.into(), value.into());
-    }
-
-    /// Record each of `names` with its current value in `env`. Only for
-    /// names the platform itself just set unconditionally: a name it merely
-    /// defaults (`or_insert`) may hold a project's secret value instead.
-    fn record_present(&mut self, env: &std::collections::HashMap<String, String>, names: &[&str]) {
-        for name in names {
-            if let Some(value) = env.get(*name) {
-                self.record(*name, value.clone());
-            }
-        }
-    }
-
-    /// The names in `build_args` whose values may be sent to a worker build,
-    /// sorted. Never a `BUILDKIT_*` argument (the cache namespace travels on
-    /// its own) or the `.npmrc` credentials.
-    pub(crate) fn worker_build_arg_keys(
-        &self,
-        build_args: &std::collections::HashMap<String, String>,
-    ) -> Vec<String> {
-        let mut keys: Vec<String> = build_args
-            .iter()
-            .filter(|(name, value)| self.0.get(name.as_str()) == Some(*value))
-            .map(|(name, _)| name.clone())
-            .filter(|name| {
-                temps_deployer::build_protocol::is_worker_build_arg_name(name)
-                    && !matches!(name.as_str(), "NPM_TOKEN" | "NPM_RC")
-            })
-            .collect();
-        keys.sort();
-        keys
-    }
-}
-
-/// A deployment's resolved variables, with the record of which of their
-/// values are public.
-struct DeploymentVariables {
-    values: std::collections::HashMap<String, String>,
-    public: PublicBuildValues,
-}
-
 /// Derive an opaque, stable namespace for BuildKit cache mounts.
 ///
 /// Cache mounts are writable and live on a shared builder. A public namespace
@@ -418,23 +372,6 @@ fn buildkit_cache_mount_namespace(
         "temps-buildkit-cache-v1:project={project_id}:environment={environment_id}:ref={cache_ref}"
     );
     hex::encode(encryption_service.derive_subkey(&domain))
-}
-
-/// Secrets resolved for one deployment: plaintext values, plus which Compose
-/// services each one may be read by.
-///
-/// The scope sits beside the values rather than inside them because service
-/// names are not sensitive. Only `values` is sealed into `job_config`, so the
-/// scope stays readable for debugging without widening what the encrypted
-/// envelope has to carry.
-///
-/// A key absent from `compose_services` is delivered to every service. Only
-/// the Compose preset consults this map; every other preset deploys a single
-/// container, which receives all of `values`.
-#[derive(Debug, Default, Clone)]
-pub struct GatheredSecrets {
-    pub values: std::collections::HashMap<String, String>,
-    pub compose_services: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Plans and creates workflow jobs based on project configuration
@@ -457,9 +394,18 @@ pub struct WorkflowPlanner {
     /// [`SecretsManagerResolver::resolve_secrets_for_deployment`] aborts the
     /// entire deployment (fail-closed).
     secrets_resolver: SecretsResolverSlot,
+    /// Asked where a workload comes from before it is used.
+    workload_sources: temps_core::WorkloadSources,
 }
 
 impl WorkflowPlanner {
+    /// Ask about where workloads come from through `sources`. Without this
+    /// nothing is asked.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
+    }
+
     fn seal_sensitive_field(
         &self,
         job_config: &mut serde_json::Map<String, serde_json::Value>,
@@ -525,6 +471,7 @@ impl WorkflowPlanner {
             deployment_token_service,
             encryption_service,
             secrets_resolver: Arc::new(tokio::sync::RwLock::new(None)),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -541,7 +488,7 @@ impl WorkflowPlanner {
 
     /// Gather all environment variables for a deployment
     /// This includes:
-    /// 1. Environment variables from the env_vars table for the specific environment (via env_var_environments junction table)
+    /// 1. The project's variables for this environment: its own ones and the project-wide ones
     /// 2. Runtime environment variables from external services linked to the project
     /// 3. Sentry DSN environment variables - auto-generated per project/environment:
     ///    - `SENTRY_DSN` and `SENTRY_TUNNEL` are always added (server-side / generic).
@@ -555,16 +502,15 @@ impl WorkflowPlanner {
     ///      Docusaurus                                    → `REACT_APP_SENTRY_DSN`
     ///      Angular and all backend / generic presets     → no extra var (use `SENTRY_DSN`)
     /// 4. Deployment token environment variables (TEMPS_API_URL and TEMPS_API_TOKEN) - for API access from deployed apps
-    /// 5. Cron secret (`CRON_SECRET`) - derived from the deployment token, used to authenticate
-    ///    cron job HTTP requests via `Authorization: Bearer <CRON_SECRET>` header
+    /// 5. Cron secret (`CRON_SECRET`) - a per-deployment secret derived from the instance key,
+    ///    not the deployment token, used to authenticate cron job HTTP requests via the
+    ///    `Authorization: Bearer <CRON_SECRET>` header
     /// 6. OpenTelemetry environment variables for automatic instrumentation:
     ///    - `OTEL_EXPORTER_OTLP_ENDPOINT` - OTLP endpoint URL
     ///    - `OTEL_EXPORTER_OTLP_PROTOCOL` - always `http/protobuf`
     ///    - `OTEL_EXPORTER_OTLP_HEADERS` - auth header with deployment token
     ///    - `OTEL_SERVICE_NAME` - project name
     ///    - `OTEL_SERVICE_VERSION` - commit SHA (when available)
-    /// 7. `CRON_SECRET` - the deployment token value, so deployed apps can verify
-    ///    that incoming cron requests are authentic
     ///
     /// IMPORTANT: If any external service fails to provide env vars, the entire deployment will fail
     /// with a meaningful error message. This prevents silent failures where containers would be
@@ -574,13 +520,15 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> anyhow::Result<(std::collections::HashMap<String, String>, PublicBuildValues)> {
+        token_access: DeploymentTokenAccess,
+    ) -> anyhow::Result<GatheredVariables> {
         use std::collections::{BTreeMap, HashMap};
-        use temps_entities::{env_var_environments, env_vars, project_services};
+        use temps_entities::project_services;
 
         let mut env_vars_map = HashMap::new();
         let mut explicit_project_vars = HashMap::new();
         let mut public_values = PublicBuildValues::default();
+        let mut secrets = SecretVariables::default();
 
         // Add default HOST environment variable
         // This ensures containers bind to all network interfaces (0.0.0.0)
@@ -589,48 +537,39 @@ impl WorkflowPlanner {
         env_vars_map.insert("HOST".to_string(), "0.0.0.0".to_string());
         public_values.record("HOST", "0.0.0.0");
 
-        // 1. Get environment variables for this project and environment
-        // Query through the env_var_environments junction table to get all env vars
-        // associated with this environment
-        let env_var_ids: Vec<i32> = env_var_environments::Entity::find()
-            .filter(env_var_environments::Column::EnvironmentId.eq(environment.id))
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .map(|eve| eve.env_var_id)
-            .collect();
-
-        if !env_var_ids.is_empty() {
-            let env_vars_list = env_vars::Entity::find()
-                .filter(env_vars::Column::Id.is_in(env_var_ids))
-                .filter(env_vars::Column::ProjectId.eq(project.id))
-                .all(self.db.as_ref())
-                .await?;
-
-            for env_var in env_vars_list {
-                let value = if env_var.is_encrypted {
-                    self.encryption_service
-                        .decrypt_string(&env_var.value)
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "Failed to decrypt environment variable '{}' (id={}): {}",
-                                env_var.key,
-                                env_var.id,
-                                e
-                            )
-                        })?
-                } else {
-                    env_var.value
-                };
-                if !env_var.is_secret {
-                    public_values.record(env_var.key.clone(), value.clone());
-                }
-                explicit_project_vars.insert(env_var.key, value);
+        // 1. The project's own variables for this environment, selected as a
+        // promotion and a rollback select them.
+        let project_variables = super::env_resolver::load_effective_environment_variables(
+            self.db.as_ref(),
+            project.id,
+            environment,
+        )
+        .await?;
+        for env_var in project_variables.into_values() {
+            let value = if env_var.is_encrypted {
+                self.encryption_service
+                    .decrypt_string(&env_var.value)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Failed to decrypt environment variable '{}' (id={}): {}",
+                            env_var.key,
+                            env_var.id,
+                            e
+                        )
+                    })?
+            } else {
+                env_var.value
+            };
+            if env_var.is_secret {
+                secrets.mark(env_var.key.clone(), value.clone());
+            } else {
+                public_values.record(env_var.key.clone(), value.clone());
             }
+            explicit_project_vars.insert(env_var.key, value);
         }
 
         debug!(
-            "📦 Loaded {} environment variables from env_vars table via env_var_environments",
+            "📦 Loaded {} effective project environment variables",
             explicit_project_vars.len()
         );
 
@@ -645,6 +584,7 @@ impl WorkflowPlanner {
             environment,
         )
         .await?;
+        secrets.mark_inherited(&explicit_project_vars, &inherited);
         // The winning non-secret inherited values are public build values,
         // exactly as the project's own non-secret variables are above: a
         // remote builder may receive them. A value the project overrode, a
@@ -817,7 +757,10 @@ impl WorkflowPlanner {
                                 );
                             }
                         }
-                        env_vars_map.extend(secrets_map);
+                        for (key, value) in secrets_map {
+                            secrets.mark(key.clone(), value.clone());
+                            env_vars_map.insert(key, value);
+                        }
                     }
                     Err(e) => {
                         // Fail-closed: abort the entire deployment. This is the same
@@ -940,6 +883,11 @@ impl WorkflowPlanner {
             &self.encryption_service,
             deployment.id,
         );
+        super::env_resolver::apply_cron_secret(
+            &mut env_vars_map,
+            &self.encryption_service,
+            deployment.id,
+        );
 
         // 4. Get or create deployment token for API access
         // This provides TEMPS_API_URL and TEMPS_API_TOKEN environment variables
@@ -954,47 +902,35 @@ impl WorkflowPlanner {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
+        let otel_token;
+        let mut token_uploads_source_maps = false;
+        let mut token_notice = None;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
                 public_values.record_present(&env_vars_map, &["TEMPS_API_URL"]);
 
-                // Get or create the deployment token
-                match self
-                    .deployment_token_service
-                    .get_or_create_deployment_token(
+                let injected = token_access
+                    .inject_token(
+                        &self.deployment_token_service,
+                        &mut env_vars_map,
                         project.id,
-                        Some(environment.id),
-                        Some(deployment.id),
+                        environment.id,
+                        deployment.id,
                     )
-                    .await
-                {
-                    Ok(token) => {
-                        debug!(
-                            "Got deployment token for project {} environment {} (prefix: {}...)",
-                            project.id,
-                            environment.id,
-                            &token[..8.min(token.len())]
-                        );
-                        env_vars_map.insert("TEMPS_API_TOKEN".to_string(), token.clone());
-
-                        // 5. CRON_SECRET - same token so the cron scheduler can send
-                        // Authorization: Bearer <CRON_SECRET> and the deployed app can verify it
-                        env_vars_map.insert("CRON_SECRET".to_string(), token);
-                    }
-                    Err(e) => {
-                        // Warn about deployment token failure but don't fail the deployment
-                        // Deployment tokens are optional for API access
-                        tracing::warn!(
-                            "Failed to get or create deployment token for project {} environment {}: {}. \
-                            TEMPS_API_TOKEN environment variable will NOT be included.",
-                            project.id,
-                            environment.id,
-                            e
-                        );
-                    }
-                }
+                    .await;
+                let telemetry = token_access
+                    .telemetry_credential(
+                        &self.deployment_token_service,
+                        &injected,
+                        project.id,
+                        environment.id,
+                    )
+                    .await;
+                token_uploads_source_maps = injected.uploads_source_maps;
+                token_notice = injected.notice.or(telemetry.notice);
+                otel_token = telemetry.token;
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1003,12 +939,15 @@ impl WorkflowPlanner {
                     TEMPS_API_URL and TEMPS_API_TOKEN environment variables will NOT be included.",
                     e
                 );
+                otel_token =
+                    super::env_resolver::without_deployment_token(&env_vars_map).otel_token;
             }
         }
 
         // 5. OpenTelemetry environment variables for automatic instrumentation
         // Standard OTel SDK env vars so deployed apps can send traces/metrics/logs
-        // without any manual configuration. Uses the same deployment token for auth.
+        // without any manual configuration. Authenticates with the environment's
+        // telemetry token, which can do nothing else.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
             env_vars_map.insert(
@@ -1021,15 +960,14 @@ impl WorkflowPlanner {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when token provisioning
-            // succeeded (the token is already in TEMPS_API_TOKEN).
-            let token = env_vars_map.get("TEMPS_API_TOKEN").map(String::as_str);
-            let existing_headers = env_vars_map
-                .get("OTEL_EXPORTER_OTLP_HEADERS")
-                .map(String::as_str);
-            let otel_headers =
-                super::env_resolver::otel_exporter_headers(token, existing_headers, &project.slug);
-            env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
+            // project context. Authorization is added when there is a
+            // credential that may write telemetry.
+            super::env_resolver::apply_otel_exporter_headers(
+                &mut env_vars_map,
+                &mut secrets,
+                otel_token.as_deref(),
+                &project.slug,
+            );
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());
 
@@ -1064,7 +1002,13 @@ impl WorkflowPlanner {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok((env_vars_map, public_values))
+        Ok(GatheredVariables {
+            values: env_vars_map,
+            public: public_values,
+            secrets,
+            token_uploads_source_maps,
+            token_notice,
+        })
     }
 
     /// Gathers secrets visible to this deployment, decrypted and keyed by name.
@@ -1075,21 +1019,33 @@ impl WorkflowPlanner {
     /// Scoping matches the `gather_environment_variables` model:
     ///   - Secrets with junction rows to this environment are included.
     ///   - Secrets with no junction rows are treated as project-wide.
-    async fn gather_secrets(
+    ///
+    /// Also read by paths that create a container without a fresh plan (a
+    /// job cron run, a promotion, a rollback) when the environment delivers
+    /// credentials as files (ADR-137), through
+    /// `DeploymentService::file_delivery_secrets`. Carries secret values;
+    /// never log them.
+    pub(crate) async fn gather_secrets(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
-    ) -> anyhow::Result<GatheredSecrets> {
+    ) -> Result<GatheredSecrets, GatherSecretsError> {
         use std::collections::{HashMap, HashSet};
         use temps_entities::{secret_compose_services, secret_environments, secrets};
 
         let mut out = GatheredSecrets::default();
+        let database = |source| GatherSecretsError::Database {
+            project_id: project.id,
+            environment_id: environment.id,
+            source,
+        };
 
         // 1. All secrets for this project.
         let all_secrets = secrets::Entity::find()
             .filter(secrets::Column::ProjectId.eq(project.id))
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(database)?;
 
         if all_secrets.is_empty() {
             return Ok(out);
@@ -1100,14 +1056,16 @@ impl WorkflowPlanner {
         let junctions = secret_environments::Entity::find()
             .filter(secret_environments::Column::SecretId.is_in(secret_ids.clone()))
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(database)?;
 
         // 3. Compose-service scoping. A secret with no rows here goes to every
         //    service, which is how every secret behaved before scoping existed.
         let service_rows = secret_compose_services::Entity::find()
             .filter(secret_compose_services::Column::SecretId.is_in(secret_ids))
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(database)?;
         let mut service_bindings: HashMap<i32, Vec<String>> = HashMap::new();
         for row in service_rows {
             service_bindings
@@ -1138,13 +1096,11 @@ impl WorkflowPlanner {
             let plaintext = self
                 .encryption_service
                 .decrypt_string(&secret.value)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Failed to decrypt secret '{}' (id={}): {}",
-                        secret.key,
-                        secret.id,
-                        e
-                    )
+                .map_err(|source| GatherSecretsError::Decrypt {
+                    project_id: project.id,
+                    secret_id: secret.id,
+                    key: secret.key.clone(),
+                    source,
                 })?;
             if let Some(services) = service_bindings.remove(&secret.id) {
                 out.compose_services.insert(secret.key.clone(), services);
@@ -1355,21 +1311,52 @@ impl WorkflowPlanner {
         deployment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
     ) -> anyhow::Result<Vec<deployment_jobs::Model>> {
+        self.create_cleared_deployment_jobs(
+            deployment_id,
+            caller,
+            &temps_core::QueuedClearance::Settled,
+        )
+        .await
+    }
+
+    /// [`Self::create_deployment_jobs`] for a deployment that waited in the
+    /// queue with a second person's approval: refused when the project it is
+    /// planned from is no longer the one that was approved (ADR-136). The
+    /// jobs carry what they clone and build, so nothing reads it again.
+    pub async fn create_cleared_deployment_jobs(
+        &self,
+        deployment_id: i32,
+        caller: temps_core::docker_socket_grant::DeployCaller,
+        clearance: &temps_core::QueuedClearance,
+    ) -> anyhow::Result<Vec<deployment_jobs::Model>> {
         // Get deployment, project, and environment info
         let mut deployment = deployments::Entity::find_by_id(deployment_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Deployment not found"))?;
+            .ok_or_else(|| {
+                sea_orm::DbErr::RecordNotFound(format!("Deployment {deployment_id} not found"))
+            })?;
 
         let project = projects::Entity::find_by_id(deployment.project_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Project not found"))?;
+            .ok_or_else(|| {
+                sea_orm::DbErr::RecordNotFound(format!(
+                    "Project {} not found",
+                    deployment.project_id
+                ))
+            })?;
+        clearance.ensure_built_from(|| project.built_from())?;
 
         let environment = environments::Entity::find_by_id(deployment.environment_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Environment not found"))?;
+            .ok_or_else(|| {
+                sea_orm::DbErr::RecordNotFound(format!(
+                    "Environment {} not found",
+                    deployment.environment_id
+                ))
+            })?;
 
         // ADR 045, before a single job row exists: this project's containers
         // receive `/var/run/docker.sock` and run the planned image and command
@@ -1434,9 +1421,25 @@ impl WorkflowPlanner {
         }
 
         // Determine jobs based on project configuration and deployment
+        let mut notices = Vec::new();
         let job_definitions = self
-            .plan_jobs_for_project(&project, &environment, &deployment)
+            .plan_jobs_for_project(&project, &environment, &deployment, &mut notices)
             .await?;
+
+        // Every way of deploying ends here, so a source that is not accepted
+        // is refused whoever asked, before a job exists.
+        let sources = super::deployment_sources::sources_of_jobs(
+            job_definitions
+                .iter()
+                .map(|job| (job.job_type.as_str(), job.job_config.as_ref())),
+        );
+        super::deployment_sources::check_deployment(
+            &self.workload_sources,
+            self.db.as_ref(),
+            &deployment,
+            &sources,
+        )
+        .await?;
 
         debug!(
             "🔧 Creating {} jobs for deployment {}",
@@ -1500,6 +1503,10 @@ impl WorkflowPlanner {
             let created_job = job_record.insert(self.db.as_ref()).await?;
             debug!("Created job: {} ({})", created_job.name, created_job.job_id);
             created_jobs.push(created_job);
+        }
+
+        if let Some(first) = created_jobs.first() {
+            super::env_resolver::log_notices(&self.log_service, &first.log_id, notices).await;
         }
 
         info!(
@@ -1614,7 +1621,9 @@ impl WorkflowPlanner {
     }
 
     /// The runtime variables `deployment`'s containers get, recomputed the
-    /// way planning computes them: the gathered variables without the
+    /// way planning computes them, except that the deployment token is only
+    /// looked up, never minted: a deleted or withheld one gives no
+    /// `TEMPS_API_TOKEN`. Otherwise: the gathered variables without the
     /// reserved BuildKit namespace, plus the deployment-owned ones, and on a
     /// worker the cross-node rewrite of linked-service addresses.
     ///
@@ -1628,9 +1637,19 @@ impl WorkflowPlanner {
         environment: &environments::Model,
         deployment: &deployments::Model,
         on_worker: bool,
-    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-        let (mut env_vars, _) = self
-            .gather_environment_variables(project, environment, deployment)
+    ) -> anyhow::Result<RuntimeVariables> {
+        let GatheredVariables {
+            values: mut env_vars,
+            secrets,
+            ..
+        } = self
+            // Not a deploy: a scheduled job's import must never mint a token.
+            .gather_environment_variables(
+                project,
+                environment,
+                deployment,
+                DeploymentTokenAccess::ExistingOnly,
+            )
             .await?;
         env_vars.remove(BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG);
         let default_port = if project.preset == temps_entities::preset::Preset::DockerCompose {
@@ -1656,7 +1675,12 @@ impl WorkflowPlanner {
         } else {
             plan.control_plane_variables
         };
-        Ok(placed.unwrap_or(env_vars))
+        // Named before the rewrite, which may change a marked value.
+        let secret_names = secrets.names_in(&env_vars);
+        Ok(RuntimeVariables {
+            values: placed.unwrap_or(env_vars),
+            secret_names,
+        })
     }
 
     /// Plan jobs based on project configuration and source type
@@ -1666,11 +1690,14 @@ impl WorkflowPlanner {
     /// - DockerImage: PullExternalImageJob -> DeployImageJob
     /// - StaticFiles: DeployStaticBundleJob
     /// - Manual: Determined at runtime based on deployment metadata
+    ///
+    /// `notices` gets what the deployment's log has to say about the plan.
     async fn plan_jobs_for_project(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
+        notices: &mut Vec<&'static str>,
     ) -> anyhow::Result<Vec<JobDefinition>> {
         use temps_entities::source_type::SourceType;
 
@@ -1691,9 +1718,21 @@ impl WorkflowPlanner {
         );
 
         // Gather environment variables for the deployment
-        let (mut env_vars, mut public_values) = self
-            .gather_environment_variables(project, environment, deployment)
+        let GatheredVariables {
+            values: mut env_vars,
+            public: mut public_values,
+            secrets: secret_variables,
+            token_uploads_source_maps,
+            token_notice,
+        } = self
+            .gather_environment_variables(
+                project,
+                environment,
+                deployment,
+                DeploymentTokenAccess::MintIfMissing,
+            )
             .await?;
+        notices.extend(token_notice);
 
         // This is a platform-owned build argument, not a tenant runtime
         // variable. Drop any user-controlled value before planning so it
@@ -1741,6 +1780,8 @@ impl WorkflowPlanner {
             deployment_owned.push("NEXT_PUBLIC_TEMPS_ASSET_PREFIX");
         }
         public_values.record_present(&env_vars, &deployment_owned);
+        // Named before the cross-node rewrite, which may change a marked value.
+        let secret_names = secret_variables.names_in(&env_vars);
 
         debug!(
             "📦 Gathered {} environment variables for deployment",
@@ -1801,7 +1842,12 @@ impl WorkflowPlanner {
                     project,
                     environment,
                     deployment,
-                    env_vars,
+                    DeploymentVariables {
+                        values: env_vars,
+                        public: public_values,
+                        secret_names,
+                        token_uploads_source_maps,
+                    },
                     remote_env_plan,
                     secrets,
                 )
@@ -1819,6 +1865,8 @@ impl WorkflowPlanner {
                     DeploymentVariables {
                         values: env_vars,
                         public: public_values,
+                        secret_names,
+                        token_uploads_source_maps,
                     },
                     remote_env_plan,
                     secrets,
@@ -1859,6 +1907,8 @@ impl WorkflowPlanner {
         let DeploymentVariables {
             values: mut env_vars,
             public: mut public_values,
+            secret_names,
+            token_uploads_source_maps,
         } = variables;
         let mut jobs = Vec::new();
 
@@ -1905,10 +1955,15 @@ impl WorkflowPlanner {
                 env_vars.insert("SENTRY_URL".to_string(), sentry_url);
             }
         }
-        if let Some(api_token) = env_vars.get("TEMPS_API_TOKEN").cloned() {
-            env_vars
-                .entry("SENTRY_AUTH_TOKEN".to_string())
-                .or_insert(api_token);
+        // Only a token with `source_maps:write` can upload source maps; another
+        // would be refused, so it is not offered (a SENTRY_AUTH_TOKEN the
+        // project set is kept either way).
+        if token_uploads_source_maps {
+            if let Some(api_token) = env_vars.get("TEMPS_API_TOKEN").cloned() {
+                env_vars
+                    .entry("SENTRY_AUTH_TOKEN".to_string())
+                    .or_insert(api_token);
+            }
         }
         for (name, value) in [
             ("SENTRY_ORG", "default".to_string()),
@@ -2279,6 +2334,7 @@ impl WorkflowPlanner {
                 insert_cross_node_blockers(obj, &remote_env_plan.blockers)?;
                 // Host names only, no credentials.
                 insert_cluster_dns_hosts(obj, &remote_env_plan.cluster_dns_hosts)?;
+                insert_secret_variables(obj, &secret_names);
             }
 
             jobs.push(JobDefinition {
@@ -2781,10 +2837,17 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-        env_vars: std::collections::HashMap<String, String>,
+        variables: DeploymentVariables,
         remote_env_plan: RemoteEnvironmentPlan,
         secrets: std::collections::HashMap<String, String>,
     ) -> anyhow::Result<Vec<JobDefinition>> {
+        // No build runs, so what only a build uses is of no use here.
+        let DeploymentVariables {
+            values: env_vars,
+            secret_names,
+            public: _,
+            token_uploads_source_maps: _,
+        } = variables;
         let mut jobs = Vec::new();
 
         // Get external image reference from deployment metadata
@@ -2809,6 +2872,13 @@ impl WorkflowPlanner {
             .metadata
             .as_ref()
             .and_then(|m| m.uploaded_image_id.clone());
+
+        // The digest an earlier deployment of the same image resolved, when
+        // this one repeats it on another node.
+        let recorded_image = deployment
+            .resolved_image
+            .as_deref()
+            .filter(|_| !is_uploaded_locally);
 
         info!(
             "📦 Planning Docker image deployment for project {} with image: {} (uploaded_locally: {})",
@@ -2849,6 +2919,7 @@ impl WorkflowPlanner {
                 dependencies: vec![],
                 job_config: Some(serde_json::json!({
                     "image_ref": external_image_ref,
+                    "recorded_image": recorded_image,
                     "external_image_id": deployment.metadata.as_ref().and_then(|m| m.external_image_id),
                 })),
                 required_for_completion: true,
@@ -2960,6 +3031,7 @@ impl WorkflowPlanner {
             // deploy job only when the replica is actually scheduled remotely.
             insert_cross_node_blockers(obj, &remote_env_plan.blockers)?;
             insert_cluster_dns_hosts(obj, &remote_env_plan.cluster_dns_hosts)?;
+            insert_secret_variables(obj, &secret_names);
         }
 
         jobs.push(JobDefinition {
@@ -3134,71 +3206,6 @@ fn image_ref_release(image_ref: &str) -> Option<String> {
     }
 
     None
-}
-
-/// Host names that reach the control plane only from its own machine: on a
-/// worker they name the worker itself. `host.docker.internal` is what a
-/// deployment on the control plane uses when no external URL is reachable.
-const CONTROL_PLANE_LOCAL_HOSTS: [&str; 3] = ["host.docker.internal", "localhost", "127.0.0.1"];
-
-/// `value` with its URL host replaced by `private_address` when that host is
-/// exactly one of [`CONTROL_PLANE_LOCAL_HOSTS`]; `None` otherwise. Only the
-/// host changes: scheme, user info (a DSN's key), port, path and query are
-/// kept as written, so `localhost.example.com` or a path that mentions
-/// `localhost` is never touched.
-fn with_private_host(value: &str, private_address: &str) -> Option<String> {
-    let authority_start = value.find("://")? + 3;
-    let authority_len = value[authority_start..]
-        .find(['/', '?', '#'])
-        .unwrap_or(value.len() - authority_start);
-    let authority = &value[authority_start..authority_start + authority_len];
-    let host_start = authority_start + authority.rfind('@').map_or(0, |at| at + 1);
-    let host_and_port = &value[host_start..authority_start + authority_len];
-    let host_len = host_and_port.find(':').unwrap_or(host_and_port.len());
-    let host = &host_and_port[..host_len];
-    if !CONTROL_PLANE_LOCAL_HOSTS
-        .iter()
-        .any(|local| host.eq_ignore_ascii_case(local))
-    {
-        return None;
-    }
-    Some(format!(
-        "{}{}{}",
-        &value[..host_start],
-        authority_host(private_address),
-        &value[host_start + host_len..]
-    ))
-}
-
-/// `address` as the host part of a URL authority: an IPv6 literal goes in
-/// brackets (`fd00::2` becomes `[fd00::2]`), anything else as it is.
-fn authority_host(address: &str) -> std::borrow::Cow<'_, str> {
-    match address.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) => std::borrow::Cow::Owned(format!("[{v6}]")),
-        _ => std::borrow::Cow::Borrowed(address),
-    }
-}
-
-/// Point the control-plane addresses a deployment received at
-/// `private_address` for a replica running on a worker node.
-///
-/// `TEMPS_API_URL`, the OTLP endpoint and the server-side
-/// `SENTRY_DSN` are each rewritten when their host is a local-only name for
-/// the control plane (a loopback address, or the container-host name chosen
-/// when no reachable external URL exists). Reachable public URLs, including
-/// ones whose name merely contains a local name, are left as they are.
-fn rewrite_control_plane_addresses_for_worker(
-    variables: &mut std::collections::HashMap<String, String>,
-    private_address: &str,
-) {
-    for key in ["TEMPS_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "SENTRY_DSN"] {
-        if let Some(rewritten) = variables
-            .get(key)
-            .and_then(|value| with_private_host(value, private_address))
-        {
-            variables.insert(key.to_string(), rewritten);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3561,6 +3568,10 @@ mod tests {
             ..Default::default()
         };
         let project = project.insert(db).await?;
+        // As a project from before the choice of API access: full access.
+        temps_entities::project_deployment_api_access::Entity::delete_by_id(project.id)
+            .exec(db)
+            .await?;
 
         // Create environment
         let environment = environments::ActiveModel {
@@ -3597,6 +3608,7 @@ mod tests {
     #[tokio::test]
     async fn dockerfile_planning_persists_startup_settings_across_replanning(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::PaginatorTrait;
         use temps_entities::preset::{ContainerRuntimeOverrides, DockerfileConfig, PresetConfig};
 
         let test_db = match TestDatabase::with_migrations().await {
@@ -3621,6 +3633,7 @@ mod tests {
         );
         let (project, _, deployment) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
         let project_id = project.id;
+        let approved_as = project.built_from();
         let startup = ContainerRuntimeOverrides {
             command: Some(vec!["python".into(), "-m".into(), "worker".into()]),
             entrypoint: Some(vec![]),
@@ -3632,6 +3645,28 @@ mod tests {
         })));
         update.update(db.as_ref()).await?;
         let caller = temps_core::docker_socket_grant::DeployCaller::Platform;
+        // ADR-136: approved as the project was before that edit, it is not
+        // planned at all. The jobs carry what they build, so this is the
+        // last read that can tell.
+        let refused = planner
+            .create_cleared_deployment_jobs(
+                deployment.id,
+                caller,
+                &temps_core::QueuedClearance::Approved {
+                    request_id: 41,
+                    built_from: approved_as,
+                },
+            )
+            .await
+            .expect_err("the project changed since it was approved");
+        assert!(refused.to_string().contains("Approval request 41"));
+        assert_eq!(
+            deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .count(db.as_ref())
+                .await?,
+            0
+        );
         planner
             .create_deployment_jobs(deployment.id, caller)
             .await?;
@@ -3717,6 +3752,174 @@ mod tests {
                 .contains(&format!("deployment-{}", deployment.id)));
         }
 
+        Ok(())
+    }
+
+    /// Without a token the app cannot reach the API: its deployment's log says so,
+    /// and none is stored that the right key could not read.
+    #[tokio::test]
+    async fn a_deployment_says_that_it_gets_no_token_while_the_key_does_not_fit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping deployment token log test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let logs = tempfile::tempdir()?;
+        let log_service = Arc::new(LogService::new(logs.path().to_path_buf()));
+        let encryption = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            log_service.clone(),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption.clone(),
+        );
+        let (_project, _environment, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let caller = temps_core::docker_socket_grant::DeployCaller::Platform;
+        encryption.set_saves(temps_core::saves::Saves::OnlyMadeByTemps);
+
+        let jobs = planner
+            .create_deployment_jobs(deployment.id, caller)
+            .await?;
+
+        let said = log_service.get_structured_logs(&jobs[0].log_id).await?;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            said[0].message,
+            super::super::env_resolver::REFUSED_TOKEN_NOTICE
+        );
+        let tokens = temps_entities::deployment_tokens::Entity::find();
+        assert!(tokens.one(db.as_ref()).await?.is_none());
+
+        // Once the key fits, the next deployment has its token and says nothing.
+        encryption.set_saves(temps_core::saves::Saves::OnRecord);
+        deployment_jobs::Entity::delete_many()
+            .exec(db.as_ref())
+            .await?;
+        std::fs::remove_file(logs.path().join(&jobs[0].log_id))?;
+        let jobs = planner
+            .create_deployment_jobs(deployment.id, caller)
+            .await?;
+        let said = log_service.get_structured_logs(&jobs[0].log_id).await?;
+        assert!(said.is_empty(), "{said:?}");
+        let tokens = temps_entities::deployment_tokens::Entity::find();
+        assert!(tokens.one(db.as_ref()).await?.is_some());
+        Ok(())
+    }
+
+    /// Project-wide variables reach a deployment whatever becomes of its token:
+    /// refused, replaced, or set by the project itself for every environment.
+    #[tokio::test]
+    async fn project_wide_variables_reach_a_deployment_whatever_its_token_is(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_core::saves::Saves;
+        use temps_entities::{deployment_tokens, env_vars};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping variables and token test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let encryption = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption.clone(),
+        );
+        let (project, environment, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let add_project_wide = |key: &str, value: &str| {
+            let sealed = encryption.encrypt_string(value).unwrap();
+            env_vars::ActiveModel {
+                project_id: Set(project.id),
+                key: Set(key.to_string()),
+                value: Set(sealed),
+                is_encrypted: Set(true),
+                is_secret: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let gather = || {
+            planner.gather_environment_variables(
+                &project,
+                &environment,
+                &deployment,
+                DeploymentTokenAccess::MintIfMissing,
+            )
+        };
+        let wide = |gathered: &GatheredVariables| gathered.values.get("WIDE").cloned();
+        let token = |gathered: &GatheredVariables| gathered.values.get("TEMPS_API_TOKEN").cloned();
+        add_project_wide("WIDE", "wide").await?;
+
+        // No token can be made: the variable is there, and the reason is said.
+        encryption.set_saves(Saves::OnlyMadeByTemps);
+        let refused = gather().await?;
+        assert_eq!(wide(&refused).as_deref(), Some("wide"));
+        assert_eq!(token(&refused), None);
+        assert_eq!(
+            refused.token_notice,
+            Some(super::super::env_resolver::REFUSED_TOKEN_NOTICE)
+        );
+
+        // A token this key does not read is kept while another may, and replaced
+        // once this one is on record. The variable is there both times.
+        encryption.set_saves(Saves::Open);
+        let first = token(&gather().await?).expect("the project gets a token");
+        let stored = deployment_tokens::Entity::find()
+            .one(db.as_ref())
+            .await?
+            .expect("the token is stored");
+        let another_key = EncryptionService::new(&"ab".repeat(32))?;
+        let mut unreadable: deployment_tokens::ActiveModel = stored.into();
+        unreadable.encrypted_token = Set(Some(another_key.encrypt_string(&first)?));
+        unreadable.update(db.as_ref()).await?;
+        let kept = gather().await?;
+        assert_eq!(wide(&kept).as_deref(), Some("wide"));
+        assert_eq!(token(&kept), None);
+        assert_eq!(
+            kept.token_notice,
+            Some(super::super::env_resolver::UNREADABLE_TOKEN_NOTICE)
+        );
+        let provider = Arc::new(encryption.local_key_provider());
+        temps_config::data_keys::DataKeys::new(db.clone(), encryption.clone(), provider)
+            .ensure_derivation_key()
+            .await?;
+        let replaced = gather().await?;
+        let second = token(&replaced).expect("the token is replaced");
+        assert_ne!(second, first);
+        assert_eq!(wide(&replaced).as_deref(), Some("wide"));
+        assert_eq!(replaced.token_notice, None);
+
+        // A project-wide token of the project's own fills the gap, so there is
+        // nothing to say.
+        deployment_tokens::Entity::delete_many()
+            .exec(db.as_ref())
+            .await?;
+        add_project_wide("TEMPS_API_TOKEN", "the project's own").await?;
+        encryption.set_saves(Saves::OnlyMadeByTemps);
+        let own = gather().await?;
+        assert_eq!(token(&own).as_deref(), Some("the project's own"));
+        assert_eq!(wide(&own).as_deref(), Some("wide"));
+        assert_eq!(own.token_notice, None);
         Ok(())
     }
 
@@ -4511,6 +4714,76 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// A deployment that repeats an earlier one pulls the digest that one
+    /// recorded; any other pulls what it was asked for.
+    #[tokio::test]
+    async fn the_pull_is_planned_with_the_recorded_digest() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const TAG: &str = "registry.example.com/team/app:main";
+        let pinned = format!("registry.example.com/team/app@sha256:{}", "a".repeat(64));
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping the planned pull test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+        );
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        for (slug, resolved) in [("new", None), ("moved", Some(pinned))] {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(temps_entities::deployments::DeploymentMetadata {
+                    external_image_ref: Some(TAG.to_string()),
+                    deployment_source_type: Some(
+                        temps_entities::source_type::SourceType::DockerImage,
+                    ),
+                    ..Default::default()
+                })),
+                image_name: Set(Some(TAG.to_string())),
+                resolved_image: Set(resolved.clone()),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let jobs = planner
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await
+                .map_err(|error| format!("{slug}: {error}"))?;
+            let pull = jobs
+                .iter()
+                .find(|job| job.job_id == "pull_external_image")
+                .and_then(|job| job.job_config.as_ref())
+                .ok_or("no pull job")?;
+            assert_eq!(pull["image_ref"], TAG, "{slug}");
+            assert_eq!(
+                pull["recorded_image"].as_str(),
+                resolved.as_deref(),
+                "{slug}"
+            );
+        }
         Ok(())
     }
 
@@ -5383,6 +5656,172 @@ mod tests {
         Ok(())
     }
 
+    /// A deploy selects the project's variables as a rollback does:
+    /// project-wide ones reach every environment (a preview only when they opt
+    /// in), an environment's own value wins, and a variable of another
+    /// environment is never delivered.
+    #[tokio::test]
+    async fn project_wide_variables_are_delivered_and_other_environments_stay_out(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_entities::{env_var_environments, env_vars};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping project-wide variables test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let encryption_service = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption_service.clone(),
+        );
+        let (project, production, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let add_environment = |slug: &str, is_preview: bool| {
+            environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set(slug.to_string()),
+                slug: Set(slug.to_string()),
+                host: Set(String::new()),
+                upstreams: Set(UpstreamList::default()),
+                subdomain: Set(format!("test-project-{slug}")),
+                is_preview: Set(is_preview),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let staging = add_environment("staging", false).await?;
+        let preview = add_environment("preview", true).await?;
+
+        // (key, value, older environment column, link, in previews, secret).
+        // Each override is inserted before the project-wide row, so the
+        // newest row does not win by accident.
+        for (key, value, column, link, include_in_preview, is_secret) in [
+            ("WIDE", "wide", None, None, false, false),
+            ("WIDE_SECRET", "wide-secret", None, None, false, true),
+            ("WIDE_PREVIEW", "wide-preview", None, None, true, false),
+            (
+                "SHARED",
+                "production",
+                None,
+                Some(production.id),
+                false,
+                true,
+            ),
+            ("SHARED", "wide", None, None, false, false),
+            ("OLDER", "older", Some(production.id), None, false, false),
+            ("STAGING", "staging", None, Some(staging.id), false, true),
+            (
+                "LINKED_PREVIEW",
+                "linked",
+                None,
+                Some(production.id),
+                true,
+                false,
+            ),
+        ] {
+            let variable = env_vars::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(column),
+                key: Set(key.to_string()),
+                value: Set(encryption_service.encrypt_string(value)?),
+                is_encrypted: Set(true),
+                is_secret: Set(is_secret),
+                include_in_preview: Set(include_in_preview),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            if let Some(environment_id) = link {
+                env_var_environments::ActiveModel {
+                    env_var_id: Set(variable.id),
+                    environment_id: Set(environment_id),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await?;
+            }
+        }
+
+        let keys = [
+            "WIDE",
+            "WIDE_SECRET",
+            "WIDE_PREVIEW",
+            "SHARED",
+            "OLDER",
+            "STAGING",
+            "LINKED_PREVIEW",
+        ];
+        for (environment, expected, expected_secrets) in [
+            (
+                &production,
+                vec![
+                    ("WIDE", "wide"),
+                    ("WIDE_SECRET", "wide-secret"),
+                    ("WIDE_PREVIEW", "wide-preview"),
+                    ("SHARED", "production"),
+                    ("OLDER", "older"),
+                    ("LINKED_PREVIEW", "linked"),
+                ],
+                vec!["SHARED", "WIDE_SECRET"],
+            ),
+            (
+                &staging,
+                vec![
+                    ("WIDE", "wide"),
+                    ("WIDE_SECRET", "wide-secret"),
+                    ("WIDE_PREVIEW", "wide-preview"),
+                    ("SHARED", "wide"),
+                    ("STAGING", "staging"),
+                ],
+                vec!["STAGING", "WIDE_SECRET"],
+            ),
+            (
+                &preview,
+                vec![
+                    ("WIDE_PREVIEW", "wide-preview"),
+                    ("LINKED_PREVIEW", "linked"),
+                ],
+                vec![],
+            ),
+        ] {
+            let gathered = planner
+                .gather_environment_variables(
+                    &project,
+                    environment,
+                    &deployment,
+                    DeploymentTokenAccess::ExistingOnly,
+                )
+                .await?;
+            let delivered: Vec<(&str, &str)> = keys
+                .iter()
+                .filter_map(|key| Some((*key, gathered.values.get(*key)?.as_str())))
+                .collect();
+            assert_eq!(delivered, expected, "environment {}", environment.slug);
+
+            let secret_names = gathered.secrets.names_in(&gathered.values);
+            let public = gathered.public.worker_build_arg_keys(&gathered.values);
+            for (key, _) in expected {
+                let is_secret = expected_secrets.contains(&key);
+                assert_eq!(secret_names.contains(key), is_secret, "{key}");
+                assert_eq!(public.iter().any(|name| name == key), !is_secret, "{key}");
+            }
+        }
+        Ok(())
+    }
+
     /// Inherited group variables go through the same record as the project's:
     /// the winning non-secret value is sendable, a secret or an overridden
     /// value is not.
@@ -5435,6 +5874,191 @@ mod tests {
     /// project's non-secret variables, never a secret or a platform
     /// credential -- so the platform's own variables can neither block nor
     /// downgrade a worker build.
+    /// Uploads, builds and git are refused where a deployment gets its jobs,
+    /// so whoever asked for it (a push, a schedule, the API) is refused.
+    #[tokio::test]
+    async fn a_source_that_is_turned_off_gets_no_job() -> Result<(), Box<dyn std::error::Error>> {
+        use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+        use temps_entities::deployments::DeploymentMetadata;
+        use temps_entities::source_type::SourceType;
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let planner = |refused: Option<WorkloadSource>| {
+            WorkflowPlanner::new(
+                db.clone(),
+                Arc::new(LogService::new(std::env::temp_dir())),
+                create_test_external_service_manager(db.clone()),
+                create_test_config_service(db.clone()),
+                create_test_dsn_service(db.clone()),
+                create_test_encryption_service(),
+            )
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                move |_: WorkloadSourceScope, sources: &[WorkloadSource]| match &refused {
+                    Some(refused) if sources.contains(refused) => GateDecision::Block {
+                        reason: format!("refused {refused:?}"),
+                    },
+                    _ => GateDecision::Allow,
+                },
+            )))
+        };
+        let pulled = WorkloadSource::Image {
+            reference: "registry.example.com/team/app:main".to_string(),
+            role: temps_core::ImageRole::Application,
+        };
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        let git = DeploymentMetadata::default();
+        let source = DeploymentMetadata {
+            source_bundle_path: Some("source-bundles/fixture.zip".to_string()),
+            deployment_source_type: Some(SourceType::UploadedSource),
+            ..Default::default()
+        };
+        let image = DeploymentMetadata {
+            external_image_ref: Some("temps.internal/project-1/app:1".to_string()),
+            image_uploaded_locally: true,
+            deployment_source_type: Some(SourceType::DockerImage),
+            ..Default::default()
+        };
+        let registry = DeploymentMetadata {
+            external_image_ref: Some("registry.example.com/team/app:main".to_string()),
+            deployment_source_type: Some(SourceType::DockerImage),
+            ..Default::default()
+        };
+        let moved = serde_json::json!({
+            crate::services::deployment_sources::CONTINUES_DEPLOYMENT_KEY: first.id
+        });
+        for (index, (metadata, context, source, refused)) in [
+            (&git, None, WorkloadSource::ImageUpload, false),
+            (&git, None, WorkloadSource::Git, true),
+            (&git, None, WorkloadSource::SourceBuild, true),
+            (&source, None, WorkloadSource::Git, false),
+            (&source, None, WorkloadSource::SourceBuild, true),
+            (&image, None, WorkloadSource::SourceBuild, false),
+            (&image, None, WorkloadSource::ImageUpload, true),
+            (&registry, None, pulled.clone(), true),
+            // Nobody asked for this image: its node was drained.
+            (&registry, Some(moved), pulled.clone(), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(format!("source-{index}")),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(metadata.clone())),
+                context_vars: Set(context),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let outcome = planner(Some(source.clone()))
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await;
+            if !refused {
+                outcome.map_err(|error| format!("case {index}: {error}"))?;
+                continue;
+            }
+            let error = outcome.expect_err("must be refused").to_string();
+            assert!(
+                error.contains(&format!("refused {source:?}")),
+                "case {index}: {error}"
+            );
+            let jobs = deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .all(db.as_ref())
+                .await?;
+            assert!(jobs.is_empty(), "case {index}");
+        }
+        Ok(())
+    }
+
+    /// An image a scan chose is refused by a rule about scans, whichever way it
+    /// is deployed; one a person named is not.
+    #[tokio::test]
+    async fn an_image_a_scan_chose_gets_no_job_where_scans_may_not_choose(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::services::services::workload_source_tests::{
+            database, NothingFollowed, PINNED, TAG,
+        };
+        use sea_orm::PaginatorTrait;
+        use temps_entities::source_type::SourceType;
+
+        let Some(test_db) = database().await? else {
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+        )
+        .with_workload_sources(temps_core::WorkloadSources::gated_by(Arc::new(
+            NothingFollowed,
+        )));
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        for (slug, context, refused) in [
+            (
+                "scanned",
+                serde_json::json!({"trigger": "image_automation", "image_tag": "main"}),
+                true,
+            ),
+            (
+                "by-hand",
+                serde_json::json!({"trigger": "remote_deploy"}),
+                false,
+            ),
+        ] {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata {
+                    external_image_ref: Some(PINNED.to_string()),
+                    deployment_source_type: Some(SourceType::DockerImage),
+                    ..Default::default()
+                })),
+                context_vars: Set(Some(context)),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let outcome = planner
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await;
+            if !refused {
+                outcome.map_err(|error| format!("{slug}: {error}"))?;
+                continue;
+            }
+            let error = outcome.expect_err("must be refused").to_string();
+            assert!(
+                error.contains(&format!("{PINNED} follows {TAG}")),
+                "{error}"
+            );
+            let jobs = deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .count(db.as_ref())
+                .await?;
+            assert_eq!(jobs, 0);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn every_preset_plan_lets_worker_builds_receive_public_variables(
     ) -> Result<(), Box<dyn std::error::Error>> {

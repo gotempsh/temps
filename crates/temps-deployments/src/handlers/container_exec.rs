@@ -5,33 +5,69 @@
 //!
 //! Provides one-shot exec (POST) and persistent terminal (WebSocket) access
 //! to running containers. Both require the `ContainersExec` permission and
-//! the project must have `container_exec_enabled` set to true.
+//! the project must have `container_exec_enabled` set to true. A host policy
+//! file that denies `container_exec` refuses both (ADR-135). Both are recorded
+//! in the audit log, refused requests included, without the command.
 
 use axum::{
     extract::{ws::WebSocketUpgrade, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::websocket_origin::validate_websocket_origin;
+use temps_core::RequestMetadata;
 use tracing::info;
 use utoipa::ToSchema;
 
+use super::audit::{ContainerAccessAudit, ContainerAccessKind};
 use super::types::AppState;
+use crate::services::{ContainerExecResult, TerminalSession};
 
+mod access_record;
+
+/// Container exec and terminal, and whether this server refuses them.
+pub(super) fn routes() -> axum::Router<Arc<AppState>> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/container-exec",
+            get(get_container_exec_availability),
+        )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec",
+            post(exec_command),
+        )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
+            get(container_terminal),
+        )
+}
+
+/// Check that this caller may use the container `record` is about, and name
+/// the container found in `record`.
 async fn verify_container_exec_access(
     state: &AppState,
     auth: &temps_auth::AuthContext,
-    project_id: i32,
-    environment_id: i32,
     container_id: String,
+    record: &mut ContainerAccessAudit,
 ) -> Result<temps_entities::deployment_containers::Model, Problem> {
+    let (project_id, environment_id) = (record.project_id, record.environment_id);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
+
+    // ADR-135: a control plane whose host policy denies `container_exec`
+    // opens no session anywhere, since it relays every one. Refused before
+    // any lookup, with the typed 403 naming the capability and this server.
+    state
+        .deployment_service
+        .ensure_container_exec_allowed()
+        .map_err(Problem::from)?;
 
     // Verify the container belongs to this project/environment before using
     // the caller-supplied Docker ID against any Docker daemon. A DB lookup by
@@ -50,6 +86,7 @@ async fn verify_container_exec_access(
                     container_id, project_id, environment_id
                 ))
         })?;
+    record.found(&container_record);
 
     // ADR 045, before the caller-supplied container id touches any Docker
     // daemon: a running container of a project this control plane declares
@@ -69,7 +106,7 @@ async fn verify_container_exec_access(
     // root-equivalent as before.
     //
     // This helper — not the two handlers that call it — is the enforcement
-    // point: `exec_command` and `container_terminal` both funnel through it,
+    // point: `run_command` and `open_terminal` both funnel through it,
     // and unlike the deploy path there is no builder or planner downstream to
     // catch an omission.
     super::docker_socket::guard_exec(
@@ -127,7 +164,7 @@ async fn verify_container_exec_access(
 }
 
 #[derive(Deserialize, ToSchema)]
-pub struct ExecRequest {
+pub struct ContainerExecRequest {
     /// Command to execute (e.g. ["sh", "-c", "ls -la"])
     pub command: Vec<String>,
     /// Timeout in seconds (default: 30, max: 300)
@@ -135,10 +172,127 @@ pub struct ExecRequest {
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct ExecResponse {
+pub struct ContainerExecResponse {
     pub exit_code: Option<i64>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Whether container exec can work on this server at all, for the people who
+/// see an environment's "Container exec" setting. Only that: which machines
+/// deny what is `GET /host-policy`, for `settings:read`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ContainerExecAvailabilityResponse {
+    /// `true` when this server's host policy file denies `container_exec`:
+    /// every exec and terminal request is refused, whatever the environment's
+    /// setting says. The setting is kept and can still be changed.
+    pub denied_by_host_policy: bool,
+    /// Why, and how an operator changes it. Absent when it is not denied.
+    #[schema(
+        example = "Host policy on control-plane denies `container_exec` (opening an exec session or terminal in a workload)."
+    )]
+    pub reason: Option<String>,
+}
+
+/// Whether this server refuses container exec whatever an environment's
+/// setting says
+///
+/// An environment keeps its "Container exec" setting when the host policy
+/// file of this server denies `container_exec` (ADR-135), but the setting
+/// then has no effect. This says so, to anyone who can read the environment.
+#[utoipa::path(
+    tag = "Containers",
+    get,
+    path = "/projects/{project_id}/environments/{environment_id}/container-exec",
+    operation_id = "get_container_exec_availability",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("environment_id" = i32, Path, description = "Environment ID"),
+    ),
+    responses(
+        (status = 200, description = "Whether this server's host policy refuses container exec", body = ContainerExecAvailabilityResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Environment not found in this project"),
+        (status = 500, description = "The environment could not be read")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_container_exec_availability(
+    State(state): State<Arc<AppState>>,
+    Path((project_id, environment_id)): Path<(i32, i32)>,
+    RequireAuth(auth): RequireAuth,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, EnvironmentsRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+
+    state
+        .deployment_service
+        .ensure_environment_in_project(project_id, environment_id)
+        .await
+        .map_err(Problem::from)?;
+
+    let reason = state
+        .deployment_service
+        .ensure_container_exec_allowed()
+        .err()
+        .map(|denied| denied.to_string());
+    Ok(Json(ContainerExecAvailabilityResponse {
+        denied_by_host_policy: reason.is_some(),
+        reason,
+    }))
+}
+
+/// Run `command` in the container `record` is about, noting in `record` what
+/// was found and how far the request got.
+async fn run_command(
+    state: &AppState,
+    auth: &temps_auth::AuthContext,
+    container_id: String,
+    command: Vec<String>,
+    timeout_seconds: u64,
+    record: &mut ContainerAccessAudit,
+) -> Result<ContainerExecResult, Problem> {
+    if command.is_empty() {
+        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Command")
+            .with_detail("Command cannot be empty"));
+    }
+    let container = verify_container_exec_access(state, auth, container_id, record).await?;
+    let operations = state
+        .deployment_service
+        .container_exec_operations(container.node_id)
+        .await
+        .map_err(Problem::from)?;
+    record.reached_container = true;
+    let result = operations
+        .exec(&container.container_id, command, timeout_seconds)
+        .await
+        .map_err(Problem::from)?;
+    record.exit_code = result.exit_code;
+    Ok(result)
+}
+
+/// Open a terminal in the container `record` is about, noting in `record`
+/// what was found and how far the request got.
+async fn open_terminal(
+    state: &AppState,
+    auth: &temps_auth::AuthContext,
+    container_id: String,
+    record: &mut ContainerAccessAudit,
+) -> Result<TerminalSession, Problem> {
+    let container = verify_container_exec_access(state, auth, container_id, record).await?;
+    let operations = state
+        .deployment_service
+        .container_exec_operations(container.node_id)
+        .await
+        .map_err(Problem::from)?;
+    record.reached_container = true;
+    operations
+        .open_terminal(container.container_id)
+        .await
+        .map_err(Problem::from)
 }
 
 /// One-shot command execution in a container
@@ -151,12 +305,12 @@ pub struct ExecResponse {
         ("environment_id" = i32, Path, description = "Environment ID"),
         ("container_id" = String, Path, description = "Container ID"),
     ),
-    request_body = ExecRequest,
+    request_body = ContainerExecRequest,
     responses(
-        (status = 200, description = "Command executed", body = ExecResponse),
+        (status = 200, description = "Command executed", body = ContainerExecResponse),
         (status = 400, description = "Exec not enabled for this project"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"),
         (status = 404, description = "Container not found"),
         (status = 500, description = "Exec failed")
     ),
@@ -166,45 +320,52 @@ pub async fn exec_command(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id, container_id)): Path<(i32, i32, String)>,
     RequireAuth(auth): RequireAuth,
-    Json(request): Json<ExecRequest>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<ContainerExecRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ContainersExec);
 
-    if request.command.is_empty() {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Command")
-            .with_detail("Command cannot be empty"));
-    }
-
-    let container_record = verify_container_exec_access(
-        &state,
+    let timeout = std::cmp::min(request.timeout_seconds.unwrap_or(30), 300);
+    let mut record = ContainerAccessAudit::requested(
+        ContainerAccessKind::Command,
         &auth,
+        &metadata,
         project_id,
         environment_id,
-        container_id.clone(),
+        &container_id,
+    );
+    // The command and its record run on a task of their own, so a client that
+    // disconnects cannot leave a command that ran without its record.
+    let result = run_to_completion(
+        format!("run a command in container {}", record.container_id),
+        async move {
+            let result = run_command(
+                &state,
+                &auth,
+                container_id,
+                request.command,
+                timeout,
+                &mut record,
+            )
+            .await;
+            if let Ok(result) = &result {
+                info!(
+                    container_id = %record.container_id,
+                    user = %auth.user_id(),
+                    node_id = ?record.node_id,
+                    exit_code = ?result.exit_code,
+                    "Container exec completed"
+                );
+            }
+            record
+                .write(state.audit_service.as_ref(), result.as_ref().err())
+                .await;
+            result
+        },
     )
     .await?;
 
-    let verified_container_id = container_record.container_id;
-    let timeout = std::cmp::min(request.timeout_seconds.unwrap_or(30), 300);
-    let operations = state
-        .deployment_service
-        .container_operations_for_node(container_record.node_id)
-        .await
-        .map_err(Problem::from)?;
-    let result = operations
-        .exec(&verified_container_id, request.command, timeout)
-        .await
-        .map_err(Problem::from)?;
-
-    info!(
-        container_id = %container_id,
-        node_id = ?container_record.node_id,
-        exit_code = ?result.exit_code,
-        "Container exec completed"
-    );
-
-    Ok(Json(ExecResponse {
+    Ok(Json(ContainerExecResponse {
         exit_code: result.exit_code,
         stdout: result.stdout,
         stderr: result.stderr,
@@ -231,7 +392,11 @@ pub async fn exec_command(
         (status = 101, description = "WebSocket connection established for terminal"),
         (status = 400, description = "Exec not enabled"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"),
+        (status = 404, description = "Container not found"),
+        (status = 500, description = "The terminal could not be opened"),
+        (status = 502, description = "The container's node did not open the terminal"),
+        (status = 504, description = "The container's node did not answer in time"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -239,44 +404,60 @@ pub async fn container_terminal(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id, container_id)): Path<(i32, i32, String)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Problem> {
-    validate_websocket_origin(&headers)?;
+    // Checked before any work; a refusal is recorded below like any other.
+    let origin = validate_websocket_origin(&headers);
     permission_guard!(auth, ContainersExec);
 
-    let container_record = verify_container_exec_access(
-        &state,
+    let mut record = ContainerAccessAudit::requested(
+        ContainerAccessKind::Terminal,
         &auth,
+        &metadata,
         project_id,
         environment_id,
-        container_id.clone(),
+        &container_id,
+    );
+    // Before the upgrade: a worker whose own host policy denies
+    // `container_exec` (ADR-135), or one that cannot be reached, is answered
+    // with a typed error instead of a WebSocket that opens and closes. On a
+    // task of its own, so an opened terminal always has its record.
+    let terminal = run_to_completion(
+        format!("open a terminal in container {}", record.container_id),
+        async move {
+            let result = match origin {
+                Ok(()) => open_terminal(&state, &auth, container_id, &mut record).await,
+                Err(problem) => Err(problem),
+            };
+            if result.is_ok() {
+                info!(
+                    container_id = %record.container_id,
+                    user = %auth.user_id(),
+                    node_id = ?record.node_id,
+                    "Terminal session opened"
+                );
+            }
+            record
+                .write(state.audit_service.as_ref(), result.as_ref().err())
+                .await;
+            result
+        },
     )
     .await?;
 
-    // Use the verified container ID from the database record
-    let verified_container_id = container_record.container_id;
-    let node_id = container_record.node_id;
-
-    info!(
-        container_id = %verified_container_id,
-        user = %auth.user_id(),
-        node_id = ?node_id,
-        "Terminal session requested"
-    );
-
-    let operations = state
-        .deployment_service
-        .container_operations_for_node(node_id)
-        .await
-        .map_err(Problem::from)?;
-
-    Ok(ws.on_upgrade(move |socket| async move {
-        operations
-            .serve_terminal(socket, verified_container_id)
-            .await;
-    }))
+    Ok(ws.on_upgrade(move |socket| terminal.serve(socket)))
 }
+
+#[cfg(test)]
+mod audit_tests;
+
+#[cfg(test)]
+mod availability_tests;
+
+#[cfg(test)]
+mod terminal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -294,13 +475,130 @@ mod tests {
         let body_start = start + source[start..].find(") -> ").unwrap_or(0);
         let body = &source[body_start..];
         let check = body
-            .find("validate_websocket_origin(&headers)?")
+            .find("validate_websocket_origin(&headers)")
             .unwrap_or_else(|| panic!("{name} must call validate_websocket_origin"));
         let first_await = body.find(".await").unwrap_or(usize::MAX);
         assert!(
             check < first_await,
             "{name} must validate the Origin before its first await"
         );
+    }
+
+    /// The exec routes are part of the published API, so generated clients
+    /// have them. Their request and response are named for containers: the
+    /// sandbox API publishes its own `ExecResponse`, with another shape, and
+    /// two schemas of one name would silently become one.
+    #[test]
+    fn the_exec_routes_and_their_schemas_are_in_the_api_document() {
+        use utoipa::OpenApi;
+        let document =
+            serde_json::to_value(crate::handlers::deployments::DeploymentsApiDoc::openapi())
+                .expect("the document serializes");
+        let base = "/projects/{project_id}/environments/{environment_id}";
+        for (path, method) in [
+            (format!("{base}/container-exec"), "get"),
+            (format!("{base}/containers/{{container_id}}/exec"), "post"),
+            (
+                format!("{base}/containers/{{container_id}}/terminal"),
+                "get",
+            ),
+        ] {
+            assert!(
+                document["paths"][&path][method].is_object(),
+                "{method} {path} is not documented"
+            );
+        }
+        let schemas = document["components"]["schemas"]
+            .as_object()
+            .expect("schemas");
+        for schema in [
+            "ContainerExecAvailabilityResponse",
+            "ContainerExecRequest",
+            "ContainerExecResponse",
+        ] {
+            assert!(schemas.contains_key(schema), "{schema}");
+        }
+        assert!(!schemas.contains_key("ExecResponse"));
+        assert!(!schemas.contains_key("ExecRequest"));
+        // A terminal the worker refuses or cannot open is an HTTP answer.
+        let terminal = &document["paths"][format!("{base}/containers/{{container_id}}/terminal")]
+            ["get"]["responses"];
+        for status in ["101", "403", "502", "504"] {
+            assert!(terminal[status].is_object(), "{status}");
+        }
+    }
+
+    /// POST an exec request as an administrator to a server with
+    /// `host_policy`, against a database with no containers.
+    async fn exec_as_admin(
+        db: std::sync::Arc<sea_orm::DatabaseConnection>,
+        host_policy: temps_host_policy::LocalHostPolicy,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let temp_dir = std::env::temp_dir().join(format!("exec-policy-{}", uuid::Uuid::new_v4()));
+        let state = crate::handlers::deployments::tests::create_test_app_state_with_host_policy(
+            db,
+            temp_dir,
+            host_policy,
+        )
+        .await;
+        let app = axum::Router::new()
+            .route(
+                "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec",
+                axum::routing::post(super::exec_command),
+            )
+            .with_state(state);
+        let mut request =
+            axum::http::Request::post("/projects/1/environments/2/containers/abc/exec")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"command":["id"]}"#))
+                .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::handlers::deployments::tests::create_test_auth_context());
+        request
+            .extensions_mut()
+            .insert(super::audit_tests::metadata());
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// ADR-135: with `container_exec` denied, the request is a typed 403 that
+    /// names the capability and this server, before the container is even
+    /// looked up. Without the file the same request passes the policy and
+    /// reaches the lookup (a 404 here: there is no such container).
+    #[tokio::test]
+    async fn a_host_policy_that_denies_container_exec_refuses_before_any_lookup() {
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Skipping exec host policy test: no test database");
+            return;
+        };
+        let denying = temps_host_policy::LocalHostPolicy::control_plane(std::sync::Arc::new(
+            temps_host_policy::HostPolicy::from_denials(
+                [temps_host_policy::HostCapability::ContainerExec],
+                temps_host_policy::ComposePins::default(),
+            ),
+        ));
+        let (status, body) = exec_as_admin(test_db.connection_arc(), denying).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "host_policy_denied");
+        assert_eq!(body["capability"], "container_exec");
+        assert_eq!(body["node"], "control-plane");
+
+        let (status, body) = exec_as_admin(
+            test_db.connection_arc(),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+        assert_ne!(body["code"], "host_policy_denied");
     }
 
     /// Live mutual-TLS check of the terminal **WebSocket** transport (ADR-020

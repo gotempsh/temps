@@ -10,6 +10,10 @@ pub enum ProjectGroupError {
     #[error("Project group {group_id} not found")]
     NotFound { group_id: i32 },
 
+    /// Approvals were turned on after the request was checked (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("Project group with slug '{slug}' not found")]
     SlugNotFound { slug: String },
 
@@ -67,6 +71,17 @@ pub enum ProjectGroupError {
         key: String,
     },
 
+    #[error(
+        "The stored value of variable '{key}' of project group {group_id} cannot be read: \
+         {reason}. Enter it again, or start the server with the encryption key it was encrypted \
+         with"
+    )]
+    ValueUnreadable {
+        group_id: i32,
+        key: String,
+        reason: String,
+    },
+
     #[error("Could not encrypt or decrypt variable '{key}' of project group {group_id}: {reason}")]
     Encryption {
         group_id: i32,
@@ -81,6 +96,11 @@ pub enum ProjectGroupError {
 
     #[error("Git connection {connection_id} cannot be used: {reason}")]
     GitConnection { connection_id: i32, reason: String },
+
+    /// The caller may not use the git connection (someone else's and not
+    /// shared, or a missing permission).
+    #[error(transparent)]
+    ConnectionAccess(#[from] temps_git::ConnectionAccessError),
 
     #[error(
         "Repository {owner}/{name} is not available through git connection {connection_id}. Sync that connection's repositories, or pick a repository it can access"
@@ -257,6 +277,7 @@ impl ProjectGroupError {
 impl From<ProjectGroupError> for Problem {
     fn from(error: ProjectGroupError) -> Self {
         match error {
+            ProjectGroupError::Clearance(refused) => Problem::from(refused),
             ProjectGroupError::NotFound { .. }
             | ProjectGroupError::SlugNotFound { .. }
             | ProjectGroupError::ProjectNotFound { .. }
@@ -269,6 +290,8 @@ impl From<ProjectGroupError> for Problem {
             ProjectGroupError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Validation Error")
                 .with_detail(error.to_string()),
+
+            ProjectGroupError::ConnectionAccess(error) => Problem::from(error),
 
             ProjectGroupError::GitConnection { .. }
             | ProjectGroupError::RepositoryUnavailable { .. }
@@ -393,6 +416,10 @@ impl From<ProjectGroupError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            ProjectGroupError::ValueUnreadable { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Stored Value Cannot Be Read")
+                .with_detail(error.to_string()),
+
             ProjectGroupError::Encryption { .. } | ProjectGroupError::Internal { .. } => {
                 tracing::error!(error = %error, "project groups: internal failure");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -406,6 +433,21 @@ impl From<ProjectGroupError> for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_the_key_does_not_open_is_a_conflict_that_says_what_to_do() {
+        let problem = Problem::from(ProjectGroupError::ValueUnreadable {
+            group_id: 7,
+            key: "API_TOKEN".to_string(),
+            reason: "the key does not open it".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&problem.body).unwrap();
+        assert!(
+            body.contains("API_TOKEN") && body.contains("Enter it again"),
+            "{body}"
+        );
+    }
 
     #[test]
     fn unauthorized_followers_are_a_conflict_that_counts_but_does_not_name_them() {

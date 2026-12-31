@@ -148,6 +148,7 @@ impl TempsPlugin for SandboxPlugin {
                 context.get_service::<temps_core::LocalWorkloadPolicy>(),
             )
             .local_workloads_enabled();
+            let workload_sources = context.require_service::<temps_core::WorkloadSources>();
             let service = Arc::new(
                 SandboxService::new(
                     db.clone(),
@@ -159,6 +160,7 @@ impl TempsPlugin for SandboxPlugin {
                     root,
                     node_probe,
                 )
+                .with_workload_sources(workload_sources.as_ref().clone())
                 .with_runtime_credentials(runtime_credentials)
                 .with_snapshot_service(snapshot_service)
                 .with_local_workloads(local_workloads),

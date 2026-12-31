@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
+use super::model::AccessBinding;
 use super::token_check::{call, read_permission, write_probe_permission, Answer, PermissionState};
 
 /// Where to create the token. Account permissions cannot be filled in by a
@@ -428,6 +429,14 @@ pub fn covers(app: &AccessApp, host: &str) -> bool {
     coverage(app, host).is_some()
 }
 
+/// Whether the tokens `host` receives, with `apps` in the account, are the
+/// ones `access` asks for: from the app Cloudflare enforces there
+/// ([`covering`]), not from any app that covers it. `None` when none does.
+pub fn signs_in(apps: Vec<AccessApp>, access: &AccessBinding, host: &str) -> Option<bool> {
+    let enforced = covering(apps, host).into_iter().next()?;
+    Some(enforced.id == access.app_id && enforced.aud == access.aud)
+}
+
 /// How a `self_hosted` app's domains cover every path of `host`: the host
 /// itself (optionally with `/` or `/*`), or a wildcard one label above it.
 /// A path-scoped domain (`host/admin`) protects only part of the address,
@@ -653,7 +662,15 @@ pub async fn get_app(
     if !answer.success {
         return Err(api_error(&format!("read Access application {id}"), &answer));
     }
-    Ok(answer.result.as_ref().and_then(parse_app))
+    // Only a 404 says it is gone: an answer without an app says nothing.
+    answer
+        .result
+        .as_ref()
+        .and_then(parse_app)
+        .map(Some)
+        .ok_or(format!(
+            "Cloudflare's answer for Access application {id} did not describe one."
+        ))
 }
 
 /// Why creating an app failed, and whether Cloudflare may have created it

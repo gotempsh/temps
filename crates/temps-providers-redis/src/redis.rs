@@ -766,13 +766,15 @@ impl RedisService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            // Security hardening for service containers
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: crate::utils::MANAGED_SERVICE_CONTAINER_INIT,
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
         ensure_network_exists(docker).await.map_err(|e| {
             EngineError::failed(
                 self.instance_name(),
@@ -791,12 +793,12 @@ impl RedisService {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from([REDIS_CONTAINER_PORT.to_string()])),
             env: Some(env_vars),
-            labels: Some(
+            labels: Some(crate::utils::pinned_labels(
                 container_labels
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-            ),
+            )),
             cmd: Some(redis_cmd),
             host_config: Some(bollard::models::HostConfig {
                 restart_policy: Some(bollard::models::RestartPolicy {

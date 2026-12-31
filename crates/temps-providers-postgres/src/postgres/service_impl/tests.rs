@@ -704,6 +704,186 @@ fn test_import_credential_extraction() {
     );
 }
 
+/// A service whose image has no WAL-G is backed up by streaming `pg_dumpall`
+/// to S3. What that stores has to bring the service's data back. Skips without
+/// Docker.
+#[cfg(feature = "docker-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_streamed_dump_backup_and_restore_to_s3() {
+    use crate::externalsvc::test_utils::{
+        create_mock_backup, create_mock_db, create_mock_external_service, S3TestContainer,
+    };
+
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(docker) if docker.ping().await.is_ok() => Arc::new(docker),
+        _ => {
+            println!("Docker not available, skipping test");
+            return;
+        }
+    };
+    let store = S3TestContainer::start(docker.clone(), "postgres-dump-test")
+        .await
+        .expect("start S3 storage");
+    let port = find_available_port(15432).expect("a free port");
+    let name = format!("test_pg_dump_{}", chrono::Utc::now().timestamp_millis());
+    let config = ServiceConfig {
+        name: name.clone(),
+        service_type: ServiceType::Postgres,
+        version: Some("17".to_string()),
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "postgres",
+            "username": "postgres",
+            "password": "it's a test",
+            "max_connections": 100,
+            "docker_image": "pgvector/pgvector:pg17",
+        }),
+    };
+    let service = PostgresService::new(name.clone(), docker.clone());
+    let url = format!(
+        "postgresql://postgres:{}@127.0.0.1:{port}/postgres",
+        urlencoding::encode("it's a test")
+    );
+    let connect = || async {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(60))
+            .connect(&url)
+            .await
+            .map_err(|e| format!("connect: {e}"))
+    };
+    const FINGERPRINT: &str =
+        "SELECT count(*), md5(string_agg(id || note, ',' ORDER BY id)) FROM items";
+
+    // Collected, so a failed step still removes the containers.
+    let steps = async {
+        service
+            .init(config.clone())
+            .await
+            .map_err(|e| format!("init: {e}"))?;
+        let pool = connect().await?;
+        sqlx::raw_sql(
+            "CREATE TABLE items (id int PRIMARY KEY, note text NOT NULL);
+             INSERT INTO items
+             SELECT n, $$note 'ñ' \\. $$ || md5(n::text) FROM generate_series(1, 20000) n;",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| format!("seed: {e}"))?;
+        let before: (i64, String) = sqlx::query_as(FINGERPRINT)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        pool.close().await;
+
+        let database = create_mock_db().await.map_err(|e| e.to_string())?;
+        let backup = service
+            .backup_to_s3(
+                &store.s3_client,
+                &store.s3_credentials(),
+                create_mock_backup("backups/postgres/test"),
+                &store.s3_source,
+                "backups/postgres",
+                "backups",
+                &database,
+                &create_mock_external_service(name.clone(), "postgres", "17"),
+                config.clone(),
+            )
+            .await
+            .map_err(|e| format!("backup: {e}"))?;
+        let stored = store
+            .s3_client
+            .head_object()
+            .bucket(&store.s3_source.bucket_name)
+            .key(&backup.location)
+            .send()
+            .await
+            .map_err(|e| format!("find '{}': {e:?}", backup.location))?;
+
+        // Cut where only a check of the whole backup finds it.
+        let noise: Vec<u8> = (0..5 * 1024 * 1024).map(|_| rand::random()).collect();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &noise).map_err(|e| e.to_string())?;
+        let mut cut = encoder.finish().map_err(|e| e.to_string())?;
+        cut.pop();
+        let location = "backups/postgres/cut.sql.gz";
+        store
+            .s3_client
+            .put_object()
+            .bucket(&store.s3_source.bucket_name)
+            .key(location)
+            .body(cut.into())
+            .send()
+            .await
+            .map_err(|e| format!("store a cut backup: {e:?}"))?;
+        let credentials = store.s3_credentials();
+        let from_s3 = service.restore_from_s3(
+            &store.s3_client,
+            &credentials,
+            location,
+            &store.s3_source,
+            config.clone(),
+        );
+        let row = create_mock_backup(location);
+        let external_service = create_mock_external_service(name.clone(), "postgres", "17");
+        let in_place = service.restore_in_place(crate::externalsvc::RestoreContext {
+            s3_client: &store.s3_client,
+            s3_credentials: &credentials,
+            s3_source: &store.s3_source,
+            backup: &row,
+            backup_location: location,
+            source_service: &external_service,
+            live_target_config: config.clone(),
+            source_config: config.clone(),
+            pool: &database,
+            gate: &crate::externalsvc::NoopRestoreGate,
+            restored_login: crate::externalsvc::RestoredLogin::AsConfigured,
+            container_network: None,
+        });
+        for (what, refused) in [("from S3", from_s3.await), ("in place", in_place.await)] {
+            match refused {
+                Err(error) if error.to_string().contains("No data was changed") => {}
+                other => return Err(format!("a cut backup, {what}: {other:?}")),
+            }
+        }
+
+        let pool = connect().await?;
+        sqlx::raw_sql("DROP TABLE items")
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("lose the data: {e}"))?;
+        pool.close().await;
+        service
+            .restore_from_s3(
+                &store.s3_client,
+                &store.s3_credentials(),
+                &backup.location,
+                &store.s3_source,
+                config.clone(),
+            )
+            .await
+            .map_err(|e| format!("restore: {e}"))?;
+        let pool = connect().await?;
+        let after: (i64, String) = sqlx::query_as(FINGERPRINT)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| format!("read restored data: {e}"))?;
+        pool.close().await;
+        Ok::<_, String>((before, after, backup, stored.content_length()))
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(300), steps).await;
+    let _ = service.remove().await;
+    let _ = store.cleanup().await;
+
+    let (before, after, backup, stored_bytes) =
+        outcome.expect("finished in time").expect("every step");
+    assert!(backup.location.ends_with(".sql.gz"), "{}", backup.location);
+    assert_eq!(backup.size_bytes, stored_bytes);
+    assert_eq!(before.0, 20_000);
+    assert_eq!(after, before);
+}
+
 // `flavor = "multi_thread"` is required because `S3TestContainer`'s
 // `Drop` impl calls `tokio::task::block_in_place`, which panics on the
 // default current-thread runtime.
@@ -941,10 +1121,9 @@ async fn run_postgres_backup_and_restore_to_s3() {
             outcome.location
         }
         Err(e) => {
-            println!("Backup failed: {}. Skipping test", e);
             let _ = pg_service.remove().await;
             let _ = minio.cleanup().await;
-            return;
+            panic!("Backup failed: {e}");
         }
     };
 
@@ -1011,10 +1190,9 @@ async fn run_postgres_backup_and_restore_to_s3() {
     {
         Ok(_) => println!("✓ Restore completed from: {}", backup_location),
         Err(e) => {
-            println!("Restore failed: {}. Skipping test", e);
             let _ = pg_service.remove().await;
             let _ = minio.cleanup().await;
-            return;
+            panic!("Restore failed: {e}");
         }
     };
 
@@ -1134,9 +1312,10 @@ async fn run_postgres_backup_and_restore_to_s3() {
         .execute(&db_pool)
         .await
         .unwrap();
+    let bucket = minio.bucket_name.clone();
     let wal_key = backup_location
-        .strip_prefix("s3://backups/")
-        .unwrap()
+        .strip_prefix(&format!("s3://{bucket}/"))
+        .expect("the backup is stored in the test's own bucket")
         .trim_end_matches('/');
     let prefix = format!("{wal_key}/wal_005/{segment}");
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -1144,7 +1323,7 @@ async fn run_postgres_backup_and_restore_to_s3() {
             let objects = minio
                 .s3_client
                 .list_objects_v2()
-                .bucket("backups")
+                .bucket(&bucket)
                 .prefix(&prefix)
                 .send()
                 .await
@@ -1375,6 +1554,7 @@ async fn test_restore_pitr_rejects_legacy_backup_without_docker_work() {
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     };
     // Build a MockDatabase for the `pool` slot — restore_pitr for
     // Postgres doesn't touch it in the legacy-reject path.

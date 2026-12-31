@@ -5,6 +5,24 @@
 
 use super::*;
 
+/// A git provider that was deleted, with the connections deleted along with it.
+#[derive(Debug)]
+pub struct DeletedGitProvider {
+    pub provider: git_providers::Model,
+    pub connections: Vec<git_provider_connections::Model>,
+}
+
+/// A replacement token its provider accepted, not stored yet. Holds the token in
+/// plaintext, so it has no `Debug`.
+pub struct CheckedReplacementToken {
+    pub(super) connection_id: i32,
+    /// Who entered the token.
+    pub(super) replaced_by: i32,
+    pub(super) access_token: String,
+    pub(super) refresh_token: Option<String>,
+    pub(super) clear_installation_id: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProjectPresetDomain {
     pub path: String,

@@ -91,6 +91,7 @@ impl ChallengeSource for DbChallengeSource {
             .column(domains::Column::Domain)
             .column(domains::Column::HttpChallengeToken)
             .column(domains::Column::HttpChallengeKeyAuthorization)
+            .filter(domains::live())
             .filter(domains::Column::HttpChallengeToken.is_not_null())
             .filter(domains::Column::HttpChallengeKeyAuthorization.is_not_null())
             .order_by_desc(domains::Column::UpdatedAt)

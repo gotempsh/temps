@@ -57,6 +57,9 @@ impl From<WorkloadPlacementError> for Problem {
             WorkloadPlacementError::NodeNotFound { .. } => {
                 (StatusCode::NOT_FOUND, "Node Not Found")
             }
+            WorkloadPlacementError::FileDeliveryNeedsProcess { .. } => {
+                (StatusCode::CONFLICT, "Credentials Are Delivered as Files")
+            }
             WorkloadPlacementError::Validation { .. } => {
                 (StatusCode::BAD_REQUEST, "Invalid Placement Settings")
             }
@@ -365,6 +368,7 @@ pub async fn admin_get_environment_workload_isolation(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Instance admin required", body = ProblemDetails),
         (status = 404, description = "Environment not found", body = ProblemDetails),
+        (status = 409, description = "The environment delivers its credentials as files, which a microVM cannot mount", body = ProblemDetails),
         (status = 500, description = "Storage failed", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -936,6 +940,8 @@ mod tests {
     #[tokio::test]
     async fn an_isolation_change_is_audited_with_the_previous_isolation() {
         let db = mock_db()
+            // the locked environment, its isolation, the update, the mode
+            .append_query_results(vec![vec![environment(3, EnvironmentWorkloadMode::Shadow)]])
             .append_query_results(vec![vec![isolation_row(
                 3,
                 EnvironmentWorkloadIsolation::Process,
@@ -978,6 +984,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_micro_vm_is_refused_while_credentials_are_delivered_as_files() {
+        let mut on_files = environment(3, EnvironmentWorkloadMode::Enforce);
+        on_files.credential_delivery =
+            temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File;
+        // No result for an update: a write would fail as a 500.
+        let db = mock_db()
+            .append_query_results(vec![vec![on_files]])
+            .append_query_results(vec![vec![isolation_row(
+                3,
+                EnvironmentWorkloadIsolation::Process,
+            )]])
+            .into_connection();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let (status, _, body) = send(
+            app(db, audit.clone()),
+            "PUT",
+            "/internal/environments/3/workload-isolation",
+            Some(serde_json::json!({"workload_isolation": "micro_vm"})),
+            Some(admin()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Environment 3"), "{detail}");
+        assert!(
+            detail.contains("credential delivery back to env"),
+            "{detail}"
+        );
+        assert!(audit.records().is_empty(), "a refused write is not audited");
+    }
+
+    #[tokio::test]
     async fn an_unknown_isolation_value_or_environment_is_refused_unaudited() {
         let audit = Arc::new(RecordingAuditLogger::default());
         let (status, _, _) = send(
@@ -990,9 +1028,7 @@ mod tests {
         .await;
         assert!(status.is_client_error(), "{status}");
         let db = mock_db()
-            .append_query_results(vec![Vec::<
-                temps_entities::environment_workload_isolation::Model,
-            >::new()])
+            .append_query_results(vec![Vec::<temps_entities::environments::Model>::new()])
             .into_connection();
         let (status, _, body) = send(
             app(db, audit.clone()),

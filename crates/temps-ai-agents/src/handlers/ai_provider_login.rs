@@ -310,9 +310,12 @@ impl LoginCredentialSink for SettingsLoginSink {
                 None,
             )
             .await
-            .map_err(|error| LoginError::CredentialImport {
-                provider_id: request.provider_id.to_string(),
-                reason: format!("could not save the credential to settings: {error}"),
+            .map_err(|error| match error {
+                temps_config::ConfigServiceError::ChangeRefused(refusal) => refusal.into(),
+                error => LoginError::CredentialImport {
+                    provider_id: request.provider_id.to_string(),
+                    reason: format!("could not save the credential to settings: {error}"),
+                },
             })?;
 
         if let Some(ai_service) = self.ai_service.get() {

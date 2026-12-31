@@ -95,6 +95,10 @@ impl From<AgentAccessError> for Problem {
                 (StatusCode::SERVICE_UNAVAILABLE, "Agent proxy is off", true)
             }
             AgentAccessError::IssueKey { source, .. } => return source.to_problem(),
+            AgentAccessError::Settings {
+                source: temps_config::ConfigServiceError::ChangeRefused(refusal),
+                ..
+            } => return refusal.to_problem(),
             AgentAccessError::Database { .. } | AgentAccessError::Settings { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Agent access storage failed",
@@ -262,7 +266,7 @@ pub async fn issue_agent_key(
     .await?;
     let (key, secret) = state
         .agent
-        .issue_key(&vault_id, auth.user_id(), request)
+        .issue_key(&vault_id, auth.user_id(), request, auth.api_key_id())
         .await?;
     let key_id = key.id.to_string();
     audit(

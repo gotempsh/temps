@@ -44,6 +44,7 @@ const provider: NotificationProviderResponse = {
   provider_type: 'email',
   config: {},
   enabled: true,
+  use_for_account_email: false,
   created_at: '1970-01-01T00:00:00Z',
   updated_at: '1970-01-01T00:00:00Z',
 }

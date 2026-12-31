@@ -12,7 +12,11 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 
 - `rules` - Manage network policy rules
 - `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
+- `recorded` - List the destinations an environment was recorded connecting to, as a proposed allow-list
+- `allow` - Add allow rules for recorded destinations. The egress profile is not changed
 - `profile` - Manage a workload's egress and ingress profile
+- `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+- `settings` - Instance-wide network policy settings
 - `list-node-modes` - List node modes
 - `set-node-mode` - Set node mode
 
@@ -101,6 +105,35 @@ Show the policy in force for a workload: profile, rules, inbound links and where
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+### `network-policy recorded`
+
+List the destinations an environment was recorded connecting to, as a proposed allow-list
+
+**Usage:** `network-policy recorded <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--days <n>` | How many days to look back (1-30, default 30) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy allow`
+
+Add allow rules for recorded destinations. The egress profile is not changed
+
+**Usage:** `network-policy allow <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--destination <host\|address:port...>` | A recorded host (every address of it) or address and port | - | No |
+| `--all` | Every recorded destination | - | No |
+| `--days <n>` | How many days to look back (1-30, default 30) | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `network-policy profile`
 
 Manage a workload's egress and ingress profile
@@ -121,6 +154,48 @@ Set a workload's profile. Each direction is open, restricted, none; a direction 
 |------|-------------|---------|----------|
 | `--egress <profile>` | Outbound profile (open, restricted, none). Omit for the kind's default | - | No |
 | `--ingress <profile>` | Inbound profile (open, restricted, none). Omit for the kind's default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy environment`
+
+Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+
+**Usage:** `network-policy environment <projectId> <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy settings`
+
+Instance-wide network policy settings
+
+**Subcommands:**
+
+- `show` - Show the egress profile new environments start with, and whether every node enforces it
+- `set` - Set the egress profile new environments start with; existing environments keep theirs
+
+#### `network-policy settings show`
+
+Show the egress profile new environments start with, and whether every node enforces it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `network-policy settings set`
+
+Set the egress profile new environments start with; existing environments keep theirs
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--default-environment-egress <profile>` | Egress profile of a newly created environment (open, restricted) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `network-policy list-node-modes`

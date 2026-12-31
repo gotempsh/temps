@@ -65,6 +65,11 @@ impl AnalyticsTestHelper {
             directory: Set("/".to_string()),
             main_branch: Set("main".to_string()),
             preset: Set(temps_entities::preset::Preset::Static),
+            // The fixtures store visitor ids; a new project would otherwise
+            // start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         };
         let _ = test_project.insert(self.db.as_ref()).await; // Ignore if exists

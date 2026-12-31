@@ -253,6 +253,25 @@ pub struct DefaultResourceLimits {
     pub cpu_whole_cores: bool,
 }
 
+/// The image a create starts when the request names none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultImage {
+    pub reference: String,
+    /// The operator chose it in the sandbox settings. Otherwise it is the one
+    /// this release of Temps uses.
+    pub chosen_by_operator: bool,
+}
+
+impl DefaultImage {
+    /// The image this release uses.
+    pub fn of_release(reference: impl Into<String>) -> Self {
+        Self {
+            reference: reference.into(),
+            chosen_by_operator: false,
+        }
+    }
+}
+
 /// A handle to an active sandbox. Opaque to callers — the internal fields
 /// are provider-specific (Docker container ID, Vercel sandbox ID, etc.).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
@@ -1572,6 +1591,24 @@ pub trait SandboxProvider: Send + Sync {
         DefaultResourceLimits::default()
     }
 
+    /// The image `create` starts for `config` when that names none, on the
+    /// node and the backend it is placed on. `None` when the sandbox runs no
+    /// image. A provider that does not say is an error, so that nobody takes
+    /// its silence for an image that may run.
+    async fn default_image(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<Option<DefaultImage>, AgentError> {
+        Err(AgentError::SandboxProviderUnavailable {
+            provider: self.name().to_string(),
+            reason: format!(
+                "it does not say which image a sandbox runs when none is named (requested \
+                 backend: {:?})",
+                config.backend
+            ),
+        })
+    }
+
     /// The `TEMPS_API_URL` of a sandbox created with `config` (its
     /// `node_id`, `None` = this host, and the backend it is placed on), when
     /// that backend gives its sandboxes a route of their own to the Temps
@@ -1599,6 +1636,29 @@ pub trait SandboxProvider: Send + Sync {
             sandbox_id: String::new(),
             reason: format!(
                 "interactive terminals are not supported by sandbox provider '{}'",
+                self.name()
+            ),
+        })
+    }
+
+    /// [`Self::attach_pty`] for a terminal whose input carries credentials
+    /// (variables for the program it starts). On a worker node every byte of
+    /// input is encrypted to that node, and the attach fails before anything
+    /// is sent when that is not possible.
+    ///
+    /// Default: a sandbox on this host has no network in between and attaches
+    /// normally; one on a worker is refused, so a provider that forgets to
+    /// forward this never sends credentials unencrypted.
+    async fn attach_pty_sealed(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
+        if handle.node_id.is_none() {
+            return self.attach_pty(handle).await;
+        }
+        Err(AgentError::SandboxExecFailed {
+            run_id: 0,
+            sandbox_id: handle.sandbox_name.clone(),
+            reason: format!(
+                "sandbox provider '{}' cannot encrypt a terminal's credentials to the worker node \
+                 this sandbox runs on, so nothing was sent",
                 self.name()
             ),
         })

@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QuerySelect, Set, TransactionTrait,
@@ -32,7 +33,9 @@ use super::types::{
     UpdateTargetMonitorRequest,
 };
 use crate::services::interval_history::record_interval_change;
-use crate::services::types::{normalize_check_interval_seconds, DEFAULT_CHECK_INTERVAL_SECS};
+use crate::services::types::{
+    normalize_check_interval_seconds, stored_failure_threshold, DEFAULT_CHECK_INTERVAL_SECS,
+};
 
 /// Target monitors one project may have. Each probes at most every 30 s.
 pub const MAX_TARGET_MONITORS_PER_PROJECT: u64 = 50;
@@ -66,6 +69,42 @@ fn validate_name(project_id: i32, name: &str) -> Result<String, TargetMonitorErr
         });
     }
     Ok(name.to_string())
+}
+
+fn validate_failure_threshold(
+    project_id: i32,
+    requested: i32,
+) -> Result<Option<i32>, TargetMonitorError> {
+    stored_failure_threshold(requested).map_err(|error| TargetMonitorError::Config {
+        project_id,
+        source: CheckConfigError::Invalid {
+            field: "failure_threshold",
+            reason: error.to_string(),
+        },
+    })
+}
+
+/// Whether `request` sets the failure threshold and no other field. Lists
+/// every field, so a new one has to be decided here.
+fn changes_only_threshold(request: &UpdateTargetMonitorRequest) -> bool {
+    let UpdateTargetMonitorRequest {
+        name,
+        target,
+        check,
+        request,
+        check_interval_seconds,
+        is_active,
+        probe_from_nodes,
+        failure_threshold,
+    } = request;
+    failure_threshold.is_some()
+        && name.is_none()
+        && target.is_none()
+        && check.is_none()
+        && request.is_none()
+        && check_interval_seconds.is_none()
+        && is_active.is_none()
+        && probe_from_nodes.is_none()
 }
 
 /// How long a save waits for a target's address. A lookup that takes
@@ -192,6 +231,11 @@ impl TargetMonitorService {
         request: CreateTargetMonitorRequest,
     ) -> Result<status_monitors::Model, TargetMonitorError> {
         let name = validate_name(project_id, &request.name)?;
+        let failure_threshold = request
+            .failure_threshold
+            .map(|requested| validate_failure_threshold(project_id, requested))
+            .transpose()?
+            .flatten();
         let kind = request.check.kind();
         let target = parse_target(kind, &request.target).map_err(config(project_id))?;
         let check_request = request.request.unwrap_or_default();
@@ -240,6 +284,7 @@ impl TargetMonitorService {
             request_encrypted: Set(request_encrypted),
             probe_from_nodes: Set(request.probe_from_nodes),
             location_results: Set(None),
+            failure_threshold: Set(failure_threshold),
             ..Default::default()
         }
         .insert(&txn)
@@ -319,6 +364,16 @@ impl TargetMonitorService {
         if MonitorCheckKind::from_stored(&model.check_kind) == MonitorCheckKind::Environment {
             return Err(TargetMonitorError::NotTargetMonitor { monitor_id });
         }
+        let failure_threshold = request
+            .failure_threshold
+            .map(|requested| validate_failure_threshold(project_id, requested))
+            .transpose()?;
+        if let (Some(threshold), true) = (failure_threshold, changes_only_threshold(&request)) {
+            return self
+                .update_threshold(project_id, monitor_id, threshold)
+                .await
+                .map(Some);
+        }
         let current = self.checks.decode(&model)?;
 
         let spec = request.check.unwrap_or_else(|| current.stored.spec.clone());
@@ -361,6 +416,9 @@ impl TargetMonitorService {
         if let Some(probe_from_nodes) = request.probe_from_nodes {
             active.probe_from_nodes = Set(probe_from_nodes);
         }
+        if let Some(threshold) = failure_threshold {
+            active.failure_threshold = Set(threshold);
+        }
         // The last answers were for the old settings.
         active.location_results = Set(None);
         // Probe the new settings on the next sweep. Saving also moves
@@ -395,5 +453,38 @@ impl TargetMonitorService {
             "updated a target monitor"
         );
         Ok(Some(model))
+    }
+
+    /// Store the failure threshold and nothing else. A probe checks the same
+    /// thing whatever the threshold, so this leaves alone `updated_at` (the
+    /// token that discards the result of a probe in flight), the last answers
+    /// per location and the time of the next check: a recovery in flight is
+    /// still recorded. Same rule as `MonitorService::update_monitor`.
+    async fn update_threshold(
+        &self,
+        project_id: i32,
+        monitor_id: i32,
+        threshold: Option<i32>,
+    ) -> Result<status_monitors::Model, TargetMonitorError> {
+        // Not through the active model: saving one moves `updated_at`.
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::FailureThreshold,
+                Expr::value(threshold),
+            )
+            .filter(status_monitors::Column::Id.eq(monitor_id))
+            .filter(status_monitors::Column::ProjectId.eq(project_id))
+            .exec(self.db.as_ref())
+            .await?;
+        let model = status_monitors::Entity::find_by_id(monitor_id)
+            .filter(status_monitors::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(TargetMonitorError::NotFound { monitor_id })?;
+        info!(
+            project_id,
+            monitor_id, "updated the failure threshold of a target monitor"
+        );
+        Ok(model)
     }
 }

@@ -15,7 +15,10 @@ pub async fn deliver_alert(
     notification: Notification,
 ) -> AlertDelivery {
     let severity = notification.effective_severity();
-    let destinations = notifications.destination_count(severity).await.ok();
+    let destinations = notifications
+        .notification_destination_count(&notification)
+        .await
+        .ok();
     let outcome = notifications
         .deliver_notification(notification)
         .await

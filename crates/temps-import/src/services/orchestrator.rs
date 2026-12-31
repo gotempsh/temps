@@ -460,7 +460,7 @@ impl ImportOrchestrator {
     /// Create an import plan
     pub async fn create_plan(
         &self,
-        user_id: i32,
+        caller: &temps_git::ConnectionCaller,
         source: ImportSource,
         workload_id: WorkloadId,
         credentials: &ImportCredentials,
@@ -536,6 +536,15 @@ impl ImportOrchestrator {
 
             // Repository always has git_provider_connection_id now (no longer Optional)
             let git_provider_conn_id = repository.git_provider_connection_id;
+            // The imported project deploys through this connection: the
+            // caller must be allowed to read through it.
+            self.git_provider_manager
+                .authorize(
+                    caller,
+                    git_provider_conn_id,
+                    temps_git::ConnectionAccess::Read,
+                )
+                .await?;
 
             let owner = repository.owner.clone();
             let name = repository.name.clone();
@@ -621,7 +630,7 @@ impl ImportOrchestrator {
 
         // Store session in memory (will be replaced with database storage later)
         let session = ImportSession {
-            user_id,
+            user_id: caller.user_id(),
             plan: plan.clone(),
             validation: validation.clone(),
             git_provider_connection_id,
@@ -659,7 +668,7 @@ impl ImportOrchestrator {
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_import(
         &self,
-        user_id: i32,
+        caller: &temps_git::ConnectionCaller,
         session_id: String,
         project_name: String,
         preset: String,
@@ -683,7 +692,17 @@ impl ImportOrchestrator {
         };
 
         // Verify user owns this session
+        let user_id = caller.user_id();
         check_session_ownership(&session, user_id, &session_id)?;
+
+        // Checked again here: since the plan was made, the connection may
+        // have been taken back to personal, or this caller may be a
+        // credential that cannot read repositories. Nothing exists yet.
+        if let Some(connection_id) = session.git_provider_connection_id {
+            self.git_provider_manager
+                .authorize(caller, connection_id, temps_git::ConnectionAccess::Read)
+                .await?;
+        }
 
         // See clear_session_credentials's doc comment for the full rationale.
         match self.sessions_write() {
@@ -729,101 +748,48 @@ impl ImportOrchestrator {
         let code_source = CodeSource::of(&session.plan, context.repo_name.is_some());
         let mut plan = session.plan.clone();
         let mut pre_steps: Vec<temps_import_types::StepResult> = Vec::new();
+        let project_name = context.project_name.clone();
+        // Read before anything is created, to tell a project of this run from
+        // one that was already there if the run fails.
+        let last_project_id = if dry_run {
+            None
+        } else {
+            self.last_project_id().await?
+        };
 
         // Phase 1 (real runs only): create managed services BEFORE the
         // project so env vars can point at them from the first deployment.
         let created_services = if dry_run {
             Vec::new()
         } else {
-            let (steps, created, _resources) = self
-                .resource_executor
-                .create_services(&plan, &context.project_name)
+            let (steps, created) = self
+                .create_services(&session_id, &project_name, &mut plan)
                 .await;
             pre_steps.extend(steps);
-
-            // Phase 2: rewrite env vars — source database URLs point at the
-            // new managed services, source-generated domains point at the
-            // environment's preview hostname.
-            match self.config_service.get_settings().await {
-                Ok(settings) => {
-                    let preview_host = super::resource_executor::preview_hostname(
-                        &settings.preview_domain,
-                        &plan.environment.subdomain,
-                    );
-                    // Connection URLs first: they match on server and database,
-                    // not on the exact string the source platform reported.
-                    let db_urls =
-                        super::resource_executor::rewrite_database_urls(&mut plan, &created);
-                    let rewrites = super::resource_executor::build_env_rewrites(
-                        &plan,
-                        &created,
-                        &preview_host,
-                    );
-                    let changed = db_urls.rewritten
-                        + super::resource_executor::apply_env_rewrites(
-                            &mut plan,
-                            &rewrites,
-                            &db_urls.handled,
-                        );
-                    if !db_urls.left_on_source.is_empty() {
-                        let detail = db_urls
-                            .left_on_source
-                            .iter()
-                            .map(|(key, reason)| format!("{key} {reason}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        warn!(
-                            "Import {}: {} env var(s) still point at the source database server: {}",
-                            session_id,
-                            db_urls.left_on_source.len(),
-                            detail
-                        );
-                        pre_steps.push(temps_import_types::StepResult {
-                            step_id: "rewrite-env-vars-unmigrated-databases".to_string(),
-                            step_title:
-                                "Environment variables still pointing at the old database server"
-                                    .to_string(),
-                            success: false,
-                            skipped: false,
-                            message: detail,
-                            created_resources: vec![],
-                            duration_seconds: 0.0,
-                        });
-                    }
-                    if changed > 0 {
-                        pre_steps.push(temps_import_types::StepResult {
-                            step_id: "rewrite-env-vars".to_string(),
-                            step_title: "Rewrite environment variables for temps".to_string(),
-                            success: true,
-                            skipped: false,
-                            message: format!(
-                                "Rewrote {} environment variable(s): source database URLs now point at the new managed service(s) and source-generated domains at '{}'",
-                                changed, preview_host
-                            ),
-                            created_resources: vec![],
-                            duration_seconds: 0.0,
-                        });
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "Could not load settings for env-var rewriting during import {}: {} — imported values are unchanged",
-                        session_id, e
-                    );
-                }
-            }
             created
         };
 
         // Delegate project/environment/deployment creation to the importer
-        let mut outcome = importer
+        let mut outcome = match importer
             .execute(
                 context,
                 plan.clone(),
                 self as &dyn temps_import_types::ImportServiceProvider,
             )
             .await
-            .map_err(|e| ImportServiceError::ExecutionFailed(e.to_string()))?;
+        {
+            Ok(outcome) => outcome,
+            Err(cause) => {
+                return Err(self
+                    .roll_back_created_services(
+                        &project_name,
+                        last_project_id,
+                        &created_services,
+                        cause.to_string(),
+                    )
+                    .await);
+            }
+        };
 
         // Phase 3 (real runs only, once the environment exists): custom
         // domains and data population.
@@ -934,6 +900,174 @@ impl ImportOrchestrator {
             deployment_id: outcome.deployment_id,
             step_results,
         })
+    }
+
+    /// Create the managed services `plan` asks for and point its variables at
+    /// them. Returns what was done, and the services.
+    async fn create_services(
+        &self,
+        session_id: &str,
+        project_name: &str,
+        plan: &mut ImportPlan,
+    ) -> (
+        Vec<temps_import_types::StepResult>,
+        Vec<super::resource_executor::CreatedServiceRecord>,
+    ) {
+        let (mut pre_steps, created, _resources) = self
+            .resource_executor
+            .create_services(plan, project_name)
+            .await;
+
+        // Phase 2: rewrite env vars — source database URLs point at the
+        // new managed services, source-generated domains point at the
+        // environment's preview hostname.
+        match self.config_service.get_settings().await {
+            Ok(settings) => {
+                let preview_host = super::resource_executor::preview_hostname(
+                    &settings.preview_domain,
+                    &plan.environment.subdomain,
+                );
+                // Connection URLs first: they match on server and database,
+                // not on the exact string the source platform reported.
+                let db_urls = super::resource_executor::rewrite_database_urls(plan, &created);
+                let rewrites =
+                    super::resource_executor::build_env_rewrites(plan, &created, &preview_host);
+                let changed = db_urls.rewritten
+                    + super::resource_executor::apply_env_rewrites(
+                        plan,
+                        &rewrites,
+                        &db_urls.handled,
+                    );
+                if !db_urls.left_on_source.is_empty() {
+                    let detail = db_urls
+                        .left_on_source
+                        .iter()
+                        .map(|(key, reason)| format!("{key} {reason}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    warn!(
+                        "Import {}: {} env var(s) still point at the source database server: {}",
+                        session_id,
+                        db_urls.left_on_source.len(),
+                        detail
+                    );
+                    pre_steps.push(temps_import_types::StepResult {
+                        step_id: "rewrite-env-vars-unmigrated-databases".to_string(),
+                        step_title:
+                            "Environment variables still pointing at the old database server"
+                                .to_string(),
+                        success: false,
+                        skipped: false,
+                        message: detail,
+                        created_resources: vec![],
+                        duration_seconds: 0.0,
+                    });
+                }
+                if changed > 0 {
+                    pre_steps.push(temps_import_types::StepResult {
+                        step_id: "rewrite-env-vars".to_string(),
+                        step_title: "Rewrite environment variables for temps".to_string(),
+                        success: true,
+                        skipped: false,
+                        message: format!(
+                            "Rewrote {} environment variable(s): source database URLs now point at the new managed service(s) and source-generated domains at '{}'",
+                            changed, preview_host
+                        ),
+                        created_resources: vec![],
+                        duration_seconds: 0.0,
+                    });
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Could not load settings for env-var rewriting during import {}: {} — imported values are unchanged",
+                    session_id, e
+                );
+            }
+        }
+        (pre_steps, created)
+    }
+
+    /// The newest project there is, soft-deleted ones included.
+    async fn last_project_id(&self) -> ImportServiceResult<Option<i32>> {
+        use sea_orm::{QueryOrder, QuerySelect};
+        use temps_entities::projects;
+        Ok(projects::Entity::find()
+            .select_only()
+            .column(projects::Column::Id)
+            .order_by_desc(projects::Column::Id)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await?)
+    }
+
+    /// The project the failed run may have left behind: one called
+    /// `project_name` created after `last_project_id`. Someone else creating a
+    /// project of that name meanwhile is indistinguishable, and only makes the
+    /// caller keep services it could have removed.
+    async fn project_left_by_run(
+        &self,
+        project_name: &str,
+        last_project_id: Option<i32>,
+    ) -> Result<Option<i32>, sea_orm::DbErr> {
+        use sea_orm::{ColumnTrait, QueryFilter};
+        use temps_entities::projects;
+        let project = projects::Entity::find()
+            .filter(projects::Column::Name.eq(project_name.trim()))
+            .filter(projects::Column::Id.gt(last_project_id.unwrap_or(0)))
+            .one(self.db.as_ref())
+            .await?;
+        Ok(project.map(|project| project.id))
+    }
+
+    /// Undo the managed services a run created before its importer failed
+    /// with `cause`, and return the error to give the caller.
+    ///
+    /// They are created before the project, so an importer that is refused
+    /// leaves them with no project to use them. Once the project exists its
+    /// variables hold their connection URLs, so removing them would break it:
+    /// they stay, and the error names them, as it does any that could not be
+    /// removed.
+    async fn roll_back_created_services(
+        &self,
+        project_name: &str,
+        last_project_id: Option<i32>,
+        created: &[super::resource_executor::CreatedServiceRecord],
+        cause: String,
+    ) -> ImportServiceError {
+        if created.is_empty() {
+            return ImportServiceError::ExecutionFailed(cause);
+        }
+        let keep_because = match self
+            .project_left_by_run(project_name, last_project_id)
+            .await
+        {
+            Ok(None) => None,
+            Ok(Some(project_id)) => Some(format!("project {project_id} was created and uses it")),
+            Err(error) => Some(format!(
+                "whether a project uses it could not be checked: {error}"
+            )),
+        };
+        let left = match keep_because {
+            Some(reason) => created
+                .iter()
+                .map(|service| super::resource_executor::describe_kept(&service.info, &reason))
+                .collect(),
+            None => self.resource_executor.remove_services(created).await,
+        };
+        if left.is_empty() {
+            return ImportServiceError::ExecutionFailed(cause);
+        }
+        warn!(
+            project_name,
+            services = left.join(", "),
+            "A failed import leaves managed services behind"
+        );
+        ImportServiceError::ExecutionFailedLeavingServices {
+            project_name: project_name.to_string(),
+            cause,
+            services: left.join(", "),
+        }
     }
 
     async fn project_slug(&self, project_id: i32) -> Option<String> {

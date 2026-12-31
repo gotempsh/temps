@@ -49,6 +49,7 @@ function createFormToRequest(form: OidcProviderFormValues) {
     role_claim: form.role_claim.trim(),
     default_role: form.default_role,
     trust_idp_email: form.trust_idp_email,
+    confirm_privileged_roles: form.confirm_privileged_roles,
   }
 }
 
@@ -74,6 +75,7 @@ export function CreateOidcProviderPage() {
       group_claim: defaults.group_claim ?? 'groups',
       jit_provisioning: defaults.jit_provisioning ?? true,
       trust_idp_email: defaults.trust_idp_email ?? false,
+      confirm_privileged_roles: defaults.confirm_privileged_roles ?? true,
     }
   })
 

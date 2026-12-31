@@ -5,6 +5,9 @@ pub mod audit;
 pub mod base;
 pub mod bitbucket;
 pub mod compose_preview_problem;
+mod connection_audit;
+#[cfg(test)]
+mod connection_audit_tests;
 pub mod generic;
 pub mod gitea;
 pub mod github;

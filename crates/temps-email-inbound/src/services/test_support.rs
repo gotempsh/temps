@@ -19,8 +19,8 @@ use temps_test_utils::TestDatabase;
 
 use super::{AwsFactory, MxResolver};
 use crate::aws::{
-    ActiveRuleSet, AwsCallError, InboundAws, ObjectSummary, ReceiptRuleSummary, RuleSpec,
-    S3ActionSummary, SesAccountState, SubscriptionState,
+    ActiveRuleSet, AwsCallError, InboundAws, ObjectPage, ObjectSummary, ReceiptRuleSummary,
+    RuleSpec, S3ActionSummary, SesAccountState, SubscriptionState,
 };
 use crate::error::InboundError;
 
@@ -53,6 +53,8 @@ pub struct FakeState {
     /// reaches AWS later. Applies once.
     pub land_late: Option<&'static str>,
     pub late_writes: Vec<(String, i32)>,
+    /// Listing a bucket never answers.
+    pub list_hangs: bool,
     /// After the next rule write, delete this set and create it again under
     /// the same name (empty, new identity), and activate it.
     pub replace_after_put_rule: Option<String>,
@@ -151,6 +153,20 @@ impl FakeAws {
         self.state.lock().unwrap().objects.insert(
             (bucket.to_string(), key.to_string()),
             (Bytes::copy_from_slice(body), chrono::Utc::now().timestamp()),
+        );
+    }
+
+    /// [`Self::put_object`] for a message SES stored at `at`.
+    pub fn put_object_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.state.lock().unwrap().objects.insert(
+            (bucket.to_string(), key.to_string()),
+            (Bytes::copy_from_slice(body), at.timestamp()),
         );
     }
 
@@ -374,25 +390,34 @@ impl InboundAws for FakeAws {
         Ok(())
     }
 
-    async fn list_objects(
+    async fn list_objects_after(
         &self,
         bucket: &str,
         prefix: &str,
-        _limit: i32,
-    ) -> Result<Vec<ObjectSummary>, AwsCallError> {
+        after: Option<&str>,
+        limit: i32,
+    ) -> Result<ObjectPage, AwsCallError> {
         self.record("s3:ListBucket")?;
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
+        let hangs = self.state.lock().unwrap().list_hangs;
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        let state = self.state.lock().unwrap();
+        let mut objects: Vec<ObjectSummary> = state
             .objects
             .iter()
             .filter(|((b, k), _)| b == bucket && k.starts_with(prefix))
+            .filter(|((_, k), _)| after.is_none_or(|after| k.as_str() > after))
             .map(|((_, k), (_, at))| ObjectSummary {
                 key: k.clone(),
                 last_modified_unix: Some(*at),
             })
-            .collect())
+            .collect();
+        // As S3: in key order, and at most `limit` a page.
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        let more = objects.len() > limit as usize;
+        objects.truncate(limit as usize);
+        Ok(ObjectPage { objects, more })
     }
 
     async fn create_topic(&self, name: &str) -> Result<String, AwsCallError> {

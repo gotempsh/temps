@@ -243,6 +243,19 @@ impl ManagedBackupScheduleProvisioner for ManagedScheduleProvisioner {
         ))
     }
 
+    async fn renew_archive_keys_for_source(
+        &self,
+        s3_source_id: i32,
+    ) -> Result<usize, ManagedBackupScheduleError> {
+        self.backups
+            .renew_archive_keys(s3_source_id)
+            .await
+            .map_err(|error| ManagedBackupScheduleError::RenewArchiveKeys {
+                s3_source_id,
+                reason: error.to_string(),
+            })
+    }
+
     async fn release_schedules_for_source(
         &self,
         s3_source_id: i32,
@@ -356,6 +369,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
     }
 

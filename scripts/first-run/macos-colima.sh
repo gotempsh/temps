@@ -79,7 +79,7 @@ if [[ -z "${DATABASE_URL:-}" ]]; then
     timescale/timescaledb-ha:pg18 > /dev/null
   port="$(docker port "$DB_CONTAINER" 5432/tcp | head -n1 | sed 's/.*://')"
   for _ in $(seq 1 60); do
-    docker exec "$DB_CONTAINER" pg_isready -U temps -d temps > /dev/null 2>&1 && break
+    docker exec "$DB_CONTAINER" pg_isready -h 127.0.0.1 -U temps -d temps > /dev/null 2>&1 && break
     sleep 2
   done
   export DATABASE_URL="postgres://temps:temps@127.0.0.1:$port/temps"

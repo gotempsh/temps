@@ -483,6 +483,8 @@ async fn test_workflow_execution_service_with_real_jobs() {
             )
             .expect("CI dispatch service"),
         ),
+        temps_host_policy::LocalHostPolicy::unrestricted(),
+        temps_registry_logins::NoRegistryLogins::source(),
     ));
 
     // Execute the workflow

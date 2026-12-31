@@ -345,15 +345,20 @@ fn drain_incomplete_problem(
     failed_redeploys: &BoundedReport,
     retired_count: usize,
     redeployed_count: usize,
-    reactivated: bool,
+    undrained_status: Option<&str>,
 ) -> Problem {
-    let node_state = if reactivated {
-        "The node was set back to active; retry the drain once the cause is fixed.".to_string()
-    } else {
-        format!(
+    let node_state = match undrained_status {
+        Some("active") => {
+            "The node was set back to active; retry the drain once the cause is fixed.".to_string()
+        }
+        Some(status) => format!(
+            "The drain was ended, but the node is now {status}; retry the drain once the node is \
+             back and the cause is fixed."
+        ),
+        None => format!(
             "The node remains draining; undrain it (DELETE /internal/nodes/{node_id}/drain) and \
              retry once the cause is fixed."
-        )
+        ),
     };
     problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
         .with_title("Node Drain Incomplete")
@@ -618,24 +623,28 @@ async fn admin_drain_node(
         // retried; leaving it "draining" would strand the workloads that never
         // moved. Any other prior status (e.g. offline) is not restored to
         // "active" here — the operator undrains it explicitly.
-        let reactivated = node.status == "active"
-            && match app_state.node_service.mark_active(node_id).await {
-                Ok(()) => true,
+        let undrained_status = if node.status == "active" {
+            match app_state.node_service.mark_active(node_id).await {
+                // One that went offline during the drain is still offline.
+                Ok(undrained) => Some(undrained.status),
                 Err(e) => {
                     error!(
                         node_id,
                         "Drain: failed to reactivate node after a failed redeploy: {}", e
                     );
-                    false
+                    None
                 }
-            };
+            }
+        } else {
+            None
+        };
         return Err(drain_incomplete_problem(
             node_id,
             &node.name,
             &failed_redeploys,
             retired_count,
             redeployed_count,
-            reactivated,
+            undrained_status.as_deref(),
         ));
     }
 
@@ -811,7 +820,7 @@ mod tests {
     fn an_incomplete_drain_says_what_happened_and_how_to_retry() {
         let mut failed = BoundedReport::default();
         failed.push("Queue error: queue closed".to_string());
-        let reactivated = drain_incomplete_problem(7, "worker-a", &failed, 2, 1, true);
+        let reactivated = drain_incomplete_problem(7, "worker-a", &failed, 2, 1, Some("active"));
         assert_eq!(reactivated.status_code, StatusCode::INTERNAL_SERVER_ERROR);
         let body = serde_json::to_string(&reactivated.body).unwrap();
         assert!(body.contains("1 redeploy(s) could not be queued"), "{body}");
@@ -822,11 +831,17 @@ mod tests {
         assert!(body.contains("set back to active"), "{body}");
         assert!(!body.contains("Node drain initiated"), "{body}");
 
-        let still_draining = drain_incomplete_problem(7, "worker-a", &failed, 0, 0, false);
+        let still_draining = drain_incomplete_problem(7, "worker-a", &failed, 0, 0, None);
         let body = serde_json::to_string(&still_draining.body).unwrap();
         assert!(body.contains("remains draining"), "{body}");
         // The undrain path names this node, not a placeholder.
         assert!(body.contains("DELETE /internal/nodes/7/drain"), "{body}");
         assert!(!body.contains("{node_id}"), "{body}");
+
+        // It lost its heartbeat during the drain: not reported as active.
+        let offline = drain_incomplete_problem(7, "worker-a", &failed, 0, 0, Some("offline"));
+        let body = serde_json::to_string(&offline.body).unwrap();
+        assert!(body.contains("the node is now offline"), "{body}");
+        assert!(!body.contains("back to active"), "{body}");
     }
 }

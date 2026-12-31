@@ -703,6 +703,9 @@ impl From<DnsError> for Problem {
             DnsError::ApiError(msg) => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("API Error")
                 .with_detail(msg),
+            DnsError::WriteUnconfirmed { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
+                .with_title("DNS Change Not Confirmed")
+                .with_detail(error.to_string()),
             DnsError::DomainNotManaged(_) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Domain Not Managed")
                 .with_detail(error.to_string()),

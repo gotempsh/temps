@@ -609,6 +609,13 @@ mod harness {
 
     #[async_trait]
     impl PostgresContainerLifecycle for RecordingLifecycle {
+        async fn check_target_image(
+            &self,
+            _image: &str,
+        ) -> Result<(), temps_core::WorkloadSourceError> {
+            Ok(())
+        }
+
         async fn container_name(&self, service_id: i32) -> Result<String, String> {
             self.record(LifecycleEventKind::ContainerName);
             self.inner.container_name(service_id).await

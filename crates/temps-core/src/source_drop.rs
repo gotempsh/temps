@@ -58,6 +58,29 @@ pub enum SourceDropError {
     Workflow { reason: String },
     #[error("source deployment queueing failed: {reason}")]
     Queue { reason: String },
+    /// Second-person approvals are on and the environment is protected
+    /// (ADR-136): a deployment there waits for a second person, and a source
+    /// drop cannot be held for one.
+    #[error(
+        "environment '{environment_name}' ({environment_id}) of project {project_id} is protected \
+         and second-person approvals are on; an uploaded source cannot be held for approval. \
+         Deploy it from the project's repository or a pushed image instead"
+    )]
+    ProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+        environment_name: String,
+    },
+    /// Second-person approvals are on (ADR-136), and the drop would turn a
+    /// manual project into an uploaded-source one: a change of source, which
+    /// waits for a second person, and a source drop cannot be held for one.
+    #[error(
+        "project {project_id} has no source yet and second-person approvals are on; giving it an \
+         uploaded source is a change of source that cannot be held for approval. Ask for that \
+         change with PATCH /projects/{project_id}/source and {{\"source_type\": \"uploaded_source\"}}, \
+         which waits for a second person; once it is approved, upload again"
+    )]
+    SourcePromotionNeedsApproval { project_id: i32 },
     #[error("source deployment failed ({original}); rollback also failed: {cleanup}")]
     Compensation {
         original: Box<SourceDropError>,

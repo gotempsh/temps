@@ -208,6 +208,20 @@ impl ContainerDeployer for ReplicaAwareDeployer {
     ) -> Result<crate::LabelledImages, DeployerError> {
         self.local.list_owned_images(owner, project_id, after).await
     }
+
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<crate::NamedImage>, DeployerError> {
+        self.local.names_of_uploads(image_ids).await
+    }
+
+    async fn remove_image_names(
+        &self,
+        names: &[crate::ImageName],
+    ) -> Result<Vec<crate::NameRemoval>, DeployerError> {
+        self.local.remove_image_names(names).await
+    }
 }
 
 #[cfg(test)]

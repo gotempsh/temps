@@ -114,6 +114,16 @@ pub fn base_domain(preview_domain: &str) -> String {
     normalize_base_domain(preview_domain)
 }
 
+/// The hostname a sandbox's preview is served at: `ws-<id>-<port>.<base>`.
+///
+/// `public_id` is the opaque `sbx_<16hex>` identifier; its prefix is dropped
+/// because an underscore is not valid in a DNS label. `base` is a
+/// [`base_domain`].
+pub fn sandbox_preview_hostname(public_id: &str, port: u16, base: &str) -> String {
+    let label = public_id.strip_prefix("sbx_").unwrap_or(public_id);
+    format!("ws-{label}-{port}.{base}")
+}
+
 fn normalize_base_domain(preview_domain: &str) -> String {
     let trimmed = preview_domain
         .trim()
@@ -369,6 +379,14 @@ mod tests {
     #[test]
     fn base_domain_strips_wildcard_prefix() {
         assert_eq!(base_domain("*.Example.COM."), "example.com");
+    }
+
+    #[test]
+    fn a_preview_hostname_is_one_label_without_the_id_prefix() {
+        assert_eq!(
+            sandbox_preview_hostname("sbx_0123456789abcdef", 3000, "example.com"),
+            "ws-0123456789abcdef-3000.example.com"
+        );
     }
 
     #[test]

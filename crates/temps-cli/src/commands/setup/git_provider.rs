@@ -51,10 +51,11 @@ pub(super) async fn create_git_provider(
         provider
     } else {
         // Encrypt the token in auth_config
-        let auth_config = serde_json::json!({
-            "token": encryption_service.encrypt_string(token)
-                .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?
-        });
+        let auth_config = temps_git::services::provider_secrets::seal(
+            encryption_service,
+            &serde_json::json!({ "token": token }),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?;
 
         // Generate webhook secret
         let mut webhook_secret_bytes = [0u8; 32];
@@ -69,7 +70,11 @@ pub(super) async fn create_git_provider(
             api_url: Set(Some("https://api.github.com".to_string())),
             auth_method: Set("pat".to_string()),
             auth_config: Set(auth_config),
-            webhook_secret: Set(Some(webhook_secret)),
+            webhook_secret: Set(Some(
+                encryption_service
+                    .encrypt_string(&webhook_secret)
+                    .map_err(|e| anyhow::anyhow!("Failed to encrypt the webhook secret: {}", e))?,
+            )),
             is_active: Set(true),
             is_default: Set(true),
             ..Default::default()

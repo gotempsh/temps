@@ -14,7 +14,8 @@
 //! - Every request is logged ([`FakeDocker::calls`]). Answers come from
 //!   rules ([`FakeDocker::respond`]), then from defaults that let a create
 //!   flow proceed: empty lists, "not found" for inspects, success for
-//!   network and volume creates and image pulls.
+//!   network and volume creates and image pulls. An image that was pulled or
+//!   tagged is found by an inspect afterwards.
 //! - `POST /containers/create` is recorded ([`FakeDocker::creates`]) and
 //!   answered with a 500 by default, so the flow under test stops right
 //!   after building its request.
@@ -54,12 +55,16 @@ pub struct CapturedCreate {
     pub body: Value,
 }
 
-/// One recorded request: method, path without the `/v1.xx` prefix, query.
+/// One recorded request: method, path without the `/v1.xx` prefix, query,
+/// and the registry credentials it carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: String,
     pub path: String,
     pub query: String,
+    /// The `X-Registry-Config` header (a build's registry credentials, by
+    /// registry), decoded; `None` when the request had none.
+    pub registry_config: Option<Value>,
 }
 
 impl std::fmt::Display for Call {
@@ -79,6 +84,20 @@ struct Rule {
     query_contains: Option<String>,
     status: StatusCode,
     body: Value,
+    /// The deletes that end the rule, and how many calls came before it.
+    until_deleted: Option<(Vec<String>, usize)>,
+}
+
+impl Rule {
+    fn holds(&self, calls: &[Call]) -> bool {
+        let Some((deletes, before)) = &self.until_deleted else {
+            return true;
+        };
+        !calls
+            .iter()
+            .skip(*before)
+            .any(|call| call.method == "DELETE" && deletes.contains(&call.path))
+    }
 }
 
 #[derive(Default)]
@@ -86,6 +105,43 @@ struct State {
     calls: Vec<Call>,
     creates: Vec<CapturedCreate>,
     rules: Vec<Rule>,
+    /// Tar archives by the query string that asks for them.
+    archives: Vec<(String, Vec<u8>)>,
+    /// References pulled (`fromImage`) or tagged so far: an inspect finds
+    /// them, as on a real daemon.
+    images: Vec<String>,
+}
+
+/// The reference a pull or a tag call puts on the host.
+fn added_image(method: &Method, path: &str, query: &str) -> Option<String> {
+    let rest = path.strip_prefix("/images/")?;
+    if method != Method::POST {
+        return None;
+    }
+    let tag = query_param(query, "tag").filter(|tag| !tag.is_empty());
+    let name = if rest == "create" {
+        query_param(query, "fromImage")?
+    } else if rest.ends_with("/tag") {
+        query_param(query, "repo")?
+    } else {
+        return None;
+    };
+    Some(match tag {
+        Some(tag) => format!("{name}:{tag}"),
+        None => name,
+    })
+}
+
+/// The inspect of an image that was added.
+fn image_answer(images: &[String], method: &Method, path: &str) -> Option<(StatusCode, Value)> {
+    let name = path.strip_prefix("/images/")?.strip_suffix("/json")?;
+    let name = percent_decode(name);
+    (method == Method::GET && images.contains(&name)).then(|| {
+        (
+            StatusCode::OK,
+            json!({ "Id": format!("sha256:fake-{name}") }),
+        )
+    })
 }
 
 /// A running fake Engine API. Stops when dropped.
@@ -148,6 +204,22 @@ impl FakeDocker {
         self.push_rule(method, path_prefix, None, status, body);
     }
 
+    /// Answer `GET path_prefix` with `body` until one of the paths `deletes` is
+    /// asked to be deleted, as for a container or volume that is there.
+    pub fn respond_until_deleted(&self, path_prefix: &str, body: Value, deletes: &[&str]) {
+        let deletes = deletes.iter().map(ToString::to_string).collect();
+        let mut state = lock(&self.state);
+        let before = state.calls.len();
+        state.rules.push(Rule {
+            method: Method::GET,
+            path_prefix: path_prefix.to_string(),
+            query_contains: None,
+            status: StatusCode::OK,
+            body,
+            until_deleted: Some((deletes, before)),
+        });
+    }
+
     /// Like [`Self::respond`], for requests whose raw query string also
     /// contains `query_contains` (e.g. `name=temps-sandbox-egress-proxy`).
     pub fn respond_when(
@@ -179,6 +251,15 @@ impl FakeDocker {
         );
     }
 
+    /// Answer a copy out of any container (`GET /containers/{id}/archive`)
+    /// whose raw query string is `query` (`path=%2Fetc%2Fpasswd`) with the
+    /// tar archive `archive`. A later answer to the same query wins.
+    pub fn respond_archive(&self, query: &str, archive: Vec<u8>) {
+        lock(&self.state)
+            .archives
+            .push((query.to_string(), archive));
+    }
+
     fn push_rule(
         &self,
         method: Method,
@@ -194,6 +275,7 @@ impl FakeDocker {
             query_contains,
             status,
             body,
+            until_deleted: None,
         });
     }
 
@@ -263,6 +345,17 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A registry header as Docker reads it: base64-encoded JSON. Kept as a string
+/// when it is not, so a test sees what was sent.
+fn decode_registry_header(value: &[u8]) -> Value {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_else(|| Value::String(String::from_utf8_lossy(value).into_owned()))
+}
+
 fn not_found(path: &str) -> (StatusCode, Value) {
     (
         StatusCode::NOT_FOUND,
@@ -306,6 +399,9 @@ fn default_answer(method: &Method, path: &str) -> (StatusCode, Value) {
         // A pull is a JSON-lines progress stream; one status line is a
         // complete, successful one.
         ("POST", "/images/create") => (StatusCode::OK, json!({ "status": "Downloaded" })),
+        ("POST", path) if path.starts_with("/images/") && path.ends_with("/tag") => {
+            (StatusCode::CREATED, Value::Null)
+        }
         ("POST", "/containers/create") => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "message": CAPTURED_MESSAGE }),
@@ -318,17 +414,39 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
     let method = request.method().clone();
     let path = unversioned(request.uri().path()).to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
+    let registry_config = request
+        .headers()
+        .get("X-Registry-Config")
+        .map(|value| decode_registry_header(value.as_bytes()));
     let body = to_bytes(request.into_body(), 16 * 1024 * 1024)
         .await
         .unwrap_or_default();
 
     let (status, answer) = {
         let mut state = lock(&state);
+        let archive = (method == Method::GET && path.ends_with("/archive"))
+            .then(|| {
+                state
+                    .archives
+                    .iter()
+                    .rev()
+                    .find(|(asked, _)| *asked == query)
+            })
+            .flatten()
+            .map(|(_, archive)| archive.clone());
         state.calls.push(Call {
             method: method.to_string(),
             path: path.clone(),
             query: query.clone(),
+            registry_config,
         });
+        if let Some(archive) = archive {
+            return (
+                [(axum::http::header::CONTENT_TYPE, "application/x-tar")],
+                archive,
+            )
+                .into_response();
+        }
         if method == Method::POST && path == "/containers/create" {
             let parsed = serde_json::from_slice(&body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
@@ -345,15 +463,21 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
             .find(|r| {
                 r.method == method
                     && path.starts_with(&r.path_prefix)
+                    && r.holds(&state.calls)
                     && r.query_contains
                         .as_deref()
                         .is_none_or(|part| query.contains(part))
             })
             .cloned();
-        match rule {
+        let (status, answer) = match rule {
             Some(rule) => (rule.status, rule.body),
-            None => default_answer(&method, &path),
+            None => image_answer(&state.images, &method, &path)
+                .unwrap_or_else(|| default_answer(&method, &path)),
+        };
+        if status.is_success() {
+            state.images.extend(added_image(&method, &path, &query));
         }
+        (status, answer)
     };
 
     let mut response = match answer {
@@ -519,6 +643,22 @@ mod tests {
             calls[1].starts_with("POST /containers/create?"),
             "{calls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_object_is_there_until_it_is_deleted() {
+        let fake = FakeDocker::start().await.expect("fake");
+        let docker = fake.docker();
+        let volume = json!({
+            "Name": "v", "Driver": "local", "Mountpoint": "/fake",
+            "Labels": {}, "Scope": "local", "Options": {}
+        });
+        fake.respond_until_deleted("/volumes/v", volume, &["/volumes/v"]);
+        docker.inspect_volume("v").await.expect("there");
+        let _ = docker
+            .remove_volume("v", None::<bollard::query_parameters::RemoveVolumeOptions>)
+            .await;
+        docker.inspect_volume("v").await.expect_err("deleted");
     }
 
     #[tokio::test]

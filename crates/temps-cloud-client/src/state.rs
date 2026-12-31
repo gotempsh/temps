@@ -276,6 +276,16 @@ impl EnrollmentState {
         Ok(Some(legacy))
     }
 
+    /// Whether there is a state file from before the encryption at `path`.
+    pub(crate) fn is_plain_text(path: &Path) -> bool {
+        read_state_file(path).is_ok_and(|raw| {
+            raw.is_some_and(|raw| {
+                serde_json::from_str::<EncryptedEnrollmentState>(&raw).is_err()
+                    && serde_json::from_str::<Self>(&raw).is_ok()
+            })
+        })
+    }
+
     /// Whether the state file at `path` would load with `encryption`,
     /// without migrating or rewriting it as [`Self::load_encrypted`] does.
     ///

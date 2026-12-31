@@ -72,7 +72,6 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .merge(super::inbound_filter_handler::routes())
         .merge(super::auto_resolve_handler::routes())
         .merge(super::event_lookup_handler::routes())
-        .merge(super::release_handler::routes())
         .merge(super::release_health_handler::routes())
         .merge(super::client_outcome_handler::routes())
         .route("/error-groups", get(list_global_error_groups))
@@ -615,6 +614,15 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
                     .value("group_id", group_id)
                     .build()
             }
+            ErrorTrackingError::ReleaseTelemetryUnavailable { project_id, source } => {
+                tracing::error!(project_id, error = %source, "Release telemetry could not be read");
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .type_("https://temps.sh/probs/release-telemetry-unavailable")
+                    .title("Release Telemetry Unavailable")
+                    .detail(release_telemetry_unavailable(project_id))
+                    .value("project_id", project_id)
+                    .build()
+            }
             ErrorTrackingError::InvalidFingerprint | ErrorTrackingError::Validation(_) => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Validation Error")
@@ -638,6 +646,15 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
             }
         }
     }
+}
+
+/// What a client is told. The cause names tables and hosts of the store, so it
+/// is only logged.
+fn release_telemetry_unavailable(project_id: i32) -> String {
+    format!(
+        "The spans, metrics and logs of project {project_id} cannot be read right now, so its \
+         releases cannot be listed. Try again in a moment. The server log has the cause."
+    )
 }
 
 /// The problem for an error alert rule error. Every other error maps as
@@ -822,6 +839,13 @@ impl axum::response::IntoResponse for ErrorTrackingError {
             }
             ErrorTrackingError::AttachmentStorageUnavailable { .. } => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
+            ErrorTrackingError::ReleaseTelemetryUnavailable { project_id, source } => {
+                tracing::error!(project_id, error = %source, "Release telemetry could not be read");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    release_telemetry_unavailable(project_id),
+                )
             }
             ErrorTrackingError::IssueLinkNotFound { .. } => {
                 (StatusCode::NOT_FOUND, self.to_string())

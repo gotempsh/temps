@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -351,6 +352,222 @@ class ProviderBoundaryTests(unittest.TestCase):
         found = counts(self.root)
         self.assertEqual(found["temps-ingress"].get("provider_named_outside_module"), 3)
         self.assertNotIn("provider_named_outside_module", found.get("temps-other", {}))
+
+    def test_settings_row_writes_outside_the_funnel_are_counted(self) -> None:
+        funnel = "fn store() { settings::ActiveModel { id: Set(1) }; }\n"
+        write_crate(self.root, "temps-config", {"src/lib.rs": "", "src/settings_guard.rs": funnel})
+        writes = [
+            "temps_entities::settings::ActiveModel { id: Set(1) };",
+            "settings::Entity::update_many();",
+            'db.execute("UPDATE settings SET data = $1 WHERE id = 1");',
+            'db.execute(r#"update "settings" set data = $1"#);',
+            'db.execute("DELETE FROM settings");',
+            'db.execute("/* clean up */ DELETE FROM settings");',
+            'db.execute("WITH old AS (SELECT 1)\\n    DELETE FROM settings");',
+            'db.execute("SELECT 1; DELETE FROM settings");',
+            'db.execute("INSERT INTO settings VALUES (1, $1, now(), now())");',
+            'db.execute("INSERT INTO settings SELECT * FROM old");',
+            'db.execute("INSERT INTO settings AS s (id, data) VALUES (1, $1)");',
+            'db.execute("UPDATE settings AS s SET data = $1");',
+            'db.execute("UPDATE ONLY public.settings s SET \\"data\\" = $1");',
+            'db.execute("/* why */ UPDATE settings SET data = $1");',
+            'db.execute("-- why\\nUPDATE settings SET data = $1");',
+            'let (a, b) = ("/api/*", "UPDATE settings SET data = $1 /* why */");',
+            'db.execute("UPDATE settings AS s SET (data, updated_at) = ($1, now())");',
+            "db.execute(\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\");",
+            "db.execute(\"WITH m AS (SELECT '/*') UPDATE settings SET data = '*/'\");",
+            'db.execute("SELECT 1 AS \\"--\\"; DELETE FROM settings");',
+            "db.execute(r#\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\"#);",
+            'db.execute("-- why\\r UPDATE settings SET data = $1");',
+            'db.execute("SELECT $$ -- $$; UPDATE settings SET data = $1");',
+            "db.execute(\"SELECT E'it\\\\'s -- x'; UPDATE settings SET data = $1\");",
+            # A comment counts too. What is one is not worth a parser here.
+            'db.execute("SELECT 1 -- UPDATE settings SET data = 1");',
+        ]
+        others = [
+            "project_settings::ActiveModel { id: Set(1) };",
+            "settings::Entity::find_by_id(1);",
+            'error!("Failed to update settings: {}", e);',
+            'error!("Failed to delete from settings: {}", e);',
+            'db.execute("DELETE FROM settings_history");',
+            'db.execute("UPDATE settings_history SET data = $1");',
+            'db.execute("INSERT INTO settings_history VALUES (1)");',
+            "// UPDATE settings SET data = $1 WHERE id = 1",
+            "/* DELETE FROM settings */",
+            'error!("Could not update settings and set up the server");',
+            'error!("Could not update settings and set (the defaults)");',
+            'error!("Could not update settings values");',
+        ]
+        lines = [*writes, *others, 'db.execute(r#"', "    DELETE FROM settings", '"#);']
+        tests = "#[cfg(test)]\nmod tests { fn g() { settings::ActiveModel::new(); } }"
+        write_crate(self.root, "temps-demo", {"src/lib.rs": "\n".join([*lines, tests, ""])})
+        results = rule_drift.collect(self.root)
+        found = [
+            lines[finding.line - 1]
+            for finding in results["temps-demo"].findings
+            if finding.metric == "settings_row_written_directly"
+        ]
+        self.assertEqual(found, [*writes, 'db.execute(r#"'])
+        self.assertNotIn("settings_row_written_directly", counts(self.root).get("temps-config", {}))
+
+    def test_blank_lines_do_not_slow_the_settings_check_down(self) -> None:
+        # A stripped test module leaves thousands of them.
+        started = time.perf_counter()
+        self.assertIsNone(rule_drift._SETTINGS_ROW_WRITE_SQL.search("\n" * 40_000))
+        self.assertLess(time.perf_counter() - started, 1)
+
+
+class UnmountedHandlerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def unmounted(self, files: dict[str, str]) -> list[tuple[str, int, str]]:
+        write_crate(self.root, "temps-demo", files)
+        return [
+            (finding.path.removeprefix("crates/temps-demo/src/"), finding.line, finding.detail)
+            for finding in rule_drift.collect(self.root)["temps-demo"].findings
+            if finding.metric == "unmounted_handler"
+        ]
+
+    @staticmethod
+    def handler(name: str) -> str:
+        return f'#[utoipa::path(get, path = "/{name}")]\npub async fn {name}() {{}}\n'
+
+    def test_a_handler_that_no_route_mounts_is_reported(self) -> None:
+        source = self.handler("mounted") + self.handler("forgotten")
+        # The OpenAPI list and a lookup by the same name mount nothing.
+        source += "#[openapi(paths(mounted, forgotten))]\nstruct Doc;\n"
+        source += "fn f() { map.get(forgotten); }\n"
+        source += 'fn routes() { Router::new().route("/mounted", get(mounted)) } // .route("/x", get(forgotten))\n'
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 4, "forgotten")])
+
+    def test_every_way_to_mount_counts(self) -> None:
+        names = ["bare", "chained", "layered", "qualified", "typed", "filtered", "absolute", "elsewhere"]
+        routes = """\
+            fn routes() -> Router {
+                Router::new()
+                    .route("/a", get(bare).post(chained))
+                    .route(
+                        "/b",
+                        put(layered).layer(DefaultBodyLimit::max(limit())),
+                    )
+                    .route("/c", delete(handlers::qualified))
+                    .route("/d", patch(typed::<State>))
+                    .route("/e", on(MethodFilter::GET, filtered))
+                    .route("/f", axum::routing::get(crate::handlers::absolute))
+                    .fallback(any(elsewhere))
+            }
+            """
+        self.assertEqual(
+            self.unmounted({"src/handlers.rs": "".join(map(self.handler, names)), "src/lib.rs": routes}), []
+        )
+
+    def test_a_route_in_a_test_does_not_mount(self) -> None:
+        source = self.handler("only_in_tests")
+        source += '#[cfg(test)]\nmod tests {\n    fn app() { Router::new().route("/x", get(only_in_tests)); }\n}\n'
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 2, "only_in_tests")])
+
+    def test_a_route_counts_only_for_the_handler_it_means(self) -> None:
+        # Four modules with a `list` handler: `a` mounts its own, `lib.rs`
+        # mounts those of `b` and `d`, and nothing mounts the one of `c`.
+        files = {f"src/{module}.rs": self.handler("list") for module in ("a", "b", "c")}
+        files["src/a.rs"] += 'fn routes() { Router::new().route("/a", get(list)) }\n'
+        files["src/d/mod.rs"] = self.handler("list")
+        files["src/lib.rs"] = 'fn routes() { Router::new().route("/b", get(b::list)).route("/d", get(d::list)) }\n'
+        self.assertEqual(self.unmounted(files), [("c.rs", 2, "list")])
+
+    def test_same_named_modules_are_told_apart(self) -> None:
+        for number, routes in enumerate(
+            [
+                "fn routes() { Router::new().route(\"/a\", get(crate::a::handlers::list)) }",
+                "use a::handlers::list;\nfn routes() { Router::new().route(\"/a\", get(list)) }",
+                "use crate::a::handlers;\nfn routes() { Router::new().route(\"/a\", get(handlers::list)) }",
+                "use a::{b, handlers::{self, list as all}};\nfn routes() { Router::new().route(\"/a\", get(all)) }",
+            ]
+        ):
+            with self.subTest(routes=routes), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                files = {f"src/{module}/handlers.rs": self.handler("list") for module in ("a", "b")}
+                files["src/lib.rs"] = routes + "\n"
+                self.assertEqual(self.unmounted(files), [("b/handlers.rs", 2, "list")], number)
+
+    def test_a_relative_path_starts_at_the_module_of_its_file(self) -> None:
+        files = {f"src/{module}/handlers.rs": self.handler("list") for module in ("a", "b")}
+        files["src/a/routes.rs"] = 'fn routes() { Router::new().route("/a", get(super::handlers::list)) }\n'
+        self.assertEqual(self.unmounted(files), [("b/handlers.rs", 2, "list")])
+
+    def test_a_route_through_a_glob_or_a_re_export_is_not_a_failure(self) -> None:
+        files = {"src/handlers/crud.rs": self.handler("list") + self.handler("create")}
+        files["src/handlers/mod.rs"] = "pub use crud::*;\n"
+        files["src/lib.rs"] = (
+            'use handlers::*;\nfn routes() { Router::new().route("/a", get(list).post(handlers::create)) }\n'
+        )
+        self.assertEqual(self.unmounted(files), [])
+
+    def test_a_handler_mounted_without_a_method_router_in_the_route_counts(self) -> None:
+        source = "".join(map(self.handler, ["direct", "by_closure", "by_value", "by_function", "forgotten"]))
+        source += """
+fn routes() {
+    let closure = || post(by_closure);
+    let value: MethodRouter<S> = get(by_value);
+    Router::new()
+        .route("/a", closure())
+        .route("/b", value.layer(limit()))
+        .route("/c", function())
+        .fallback(direct)
+}
+fn function() -> MethodRouter<S> {
+    get(by_function)
+}
+"""
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 10, "forgotten")])
+
+    def test_a_name_means_what_it_means_where_the_route_is(self) -> None:
+        source = "".join(map(self.handler, ["one", "two", "three", "forgotten"]))
+        source += """
+fn first() {
+    let router = get(one);
+    Router::new().route("/1", router)
+}
+fn second() {
+    let router = get(forgotten);
+    let router = get(two);
+    if nested() {
+        let router = get(forgotten);
+    }
+    Router::new().route("/2", router)
+}
+fn third() {
+    fn router() -> MethodRouter { get(three) }
+    Router::new().route("/3", router())
+}
+"""
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 8, "forgotten")])
+
+    def test_an_import_in_one_function_says_nothing_about_another(self) -> None:
+        files = {f"src/{module}.rs": self.handler("list") for module in ("a", "b", "c")}
+        files["src/lib.rs"] = """
+fn first() { use crate::a::list; Router::new().route("/a", get(list)) }
+fn second() { use crate::b::list; Router::new().route("/b", get(list)) }
+"""
+        self.assertEqual(self.unmounted(files), [("c.rs", 2, "list")])
+
+    def test_a_function_of_the_same_file_mounts_no_handler_of_another(self) -> None:
+        routes = 'fn routes() { Router::new().route("/a", get(list)) }\n'
+        for local, expected in [
+            ("async fn list() {}\n", [("a.rs", 2, "list")]),
+            # A method is not what `list` means, and these two may be `a::list`.
+            ("impl Service { fn list(&self) {} }\nuse crate::a::*;\n", []),
+            ("use crate::api::list;\n", []),
+        ]:
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                files = {"src/a.rs": self.handler("list"), "src/api.rs": "pub use crate::a::list;\n"}
+                self.assertEqual(self.unmounted({**files, "src/lib.rs": local + routes}), expected)
 
 
 class BaselineTests(unittest.TestCase):

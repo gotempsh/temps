@@ -3,6 +3,9 @@
 
 //! HTTP handlers for the email service
 
+mod access;
+#[cfg(test)]
+mod access_tests;
 mod audit;
 mod domains;
 mod emails;
@@ -11,7 +14,7 @@ mod providers;
 pub mod tracking;
 #[cfg(test)]
 mod tracking_tests;
-mod types;
+pub(crate) mod types;
 mod validation;
 
 pub use types::AppState;
@@ -110,8 +113,10 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
             types::AuthorizedEmailDomainProjectResponse,
             // Email types
             types::SendEmailRequestBody,
+            types::EmailAttachmentBody,
             types::SendEmailResponseBody,
             types::EmailResponse,
+            types::EmailAttachmentResponse,
             types::EmailStatsResponse,
             types::PaginatedEmailsResponse,
             // Tracking types

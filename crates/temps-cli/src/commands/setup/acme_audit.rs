@@ -3,11 +3,10 @@
 
 //! Audit records for the certificate `temps setup` obtains from a CA.
 //!
-//! The domain service commits each step in several writes, and can report an
-//! error after the one that matters: a certificate is stored, then removing
-//! its finished order fails. So what is recorded is what the service says it
-//! wrote, not what it returned, and not what the database shows afterwards:
-//! a running server can change the same domain meanwhile.
+//! A step can end in an error after it changed something, or change nothing
+//! and succeed. So what is recorded is what the service says it wrote, not
+//! what it returned, and not what the database shows afterwards: a running
+//! server can change the same domain meanwhile.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};

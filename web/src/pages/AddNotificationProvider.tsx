@@ -15,7 +15,7 @@ import { Badge } from '@/components/ui/badge'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
@@ -28,6 +28,14 @@ import {
   providerTestSuccessMessage,
 } from '@/lib/notification-provider-test'
 import { ProviderForm } from '@/components/monitoring/ProviderForm'
+import { refreshProviderReads } from '@/components/monitoring/provider-queries'
+import {
+  canChangeProvider,
+  EMAIL_PROVIDER_ADD_ADMIN_ONLY,
+} from '@/components/monitoring/account-email'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { extractProblemDetails } from '@/utils/errorHandling'
+import { providerAddedMessage } from '@/components/monitoring/notificationRouteUtils'
 import {
   ProviderFormData,
   providerSchema,
@@ -106,15 +114,31 @@ const providerOptions: ProviderOption[] = [
 
 export function AddNotificationProvider() {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const { setBreadcrumbs } = useBreadcrumbs()
   const { get, patch } = useUrlState<'step' | 'provider' | 'returnTo'>()
   // Set when a task (e.g. an alert rule form) sent the user here to add a
   // provider first; finishing or cancelling goes back to that task.
   const returnTo = safeReturnTo(get('returnTo'))
+  // Email providers can carry password reset mail, so only an instance
+  // administrator may add one; the server refuses anyone else.
+  const isInstanceAdmin = useIsInstanceAdmin()
+  const allowedFor = (option: ProviderOption) =>
+    option.available &&
+    canChangeProvider({ provider_type: option.id }, isInstanceAdmin)
+  const requestedProvider = get('provider')
   const selectedProvider =
     providerOptions.find(
-      (option) => option.available && option.id === get('provider')
+      (option) => allowedFor(option) && option.id === requestedProvider
     )?.id ?? null
+  // A link straight to the email form, opened by someone who cannot use it,
+  // lands on the picker with the reason instead.
+  const refusedProvider =
+    requestedProvider !== null &&
+    selectedProvider === null &&
+    providerOptions.some(
+      (option) => option.available && option.id === requestedProvider
+    )
   const [createdProvider, setCreatedProvider] =
     useState<NotificationProviderResponse | null>(null)
   const complete = createdProvider !== null
@@ -125,9 +149,10 @@ export function AddNotificationProvider() {
       : 'provider-type'
   const setCurrentStep = (step: Exclude<Step, 'complete'>) => patch({ step })
   const onProviderCreated =
-    (message: string) => (provider: NotificationProviderResponse) => {
+    (kind: string) => (provider: NotificationProviderResponse) => {
       setCreatedProvider(provider)
-      toast.success(message)
+      toast.success(providerAddedMessage(kind, provider))
+      void refreshProviderReads(queryClient)
     }
 
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -187,9 +212,7 @@ export function AddNotificationProvider() {
     meta: {
       errorTitle: 'Failed to add email provider',
     },
-    onSuccess: onProviderCreated(
-      'Email provider added with a route for all notifications.'
-    ),
+    onSuccess: onProviderCreated('Email'),
   })
 
   const createSlackMutation = useMutation({
@@ -197,9 +220,7 @@ export function AddNotificationProvider() {
     meta: {
       errorTitle: 'Failed to add Slack provider',
     },
-    onSuccess: onProviderCreated(
-      'Slack provider added with a route for all notifications.'
-    ),
+    onSuccess: onProviderCreated('Slack'),
   })
 
   const createWebhookMutation = useMutation({
@@ -207,9 +228,7 @@ export function AddNotificationProvider() {
     meta: {
       errorTitle: 'Failed to add Webhook provider',
     },
-    onSuccess: onProviderCreated(
-      'Webhook provider added with a route for all notifications.'
-    ),
+    onSuccess: onProviderCreated('Webhook'),
   })
 
   // Cloudflare uses the generic notification-provider endpoint (provider_type
@@ -219,9 +238,7 @@ export function AddNotificationProvider() {
     meta: {
       errorTitle: 'Failed to add Cloudflare provider',
     },
-    onSuccess: onProviderCreated(
-      'Cloudflare provider added with a route for all notifications.'
-    ),
+    onSuccess: onProviderCreated('Cloudflare'),
   })
 
   // Telegram also uses the generic endpoint, which validates its config.
@@ -230,9 +247,7 @@ export function AddNotificationProvider() {
     meta: {
       errorTitle: 'Failed to add Telegram provider',
     },
-    onSuccess: onProviderCreated(
-      'Telegram provider added with a route for all notifications.'
-    ),
+    onSuccess: onProviderCreated('Telegram'),
   })
 
   const testMutation = useMutation({
@@ -251,6 +266,7 @@ export function AddNotificationProvider() {
 
   const handleProviderSelect = (provider: ProviderType) => {
     if (provider === 'coming-soon') return
+    if (!canChangeProvider({ provider_type: provider }, isInstanceAdmin)) return
     form.setValue(
       'provider_type',
       provider as Exclude<ProviderType, 'coming-soon'>
@@ -415,40 +431,56 @@ export function AddNotificationProvider() {
           >
             How should notifications reach you?
           </h2>
+          {refusedProvider && (
+            <Callout tone="warning" title="Choose another provider">
+              {EMAIL_PROVIDER_ADD_ADMIN_ONLY}.
+            </Callout>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
-            {providerOptions.map((provider) => (
-              <Button
-                key={provider.id}
-                variant="outline"
-                disabled={!provider.available}
-                onClick={() => handleProviderSelect(provider.id)}
-                className={cn(
-                  'h-auto justify-start gap-3 whitespace-normal p-4 text-left',
-                  selectedProvider === provider.id && 'border-primary'
-                )}
-              >
-                <span
-                  aria-hidden="true"
-                  className="flex size-10 shrink-0 items-center justify-center rounded-md border"
-                >
-                  {provider.icon}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block font-medium">{provider.name}</span>
-                  <span className="mt-1 block text-sm font-normal text-muted-foreground">
-                    {provider.description}
-                  </span>
-                  {!provider.available && (
-                    <Badge variant="secondary" className="mt-2">
-                      Coming soon
-                    </Badge>
+            {providerOptions.map((provider) => {
+              const adminOnly = provider.available && !allowedFor(provider)
+              return (
+                <Button
+                  key={provider.id}
+                  variant="outline"
+                  disabled={!allowedFor(provider)}
+                  onClick={() => handleProviderSelect(provider.id)}
+                  className={cn(
+                    'h-auto justify-start gap-3 whitespace-normal p-4 text-left',
+                    selectedProvider === provider.id && 'border-primary'
                   )}
-                </span>
-                {provider.available && (
-                  <ArrowRight aria-hidden="true" className="size-4 shrink-0" />
-                )}
-              </Button>
-            ))}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="flex size-10 shrink-0 items-center justify-center rounded-md border"
+                  >
+                    {provider.icon}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium">{provider.name}</span>
+                    <span className="mt-1 block text-sm font-normal text-muted-foreground">
+                      {provider.description}
+                    </span>
+                    {!provider.available && (
+                      <Badge variant="secondary" className="mt-2">
+                        Coming soon
+                      </Badge>
+                    )}
+                    {adminOnly && (
+                      <span className="mt-2 block text-sm font-normal text-muted-foreground">
+                        {EMAIL_PROVIDER_ADD_ADMIN_ONLY}
+                      </span>
+                    )}
+                  </span>
+                  {allowedFor(provider) && (
+                    <ArrowRight
+                      aria-hidden="true"
+                      className="size-4 shrink-0"
+                    />
+                  )}
+                </Button>
+              )
+            })}
           </div>
         </div>
       )}
@@ -461,12 +493,18 @@ export function AddNotificationProvider() {
           >
             Configure {providerLabels[selectedProvider]}
           </h2>
-          {mutationError && (
-            <Callout tone="error" title="Could not add provider">
-              Check the configuration and try again.{' '}
-              {mutationError instanceof Error ? mutationError.message : ''}
-            </Callout>
-          )}
+          {mutationError &&
+            (extractProblemDetails(mutationError)?.status === 403 ? (
+              <Callout tone="error" title="Requires an administrator">
+                Your role cannot add this provider. Ask an instance
+                administrator to add it.
+              </Callout>
+            ) : (
+              <Callout tone="error" title="Could not add provider">
+                Check the configuration and try again.{' '}
+                {mutationError instanceof Error ? mutationError.message : ''}
+              </Callout>
+            ))}
           <ProviderForm
             form={form}
             onSubmit={async (data) => {
@@ -494,13 +532,25 @@ export function AddNotificationProvider() {
           >
             Provider added
           </h2>
-          <Status tone="ok" label="Ready to send notifications" />
-          <p className="text-sm text-muted-foreground">
-            A route that sends every notification to{' '}
-            {createdProvider?.name ?? 'this provider'} was created. It applies
-            to all projects. Send a test to confirm messages arrive before you
-            rely on it.
-          </p>
+          {createdProvider?.route_notice ? (
+            <Callout
+              tone="warning"
+              title="This provider does not receive every notification"
+            >
+              {createdProvider.route_notice}. Send a test to confirm messages
+              arrive.
+            </Callout>
+          ) : (
+            <>
+              <Status tone="ok" label="Ready to send notifications" />
+              <p className="text-sm text-muted-foreground">
+                A route that sends every notification to{' '}
+                {createdProvider?.name ?? 'this provider'} was created. It
+                applies to all projects. Send a test to confirm messages arrive
+                before you rely on it.
+              </p>
+            </>
+          )}
           <ProviderTestResult
             isSuccess={testMutation.isSuccess}
             result={testMutation.data}

@@ -272,7 +272,7 @@ pub async fn serve(config: ServeConfig) -> Result<(), ProbeError> {
         let zone = Arc::new(ZoneStore::new(PathBuf::from("/dev/null")));
         zone.replace(1, config.records.clone());
         let mut authority = ZoneAuthority::new(zone).with_policy(dns.clone());
-        if let Some(upstream) = UpstreamResolver::new(&config.upstream) {
+        if let Some(upstream) = UpstreamResolver::new(&config.upstream, &[]) {
             authority = authority.with_upstream(Arc::new(upstream));
         }
         let socket = UdpSocket::bind(addr).await.map_err(|e| ProbeError::Bind {

@@ -66,8 +66,7 @@ pub const WALG_STREAM_RESTORE_COMMAND: &str = "cat > /data/dump.rdb";
 
 /// The `redis-cli` helper of an RDB backup: release and digest pinned, so
 /// the helper that receives the password is always the same image.
-pub const RDB_HELPER_IMAGE: &str =
-    "redis:7.4.10-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2";
+pub const RDB_HELPER_IMAGE: &str = temps_image_pins::REDIS_RDB.reference;
 
 /// The object name of an RDB backup.
 pub const RDB_DUMP_FILE: &str = "dump.rdb.gz";

@@ -300,6 +300,12 @@ impl From<ServerTlsError> for Problem {
                 .build(),
             ServerTlsError::Service(source) => super::handlers::upgrade_error_problem(&source)
                 .unwrap_or_else(|| super::handlers::external_service_problem(&source, detail)),
+            ServerTlsError::Storage(crate::managed_tls::ManagedTlsError::KeyDoesNotFit) => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .title("Encryption Key Does Not Fit")
+                    .detail(detail)
+                    .build()
+            }
             ServerTlsError::Storage(_) => ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Server TLS Storage Failed")
                 .detail(detail)
@@ -348,7 +354,7 @@ pub async fn get_service_tls(
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::problemdetails::ProblemDetails),
         (status = 404, description = "Service not found", body = temps_core::problemdetails::ProblemDetails),
-        (status = 409, description = "A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Applying the mode failed; the previous mode was kept", body = temps_core::problemdetails::ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -523,6 +529,9 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use sea_orm::{DatabaseBackend, MockDatabase};
+    use temps_entities::encryption_key_doubts;
+
+    type NoRow = std::collections::BTreeMap<&'static str, sea_orm::Value>;
     use std::sync::Mutex;
     use temps_auth::AuthContext;
     use temps_entities::{
@@ -872,6 +881,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enabling_tls_with_a_key_that_does_not_fit_changes_nothing() {
+        let audit = RecordingAuditLogger::default();
+        let svc = service("postgres", "stopped");
+        let doubt = encryption_key_doubts::Model {
+            id: encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!([]),
+            judged_by: serde_json::json!([]),
+            unopened_columns: serde_json::json!([]),
+            values_opened: 0,
+            values_tried: 1,
+            remembers_all: true,
+            not_judged: serde_json::json!([]),
+            noted_at: Utc::now(),
+            last_start_at: Utc::now(),
+        };
+        // Nothing answers a write: one would be a 500.
+        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
+            .append_query_results([vec![svc.clone()]])
+            .append_query_results([vec![svc.clone()]])
+            .append_query_results([Vec::<postgres_major_upgrades::Model>::new()])
+            .append_query_results([Vec::<external_service_tls::Model>::new()])
+            .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            .append_query_results([Vec::<NoRow>::new()])
+            .append_query_results([[doubt]]);
+        let app = state(db, audit.clone());
+        let (status, body) = body_json(
+            update_service_tls(
+                RequireAuth(auth(temps_auth::Role::Admin)),
+                State(app),
+                Path(7),
+                Extension(metadata()),
+                Json(UpdateServiceTlsRequest {
+                    mode: ServerTlsMode::Available,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["title"], "Encryption Key Does Not Fit");
+        assert!(audit.operations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn enabling_tls_on_a_stopped_service_records_and_audits_both_modes() {
         let audit = RecordingAuditLogger::default();
         let svc = service("postgres", "stopped");
@@ -883,6 +937,11 @@ mod tests {
             // current status: no record, no CA
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            // the CA a mode that offers TLS needs: none yet, and the key may
+            // make it
+            .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            .append_query_results([Vec::<NoRow>::new()])
+            .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
             // set_mode: no row, then the inserted row
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([vec![tls_row("available")]])
@@ -934,6 +993,11 @@ mod tests {
             .append_query_results([Vec::<postgres_major_upgrades::Model>::new()])
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            // the CA a mode that offers TLS needs: none yet, and the key may
+            // make it
+            .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            .append_query_results([Vec::<NoRow>::new()])
+            .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
             // set_mode: no row, then the inserted row
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([vec![tls_row("available")]])
@@ -985,6 +1049,11 @@ mod tests {
             .append_query_results([Vec::<postgres_major_upgrades::Model>::new()])
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            // the CA a mode that offers TLS needs: none yet, and the key may
+            // make it
+            .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            .append_query_results([Vec::<NoRow>::new()])
+            .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([vec![tls_row("available")]])
             .append_query_results([vec![tls_row("available")]])
@@ -1069,6 +1138,11 @@ mod tests {
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
             .append_query_results([members.clone()])
+            // the CA a mode that offers TLS needs: none yet, and the key may
+            // make it
+            .append_query_results([Vec::<managed_service_certificate_authorities::Model>::new()])
+            .append_query_results([Vec::<NoRow>::new()])
+            .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
             // set_mode: no row, then the inserted row
             .append_query_results([Vec::<external_service_tls::Model>::new()])
             .append_query_results([vec![tls_row("available")]])

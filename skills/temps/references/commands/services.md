@@ -76,6 +76,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`services update-tls`](#services-update-tls)
 - [`services get-managed-ca-certificate`](#services-get-managed-ca-certificate)
 - [`services test-wal-archive-target`](#services-test-wal-archive-target)
+- [`services wal-alarm-coverage`](#services-wal-alarm-coverage)
 - [`services get-workload-mode`](#services-get-workload-mode)
 - [`services update-workload-mode`](#services-update-workload-mode)
 - [`services get-workload-pending-changes`](#services-get-workload-pending-changes)
@@ -160,6 +161,7 @@ Manage external services (databases, caches, storage)
 - `update-tls` - Update service tls
 - `get-managed-ca-certificate` - Get managed ca certificate
 - `test-wal-archive-target` - Test wal archive target
+- `wal-alarm-coverage` - Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it
 - `get-workload-mode` - Get a database's workload mode (internal, operator-only)
 - `update-workload-mode` - Change a database's workload mode (internal, operator-only)
 - `get-workload-pending-changes` - List what a recreate from the workload spec would change (internal, operator-only)
@@ -301,7 +303,7 @@ Update a service
 | `--id <id>` | Service ID | - | Yes |
 | `-n, --name <name>` | Docker image name (e.g., postgres:18-alpine) | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
-| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept | `` | No |
+| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Temps recreates a container on the control plane to apply it, and refuses when the new one would not see its data. It does not recreate one on a worker node | `` | No |
 | `--unset-env <KEY>` | Remove a container environment override (repeatable) | `` | No |
 | `--clear-env` | Remove every container environment override | - | No |
 
@@ -1272,6 +1274,18 @@ Test wal archive target
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+### `services wal-alarm-coverage`
+
+Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it
+
+**Usage:** `services wal-alarm-coverage <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
 ### `services get-workload-mode`
 
 Get a database's workload mode (internal, operator-only)
@@ -1407,7 +1421,7 @@ Pg upgrade commands
 **Subcommands:**
 
 - `list` - List recent upgrades for a single service (newest first, page size 50)
-- `start` - Start a new PostgreSQL major-version upgrade for a service
+- `start` - Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)
 - `get` - Get a single upgrade by id, scoped to a service
 - `cancel` - Cancel an in-flight upgrade
 - `get-logs` - Get the accumulated JSONL log content for an upgrade (for dashboard display)
@@ -1428,7 +1442,7 @@ List recent upgrades for a single service (newest first, page size 50)
 
 #### `services pg-upgrade start`
 
-Start a new PostgreSQL major-version upgrade for a service
+Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)
 
 **Usage:** `services pg-upgrade start <service-id> [options]`
 

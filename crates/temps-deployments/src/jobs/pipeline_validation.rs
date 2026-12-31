@@ -81,6 +81,7 @@ impl ImageBuilder for MockImageBuilder {
             created: Some("2025-01-01T00:00:00Z".to_string()),
             working_dir: Some("/app".to_string()),
             config: None,
+            repo_digests: Vec::new(),
         })
     }
 

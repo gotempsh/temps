@@ -193,7 +193,11 @@ why Temps runs as a dedicated user. Colima, OrbStack, Rancher Desktop and
 rootless Docker use a different socket; see
 [Docker is not reachable](/docs/troubleshooting#startup). A control plane that
 runs no workloads itself (`temps serve --profile control-plane`) does not need
-Docker at all.
+Docker at all, and places no new application or build on the machine that
+holds the database credentials and the installation key. Containers a server
+started under the default profile keep running after the switch until you move
+or stop them; see
+[What each layout protects](/docs/multi-node#trust-boundaries).
 
 ### Docker address pools {{ anchor: true, id: 'docker-address-pools' }}
 
@@ -607,6 +611,11 @@ sudo install -m 0600 /dev/null /etc/temps/temps.env
 echo 'TEMPS_DATABASE_URL=postgresql://temps:password@localhost/temps' \
   | sudo tee /etc/temps/temps.env > /dev/null
 
+# Let the temps user take the lock that iptables shares with Docker
+echo 'f /run/xtables.lock 0640 root temps -' \
+  | sudo tee /etc/tmpfiles.d/temps-xtables-lock.conf > /dev/null
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/temps-xtables-lock.conf
+
 sudo tee /etc/systemd/system/temps.service > /dev/null <<EOF
 [Unit]
 Description=Temps Platform
@@ -617,6 +626,7 @@ Type=notify
 NotifyAccess=main
 TimeoutStartSec=600
 User=temps
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 WorkingDirectory=/opt/temps
 EnvironmentFile=/etc/temps/temps.env
 Environment="TEMPS_ADDRESS=0.0.0.0:8080"
@@ -643,6 +653,19 @@ The `temps` user must be able to open the Docker socket, either through
 membership of the `docker` group or by adding `SupplementaryGroups=docker` to
 the `[Service]` section above (see
 [Docker, and access to its socket](#docker-and-access-to-its-socket)).
+
+Temps opens this host's firewall to the traffic it needs, such as containers
+asking its DNS resolver. As a user other than root it needs two things for that:
+
+- `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`, to change the firewall. With
+  ports below 1024, add `CAP_NET_BIND_SERVICE` to the same line.
+- Read access to `/run/xtables.lock`. `iptables` creates that file for root only,
+  and the `tmpfiles.d` line creates it at every boot so that the `temps` group can
+  read it. Do not set `XTABLES_LOCKFILE` to another file instead: Docker and Temps
+  would then change the firewall at the same time.
+
+Without them Temps still runs. It logs once per start that `iptables` refuses its
+user, with the commands that fix it. A unit that runs as root needs neither.
 
 `Type=notify` with `NotifyAccess=main` is what lets a one-click update keep
 ports 80 and 443 open. With them, applying an update starts the new version

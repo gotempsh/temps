@@ -417,3 +417,21 @@ describe('backups cleanup keeps the schedules a preview skipped', () => {
     expect(output).toContain('b-1: object storage refused the delete')
   })
 })
+
+describe('backups list-schedule-run-jobs', () => {
+  test('asks for the page and page size given', async () => {
+    const queries: string[] = []
+    const run = await runWithApi(
+      registerBackupsEndpoints,
+      ['backups', 'list-schedule-run-jobs', '7', '--page', '2', '--page-size', '200', '--json'],
+      {
+        'GET /backups/schedule-runs/7/jobs': (url: URL) => {
+          queries.push(`${url.searchParams.get('page')} of ${url.searchParams.get('page_size')}`)
+          return { jobs: [], total: 0, page: 2, page_size: 200 }
+        },
+      },
+    )
+    expect(run.error).toBeUndefined()
+    expect(queries).toEqual(['2 of 200'])
+  })
+})

@@ -69,12 +69,28 @@ impl NodeRequestKey {
         path: &str,
         sealed: &[u8],
     ) -> Result<Vec<u8>, SealedRequestRefusal> {
-        let Some(private_key) = self.private_key().await else {
-            return Err(SealedRequestRefusal::NoKey {
+        self.opener(node).await?.open(path, sealed)
+    }
+
+    /// The key as it is now, for a channel that opens many sealed frames.
+    pub(crate) async fn opener(&self, node: &str) -> Result<SealedOpener, SealedRequestRefusal> {
+        match self.private_key().await {
+            Some(private_key) => Ok(SealedOpener { private_key }),
+            None => Err(SealedRequestRefusal::NoKey {
                 node: node.to_string(),
-            });
-        };
-        open_request(&private_key, path, sealed).map_err(SealedRequestRefusal::Open)
+            }),
+        }
+    }
+}
+
+/// Opens what was sealed to this node. Not `Debug`: it holds the private key.
+pub(crate) struct SealedOpener {
+    private_key: String,
+}
+
+impl SealedOpener {
+    pub(crate) fn open(&self, path: &str, sealed: &[u8]) -> Result<Vec<u8>, SealedRequestRefusal> {
+        open_request(&self.private_key, path, sealed).map_err(SealedRequestRefusal::Open)
     }
 }
 

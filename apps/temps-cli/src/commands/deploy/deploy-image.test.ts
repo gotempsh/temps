@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { normalizeEnvironmentsResponse, validateHealthCheckPath } from './deploy-image.js'
+import { validateHealthCheckPath } from './deploy-image.js'
+import { normalizeEnvironmentsResponse } from './target.js'
 import type { EnvironmentResponse } from '../../api/types.gen.js'
 
 function makeEnvironment(overrides: Partial<EnvironmentResponse> = {}): EnvironmentResponse {

@@ -5,6 +5,7 @@
 //! initialization.
 
 use super::cluster_superuser::SuperuserGate;
+use super::member_container::RemovedContainer;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberResult, ClusterMemberSpec,
     ExternalService, ServiceConfig, ServiceType,
@@ -17,7 +18,7 @@ use sea_orm::{
     Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap};
-use temps_entities::{external_services, nodes, service_members};
+use temps_entities::{external_services, nodes, orphaned_service_containers, service_members};
 use tracing::{debug, error, info, warn};
 
 /// Whether a cluster member's container is ready: running, and healthy when
@@ -343,9 +344,10 @@ impl ExternalServiceManager {
     /// remaining id has no `nodes` row.
     ///
     /// Runs before any container is created so an unknown node is a rejected
-    /// request rather than a half-built cluster.
-    async fn resolve_member_placement(
-        db: &DatabaseConnection,
+    /// request rather than a half-built cluster. A Retry also runs it before it
+    /// removes the previous members.
+    pub(super) async fn resolve_member_placement<C: sea_orm::ConnectionTrait>(
+        db: &C,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
     ) -> Result<Vec<ClusterMemberRequest>, ExternalServiceError> {
@@ -576,10 +578,23 @@ impl ExternalServiceManager {
             MemberAddressing::SingleHost => {}
         }
 
+        // Until the rows below are written, only the service says what was asked
+        // for (`requested_members`).
+        //
+        // A restore keeps the ordinals of the cluster it replaces: its data is
+        // staged under them, and their names were checked before the teardown.
+        let ordinals: Vec<i32> = if let Some(seed) = restore_seed {
+            seed.ordinals.clone()
+        } else {
+            let (ordinals, _) = self
+                .free_cluster_ordinals(service_id, &service.name, member_requests, &[])
+                .await?;
+            ordinals
+        };
         let mut member_specs = Vec::new();
-        for (i, member) in member_requests.iter().enumerate() {
+        for (member, ordinal) in member_requests.iter().zip(ordinals) {
             let hostname: Option<String> = if addressing == MemberAddressing::OverlayNames {
-                Some(cluster_member_fqdn(&service.name, i as i32))
+                Some(cluster_member_fqdn(&service.name, ordinal))
             } else if let Some(node_id) = member.node_id {
                 // Look up the node's private address for inter-member communication
                 let node = nodes::Entity::find_by_id(node_id)
@@ -598,7 +613,7 @@ impl ExternalServiceManager {
             member_specs.push(ClusterMemberSpec {
                 role: member.role.clone(),
                 node_id: member.node_id,
-                ordinal: i as i32,
+                ordinal,
                 hostname,
             });
         }
@@ -627,6 +642,7 @@ impl ExternalServiceManager {
                     }
                 })
             })?;
+        let members = pair_by_ordinal(service_id, member_results, &member_specs)?;
 
         // Record the intended membership before building anything.
         //
@@ -651,8 +667,7 @@ impl ExternalServiceManager {
         let (pre_created, base_port) = precreate_cluster_members(
             self.db.as_ref(),
             service_id,
-            &member_results,
-            &member_specs,
+            &members,
             restore_seed.is_some(),
         )
         .await?;
@@ -708,6 +723,7 @@ impl ExternalServiceManager {
         // Track successfully created members for rollback on failure
         struct CreatedMember {
             container_name: String,
+            container_id: String,
             node_id: Option<i32>,
         }
         let mut created_members: Vec<CreatedMember> = Vec::new();
@@ -720,10 +736,13 @@ impl ExternalServiceManager {
         // Create each member container (in order: monitor first, then data nodes)
         let create_result: Result<(), ExternalServiceError> = async {
             let roles: Vec<&str> = member_specs.iter().map(|m| m.role.as_str()).collect();
-            let seed_index = restore_seed.and_then(|seed| usize::try_from(seed.ordinal).ok());
-            for index in super::cluster_restore::member_creation_order(&roles, seed_index) {
-                let (Some(result), Some(spec)) = (member_results.get(index), member_specs.get(index))
-                else {
+            // The data member created first becomes the primary.
+            let first = match restore_seed {
+                Some(seed) => member_specs.iter().position(|m| m.ordinal == seed.ordinal),
+                None => roles.iter().position(|role| *role == "primary"),
+            };
+            for index in super::cluster_restore::member_creation_order(&roles, first) {
+                let Some((result, spec)) = members.get(index) else {
                     return Err(ExternalServiceError::InternalError {
                         reason: format!(
                             "cluster init of service {service_id} returned no member for index {index}"
@@ -887,8 +906,13 @@ impl ExternalServiceManager {
                 // Track this member for potential rollback
                 created_members.push(CreatedMember {
                     container_name: result.container_name.clone(),
+                    container_id: container_id.clone(),
                     node_id: spec.node_id,
                 });
+                // Recorded at once: a member that fails from here on, and whose
+                // container the rollback cannot reach, is still known by it.
+                self.store_created_container(&member_model, &container_id)
+                    .await?;
 
                 // Compute the FQDN for this member (ADR-011). Registered in the
                 // internal DNS registry below regardless of topology — cheap,
@@ -1109,80 +1133,44 @@ impl ExternalServiceManager {
             }
 
             for member in &created_members {
-                if let Some(node_id) = member.node_id {
-                    // Remote: ask agent to remove the container
-                    match self.get_remote_client(node_id).await {
-                        Ok(client) => {
-                            if let Err(rm_err) = client.remove_service(&member.container_name).await
-                            {
-                                error!(
-                                    "Rollback: failed to remove remote container '{}' on node {}: {}",
-                                    member.container_name, node_id, rm_err
-                                );
-                            } else {
-                                info!(
-                                    "Rollback: removed remote container '{}' on node {}",
-                                    member.container_name, node_id
-                                );
-                            }
-                        }
-                        Err(client_err) => {
-                            error!(
-                                "Rollback: failed to get remote client for node {}: {}",
-                                node_id, client_err
+                let removed = self
+                    .remove_container_of_member(
+                        member.node_id,
+                        &member.container_name,
+                        Some(&member.container_id),
+                    )
+                    .await;
+                match removed {
+                    Ok(RemovedContainer::Gone { volumes_left }) => {
+                        info!(
+                            node_id = ?member.node_id,
+                            "Rollback: removed container '{}'", member.container_name
+                        );
+                        if let Some(volumes) = volumes_left {
+                            warn!(
+                                node_id = ?member.node_id,
+                                "Rollback: failed to remove the data volume of '{}': {}",
+                                member.container_name, volumes
                             );
                         }
                     }
-                } else {
-                    // Local: remove container directly via Docker. If this
-                    // process has no local Docker daemon (control-plane
-                    // profile), there is nothing local to roll back — the
-                    // member was never actually created here.
-                    match self.docker.get() {
-                        Some(docker) => {
-                            if let Err(rm_err) = docker
-                                .remove_container(
-                                    &member.container_name,
-                                    Some(bollard::query_parameters::RemoveContainerOptions {
-                                        force: true,
-                                        ..Default::default()
-                                    }),
-                                )
-                                .await
-                            {
-                                error!(
-                                    "Rollback: failed to remove local container '{}': {}",
-                                    member.container_name, rm_err
-                                );
-                            } else {
-                                info!(
-                                    "Rollback: removed local container '{}'",
-                                    member.container_name
-                                );
-                            }
-
-                            // Also remove the volume
-                            let volume_name = format!("{}_data", member.container_name);
-                            if let Err(vol_err) = docker
-                                .remove_volume(
-                                    &volume_name,
-                                    None::<bollard::query_parameters::RemoveVolumeOptions>,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    "Rollback: failed to remove volume '{}': {}",
-                                    volume_name, vol_err
-                                );
-                            }
-                        }
-                        None => {
-                            debug!(
-                                container_name = %member.container_name,
-                                "Rollback: no local Docker daemon in this process; nothing to remove locally"
-                            );
-                        }
-                    }
+                    Ok(RemovedContainer::VolumesNotReported) => warn!(
+                        node_id = ?member.node_id,
+                        "Rollback: removed container '{}', but its node's agent is too old to \
+                         report whether a data volume was left; update the agent",
+                        member.container_name
+                    ),
+                    // Nothing local to roll back: the member was never
+                    // actually created here.
+                    Ok(RemovedContainer::NoLocalDaemon) => debug!(
+                        container_name = %member.container_name,
+                        "Rollback: no local Docker daemon in this process; nothing to remove locally"
+                    ),
+                    Err(rm_err) => error!(
+                        node_id = ?member.node_id,
+                        "Rollback: failed to remove container '{}': {}",
+                        member.container_name, rm_err
+                    ),
                 }
             }
 
@@ -1223,10 +1211,10 @@ impl ExternalServiceManager {
         superuser_gate.verdict(service_id, gate)?;
         if let Some(seed) = restore_seed {
             // Every other data member must have cloned the seed.
-            let standbys: Vec<String> = member_results
+            let standbys: Vec<String> = members
                 .iter()
-                .filter(|m| is_role_data_member(&m.role) && m.ordinal != seed.ordinal)
-                .map(|m| m.container_name.clone())
+                .filter(|(m, _)| is_role_data_member(&m.role) && m.ordinal != seed.ordinal)
+                .map(|(m, _)| m.container_name.clone())
                 .collect();
             self.verify_restored_cluster(&service, seed, &standbys)
                 .await?;
@@ -1272,16 +1260,6 @@ impl ExternalServiceManager {
 
         info!("Cluster service {} initialized successfully", service_id);
         Ok(())
-    }
-
-    pub(super) async fn exec_in_local_container(
-        &self,
-        container_name: &str,
-        cmd: &[String],
-        user: Option<&str>,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        self.exec_in_local_container_with_env(container_name, cmd, user, None)
-            .await
     }
 
     /// Run `cmd` in a container on this host, keeping stdout and stderr apart
@@ -1568,6 +1546,7 @@ impl ExternalServiceManager {
         params
             .resource_limits
             .apply_to_host_config(&mut cluster_host_config);
+        crate::utils::limit_service_privileges(&params.image, &mut cluster_host_config);
         let container_config = ContainerCreateBody {
             image: Some(params.image.clone()),
             env: Some(env),
@@ -1581,18 +1560,9 @@ impl ExternalServiceManager {
             // localhost socket.
             exposed_ports: Some(exposed_ports),
             host_config: Some(cluster_host_config),
-            labels: Some(HashMap::from([
-                ("sh.temps.managed".to_string(), "true".to_string()),
-                ("sh.temps.service".to_string(), "true".to_string()),
-                (
-                    "sh.temps.service.type".to_string(),
-                    "postgres-cluster".to_string(),
-                ),
-                (
-                    "sh.temps.service.name".to_string(),
-                    container_name.to_string(),
-                ),
-            ])),
+            labels: Some(crate::utils::pinned_labels(
+                super::member_ownership::member_labels(container_name),
+            )),
             ..Default::default()
         };
 
@@ -1846,6 +1816,38 @@ impl ExternalServiceManager {
     }
 }
 
+/// What the engine planned for each of `specs`, in their order. An engine lists
+/// its members as it wants them created, so only the ordinal says which spec a
+/// result is for.
+fn pair_by_ordinal(
+    service_id: i32,
+    results: Vec<ClusterMemberResult>,
+    specs: &[ClusterMemberSpec],
+) -> Result<Vec<(ClusterMemberResult, ClusterMemberSpec)>, ExternalServiceError> {
+    let planned: Vec<i32> = results.iter().map(|result| result.ordinal).collect();
+    let mismatch = || ExternalServiceError::InitializationFailed {
+        id: service_id,
+        reason: format!(
+            "the cluster's members were planned with ordinals {planned:?} instead of {:?}",
+            specs.iter().map(|spec| spec.ordinal).collect::<Vec<_>>()
+        ),
+    };
+    if results.len() != specs.len() {
+        return Err(mismatch());
+    }
+    let mut by_ordinal: HashMap<i32, ClusterMemberResult> = results
+        .into_iter()
+        .map(|result| (result.ordinal, result))
+        .collect();
+    specs
+        .iter()
+        .map(|spec| {
+            let result = by_ordinal.remove(&spec.ordinal).ok_or_else(mismatch)?;
+            Ok((result, spec.clone()))
+        })
+        .collect()
+}
+
 /// Persist the complete intended topology as one transaction so a database
 /// failure cannot leave a retry with only a prefix of the requested members.
 ///
@@ -1858,12 +1860,14 @@ impl ExternalServiceManager {
 ///
 /// With `replace_existing` (an in-place restore rebuilding the cluster), the
 /// service's previous member rows are deleted in the same transaction, so
-/// the service never has no member layout on record.
+/// the service never has no member layout on record. The containers its
+/// removed members left on lost nodes are released from the service there too:
+/// the restore removed the monitor they were registered with, and the one it
+/// builds never had them.
 async fn precreate_cluster_members(
     db: &DatabaseConnection,
     service_id: i32,
-    member_results: &[ClusterMemberResult],
-    member_specs: &[ClusterMemberSpec],
+    members: &[(ClusterMemberResult, ClusterMemberSpec)],
     replace_existing: bool,
 ) -> Result<(HashMap<i32, service_members::Model>, u16), ExternalServiceError> {
     use sea_orm::ConnectionTrait;
@@ -1878,6 +1882,14 @@ async fn precreate_cluster_members(
     if replace_existing {
         service_members::Entity::delete_many()
             .filter(service_members::Column::ServiceId.eq(service_id))
+            .exec(&transaction)
+            .await?;
+        orphaned_service_containers::Entity::update_many()
+            .col_expr(
+                orphaned_service_containers::Column::ServiceId,
+                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+            )
+            .filter(orphaned_service_containers::Column::ServiceId.eq(service_id))
             .exec(&transaction)
             .await?;
     }
@@ -1896,7 +1908,7 @@ async fn precreate_cluster_members(
     let mut pre_created = HashMap::new();
     let mut assigned: BTreeSet<u16> = BTreeSet::new();
 
-    for (result, spec) in member_results.iter().zip(member_specs.iter()) {
+    for (result, spec) in members {
         let port =
             cluster_member_host_port(base_port, result.ordinal, is_role_monitor(&result.role))
                 .ok_or_else(|| ExternalServiceError::ClusterPortsUnavailable {
@@ -1944,6 +1956,15 @@ async fn precreate_cluster_members(
         let model = record.insert(&transaction).await?;
         pre_created.insert(result.ordinal, model);
     }
+    // From here on the rows say what was asked for.
+    external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::RequestedMembers,
+            sea_orm::sea_query::Expr::value(Option::<serde_json::Value>::None),
+        )
+        .filter(external_services::Column::Id.eq(service_id))
+        .exec(&transaction)
+        .await?;
 
     transaction.commit().await?;
     Ok((pre_created, base_port))

@@ -12,9 +12,12 @@ use temps_config::deployment_config::DeploymentConfigExt;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
 use temps_core::{
-    EnvironmentCreatedJob, EnvironmentDeletedJob, Job, JobQueue, PublicHostnameStrategy,
+    Clearance, ClearanceRefused, EnvironmentCreatedJob, EnvironmentDeletedJob, Job, JobQueue,
+    PublicHostnameStrategy,
 };
-use temps_entities::{domain_delivery_bindings, environment_domains, environments, projects};
+use temps_entities::{
+    approval_settings, domain_delivery_bindings, environment_domains, environments, projects,
+};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -125,8 +128,97 @@ pub enum EnvironmentError {
     #[error("Invalid environment name in project {project_id}: {reason}")]
     InvalidName { project_id: i32, reason: String },
 
+    /// The environment's settings are no longer those the request was
+    /// checked against (ADR-136): another save landed first.
+    #[error(
+        "The settings of environment {environment_id} in project {project_id} changed while this \
+         save was checked; nothing was saved. Reload the environment and save again"
+    )]
+    SettingsChangedWhileSaving {
+        project_id: i32,
+        environment_id: i32,
+    },
+
+    #[error(
+        "Creating environment '{name}' in project {project_id} would restore the deleted \
+         environment {environment_id}, with its variables and secrets, on branch '{branch}', \
+         and that was not checked: it was deleted or changed while this request was. Nothing \
+         was created; send the request again"
+    )]
+    RestoreNotChecked {
+        project_id: i32,
+        environment_id: i32,
+        name: String,
+        branch: String,
+    },
+
+    /// What let the request past its approval gate no longer holds where the
+    /// change is written (ADR-136 D5).
+    #[error(transparent)]
+    Clearance(#[from] ClearanceRefused),
+
     #[error("Other error: {0}")]
     Other(String),
+}
+
+/// Which deleted environment a creation may bring back on another branch.
+///
+/// Creating an environment under the name of a deleted one restores that
+/// one, with its variables and secrets. On the branch it had, that is what
+/// was there before; on another, it hands those secrets to other code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOnBranch {
+    /// Any: Temps creates the environment itself, with nobody to ask.
+    Allowed,
+    /// Any, as long as what let the request through still holds: nobody was
+    /// asked, because approvals were off.
+    Cleared(Clearance),
+    /// Only the one in this [`settings_fingerprint`], which was put before a
+    /// second person; `None` when there was none to ask about.
+    Checked(Option<String>),
+}
+
+/// What a settings save overwrites, as it is now: the columns
+/// [`EnvironmentService::update_environment_settings`] writes. Not the
+/// deployment or activity columns, which change on their own. The approval
+/// gate holds a save against it, and the save compares it again under its
+/// lock.
+pub fn settings_fingerprint(environment: &environments::Model) -> String {
+    temps_core::state_fingerprint(&(
+        &environment.branch,
+        &environment.deployment_config,
+        environment.protected,
+        environment.attack_mode,
+        &environment.shield_mode,
+        &environment.shield_exempt_paths,
+        environment.force_https,
+    ))
+}
+
+/// The deleted environment of `project_id` that a creation under `submitted`
+/// restores, with the name it is stored under: the exact submitted name
+/// first, then `name`, the name as it would be stored.
+async fn deleted_environment<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+    submitted: &str,
+    name: Option<String>,
+) -> Result<Option<(String, environments::Model)>, EnvironmentError> {
+    let names = std::iter::once(submitted.to_string())
+        .chain(name.filter(|name| name.as_str() != submitted));
+    for name in names {
+        let deleted = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::Name.eq(name.as_str()))
+            .filter(environments::Column::DeletedAt.is_not_null())
+            .one(conn)
+            .await
+            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+        if let Some(deleted) = deleted {
+            return Ok(Some((name, deleted)));
+        }
+    }
+    Ok(None)
 }
 
 impl From<DbErr> for EnvironmentError {
@@ -182,6 +274,19 @@ impl From<EnvironmentError> for Problem {
                 .title("Branch Already In Use")
                 .detail(error.to_string())
                 .build(),
+            EnvironmentError::SettingsChangedWhileSaving { .. } => {
+                temps_core::error_builder::conflict()
+                    .title("Environment Changed While Saving")
+                    .detail(error.to_string())
+                    .value("error_code", "ENVIRONMENT_SETTINGS_CHANGED")
+                    .build()
+            }
+            EnvironmentError::RestoreNotChecked { .. } => temps_core::error_builder::conflict()
+                .title("Environment Changed While Creating")
+                .detail(error.to_string())
+                .value("error_code", "ENVIRONMENT_RESTORE_NOT_CHECKED")
+                .build(),
+            EnvironmentError::Clearance(refused) => Problem::from(refused),
             EnvironmentError::NameAlreadyExists { .. } => temps_core::error_builder::conflict()
                 .title("Environment Already Exists")
                 .detail(error.to_string())
@@ -561,6 +666,9 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // A restored environment starts without an image source, also
+            // when it was deleted before deleting removed one.
+            Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
             let mut active_env: environments::ActiveModel = deleted_env.into();
             active_env.deleted_at = Set(None);
             active_env.updated_at = Set(chrono::Utc::now());
@@ -812,9 +920,18 @@ impl EnvironmentService {
                 .ok_or_else(|| EnvironmentError::NotFound(format!(
                     "Environment {deleted_env_id} for branch '{branch}' not found in project {project_id} during restoration"
                 )))?;
+            // Another caller restored it while this one waited for the
+            // project. It is in use again, and what was configured on it
+            // since (an image source, for one) is not this call's to remove.
+            if deleted_env.deleted_at.is_none() {
+                return Ok(deleted_env);
+            }
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // A restored environment starts without an image source, also
+            // when it was deleted before deleting removed one.
+            Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
             let mut active_env: environments::ActiveModel = deleted_env.into();
             active_env.deleted_at = Set(None);
             active_env.updated_at = Set(chrono::Utc::now());
@@ -851,6 +968,43 @@ impl EnvironmentService {
         name: String,
         branch: String,
         replicas: Option<i32>,
+    ) -> Result<environments::Model, EnvironmentError> {
+        self.create_new_environment_checked(
+            project_id,
+            name,
+            branch,
+            replicas,
+            RestoreOnBranch::Allowed,
+        )
+        .await
+    }
+
+    /// The deleted environment that creating one called `name` would bring
+    /// back on another branch than it had, if any.
+    pub async fn restored_on_another_branch(
+        &self,
+        project_id: i32,
+        name: &str,
+        branch: &str,
+    ) -> Result<Option<environments::Model>, EnvironmentError> {
+        let name_as_stored =
+            temps_core::names::display_name("name", name, MAX_ENVIRONMENT_NAME_LEN).ok();
+        let deleted = deleted_environment(self.db.as_ref(), project_id, name, name_as_stored)
+            .await?
+            .map(|(_, deleted)| deleted);
+        Ok(deleted.filter(|deleted| deleted.branch.as_deref() != Some(branch)))
+    }
+
+    /// [`Self::create_new_environment`], refusing under the project's lock to
+    /// restore a deleted environment on another branch unless `restore`
+    /// covers it.
+    pub async fn create_new_environment_checked(
+        &self,
+        project_id: i32,
+        name: String,
+        branch: String,
+        replicas: Option<i32>,
+        restore: RestoreOnBranch,
     ) -> Result<environments::Model, EnvironmentError> {
         let submitted = name;
         // The rules for a new environment name. They are applied only once no
@@ -915,30 +1069,40 @@ impl EnvironmentService {
         // A soft-deleted environment with this name is restored rather than
         // recreated. The exact submitted name is tried first, so one stored
         // before names were trimmed and checked is still found.
-        let deleted_named = |name: String| {
-            environments::Entity::find()
-                .filter(environments::Column::ProjectId.eq(project_id))
-                .filter(environments::Column::Name.eq(name))
-                .filter(environments::Column::DeletedAt.is_not_null())
-                .one(&txn)
-        };
-        let exact = deleted_named(submitted.clone())
-            .await
-            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
-        let (name, deleted) = match (checked, exact) {
-            (_, Some(deleted_env)) => (submitted, Some(deleted_env)),
-            (Ok(name), None) if name != submitted => {
-                let deleted = deleted_named(name.clone())
-                    .await
-                    .map_err(|e| EnvironmentError::Other(e.to_string()))?;
-                (name, deleted)
-            }
-            (Ok(name), None) => (name, None),
-            (Err(error), None) => return Err(error),
+        let deleted =
+            deleted_environment(&txn, project_id, &submitted, checked.as_ref().ok().cloned())
+                .await?;
+        let (name, deleted) = match (deleted, checked) {
+            (Some((name, deleted_env)), _) => (name, Some(deleted_env)),
+            (None, Ok(name)) => (name, None),
+            (None, Err(error)) => return Err(error),
         };
 
         // Restore the soft-deleted environment found above, if any.
         if let Some(deleted_env) = deleted {
+            let same_branch = deleted_env.branch.as_deref() == Some(branch.as_str());
+            match &restore {
+                RestoreOnBranch::Checked(state)
+                    if !same_branch
+                        && state.as_deref() != Some(&settings_fingerprint(&deleted_env)) =>
+                {
+                    return Err(EnvironmentError::RestoreNotChecked {
+                        project_id,
+                        environment_id: deleted_env.id,
+                        name,
+                        branch,
+                    });
+                }
+                RestoreOnBranch::Cleared(clearance) if !same_branch => {
+                    approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
+                        settings_fingerprint(&deleted_env)
+                    })
+                    .await?;
+                }
+                RestoreOnBranch::Allowed
+                | RestoreOnBranch::Cleared(_)
+                | RestoreOnBranch::Checked(_) => {}
+            }
             info!(
                 "Restoring soft-deleted environment {} ({:?}) in project {}",
                 deleted_env.id, name, project_id
@@ -947,6 +1111,9 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // A restored environment starts without an image source, also
+            // when it was deleted before deleting removed one.
+            Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
             let mut active_env: environments::ActiveModel = deleted_env.into();
             active_env.deleted_at = Set(None);
             active_env.branch = Set(Some(branch));
@@ -1178,6 +1345,55 @@ impl EnvironmentService {
         settings: crate::handlers::UpdateEnvironmentSettingsRequest,
         ceiling_enforcement: temps_config::CeilingEnforcement,
     ) -> Result<environments::Model, EnvironmentError> {
+        self.save_environment_settings(
+            project_id_param,
+            env_id,
+            settings,
+            ceiling_enforcement,
+            None,
+            &Clearance::Settled,
+        )
+        .await
+    }
+
+    /// [`Self::update_environment_settings`] over the environment as the
+    /// caller read it: `checked_state` is its [`settings_fingerprint`] when
+    /// the caller decided whether the save needed a second person's
+    /// approval (ADR-136). The save is refused when the environment no
+    /// longer has those settings once it holds the lock, so a save that
+    /// needed no approval against them cannot write over an approved change
+    /// that landed in between, nor an approved save over a newer edit.
+    /// `clearance` is what the gate answered: when nobody was asked because
+    /// approvals were off, the save is refused once they are on.
+    pub async fn update_environment_settings_checked(
+        &self,
+        project_id_param: i32,
+        env_id: i32,
+        settings: crate::handlers::UpdateEnvironmentSettingsRequest,
+        ceiling_enforcement: temps_config::CeilingEnforcement,
+        checked_state: &str,
+        clearance: &Clearance,
+    ) -> Result<environments::Model, EnvironmentError> {
+        self.save_environment_settings(
+            project_id_param,
+            env_id,
+            settings,
+            ceiling_enforcement,
+            Some(checked_state),
+            clearance,
+        )
+        .await
+    }
+
+    async fn save_environment_settings(
+        &self,
+        project_id_param: i32,
+        env_id: i32,
+        settings: crate::handlers::UpdateEnvironmentSettingsRequest,
+        ceiling_enforcement: temps_config::CeilingEnforcement,
+        checked_state: Option<&str>,
+        clearance: &Clearance,
+    ) -> Result<environments::Model, EnvironmentError> {
         // Everything that does not need the environment row happens before
         // the transaction below, so it never holds the placement lock (and
         // its pooled connection) while waiting on other work: the instance
@@ -1228,10 +1444,16 @@ impl EnvironmentService {
         // config read before a removal rewrote it. Rolled back on any error.
         let txn = self.db.begin().await?;
         temps_entities::deployment_config::lock_node_placements(&txn).await?;
+        if settings.protected == Some(true) {
+            // ADR-136: from here on a change of the project's build needs a
+            // second person, so one under way finishes first.
+            environments::lock_project_protection(&txn, project_id_param).await?;
+        }
         let environment = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id_param))
             .filter(environments::Column::Id.eq(env_id))
             .filter(environments::Column::DeletedAt.is_null())
+            .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| {
@@ -1239,6 +1461,18 @@ impl EnvironmentService {
                     "Environment {env_id} not found in project {project_id_param}"
                 ))
             })?;
+        if let Some(checked) = checked_state {
+            if settings_fingerprint(&environment) != checked {
+                return Err(EnvironmentError::SettingsChangedWhileSaving {
+                    project_id: project_id_param,
+                    environment_id: env_id,
+                });
+            }
+        }
+        approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
+            settings_fingerprint(&environment)
+        })
+        .await?;
 
         // Update the environment with new settings
         let mut active_model: environments::ActiveModel = environment.clone().into();
@@ -1934,6 +2168,24 @@ impl EnvironmentService {
         Ok(())
     }
 
+    /// Remove the image source of an environment that is being deleted or
+    /// brought back (ADR-140). By the environment's key, within the project
+    /// the caller was authorized for.
+    async fn forget_image_source(
+        txn: &DatabaseTransaction,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), EnvironmentError> {
+        temps_entities::environment_image_sources::Entity::delete_many()
+            .filter(
+                temps_entities::environment_image_sources::Column::EnvironmentId.eq(environment_id),
+            )
+            .filter(temps_entities::environment_image_sources::Column::ProjectId.eq(project_id))
+            .exec(txn)
+            .await?;
+        Ok(())
+    }
+
     /// The checks and the soft delete of [`Self::delete_environment`], on
     /// `txn`. Returns the environment's name when this call deleted it, and
     /// `None` when it was already deleted.
@@ -1997,6 +2249,13 @@ impl EnvironmentService {
             .filter(temps_entities::api_keys::Column::EnvironmentId.eq(env_id))
             .exec(txn)
             .await?;
+
+        // The image the environment follows in a registry goes with it. The
+        // row itself stays, soft-deleted, and is reused when an environment
+        // with its name or branch is created again: a source left on it
+        // would start scanning and deploying the old image there. Saving a
+        // source locks this row too, so none is written behind this delete.
+        Self::forget_image_source(txn, project_id, env_id).await?;
 
         // Soft-delete: set deleted_at and clear current_deployment_id
         let environment_name = environment.name.clone();
@@ -2068,7 +2327,7 @@ fn anti_affinity_shortfall(replicas: i32, eligible_nodes: u64) -> Option<String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn more_replicas_than_eligible_nodes_warns_with_both_numbers() {
@@ -2373,7 +2632,7 @@ mod tests {
         );
     }
 
-    fn make_service(db: sea_orm::DatabaseConnection) -> EnvironmentService {
+    pub(crate) fn make_service(db: sea_orm::DatabaseConnection) -> EnvironmentService {
         let server_config = temps_config::ServerConfig::new(
             "127.0.0.1:3000".to_string(),
             "postgres://localhost/test".to_string(),
@@ -2514,6 +2773,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
         let mut fenced = environment.clone();
@@ -2525,10 +2785,17 @@ mod tests {
             .append_query_results(vec![
                 Vec::<temps_entities::domain_delivery_bindings::Model>::new(),
             ])
-            .append_exec_results([MockExecResult {
-                rows_affected: 0,
-                last_insert_id: 0,
-            }])
+            // Scoped API keys deactivated, then the image source removed.
+            .append_exec_results([
+                MockExecResult {
+                    rows_affected: 0,
+                    last_insert_id: 0,
+                },
+                MockExecResult {
+                    rows_affected: 0,
+                    last_insert_id: 0,
+                },
+            ])
             .append_query_results(vec![vec![fenced.clone()]])
             .append_query_results(vec![vec![fenced]])
             .into_connection();
@@ -2594,6 +2861,7 @@ mod tests {
             "ingress_mode",
             "workload_mode",
             "egress_recording",
+            "credential_delivery",
         ]
         .map(|column| format!(r#""environments"."{column}""#))
         .join(", ");
@@ -2714,6 +2982,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
 
@@ -2883,6 +3152,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
         let updated_env = environments::Model {
@@ -3020,6 +3290,164 @@ mod tests {
             max_concurrent_connections: None,
             password: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_checked_save_is_refused_when_the_environment_changed_before_it_took_the_lock() {
+        // Checked while unprotected; protection was turned on before this
+        // save locked the row. Writing it would remove protection without the
+        // approval that needs.
+        let checked = environments::Model {
+            protected: false,
+            ..env_for_ceiling_test()
+        };
+        let now = environments::Model {
+            protected: true,
+            ..checked.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![now]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db.clone(), Default::default());
+
+        let error = service
+            .update_environment_settings_checked(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    protected: Some(false),
+                    branch: Some(Some("release".to_string())),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+                &settings_fingerprint(&checked),
+                &Clearance::Settled,
+            )
+            .await
+            .expect_err("the environment changed since it was checked");
+
+        assert!(
+            matches!(
+                error,
+                EnvironmentError::SettingsChangedWhileSaving {
+                    project_id: 10,
+                    environment_id: 1
+                }
+            ),
+            "{error:?}"
+        );
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the service held the only other handle")
+                .into_transaction_log()
+        );
+        assert!(log.contains("FOR UPDATE"), "{log}");
+        // Read under the lock, and nothing written.
+        assert!(!log.contains(" SET "), "{log}");
+    }
+
+    fn approvals_on() -> approval_settings::Model {
+        let now = chrono::Utc::now();
+        approval_settings::Model {
+            id: approval_settings::SETTINGS_ROW_ID,
+            enabled: true,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// ADR-136: the environment is as it was checked, but approvals were off
+    /// then and are on by the time the save holds the row.
+    #[tokio::test]
+    async fn a_save_nobody_was_asked_about_is_refused_once_approvals_are_on() {
+        let current = env_for_ceiling_test();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![current.clone()]])
+                .append_query_results([vec![approvals_on()]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db.clone(), Default::default());
+
+        let error = service
+            .update_environment_settings_checked(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    branch: Some(Some("release".to_string())),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+                &settings_fingerprint(&current),
+                &Clearance::NotAsked {
+                    action: "change_project_source",
+                },
+            )
+            .await
+            .expect_err("it needs a second person by now");
+
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVAL_NOW_REQUIRED");
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the service held the only other handle")
+                .into_transaction_log()
+        );
+        assert!(!log.contains(" SET "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_checked_save_over_the_environment_as_it_was_checked_is_written() {
+        let current = env_for_ceiling_test();
+        let updated = environments::Model {
+            branch: Some("release".to_string()),
+            ..current.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![current.clone()]])
+                .append_query_results([vec![updated]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db, Default::default());
+
+        let saved = service
+            .update_environment_settings_checked(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    branch: Some(Some("release".to_string())),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+                &settings_fingerprint(&current),
+                &Clearance::Settled,
+            )
+            .await
+            .expect("saved");
+        assert_eq!(saved.branch.as_deref(), Some("release"));
     }
 
     #[tokio::test]
@@ -3426,6 +3854,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
@@ -3524,7 +3953,7 @@ mod tests {
         assert!(result.is_ok(), "got: {:?}", result.err());
     }
 
-    fn make_env_model(on_demand: bool, sleeping: bool) -> environments::Model {
+    pub(crate) fn make_env_model(on_demand: bool, sleeping: bool) -> environments::Model {
         environments::Model {
             id: 1,
             name: "staging".to_string(),
@@ -3555,6 +3984,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
@@ -3569,10 +3999,17 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![env]])
             .append_query_results([Vec::<temps_entities::domain_delivery_bindings::Model>::new()])
-            .append_exec_results([MockExecResult {
-                rows_affected: 2,
-                last_insert_id: 0,
-            }])
+            // Two scoped API keys deactivated, then one image source removed.
+            .append_exec_results([
+                MockExecResult {
+                    rows_affected: 2,
+                    last_insert_id: 0,
+                },
+                MockExecResult {
+                    rows_affected: 1,
+                    last_insert_id: 0,
+                },
+            ])
             .append_query_results([vec![deleted]])
             .into_connection();
         let txn = db.begin().await.unwrap();
@@ -3599,6 +4036,14 @@ mod tests {
             .unwrap();
         assert!(revoke < fence);
         assert!(statements[revoke].contains("environment_id"));
+        let forget = statements
+            .iter()
+            .position(|sql| sql.starts_with("DELETE FROM \"environment_image_sources\""))
+            .expect("the image source is removed");
+        assert!(
+            forget < fence,
+            "removed in the deletion's transaction, before the row is marked deleted"
+        );
     }
 
     #[tokio::test]
@@ -3735,7 +4180,9 @@ mod tests {
         assert_eq!(result.unwrap().subdomain, target);
     }
 
-    fn hosting_project(source_type: temps_entities::source_type::SourceType) -> projects::Model {
+    pub(crate) fn hosting_project(
+        source_type: temps_entities::source_type::SourceType,
+    ) -> projects::Model {
         serde_json::from_value(serde_json::json!({
             "id": 10, "name": "My project", "slug": "my-project",
             "repo_name": "", "repo_owner": "", "directory": "/",
@@ -3896,6 +4343,87 @@ mod tests {
         );
     }
 
+    /// ADR-136: restoring a deleted environment on another branch hands its
+    /// secrets to other code. What the gate asked about is checked again
+    /// under the project's lock: one deleted, or changed, after that read is
+    /// refused instead of being restored unasked.
+    #[tokio::test]
+    async fn an_environment_deleted_after_the_check_is_not_restored_on_another_branch() {
+        let deleted = environments::Model {
+            branch: Some("main".into()),
+            deleted_at: Some(chrono::Utc::now()),
+            ..make_env_model(false, false)
+        };
+        let earlier = environments::Model {
+            protected: !deleted.protected,
+            ..deleted.clone()
+        };
+        for (restore, code) in [
+            (
+                RestoreOnBranch::Checked(None),
+                "ENVIRONMENT_RESTORE_NOT_CHECKED",
+            ),
+            (
+                RestoreOnBranch::Checked(Some(settings_fingerprint(&earlier))),
+                "ENVIRONMENT_RESTORE_NOT_CHECKED",
+            ),
+            // Approved as it was then.
+            (
+                RestoreOnBranch::Cleared(Clearance::Approved {
+                    request_id: 41,
+                    action: "change_project_source".to_string(),
+                    held_state: Some(settings_fingerprint(&earlier)),
+                }),
+                "APPROVED_CHANGE_STALE",
+            ),
+            // Nobody was asked, because approvals were off when the gate looked.
+            (
+                RestoreOnBranch::Cleared(Clearance::NotAsked {
+                    action: "change_project_source",
+                }),
+                "APPROVAL_NOW_REQUIRED",
+            ),
+        ] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![hosting_project(
+                        temps_entities::source_type::SourceType::Git,
+                    )]])
+                    .append_query_results([Vec::<environments::Model>::new()])
+                    .append_query_results([vec![deleted.clone()]])
+                    .append_query_results([vec![approvals_on()]])
+                    .into_connection(),
+            );
+            let mut service =
+                make_service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+            service.db = db.clone();
+            let error = service
+                .create_new_environment_checked(
+                    10,
+                    "staging".into(),
+                    "attacker".into(),
+                    None,
+                    restore,
+                )
+                .await
+                .expect_err("nobody was asked about this environment");
+            let problem = temps_core::problemdetails::Problem::from(error);
+            assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+            assert_eq!(problem.body["error_code"], code);
+            drop(service);
+            let log = format!(
+                "{:?}",
+                Arc::try_unwrap(db)
+                    .expect("only the test owns the database")
+                    .into_transaction_log()
+            );
+            assert!(
+                !log.contains("UPDATE ") && !log.contains("INSERT "),
+                "nothing is written: {log}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn branch_restoration_claims_the_current_subdomain_after_project_lock() {
         use temps_entities::source_type::SourceType;
@@ -3952,6 +4480,53 @@ mod tests {
         assert!(
             !log.contains("UPDATE ") && !log.contains("environment_domains"),
             "collision cannot restore the environment or its domain: {log}"
+        );
+    }
+
+    /// Two callers find the same deleted environment of a branch. The first
+    /// restores it, and something is configured on it (an image source);
+    /// the second, which read it deleted before waiting for the project,
+    /// must return it as it is now and remove nothing.
+    #[tokio::test]
+    async fn a_branch_environment_restored_by_another_caller_is_returned_untouched() {
+        use temps_entities::source_type::SourceType;
+        let stale = environments::Model {
+            deleted_at: Some(chrono::Utc::now()),
+            ..make_env_model(false, false)
+        };
+        let restored_meanwhile = environments::Model {
+            deleted_at: None,
+            ..stale.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![hosting_project(SourceType::External)]])
+                .append_query_results(vec![Vec::<environments::Model>::new()])
+                .append_query_results(vec![vec![stale]])
+                .append_query_results(vec![vec![hosting_project(SourceType::External)]])
+                .append_query_results(vec![vec![restored_meanwhile.clone()]])
+                .into_connection(),
+        );
+        let mut service =
+            make_service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        service.db = db.clone();
+
+        let environment = service
+            .get_or_create_environment_for_branch(10, "develop")
+            .await
+            .expect("the environment the other caller restored");
+
+        assert_eq!(environment, restored_meanwhile);
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("only test owns db")
+                .into_transaction_log()
+        );
+        assert!(
+            !log.contains("DELETE FROM") && !log.contains("UPDATE "),
+            "an environment already in use again is not written to: {log}"
         );
     }
 
@@ -4505,6 +5080,184 @@ mod tests {
             matches!(error, EnvironmentError::InvalidName { .. }),
             "{error:?}"
         );
+    }
+
+    /// Deleting an environment keeps its row, soft-deleted, and creating one
+    /// with the same name or branch brings that row back. The image the old
+    /// environment followed in a registry (ADR-140) must not come back with
+    /// it: the new environment would be scanned and deployed with an image
+    /// nobody chose for it.
+    #[tokio::test]
+    async fn an_environment_created_again_does_not_follow_the_image_its_deleted_row_followed() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment image source test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment image source test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::Dockerfile),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+        let follow = |environment_id: i32| {
+            let db = db.clone();
+            async move {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO environment_image_sources (project_id, environment_id, \
+                         registry_host, repository, policy, tag, last_attempted_digest) \
+                     VALUES ({}, {environment_id}, 'ghcr.io', 'org/app', 'tag', 'latest', \
+                         'sha256:old')",
+                    project.id
+                ))
+                .await
+                .expect("follow an image");
+            }
+        };
+        let followed = |environment_id: i32| {
+            let db = db.clone();
+            async move {
+                temps_entities::environment_image_sources::Entity::find()
+                    .filter(
+                        temps_entities::environment_image_sources::Column::EnvironmentId
+                            .eq(environment_id),
+                    )
+                    .all(db.as_ref())
+                    .await
+                    .expect("read image sources")
+                    .len()
+            }
+        };
+
+        // Deleted and created again under its name.
+        let staging = service
+            .create_new_environment(project.id, "staging".to_string(), "main".to_string(), None)
+            .await
+            .expect("create staging");
+        let neighbour = service
+            .create_new_environment(project.id, "qa".to_string(), "main".to_string(), None)
+            .await
+            .expect("create qa");
+        follow(staging.id).await;
+        follow(neighbour.id).await;
+
+        service
+            .delete_environment(project.id, staging.id)
+            .await
+            .expect("delete staging");
+
+        assert_eq!(
+            followed(staging.id).await,
+            0,
+            "the image source outlived its environment"
+        );
+        assert_eq!(
+            followed(neighbour.id).await,
+            1,
+            "another environment's image source was removed"
+        );
+        let again = service
+            .create_new_environment(project.id, "staging".to_string(), "main".to_string(), None)
+            .await
+            .expect("create staging again");
+        assert_eq!(again.id, staging.id, "the deleted row is reused");
+        assert!(again.deleted_at.is_none());
+        assert_eq!(followed(again.id).await, 0);
+
+        // Rows deleted before a deletion removed the source still carry
+        // one. Each way of bringing a row back leaves it behind.
+        let deleted_with_a_source = |name: &'static str, branch: &'static str| {
+            let db = db.clone();
+            async move {
+                let environment = environments::ActiveModel {
+                    project_id: Set(project.id),
+                    name: Set(name.to_string()),
+                    slug: Set(format!("shop-{name}")),
+                    host: Set(String::new()),
+                    subdomain: Set(format!("shop-{name}")),
+                    branch: Set(Some(branch.to_string())),
+                    upstreams: Set(UpstreamList::default()),
+                    created_at: Set(chrono::Utc::now()),
+                    updated_at: Set(chrono::Utc::now()),
+                    deleted_at: Set(Some(chrono::Utc::now())),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("insert soft-deleted environment");
+                environment
+            }
+        };
+        let by_name = deleted_with_a_source("canary", "release").await;
+        let by_branch = deleted_with_a_source("load", "load-tests").await;
+        let preview = deleted_with_a_source("feature-x", "feature/x").await;
+        for environment in [&by_name, &by_branch, &preview] {
+            follow(environment.id).await;
+        }
+
+        let restored = service
+            .create_new_environment(
+                project.id,
+                "canary".to_string(),
+                "release".to_string(),
+                None,
+            )
+            .await
+            .expect("restore by name");
+        assert_eq!(restored.id, by_name.id);
+        assert_eq!(followed(by_name.id).await, 0, "restored by name");
+
+        let restored = service
+            .create_environment(
+                project.id,
+                "load".to_string(),
+                None,
+                None,
+                None,
+                None,
+                "load-tests".to_string(),
+            )
+            .await
+            .expect("restore by branch");
+        assert_eq!(restored.id, by_branch.id);
+        assert_eq!(followed(by_branch.id).await, 0, "restored by branch");
+
+        let restored = service
+            .get_or_create_environment_for_branch(project.id, "feature/x")
+            .await
+            .expect("restore the branch's preview");
+        assert_eq!(restored.id, preview.id);
+        assert_eq!(followed(preview.id).await, 0, "restored as a preview");
+
+        assert_eq!(followed(neighbour.id).await, 1);
     }
 
     /// A settings save racing a node removal: the removal holds the node

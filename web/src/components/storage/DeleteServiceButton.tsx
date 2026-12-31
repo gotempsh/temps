@@ -4,6 +4,7 @@
 import { deleteServiceMutation } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
+import { announceKeptVolumes } from '@/lib/kept-volumes'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -27,7 +28,8 @@ export function DeleteServiceButton({
     meta: {
       errorTitle: 'Failed to delete service',
     },
-    onSuccess: () => {
+    onSuccess: (removal) => {
+      announceKeptVolumes(removal)
       queryClient.invalidateQueries({ queryKey: ['listServices'] })
       setIsOpen(false)
       onSuccess?.()

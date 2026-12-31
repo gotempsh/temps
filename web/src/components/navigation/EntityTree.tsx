@@ -365,7 +365,7 @@ export function EntityTree() {
     enabled: projectsOpen && services.isFetched && healthIds.length > 0,
   })
   const stateOf = (service: ServiceNode) => {
-    const reported = health.data?.projects[String(service.id)]
+    const reported = health.data?.projects?.[String(service.id)]
     return serviceState(
       reported?.status,
       reported?.runtime_status,
@@ -389,7 +389,7 @@ export function EntityTree() {
   // the groups' first page, are not counted: the count is then left out.
   const exactTotal =
     !groupList.truncated &&
-    (services.data?.total ?? 0) <= (services.data?.projects.length ?? 0)
+    (services.data?.total ?? 0) <= (services.data?.projects?.length ?? 0)
   const unlisted = projects.more > 0 || !exactTotal
 
   const databases = useTreeDatabases(

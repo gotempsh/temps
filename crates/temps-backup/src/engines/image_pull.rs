@@ -13,9 +13,28 @@ use tracing::{debug, info};
 
 use crate::execution::engine_v2::BackupError;
 
-/// Ensure `image_tag` is pulled and available locally. No-op if Docker
-/// already has the image cached; otherwise streams a pull and returns
-/// after the daemon reports completion.
+/// An image that is on the host, under the name to create a container from.
+///
+/// That can differ from the name that was asked for, and the host may not know
+/// the other one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "create the container from this image; the host may not have the name that was pulled"]
+pub struct PulledImage(String);
+
+impl PulledImage {
+    pub fn into_reference(self) -> String {
+        self.0
+    }
+}
+
+/// Ensure `image_tag` is pulled and available locally, and return the
+/// reference to create the container from. No-op if Docker already has the
+/// image cached; otherwise streams a pull and returns after the daemon
+/// reports completion.
+///
+/// A helper Temps pins (`temps-image-pins`) comes back as its digest, whatever
+/// the host calls by the tag. Any other image comes back as it was given, and
+/// a copy already on the host is used as it is.
 ///
 /// Pull failures are mapped to `BackupError::Failed` so the engine's caller
 /// surfaces a useful message ("failed to pull '…': …") instead of a generic
@@ -23,11 +42,26 @@ use crate::execution::engine_v2::BackupError;
 ///
 /// `engine` is the engine key (e.g. `"control_plane"`, `"postgres_pgdump"`);
 /// errors carry it in logs so failures land on the right engine in the UI.
-pub async fn ensure_image_pulled_v2(image_tag: &str, engine: &str) -> Result<(), BackupError> {
+pub async fn ensure_image_pulled_v2(
+    image_tag: &str,
+    engine: &str,
+) -> Result<PulledImage, BackupError> {
     let docker = connect_to_docker("ensure_image_pulled_v2", engine)?;
+    let failed = |e: temps_docker_util::DockerUtilError| BackupError::Failed {
+        reason: format!("failed to pull '{}': {}", image_tag, e.cause_text()),
+    };
+
+    let helper = temps_image_pins::find(image_tag)
+        .filter(|pin| pin.used_as == temps_image_pins::ImageUse::Helper);
+    if let Some(pin) = helper {
+        let image = temps_image_pins::ready(&docker, pin, None)
+            .await
+            .map_err(failed)?;
+        return Ok(PulledImage(image.to_string()));
+    }
 
     if docker.inspect_image(image_tag).await.is_ok() {
-        return Ok(());
+        return Ok(PulledImage(image_tag.to_string()));
     }
 
     info!(
@@ -35,7 +69,11 @@ pub async fn ensure_image_pulled_v2(image_tag: &str, engine: &str) -> Result<(),
         engine, "ensure_image_pulled_v2: image not cached, pulling"
     );
 
-    pull_image(&docker, image_tag, engine).await
+    temps_image_pins::pull(&docker, image_tag, None)
+        .await
+        .map_err(failed)?;
+    info!(image_tag, engine, "Docker pull complete");
+    Ok(PulledImage(image_tag.to_string()))
 }
 
 /// Refresh an image from its registry even if the same tag exists locally.

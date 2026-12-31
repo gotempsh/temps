@@ -74,7 +74,7 @@ impl ExternalService for PostgresService {
     /// - **WAL-G available**: Uses `wal-g backup-push` inside the container. Zero data flows
     ///   through the Temps process. Before the base backup, verifies continuous WAL archiving for PITR.
     /// - **WAL-G not available** (legacy images like `postgres:18-alpine`): Falls back to
-    ///   pg_dump via a sidecar container, streaming to a temp file and uploading to S3.
+    ///   pg_dumpall in a sidecar container, streamed to S3 without a file on the way.
     async fn backup_to_s3(
         &self,
         s3_client: &aws_sdk_s3::Client,
@@ -990,17 +990,19 @@ impl ExternalService for PostgresService {
             self.restore_from_legacy(
                 s3_client,
                 backup_location,
+                None,
                 s3_source,
                 service_config,
+                true,
                 &crate::externalsvc::NoopRestoreGate,
             )
             .await
         }
     }
 
-    /// Both restore paths stage the backup first — WAL-G fetches into
-    /// `restore_temp` while the server keeps running, a legacy dump is
-    /// downloaded to the host — and pass the gate before the first write.
+    /// Both restore paths pass the gate before the first write: WAL-G fetches
+    /// into `restore_temp` while the server keeps running, and a logical dump
+    /// is read whole and checked before any of it is applied.
     fn defers_target_writes(&self, _backup_location: &str) -> bool {
         true
     }
@@ -1037,8 +1039,10 @@ impl ExternalService for PostgresService {
             self.restore_from_legacy(
                 ctx.s3_client,
                 ctx.backup_location,
+                ctx.backup.size_bytes,
                 ctx.s3_source,
                 ctx.source_config,
+                true,
                 ctx.gate,
             )
             .await
@@ -1502,8 +1506,10 @@ impl ExternalService for PostgresService {
                 .restore_from_legacy(
                     ctx.s3_client,
                     ctx.backup_location,
+                    ctx.backup.size_bytes,
                     ctx.s3_source,
                     new_service_config,
+                    false,
                     ctx.gate,
                 )
                 .await?;

@@ -36,6 +36,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 serde_json = { workspace = true }
 tower = { workspace = true }
 

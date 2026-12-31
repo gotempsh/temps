@@ -24,9 +24,8 @@ macro_rules! permission_guard {
             )
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                $crate::permissions::Permission::$permission.to_string()
+            .detail($auth.missing_permission_detail(
+                &$crate::permissions::Permission::$permission,
             ))
             .value(
                 "required_permission",
@@ -305,9 +304,8 @@ macro_rules! project_permission_guard {
             )
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                $crate::permissions::Permission::$permission.to_string()
+            .detail($auth.missing_permission_detail(
+                &$crate::permissions::Permission::$permission,
             ))
             .value(
                 "required_permission",
@@ -474,10 +472,7 @@ macro_rules! permission_check {
             )
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                $permission.to_string()
-            ))
+            .detail($auth.missing_permission_detail(&$permission))
             .value("required_permission", $permission.to_string())
             .value("user_role", $auth.effective_role.to_string())
             .permission_denial(
@@ -1224,6 +1219,11 @@ mod tests {
             // Naming another project in an internal access grant (ADR 101)
             // requires being able to reach that project.
             "temps-network-policy",
+            // A notification route filtered to projects sends their
+            // notifications to its destinations: creating, editing or
+            // deleting one, and asking coverage about a project, needs access
+            // to every project it names or already forwards.
+            "temps-notifications",
             "temps-observability",
             "temps-otel",
             "temps-projects",
@@ -1352,6 +1352,10 @@ mod tests {
             // member of a project could otherwise flip that project's flags
             // with the instance-wide FlagsWrite the default role carries.
             "temps-flags",
+            // An image source (ADR-140) decides what one project's
+            // environment deploys: reading it narrows DeploymentsRead, and
+            // writing, deleting or syncing it narrows DeploymentsCreate.
+            "temps-image-automation",
             // Reachability (ADR 064) reads and changes how one project's
             // environment reaches visitors.
             "temps-ingress",
@@ -1375,6 +1379,10 @@ mod tests {
             "temps-projects",
             "temps-providers",
             "temps-proxy",
+            // A sandbox's runtime environment carries the credentials of its
+            // project's services: owning the sandbox takes only reading the
+            // project, so issuing them is narrowed to a role that works in it.
+            "temps-sandbox",
             // Service policies and sandbox grant requests narrow project and
             // sandbox permissions to the project whose resources they access.
             "temps-service-access",

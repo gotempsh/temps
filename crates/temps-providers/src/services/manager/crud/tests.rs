@@ -59,6 +59,159 @@ async fn an_image_change_of_a_worker_service_is_refused_naming_its_node() {
     assert!(rendered.contains("Nothing was changed"), "{rendered}");
 }
 
+/// The two requests that change a service's image.
+async fn change_image(
+    manager: &ExternalServiceManager,
+    by_edit: bool,
+    image: &str,
+) -> Result<ExternalServiceInfo, ExternalServiceError> {
+    if by_edit {
+        let request = UpdateExternalServiceRequest {
+            name: None,
+            parameters: HashMap::new(),
+            docker_image: Some(image.to_string()),
+        };
+        manager.update_service(7, request).await
+    } else {
+        manager.upgrade_service(7, image.to_string()).await
+    }
+}
+
+/// A database that answers what an image change of `service` reads, by an edit
+/// or by an upgrade, up to its first write.
+fn image_change_db(
+    service: &external_services::Model,
+    by_edit: bool,
+) -> Arc<sea_orm::DatabaseConnection> {
+    let mut mock = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+    if !by_edit {
+        mock = mock
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()]);
+    }
+    Arc::new(
+        mock.append_query_results([vec![service.clone()]])
+            // No other service has its name.
+            .append_query_results([Vec::<external_services::Model>::new()])
+            .append_query_results([vec![service.clone()]])
+            // No restore may be writing into it.
+            .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+            .into_connection(),
+    )
+}
+
+/// The major version of a cluster is not changed through either request that
+/// changes an image. Both are refused before anything is saved or stopped.
+#[tokio::test]
+async fn an_image_of_another_major_version_is_refused_for_a_cluster() {
+    // The members run PostgreSQL 18, also when an earlier edit stored an image
+    // of another version, or one that names none.
+    for stored in [
+        serde_json::json!({"docker_image": "gotempsh/postgres-walg:18-bookworm"}),
+        serde_json::json!({"docker_image": "gotempsh/postgres-walg:16-bookworm"}),
+        serde_json::json!({"docker_image": "gotempsh/postgres-walg:latest"}),
+        serde_json::json!({}),
+    ] {
+        let mut cluster = encrypted_service_model(7, stored);
+        cluster.topology = "cluster".to_string();
+        for by_edit in [true, false] {
+            let db = image_change_db(&cluster, by_edit);
+            let manager = control_plane_manager_with_db(db.clone());
+            let error = change_image(&manager, by_edit, "gotempsh/postgres-walg:17-bookworm")
+                .await
+                .expect_err("the major version of a cluster stays");
+            assert!(
+                matches!(&error, ExternalServiceError::UpgradeRejected { id: 7, .. }),
+                "{error}"
+            );
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("not supported for PostgreSQL clusters"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("pg_dump"), "{rendered}");
+            drop(manager);
+            let log = Arc::try_unwrap(db)
+                .expect("the manager released the database")
+                .into_transaction_log();
+            let statements: Vec<_> = log.iter().flat_map(|t| t.statements()).collect();
+            assert!(
+                statements.iter().all(|s| s.sql.starts_with("SELECT")),
+                "{statements:?}"
+            );
+        }
+    }
+}
+
+/// What the refusal leaves alone: another image of the same major version, and
+/// a standalone service, which has its own checks.
+#[test]
+fn only_a_clusters_major_version_is_held() {
+    for (topology, image, refused) in [
+        ("cluster", "gotempsh/postgres-walg:18.2-bookworm", false),
+        ("cluster", "timescale/timescaledb-ha:pg18", false),
+        (
+            "cluster",
+            "gotempsh/postgres-walg:18-bookworm@sha256:17aa",
+            false,
+        ),
+        // No version to compare, so nothing says that it changes.
+        ("cluster", "registry.example:5000/postgres-walg", false),
+        ("cluster", "gotempsh/postgres-walg:17-bookworm", true),
+        (
+            "cluster",
+            "gotempsh/postgres-walg:17-bookworm@sha256:18aa",
+            true,
+        ),
+        ("cluster", "gotempsh/postgres-walg:19-bookworm", true),
+        ("standalone", "gotempsh/postgres-walg:17-bookworm", false),
+    ] {
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = topology.to_string();
+        assert_eq!(
+            refuse_cluster_major_change(&service, image).is_err(),
+            refused,
+            "{topology} {image}"
+        );
+    }
+}
+
+/// Another image of the same major version still reaches the engine and the
+/// save, on a cluster as on a standalone service.
+#[tokio::test]
+async fn an_image_of_the_same_major_version_is_still_accepted() {
+    for topology in ["cluster", "standalone"] {
+        let mut service = encrypted_service_model(
+            7,
+            serde_json::json!({"docker_image": "gotempsh/postgres-walg:18-bookworm"}),
+        );
+        service.topology = topology.to_string();
+        for by_edit in [true, false] {
+            let db = image_change_db(&service, by_edit);
+            let manager = control_plane_manager_with_db(db.clone());
+            let error = change_image(&manager, by_edit, "timescale/timescaledb-ha:pg18")
+                .await
+                .expect_err("there is no Docker here to run it");
+            drop(manager);
+            let log = Arc::try_unwrap(db)
+                .expect("the manager released the database")
+                .into_transaction_log();
+            let saving = log
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| statement.sql.starts_with("SET LOCAL lock_timeout"));
+            // Only the edit of a cluster gets to its save before it needs
+            // Docker. The save's transaction is the first to run a statement
+            // without rows, and this database answers none.
+            let reached = if topology == "cluster" && by_edit {
+                saving && matches!(&error, ExternalServiceError::DatabaseError { .. })
+            } else {
+                matches!(&error, ExternalServiceError::DockerUnavailable(_))
+            };
+            assert!(reached, "{topology}, by edit {by_edit}: {error}");
+        }
+    }
+}
+
 /// A Docker daemon that holds every request until `release` turns true,
 /// then refuses it, so a creation is parked inside its initialization for as
 /// long as the test needs, then fails.
@@ -2808,6 +2961,153 @@ async fn a_port_edit_is_checked_before_it_is_saved() {
     );
 }
 
+/// A Docker daemon with one container, `name`: Redis published on host port
+/// `host_port`, its data on the volume `volume`. It refuses anything that
+/// would change it.
+async fn daemon_with_redis(name: &str, host_port: &str, volume: &str) -> bollard::Docker {
+    let inspected = serde_json::json!({
+        "Id": "a1b2c3",
+        "Name": format!("/{name}"),
+        "Config": {"Image": "redis:8-alpine", "Env": [], "Cmd": ["redis-server"]},
+        "HostConfig": {
+            "PortBindings": {"6379/tcp": [{"HostIp": "127.0.0.1", "HostPort": host_port}]}
+        },
+        "Mounts": [{
+            "Type": "volume", "Name": volume, "Source": format!("/volumes/{volume}"),
+            "Destination": "/data", "RW": true
+        }],
+        "State": {"Running": true, "Status": "running"}
+    });
+    let path = format!("/containers/{name}/json");
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let known =
+            request.method() == axum::http::Method::GET && request.uri().path().ends_with(&path);
+        let answer = if known {
+            (axum::http::StatusCode::OK, axum::Json(inspected.clone()))
+        } else {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"message": "refused by the test daemon"})),
+            )
+        };
+        async move { answer }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the test daemon");
+    let address = listener.local_addr().expect("the test daemon's address");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    bollard::Docker::connect_with_http(
+        &format!("http://{address}"),
+        30,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .expect("an HTTP Docker client for the test daemon")
+}
+
+/// A stored host port the container never took (#2454): the container cannot
+/// be replaced without losing its data, and every later save kept it and
+/// reported success, so the service named a port nothing answered on. Such a
+/// save is refused with both ports, and saving the port the container uses,
+/// which replaces nothing, is not. A container whose data would come along is
+/// never refused.
+#[tokio::test]
+async fn a_stored_port_the_container_never_took_is_not_reported_as_applied() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!(
+                "Skipping a_stored_port_the_container_never_took_is_not_reported_as_applied: \
+                 {error}"
+            );
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let service_with_volume = |name: &'static str, volume: &'static str| {
+        let db = db.clone();
+        async move {
+            let mut stored = encrypted_service_model(0, serde_json::json!({"port": "6390"}));
+            stored.name = name.to_string();
+            stored.slug = Some(name.to_string());
+            stored.service_type = "redis".to_string();
+            stored.status = "running".to_string();
+            let mut stored: external_services::ActiveModel = stored.into();
+            stored.id = sea_orm::ActiveValue::NotSet;
+            let stored = sea_orm::ActiveModelTrait::insert(stored, db.as_ref())
+                .await
+                .expect("insert the service");
+            let docker = daemon_with_redis(&format!("redis-{name}"), "6379", volume).await;
+            let manager = ExternalServiceManager::new(
+                db.clone(),
+                Arc::new(EncryptionService::new_from_password(
+                    "service-parameter-reveal-test",
+                )),
+                Arc::new(docker),
+                Arc::new(temps_dns::DnsRegistry::new(db)),
+            );
+            (stored.id, manager)
+        }
+    };
+    let save = |parameters: HashMap<String, JsonValue>| UpdateExternalServiceRequest {
+        name: None,
+        parameters,
+        docker_image: None,
+    };
+
+    let (id, manager) = service_with_volume("unmoved-cache", "a-volume-of-its-own").await;
+    let refused = manager
+        .update_service(id, save(HashMap::new()))
+        .await
+        .expect_err("the container is not on the stored port and cannot be moved there");
+    assert!(
+        matches!(&refused, ExternalServiceError::DataSafetyRefusal { service_id, .. } if *service_id == id),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(
+        message.contains("host port for 6379/tcp is 6379, not 6390"),
+        "{message}"
+    );
+    assert!(message.contains("save the port it uses now"), "{message}");
+
+    // Past the check, the save goes on to the engine, which the daemon
+    // refuses: what matters is that it was stored.
+    let put_back = manager
+        .update_service(
+            id,
+            save(HashMap::from([(
+                "port".to_string(),
+                JsonValue::from("6379"),
+            )])),
+        )
+        .await;
+    assert!(
+        !matches!(
+            put_back,
+            Err(ExternalServiceError::DataSafetyRefusal { .. })
+        ),
+        "the container already is on that port: {put_back:?}"
+    );
+    let port = manager
+        .get_service_parameters(id)
+        .await
+        .expect("read the stored parameters")
+        .get("port")
+        .cloned();
+    assert_eq!(port, Some(JsonValue::from("6379")));
+
+    let volume = crate::externalsvc::redis::redis_volume_names("movable-cache")[0].clone();
+    let volume: &'static str = Box::leak(volume.into_boxed_str());
+    let (id, manager) = service_with_volume("movable-cache", volume).await;
+    let movable = manager.update_service(id, save(HashMap::new())).await;
+    assert!(
+        !matches!(movable, Err(ExternalServiceError::DataSafetyRefusal { .. })),
+        "its data comes along, so nothing is refused: {movable:?}"
+    );
+}
+
 /// A new service whose parameters are refused while it initializes reports
 /// the refusal as a validation failure under its own ID, not as a failed
 /// start wrapping a placeholder ID.
@@ -3186,6 +3486,38 @@ fn a_delete_refused_for_an_active_restore_revokes_nothing_first() {
     assert!(locked_check > 0);
 }
 
+/// Whose the containers under the service's names are is asked while a failed
+/// answer still leaves the service to delete again.
+#[test]
+fn a_delete_asks_whose_the_containers_are_before_it_changes_anything() {
+    let source = include_str!("../crud.rs");
+    let start = source
+        .find("async fn delete_service_inner(")
+        .expect("delete_service_inner exists");
+    let body = &source[start..];
+    let revocation = body
+        .find(".revoke_managed_s3_credentials(")
+        .expect("the delete revokes linked projects' credentials");
+    for question in [
+        ".members_to_delete(",
+        ".containers_of_clusters(",
+        ".local_instance_is_another(",
+    ] {
+        let asked = body.find(question).expect("it is asked");
+        assert!(asked < revocation, "{question}");
+    }
+    // Another service can take an older name meanwhile, so this one is asked
+    // again right before the container goes.
+    let sweep = &body[body
+        .find("for legacy_name in legacy_names {")
+        .expect("the delete removes the containers with an older name")..];
+    let asked = sweep
+        .find(".local_instance_is_another(")
+        .expect("it is asked again");
+    let removed = sweep.find("instance.remove()").expect("it is removed");
+    assert!(asked < removed);
+}
+
 fn standalone_request(
     service_type: ServiceType,
     parameters: serde_json::Value,
@@ -3228,6 +3560,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Redis,
             serde_json::json!({}),
         ))
+        .await
         .expect("a redis service with generated parameters is valid");
 
     let internal_key = local
@@ -3235,6 +3568,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Redis,
             serde_json::json!({"container_name": "someone-elses-container"}),
         ))
+        .await
         .expect_err("an internal-only parameter is refused");
     assert!(
         matches!(
@@ -3257,6 +3591,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Minio,
             serde_json::json!({}),
         ))
+        .await
         .expect_err("MinIO creation is deprecated");
     assert!(minio.to_string().contains("deprecated"), "{minio}");
 
@@ -3266,6 +3601,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Redis,
             serde_json::json!({}),
         ))
+        .await
         .expect_err("this server runs no local workloads");
     assert!(
         matches!(
@@ -3289,6 +3625,10 @@ fn a_cleanup_failure_still_names_what_offline_nodes_kept() {
             legacy_container_name: None,
         }],
         unrevoked_credential_project_ids: Vec::new(),
+        kept_volumes: vec![crate::services::manager::node_loss::KeptVolume {
+            volume_name: "orders-ha-3_data".to_string(),
+            node_id: None,
+        }],
     };
     let reason = super::cleanup_failure_reason(
         &["Failed to remove remote container 'orders-ha-2' on node 5: timeout".to_string()],
@@ -3297,6 +3637,10 @@ fn a_cleanup_failure_still_names_what_offline_nodes_kept() {
     assert!(reason.contains("orders-ha-2"), "{reason}");
     assert!(
         reason.contains("'orders-ha-1' on node 'worker-4' (id 4)"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("'orders-ha-3_data' on the control plane"),
         "{reason}"
     );
     assert!(

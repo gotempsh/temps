@@ -15,15 +15,17 @@ use temps_presets::stored_preset::StoredPresetConfigExt;
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
-use temps_auth::permissions::{Permission, Role};
-use temps_auth::{permission_guard, AuthContext};
+use temps_auth::permissions::Permission;
+use temps_auth::{permission_guard, AuthContext, RequestAuthority};
 use temps_core::problemdetails::{self, Problem};
 use tracing::error;
 use utoipa::ToSchema;
 
+use crate::services::project::GitSourceGrant;
 use crate::services::types::{CreateProjectEnvVar, CreateProjectRequest, Project, SlugClaimCaller};
 use crate::ProjectService;
 use std::sync::Arc;
+use temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest;
 use temps_entities::source_type::SourceType;
 use temps_presets::templates::{
     EnvVarTemplate, ProjectTemplate, ServiceTemplateInstance, TemplateServiceSpec,
@@ -91,12 +93,13 @@ impl From<&crate::handlers::templates::CreateProjectFromTemplateRequest>
     }
 }
 
-/// Which of `service_ids` the caller may link to a new service. Returns the
+/// Which of `service_ids` may be linked to a new service, for `authority`: the
+/// caller or, for an approved change, the person who asked for it. Returns the
 /// services authorized only by their one-time creator claim.
 pub async fn authorize_storage_services(
     external_service_manager: &temps_providers::ExternalServiceManager,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
-    auth: &AuthContext,
+    authority: impl Into<RequestAuthority<'_>>,
     service_ids: &[i32],
 ) -> Result<Vec<i32>, Problem> {
     if service_ids.is_empty() {
@@ -118,7 +121,7 @@ pub async fn authorize_storage_services(
             }
         })?;
 
-    authorize_storage_service_scopes(auth, checker, &scopes).await
+    authorize_storage_service_scopes(authority, checker, &scopes).await
 }
 
 pub fn storage_service_access_denied() -> Problem {
@@ -128,17 +131,20 @@ pub fn storage_service_access_denied() -> Problem {
 }
 
 pub async fn authorize_storage_service_scopes(
-    auth: &AuthContext,
+    authority: impl Into<RequestAuthority<'_>>,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
     scopes: &[temps_providers::ExternalServiceProjectScope],
 ) -> Result<Vec<i32>, Problem> {
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    let authority = authority.into();
+    if authority.administers() {
         return Ok(Vec::new());
     }
     let Some(checker) = checker else {
         // Plain OSS has no team boundary.
         return Ok(Vec::new());
     };
+    // 0 is no account: it is in no team and created nothing.
+    let user_id = authority.user_id().unwrap_or_default();
 
     let project_ids: Vec<i32> = scopes
         .iter()
@@ -147,11 +153,11 @@ pub async fn authorize_storage_service_scopes(
         .into_iter()
         .collect();
     let permissions = checker
-        .effective_project_permissions_batch(auth.user_id(), &project_ids)
+        .effective_project_permissions_batch(user_id, &project_ids)
         .await
         .map_err(|checker_error| {
             error!(
-                user_id = auth.user_id(),
+                user_id,
                 ?project_ids,
                 error = %checker_error,
                 "selected database permission resolution failed closed"
@@ -165,7 +171,7 @@ pub async fn authorize_storage_service_scopes(
         .any(|project_id| !permissions.contains_key(project_id))
     {
         error!(
-            user_id = auth.user_id(),
+            user_id,
             ?project_ids,
             "selected database permission result omitted a project"
         );
@@ -180,11 +186,11 @@ pub async fn authorize_storage_service_scopes(
         .filter(|project_id| matches!(permissions.get(project_id), Some(None)))
         .collect();
     let coarse_access = checker
-        .user_can_access_projects(auth.user_id(), &fallback_ids)
+        .user_can_access_projects(user_id, &fallback_ids)
         .await
         .map_err(|checker_error| {
             error!(
-                user_id = auth.user_id(),
+                user_id,
                 ?fallback_ids,
                 error = %checker_error,
                 "selected database membership resolution failed closed"
@@ -210,7 +216,7 @@ pub async fn authorize_storage_service_scopes(
     };
     let mut creator_claims = Vec::new();
     for scope in scopes {
-        if scope.project_ids.is_empty() && scope.created_by_user_id == Some(auth.user_id()) {
+        if scope.project_ids.is_empty() && scope.created_by_user_id == Some(user_id) {
             creator_claims.push(scope.service_id);
         } else if scope.project_ids.is_empty() || !scope.project_ids.iter().any(can_access_project)
         {
@@ -867,6 +873,9 @@ pub struct TemplateServiceRequest {
     /// Source for a service that builds from source; unused for image
     /// services.
     pub repository: Option<RepositoryTarget>,
+    /// Who must still be allowed to use `repository`'s connection when the
+    /// project is created.
+    pub git_source: GitSourceGrant,
     pub runtime_overrides: TemplateRuntimeOverrides,
     /// Hold the first deployment until [`TemplateServiceCreator::queue_first_deployment`].
     pub defer_initial_deployment: bool,
@@ -885,6 +894,9 @@ pub struct TemplateServiceRequest {
     /// CDN delivery provider (`none`, `cloudflare`, `bunny`) the project
     /// starts with; `None` inherits the instance default.
     pub delivery_provider: Option<String>,
+    /// What the project's deployments may do in the Temps API; `None` takes
+    /// the instance's default for new projects.
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
 }
 
 /// A service created from a template.
@@ -903,6 +915,16 @@ pub struct TemplateCreationCaller<'a> {
     pub slug_claim: &'a SlugClaimCaller<'a>,
     pub ip_address: Option<String>,
     pub user_agent: String,
+}
+
+impl TemplateCreationCaller<'_> {
+    /// Whose one-time claims on services they created are used: the person
+    /// the project belongs to, also when somebody else approved it.
+    fn claim_user_id(&self) -> Option<i32> {
+        self.slug_claim
+            .creator_user_id
+            .or_else(|| self.auth.user_id_opt())
+    }
 }
 
 /// Creates services from templates; shared by the single-service endpoint
@@ -925,6 +947,10 @@ impl TemplateServiceCreator {
         caller: &TemplateCreationCaller<'_>,
     ) -> Result<CreatedTemplateService, Problem> {
         let service = &request.service;
+        self.project_service
+            .check_new_template_service(service, &request.runtime_overrides)
+            .await
+            .map_err(Problem::from)?;
         let runtime = resolve_image_template_runtime(service, &request.runtime_overrides).map_err(
             |error| {
                 temps_core::error_builder::bad_request()
@@ -967,6 +993,7 @@ impl TemplateServiceCreator {
                 CreateProjectRequest {
                     cloudflare_enabled: request.cloudflare_enabled,
                     delivery_provider: request.delivery_provider.clone(),
+                    deployment_api_access: request.deployment_api_access.clone(),
                     name: request.project_name.clone(),
                     expected_slug: Some(request.project_slug.clone()),
                     // No Git source — the image is pulled from its registry.
@@ -981,7 +1008,7 @@ impl TemplateServiceCreator {
                     storage_service_ids: request.storage_service_ids.clone(),
                     storage_service_env_aliases: Default::default(),
                     storage_service_claim_ids: request.storage_service_claim_ids.clone(),
-                    storage_service_claim_user_id: Some(caller.auth.user_id()),
+                    storage_service_claim_user_id: caller.claim_user_id(),
                     is_public_repo: None,
                     git_url: None,
                     git_provider_connection_id: None,
@@ -1002,6 +1029,7 @@ impl TemplateServiceCreator {
                 CreateProjectRequest {
                     cloudflare_enabled: request.cloudflare_enabled,
                     delivery_provider: request.delivery_provider.clone(),
+                    deployment_api_access: request.deployment_api_access.clone(),
                     name: request.project_name.clone(),
                     expected_slug: Some(request.project_slug.clone()),
                     repo_name: Some(repository.repo_name.clone()),
@@ -1015,7 +1043,7 @@ impl TemplateServiceCreator {
                     storage_service_ids: request.storage_service_ids.clone(),
                     storage_service_env_aliases: Default::default(),
                     storage_service_claim_ids: request.storage_service_claim_ids.clone(),
-                    storage_service_claim_user_id: Some(caller.auth.user_id()),
+                    storage_service_claim_user_id: caller.claim_user_id(),
                     is_public_repo: Some(repository.is_public),
                     git_url: repository.git_url.clone(),
                     git_provider_connection_id: repository.git_provider_connection_id,
@@ -1048,6 +1076,7 @@ impl TemplateServiceCreator {
                 caller.slug_claim,
                 request.defer_initial_deployment,
                 request.instantiation_token.clone(),
+                request.git_source.clone(),
             )
             .await
             .inspect_err(|error| {
@@ -1151,10 +1180,12 @@ impl TemplateServiceCreator {
                 health_check_path: runtime.health_check_path,
                 command: runtime.command,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 // ADR 045: claiming a declared slug is already instance-admin-only
                 // with step-up, so the first deploy of a project that admin just
                 // created must not be refused by the planner.
                 docker_socket_authorized,
+                image_automation: None,
             });
         match self.project_service.queue_service.send(deploy_job).await {
             Ok(()) => {
@@ -1189,6 +1220,7 @@ impl TemplateServiceCreator {
             main_branch: project.main_branch.clone(),
             preset: project.preset.clone(),
             automatic_deploy: project.automatic_deploy,
+            deployment_api_access: request.deployment_api_access.clone(),
         };
         if let Err(error) = self.audit_service.create_audit_log(&audit_event).await {
             error!(
@@ -1489,5 +1521,20 @@ mod tests {
             validate < create,
             "variables must be validated before the irreversible repository creation"
         );
+    }
+
+    /// Approvals may be turned on after the gate let the request through, and
+    /// the project is refused then: the fork must not exist by that time.
+    #[test]
+    fn the_handler_confirms_the_creation_before_it_creates_a_repository() {
+        let source = include_str!("handlers/handlers.rs");
+        let start = source
+            .find("pub async fn create_project_from_template(")
+            .expect("handler exists");
+        let body = &source[start..];
+        let position = |call: &str| body.find(call).unwrap_or_else(|| panic!("{call}"));
+        let confirmed = position(".ensure_creation_cleared(");
+        assert!(position(".cleared(") < confirmed);
+        assert!(confirmed < position("create_repository_and_push_template("));
     }
 }

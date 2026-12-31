@@ -21,6 +21,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`notifications create-webhook-provider`](#notifications-create-webhook-provider)
 - [`notifications update-webhook-provider`](#notifications-update-webhook-provider)
 - [`notifications reveal-provider-config`](#notifications-reveal-provider-config)
+- [`notifications account-email`](#notifications-account-email)
 
 ## `notifications` (alias: `notify`)
 
@@ -43,6 +44,7 @@ Manage notification providers (Slack, Email, Webhook, Telegram, etc.)
 - `create-webhook-provider` - Create a new Webhook notification provider
 - `update-webhook-provider` - Update a Webhook notification provider
 - `reveal-provider-config` - Reveal notification provider config
+- `account-email` - Show which email provider sends password reset and verification emails, and what is missing
 
 ### `notifications list` (alias: `ls`)
 
@@ -116,6 +118,8 @@ Update a notification provider
 | `--bot-token <token>` | Bot token from @BotFather (for telegram) (a secret: agents use `--bot-token-file` or `--bot-token-stdin`, never this flag) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this email provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Stop sending account emails through this email provider (administrators only) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
 | `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
@@ -232,6 +236,8 @@ Create a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id> (default: every project) | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform (default: every kind) | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false, default: true) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -249,7 +255,10 @@ Update a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs (replaces the current set) | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>; replaces the current filter, "" forwards every project | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
+| `--expected-updated-at <time>` | Change the route only if it was last saved at this time (its updated_at in `routes show --json`); refused when someone saved it since | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes remove` (alias: `rm`)
@@ -275,6 +284,11 @@ Check whether a notification of the given severity would be delivered
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--severity <value>` | Severity of the notification to check: debug, info, warning, error, critical or emergency [required] | - | No |
+| `--project-id <n>` | Project the notification would be about; absent, it carries no project and routes filtered by project do not cover it | - | No |
+| `--environment-id <n>` | Environment of the project the notification would be about | - | No |
+| `--without-environment` | The notification carries no environment (a metric rule saved without one, a platform alarm), so routes narrowed to an environment do not cover it | - | No |
+| `--no-without-environment` | Set without_environment to false | - | No |
+| `--source <value>` | Kind of notification: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment or platform | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes test`
@@ -335,6 +349,8 @@ Create a new Email notification provider
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--name <value>` | Body field name [required] | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Set use_for_account_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -380,6 +396,16 @@ Reveal notification provider config
 **Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `notifications reveal-provider-config <id> <field> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `notifications account-email`
+
+Show which email provider sends password reset and verification emails, and what is missing
 
 **Options:**
 

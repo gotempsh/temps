@@ -109,6 +109,33 @@ export async function createE2eProject(
   return { id: p.id, name: p.name, slug: p.slug }
 }
 
+/** The analytics identity modes a project can be in (ADR 109 D3). */
+export type AnalyticsIdentityMode = 'persistent' | 'cookieless'
+
+/**
+ * Set a project's analytics identity mode. A new project starts cookieless,
+ * where the proxy sets no `_temps_visitor_id` / `_temps_sid` cookie; a
+ * scenario that exercises stored visitor ids switches its disposable project
+ * to `persistent` before the first page view. Called through the raw client:
+ * the published API package predates this endpoint.
+ */
+export async function setAnalyticsIdentityMode(
+  client: Pick<Client, 'put'>,
+  projectId: number,
+  mode: AnalyticsIdentityMode,
+): Promise<void> {
+  const res = await client.put<{ 200: { mode: AnalyticsIdentityMode } }>({
+    url: '/projects/{project_id}/analytics/identity',
+    path: { project_id: projectId },
+    body: { mode },
+    headers: { 'Content-Type': 'application/json' },
+  })
+  const settings = unwrap(res, 'updateAnalyticsIdentitySettings')
+  if (settings.mode !== mode) {
+    throw new Error(`project ${projectId} reports identity mode "${settings.mode}" after asking for "${mode}"`)
+  }
+}
+
 /**
  * Create a real Git-backed project against a public repo -- `source_type`
  * defaults to `'git'` server-side. Note: creating a Git project always
@@ -1435,9 +1462,9 @@ export interface DockerCommandResult {
 
 /**
  * Run a `docker` subcommand against a container by name and collect its
- * output. Used by HA/failover scenarios to simulate a real outage (`stop`/
- * `kill`) and independently confirm container state (`inspect`) via a side
- * channel the platform API can't fake -- Docker itself, not a DB row.
+ * output. Used by HA/failover scenarios to independently confirm container
+ * state (`inspect`) via a side channel the platform API can't fake -- Docker
+ * itself, not a DB row.
  */
 export async function runDockerContainerCommand(
   action: 'stop' | 'start' | 'kill' | 'inspect',
@@ -1461,6 +1488,47 @@ export async function dockerContainerStatus(containerName: string): Promise<stri
     throw new Error(`docker inspect ${containerName} failed: ${res.stderr.trim()}`)
   }
   return res.stdout.trim()
+}
+
+/** Names of the Docker networks a container is attached to. Throws if the container doesn't exist. */
+export async function dockerContainerNetworks(containerName: string): Promise<string[]> {
+  const res = await runDockerContainerCommand('inspect', containerName, [
+    '-f',
+    '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}',
+  ])
+  if (res.code !== 0) {
+    throw new Error(`docker inspect ${containerName} failed: ${res.stderr.trim()}`)
+  }
+  return res.stdout.split('\n').map((name) => name.trim()).filter(Boolean)
+}
+
+/**
+ * Cut a running container off every network, as its host disappearing does:
+ * nobody reaches it and it reaches nobody, while its process keeps running.
+ *
+ * Unlike `docker stop` or `docker kill`, this outage lasts: the container
+ * still runs, so neither Docker's restart policy nor Temps's own check of
+ * cluster members (which starts a stopped member again) undoes it.
+ */
+export async function cutContainerOffNetwork(containerName: string): Promise<void> {
+  const networks = await dockerContainerNetworks(containerName)
+  if (networks.length === 0) {
+    throw new Error(`container ${containerName} is attached to no network`)
+  }
+  for (const network of networks) {
+    const proc = Bun.spawn(['docker', 'network', 'disconnect', '--force', network, containerName], {
+      stdout: 'ignore',
+      stderr: 'pipe',
+    })
+    const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited])
+    if (code !== 0) {
+      throw new Error(`docker network disconnect ${network} ${containerName} failed (exit ${code}): ${stderr.trim()}`)
+    }
+  }
+  const left = await dockerContainerNetworks(containerName)
+  if (left.length > 0) {
+    throw new Error(`container ${containerName} is still attached to ${left.join(', ')}`)
+  }
 }
 
 /** Best-effort teardown of the email-provider/domain resources this flow created. Never throws. */

@@ -39,11 +39,13 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
+temps-notifications = { path = "../temps-notifications" }
 base64 = { workspace = true }
 rcgen = { workspace = true }
 tower = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
 maplit = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

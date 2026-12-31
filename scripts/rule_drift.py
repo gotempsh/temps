@@ -28,12 +28,14 @@ hook and in CI in a couple of seconds.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 BASELINE_VERSION = 1
 
@@ -58,6 +60,8 @@ METRICS: dict[str, str] = {
     "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
     "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
+    "settings_row_written_directly": "the settings row written without temps_config::settings_guard::store_settings_document (a plugin's guard never sees the change)",
+    "unmounted_handler": "`#[utoipa::path]` handlers that no `.route(..)` in their crate mounts (mount the handler or remove it)",
 }
 
 SKIPPED_DIRS = frozenset({"tests", "benches", "examples", "target", "fuzz"})
@@ -88,8 +92,12 @@ class CrateCounts:
 _CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
 
 
-def mask_source(text: str) -> str:
+def mask_source(text: str, keep_strings: bool = False) -> str:
     """Blank out comments, strings and char literals, keeping offsets.
+
+    `keep_strings` leaves string literals, for looking at the SQL in them. SQL
+    comments stay too: telling them apart takes an SQL parser, and a mistake
+    would hide a statement.
 
     Every masked character becomes a space (newlines are kept), so brace
     matching and regexes on the result see only code while line numbers and
@@ -135,15 +143,18 @@ def mask_source(text: str) -> str:
             close = '"' + hashes
             j = text.find(close, i + len(m.group(0)))
             j = n if j == -1 else j + len(close)
-            blank(i + 1, j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == "b" and nxt == '"' and not _is_ident_char(text, i - 1):
             j = _end_of_string(text, i + 1)
-            blank(i + 1, j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == '"':
             j = _end_of_string(text, i)
-            blank(i, j)
+            if not keep_strings:
+                blank(i, j)
             i = j
         elif c == "'":
             m = _CHAR_LITERAL.match(text, i)
@@ -177,12 +188,21 @@ def _end_of_string(text: str, start: int) -> int:
 
 def matching_brace(masked: str, open_index: int) -> int:
     """Offset of the `}` closing the `{` at `open_index` (or end of text)."""
+    return _matching(masked, open_index, "{", "}")
+
+
+def matching_paren(masked: str, open_index: int) -> int:
+    """Offset of the `)` closing the `(` at `open_index` (or end of text)."""
+    return _matching(masked, open_index, "(", ")")
+
+
+def _matching(masked: str, open_index: int, opener: str, closer: str) -> int:
     depth = 0
     for k in range(open_index, len(masked)):
         ch = masked[k]
-        if ch == "{":
+        if ch == opener:
             depth += 1
-        elif ch == "}":
+        elif ch == closer:
             depth -= 1
             if depth == 0:
                 return k
@@ -246,6 +266,14 @@ def strip_test_items(text: str) -> tuple[str, list[str]]:
         out.extend([""] * (end - i + 1))
         i = end + 1
     return "\n".join(out), test_modules
+
+
+# Masking is most of the run time and one file goes through several rules.
+@functools.lru_cache(maxsize=1)
+def production_code(text: str) -> tuple[str, str]:
+    """The text without its test items, and the same with `mask_source`."""
+    stripped, _ = strip_test_items(text)
+    return stripped, mask_source(stripped)
 
 
 def line_of(text: str, offset: int) -> int:
@@ -399,6 +427,32 @@ _PROVIDER_MODULES = ("src/providers/",)
 _PROVIDER_PATH = re.compile(r"\b(?:cloudflare|tailscale)::")
 _PROVIDER_KIND_LITERAL = re.compile(r'"(?:cloudflare_tunnel|tailscale)"')
 
+# The one production file that may write the settings row.
+_SETTINGS_FUNNEL = "crates/temps-config/src/settings_guard.rs"
+# Migrations change the document's shape before any plugin exists, and the test
+# utilities are only linked into tests.
+_SETTINGS_ROW_EXEMPT_CRATES = frozenset({"temps-migrations", "temps-test-utils"})
+_SETTINGS_ROW_WRITE = re.compile(
+    r"(?<![\w])settings::(?:ActiveModel\b|Entity::(?:insert|update|delete)\w*)"
+    r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
+)
+_SETTINGS_ROW_WRITE_SQL = re.compile(
+    # A line break written as an escape ends in a letter, so `\b` alone misses
+    # the word after it.
+    r"(?:(?:\b|(?<=\\[nrt]))INSERT\s+INTO\s+(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    r"(?:\(|(?:DEFAULT|VALUES|SELECT)\b|AS\s+\w+\s*(?:\(|(?:DEFAULT|VALUES|SELECT)\b))"
+    r"|(?:\b|(?<=\\[nrt]))UPDATE\s+(?:ONLY\s+)?(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    # With an alias the assignment has to follow: "update settings and set up
+    # the server" is a message.
+    r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+(?:\\?\"?\w+\\?\"?|\([^()]*\))\s*=)"
+    # Without a word that only SQL has, `DELETE` counts where a statement starts:
+    # "Failed to delete from settings" is a message. The first alternatives are
+    # the start of the string, the end of another statement, of a CTE or of a
+    # comment, and a line break written as an escape.
+    r"|(?:(?:(?<=[\"');])|(?<=\*/)|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 def reqwest_own_tls_pattern(text: str) -> re.Pattern[str]:
     """The calls that build a reqwest client with its own TLS configuration,
@@ -427,6 +481,186 @@ def is_provider_module(rel: str) -> bool:
 _IGNORE = re.compile(r"#\[ignore(\s*=\s*\"[^\"]*\"|\s*\])")
 
 
+_UTOIPA_PATH = re.compile(r"#\[\s*utoipa::path\s*\(")
+_FN_NAME = re.compile(r"\bfn\s+(\w+)")
+_ROUTE_CALL = re.compile(r"\.(route|fallback)\s*\(")
+# `get(list)`, `.post(handlers::create)`, `on(MethodFilter::GET, list)`.
+_METHOD_ROUTER = re.compile(
+    r"(?<!\w)(?:any|connect|delete|get|head|on|options|patch|post|put|trace)\s*\(\s*"
+    r"(?:(?:\w+::)*MethodFilter\b[^,]*,\s*)?((?:\w+::)*\w+)"
+)
+_HANDLER_PATH = re.compile(r"\s*((?:\w+::)*\w+)\s*,?\s*")
+# A route's method router kept elsewhere: `.route("/x", events())`.
+_ROUTER_BINDING = re.compile(r"(?<![\w.:])(\w+)\s*(?:\(\s*\)\s*)?(?=[,.]|$)")
+_USE = re.compile(r"\buse\s+([^;]+);")
+T = TypeVar("T")
+
+
+@dataclass
+class RouteUse:
+    """What one file documents with `#[utoipa::path]` and what it mounts."""
+
+    rel: str
+    handlers: list[tuple[str, int]]  # function name, line
+    mounted: set[tuple[str, ...]]  # `list` or `a::handlers::list`, imports resolved
+
+
+def route_use(source: SourceFile, text: str) -> RouteUse:
+    if not source.production or not any(word in text for word in ("utoipa::path", "route", "fallback")):
+        return RouteUse(source.rel, [], set())
+    _, masked = production_code(text)
+    handlers = []
+    for attribute in _UTOIPA_PATH.finditer(masked):
+        function = _FN_NAME.search(masked, attribute.end())
+        if function:
+            handlers.append((function.group(1), line_of(masked, function.start())))
+    documented = {name for name, _ in handlers}
+    blocks = brace_blocks(masked)
+    # Path of each handler a route takes, and where it is written.
+    written: list[tuple[str, int]] = []
+    for call in _ROUTE_CALL.finditer(masked):
+        inside = call.end(), matching_paren(masked, call.end() - 1)
+        routers = method_routers(masked, *inside)
+        if not routers and call.group(1) == "fallback":
+            direct = _HANDLER_PATH.fullmatch(masked, *inside)
+            routers = [(direct.group(1), direct.start(1))] if direct else []
+        elif not routers:
+            for name in _ROUTER_BINDING.finditer(masked, *inside):
+                routers += method_routers(masked, *binding(masked, blocks, name.group(1), name.start()))
+        written += routers
+    imports: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    for statement in _USE.finditer(masked) if written else ():
+        for name, full in imported_names(statement.group(1)).items():
+            imports.setdefault(name, []).append((statement.start(), full))
+    mounted = set()
+    for path, at in written:
+        first, *rest = path.split("::")
+        imported = visible(blocks, imports.get(first, []), at)
+        if imported:
+            mounted.add((*imported, *rest))
+        elif rest or first in documented or not local_function(masked, blocks, first, at):
+            mounted.add((first, *rest))
+    return RouteUse(source.rel, handlers, mounted)
+
+
+def method_routers(masked: str, start: int, end: int) -> list[tuple[str, int]]:
+    return [(m.group(1), m.start(1)) for m in _METHOD_ROUTER.finditer(masked, start, end)]
+
+
+def brace_blocks(masked: str) -> list[tuple[int, int]]:
+    """Start and end of every `{..}`, the file itself first."""
+    blocks, opened = [(-1, len(masked) + 1)], []
+    for brace in re.finditer(r"[{}]", masked):
+        if brace.group() == "{":
+            opened.append(brace.start())
+        elif opened:
+            blocks.append((opened.pop(), brace.start()))
+    return blocks
+
+
+def visible(blocks: list[tuple[int, int]], declared: list[tuple[int, T]], at: int) -> T | None:
+    """Of what is declared under one name, each with its position, the one
+    that name means at `at`: the innermost whose block is still open there."""
+    best = None
+    for position, value in declared:
+        start, end = max(block for block in blocks if block[0] < position < block[1])
+        if start < at < end and (best is None or (start, position) >= best[0]):
+            best = (start, position), value
+    return best[1] if best else None
+
+
+def local_function(
+    masked: str, blocks: list[tuple[int, int]], name: str, at: int
+) -> tuple[int, int] | None:
+    """The body of the `fn name(..) {..}` of this file that `name` means at `at`."""
+    declared = [
+        (function.start(), (function.end(), matching_brace(masked, function.end() - 1)))
+        for function in re.finditer(rf"\bfn\s+{name}\b[^{{;]*\{{", masked)
+    ]
+    return visible(blocks, declared, at)
+
+
+def binding(masked: str, blocks: list[tuple[int, int]], name: str, at: int) -> tuple[int, int]:
+    """Where the value is that `name` has at `at`: that of the last
+    `let name = ..;` before it, or the body of `fn name() {..}`."""
+    held = [
+        (let.start(), let.span(1))
+        for let in re.finditer(rf"\blet\s+{name}\b[^=;]*=([^;]*);", masked[:at])
+    ]
+    return visible(blocks, held, at) or local_function(masked, blocks, name, at) or (0, 0)
+
+
+def imported_names(use_tree: str) -> dict[str, tuple[str, ...]]:
+    """Local name to full path, for what one `use` imports (globs aside)."""
+    names: dict[str, tuple[str, ...]] = {}
+
+    def add(tree: str, prefix: tuple[str, ...]) -> None:
+        head, brace, group = tree.partition("{")
+        if brace:
+            inner = (*prefix, *filter(None, (part.strip() for part in head.split("::"))))
+            depth, start = 0, 0
+            group = group.rstrip().removesuffix("}") + ","
+            for at, ch in enumerate(group):
+                depth += (ch == "{") - (ch == "}")
+                if ch == "," and depth == 0:
+                    add(group[start:at], inner)
+                    start = at + 1
+            return
+        path, _, alias = tree.partition(" as ")
+        parts = (*prefix, *(part.strip() for part in path.split("::")))
+        if parts[-1] == "self":
+            parts = parts[:-1]
+        if parts and parts[-1] not in ("", "*"):
+            names[alias.strip() or parts[-1]] = parts
+
+    add(" ".join(use_tree.split()), ())
+    return names
+
+
+def unmounted_handlers(uses: list[RouteUse]) -> list[Finding]:
+    """The documented handlers of one crate that none of its routes mount.
+
+    Handlers in different modules may share a name, so a route counts only for
+    the one its path names, or the one of its own file when it names none. A
+    path that names none of them comes through a re-export or a glob import,
+    which are not followed: it counts for each, because failing a route that
+    is there would be worse than missing one that is not.
+    """
+    defined: dict[str, dict[str, tuple[str, ...]]] = {}
+    for use in uses:
+        for name, _ in use.handlers:
+            defined.setdefault(name, {})[use.rel] = module_path(use.rel)
+    mounted: set[tuple[str, str]] = set()
+    for use in uses:
+        for *modules, name in use.mounted:
+            files = defined.get(name, {})
+            here = module_path(use.rel)
+            while modules and modules[0] in ("self", "super"):
+                here = here if modules[0] == "self" else here[:-1]
+                modules = modules[1:]
+                if not modules or modules[0] not in ("self", "super"):
+                    modules = ["crate", *here, *modules]
+            if modules[:1] == ["crate"]:
+                named = {rel for rel, path in files.items() if path == tuple(modules[1:])}
+            elif modules:
+                named = {rel for rel, path in files.items() if path[-len(modules) :] == tuple(modules)}
+            else:
+                named = {use.rel} & files.keys()
+            mounted.update((rel, name) for rel in named or files)
+    return [
+        Finding("unmounted_handler", use.rel, line, name)
+        for use in uses
+        for name, line in use.handlers
+        if (use.rel, name) not in mounted
+    ]
+
+
+def module_path(rel: str) -> tuple[str, ...]:
+    """`crates/x/src/a/handlers.rs` is the module `a::handlers`."""
+    parts = rel.removesuffix(".rs").split("/src/", 1)[-1].split("/")
+    return tuple(parts[:-1] if parts[-1] in ("mod", "lib", "main") else parts)
+
+
 def is_handler_file(rel: str) -> bool:
     return "/handlers/" in rel or rel.endswith("/handlers.rs")
 
@@ -448,8 +682,7 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
     if not source.production:
         return findings
 
-    stripped_text, _ = strip_test_items(text)
-    masked = mask_source(stripped_text)
+    stripped_text, masked = production_code(text)
     lines = masked.split("\n")
 
     nonblank = sum(1 for line in stripped_text.split("\n") if line.strip())
@@ -462,6 +695,17 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
                 _PROVIDER_KIND_LITERAL.search(line) and not line.lstrip().startswith("//")
             ):
                 findings.append(Finding("provider_named_outside_module", source.rel, idx, line.strip()[:80]))
+
+    if source.rel != _SETTINGS_FUNNEL and source.crate not in _SETTINGS_ROW_EXEMPT_CRATES:
+        code = {line_of(masked, m.start()) for m in _SETTINGS_ROW_WRITE.finditer(masked)}
+        sql = {
+            line_of(stripped_text, m.start())
+            for m in _SETTINGS_ROW_WRITE_SQL.finditer(mask_source(stripped_text, keep_strings=True))
+        }
+        for idx in sorted(code | sql):
+            findings.append(
+                Finding("settings_row_written_directly", source.rel, idx, stripped_text.split("\n")[idx - 1].strip()[:80])
+            )
 
     if is_handler_file(source.rel):
         for idx, line in enumerate(lines, start=1):
@@ -578,6 +822,7 @@ def lazy_variants(rel: str, original: str, masked: str, open_index: int, close: 
 
 def collect(root: Path) -> dict[str, CrateCounts]:
     results: dict[str, CrateCounts] = {}
+    routes: dict[str, list[RouteUse]] = {}
     for source in discover_files(root):
         try:
             text = source.path.read_text(encoding="utf-8")
@@ -587,6 +832,10 @@ def collect(root: Path) -> dict[str, CrateCounts]:
         crate = results.setdefault(source.crate, CrateCounts())
         for finding in analyze_file(source, text):
             crate.add(finding)
+        routes.setdefault(source.crate, []).append(route_use(source, text))
+    for name, uses in routes.items():
+        for finding in unmounted_handlers(uses):
+            results[name].add(finding)
     return results
 
 

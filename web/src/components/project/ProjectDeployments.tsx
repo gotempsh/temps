@@ -19,6 +19,7 @@ import {
   triggerProjectPipelineMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import DeploymentCompactRow from '@/components/deployment/DeploymentCompactRow'
+import { FirstDeployment } from '@/components/first-deploy/FirstDeployment'
 import { RedeploymentModal } from '@/components/deployments/RedeploymentModal'
 import { Card } from '@/components/ui/card'
 import {
@@ -74,6 +75,7 @@ import {
 import { EmptyPlaceholder } from '@/components/ui/empty-placeholder'
 import { projectDeploymentsRefetchInterval } from '@/lib/recent-deployments'
 import { reportSubmitFailure } from '@/lib/unhandled-rejections'
+import { unlessHeldForApproval } from '@/lib/approvals'
 import {
   AUTO_REFRESH_MAX_POLLS,
   defaultDeployEnvironment,
@@ -316,7 +318,9 @@ export function ProjectDeployments({
     onSuccess: () => {
       refetch()
     },
-    onError: (error: any) => {
+    // A rollback into a protected environment can be held for a second
+    // person; the app-wide handler announces that, so it is no failure here.
+    onError: unlessHeldForApproval((error: any) => {
       // Check if it's an expired token error
       if (isExpiredTokenError(error)) {
         const message = getExpiredTokenMessage(error)
@@ -330,7 +334,7 @@ export function ProjectDeployments({
         )
         toast.error(errorMessage)
       }
-    },
+    }),
   })
 
   // A historical redeploy preserves that deployment's image. A new deployment
@@ -549,7 +553,9 @@ export function ProjectDeployments({
       setPromoteTargetEnv('')
       refetch()
     },
-    onError: (error: any) => {
+    // Promoting into a protected environment can be held for a second
+    // person; the app-wide handler announces that, so it is no failure here.
+    onError: unlessHeldForApproval((error: any) => {
       if (isExpiredTokenError(error)) {
         toast.error(getExpiredTokenMessage(error))
       } else if (error.detail) {
@@ -557,7 +563,7 @@ export function ProjectDeployments({
       } else {
         toast.error(getErrorMessage(error, 'Failed to promote deployment'))
       }
-    },
+    }),
   })
 
   const handlePromoteDeployment = async () => {
@@ -1007,6 +1013,7 @@ export function ProjectDeployments({
           />
         }
       />
+      <FirstDeployment project={project} environmentId={environmentId} />
 
       <ul aria-label="Deployments" className="space-y-3">
         {deploymentsData.deployments.map((deployment) => (

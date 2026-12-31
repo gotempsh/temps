@@ -26,6 +26,10 @@ pub struct CreateTargetMonitorRequest {
     /// monitor down only when most locations agree (ADR 108 D5).
     #[serde(default)]
     pub probe_from_nodes: bool,
+    /// Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 10, example = 3)]
+    pub failure_threshold: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -41,6 +45,10 @@ pub struct UpdateTargetMonitorRequest {
     pub is_active: Option<bool>,
     /// Check from worker nodes too, or from the control plane only.
     pub probe_from_nodes: Option<bool>,
+    /// Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 10, example = 3)]
+    pub failure_threshold: Option<i32>,
 }
 
 /// How a monitor outside Temps is checked. Header values are not included.

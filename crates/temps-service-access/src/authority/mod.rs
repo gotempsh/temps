@@ -245,6 +245,7 @@ impl AuthorityStore {
         let boot_id = identity.boot_id;
         let encrypt = |value: &[u8]| {
             self.encryption
+                .made_by_temps()
                 .encrypt(value)
                 .map_err(|source| AuthorityError::Encryption {
                     boot_id,

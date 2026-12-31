@@ -10,10 +10,10 @@ use temps_core::problemdetails::{self, Problem};
 use tracing::{debug, info};
 use utoipa::OpenApi;
 
-use crate::services::{PlatformInfoError, PlatformInfoService};
+use crate::services::{release_images, PlatformInfoError, PlatformInfoService};
 use crate::types::{
     NetworkInterface, PlatformFeatures, PlatformInfo, PlatformVersion, PrivateIpInfo, PublicIpInfo,
-    ServiceAccessInfo,
+    ReleaseImage, ReleaseImageList, ReleaseImageUse, ServiceAccessInfo,
 };
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,7 @@ pub trait InfraAppState: Send + Sync + 'static {
         get_platform_info,
         get_platform_version,
         get_platform_features,
+        list_release_images,
         get_public_ip,
         get_private_ip,
         get_access_info
@@ -78,6 +79,9 @@ pub trait InfraAppState: Send + Sync + 'static {
             PlatformFeatures,
             PlatformInfo,
             PlatformVersion,
+            ReleaseImage,
+            ReleaseImageList,
+            ReleaseImageUse,
             ServiceAccessInfo,
             PublicIpInfo,
             PrivateIpInfo,
@@ -197,6 +201,38 @@ where
     debug!("Reporting platform features");
 
     Ok(Json(app_state.platform_info_service().features().clone()))
+}
+
+/// List the images this release runs, by digest
+///
+/// The databases, helpers, connectors and sandboxes Temps downloads on its
+/// own account. Each release carries a fixed list, so an operator can review
+/// it or copy it to a mirror. Images an operator chose for a service, and the
+/// images of deployed applications, are not part of it.
+#[utoipa::path(
+    get,
+    path = "/platform/images",
+    responses(
+        (status = 200, description = "The images pinned by this release", body = ReleaseImageList),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+    ),
+    tag = "Platform",
+    security(("bearer_auth" = []))
+)]
+pub async fn list_release_images<T>(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<T>>,
+) -> Result<Json<ReleaseImageList>, Problem>
+where
+    T: InfraAppState,
+{
+    permission_guard!(auth, PlatformInfoRead);
+
+    Ok(Json(ReleaseImageList {
+        version: app_state.platform_info_service().version().version.clone(),
+        images: release_images(),
+    }))
 }
 
 /// Get public IP address of the server
@@ -336,6 +372,7 @@ where
         .route("/.well-known/temps.json", get(get_platform_info::<T>))
         .route("/platform/version", get(get_platform_version::<T>))
         .route("/platform/features", get(get_platform_features::<T>))
+        .route("/platform/images", get(list_release_images::<T>))
         .route("/platform/public-ip", get(get_public_ip::<T>))
         .route("/platform/private-ip", get(get_private_ip::<T>))
         .route("/platform/access-info", get(get_access_info::<T>))
@@ -489,11 +526,19 @@ mod tests {
         auth: Option<AuthContext>,
         build: &str,
     ) -> (StatusCode, serde_json::Value) {
+        get_json("/platform/version", auth, build).await
+    }
+
+    async fn get_json(
+        uri: &str,
+        auth: Option<AuthContext>,
+        build: &str,
+    ) -> (StatusCode, serde_json::Value) {
         let service =
             PlatformInfoService::without_docker().with_version(PlatformVersion::from_build(build));
         let app = configure_platform_routes::<TestState>().with_state(Arc::new(TestState(service)));
         let mut request = Request::builder()
-            .uri("/platform/version")
+            .uri(uri)
             .body(Body::empty())
             .expect("request");
         if let Some(auth) = auth {
@@ -511,6 +556,40 @@ mod tests {
     }
 
     const BUILD: &str = "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC";
+
+    #[tokio::test]
+    async fn release_images_need_the_platform_permission() {
+        let uri = "/platform/images";
+        assert_eq!(get_json(uri, None, BUILD).await.0, StatusCode::UNAUTHORIZED);
+        let key = AuthContext::new_api_key(
+            user(),
+            None,
+            Some(vec![Permission::ProjectsRead]),
+            "projects-only".into(),
+            8,
+        );
+        assert_eq!(
+            get_json(uri, Some(key), BUILD).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn release_images_are_listed_by_digest_without_docker() {
+        let (status, body) = get_json("/platform/images", admin(), BUILD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], "v0.1.0-beta.67");
+        let images = body["images"].as_array().expect("images");
+        let postgres = images
+            .iter()
+            .find(|image| image["reference"] == temps_image_pins::POSTGRES_WALG_18.reference)
+            .expect("the default PostgreSQL image is listed");
+        assert_eq!(
+            postgres["digest"],
+            temps_image_pins::POSTGRES_WALG_18.digest
+        );
+        assert_eq!(postgres["used_as"], "service");
+    }
 
     #[tokio::test]
     async fn platform_version_refuses_anonymous_callers() {

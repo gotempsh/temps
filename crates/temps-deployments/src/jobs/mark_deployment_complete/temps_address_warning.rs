@@ -222,6 +222,7 @@ mod tests {
             labels: Default::default(),
             security: temps_workload::SecurityProfile::Trusted,
             capabilities: vec![],
+            read_only_root: None,
         };
         let body = temps_workload_docker::container_create_body(
             &spec,

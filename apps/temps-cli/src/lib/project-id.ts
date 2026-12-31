@@ -31,8 +31,16 @@ export async function resolveProjectFlag(flagValue: string | undefined): Promise
     const id = Number(resolved.slug)
     if (Number.isSafeInteger(id) && id > 0) return { id, slug: resolved.slug }
   }
-  const { data, error } = await getProjectBySlug({ client, path: { slug: resolved.slug } })
+  const { data, error, response } = await getProjectBySlug({ client, path: { slug: resolved.slug } })
   if (error || !data) {
+    // A key limited to one project reaches that project's routes by ID and
+    // may not look a name up. Saying "not found" would send its holder
+    // looking for a typo.
+    if (response?.status === 403) {
+      throw new Error(
+        `Could not look up project "${resolved.slug}" by name: ${getErrorMessage(error)}. Pass the project's numeric ID with --project instead. An API key limited to one project can only name it by ID.`
+      )
+    }
     throw new Error(`Could not find project "${resolved.slug}": ${getErrorMessage(error)}`)
   }
   return { id: data.id, slug: data.slug }

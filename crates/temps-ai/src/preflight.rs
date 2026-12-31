@@ -120,6 +120,19 @@ mod tests {
     }
 }
 
+/// `purpose` of the error for an automatic harness update that did not start
+/// because the server is private.
+pub const HARNESS_UPDATE_PRIVATE_SERVER: &str = "provider.harness.update.private_server";
+
+/// Who asked for a harness CLI update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessUpdateTrigger {
+    /// A person, for their own workspace.
+    Requested,
+    /// Temps, with automatic updates on.
+    Automatic,
+}
+
 /// Installed and latest version of a provider's harness CLI inside the
 /// caller's persistent workspace.
 ///

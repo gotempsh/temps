@@ -4,6 +4,7 @@
 // Monitors for targets outside Temps (ADR 108 D3, D4).
 
 import type { Command } from 'commander'
+import { createReadStream } from 'node:fs'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { createTargetMonitor, getMonitorProbeLocations, updateTargetMonitor } from '../../api/sdk.gen.js'
@@ -43,6 +44,7 @@ interface AddOptions extends CheckOptions {
   headerFile?: string
   bodyFile?: string
   fromNodes?: boolean
+  failureThreshold?: string
   json?: boolean
 }
 
@@ -58,6 +60,7 @@ interface UpdateOptions extends CheckOptions {
   pause?: boolean
   resume?: boolean
   fromNodes?: boolean
+  failureThreshold?: string
   json?: boolean
 }
 
@@ -147,16 +150,10 @@ export async function readBounded(path: string, limit: number, what: string): Pr
   const chunks: Uint8Array[] = []
   let size = 0
   try {
-    const reader = Bun.file(path).stream().getReader()
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      size += value.byteLength
-      if (size > limit) {
-        await reader.cancel()
-        throw new RangeError(`${what} ${path} is larger than ${limit} bytes`)
-      }
-      chunks.push(value)
+    for await (const chunk of createReadStream(path) as AsyncIterable<Uint8Array>) {
+      size += chunk.byteLength
+      if (size > limit) throw new RangeError(`${what} ${path} is larger than ${limit} bytes`)
+      chunks.push(chunk)
     }
   } catch (error) {
     if (error instanceof RangeError) throw new Error(error.message)
@@ -209,6 +206,40 @@ export function printLocations(monitor: MonitorResponse): void {
   for (const line of lines) keyValue('  Location', line)
 }
 
+/** The value of `--failure-threshold`: failed checks in a row that open an outage, 1 to 10. */
+export function failureThreshold(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const parsed = Number(value.trim())
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10) {
+    throw new Error(`--failure-threshold takes a whole number from 1 to 10 (got "${value}")`)
+  }
+  return parsed
+}
+
+/**
+ * What went unsaved when the server's answer does not carry the
+ * `--failure-threshold` that was sent, or `undefined` when it does. A server
+ * that predates failure thresholds ignores the field and answers without it,
+ * so the monitor waits for one failed check whatever the flag said.
+ */
+export function unsavedFailureThreshold(
+  monitorId: number,
+  requested: number | undefined,
+  saved: number | null | undefined,
+): string | undefined {
+  if (requested === undefined || (saved ?? 1) === requested) return undefined
+  const answered = saved === undefined || saved === null
+    ? 'this Temps server does not support failure thresholds yet, so an outage opens on the first failed check; upgrade the server to use --failure-threshold'
+    : `the server answered ${saved}`
+  return `Monitor ${monitorId} was saved without --failure-threshold ${requested}: ${answered}`
+}
+
+/** How many failed checks open an outage, for `monitors show`. */
+export function failureThresholdText(threshold: number | undefined): string {
+  const value = threshold ?? 1
+  return value === 1 ? '1 failed check (default)' : `${value} failed checks in a row`
+}
+
 function printMonitor(monitor: MonitorResponse): void {
   keyValue('ID', monitor.id)
   keyValue('Checks', monitor.check?.target ?? monitor.monitor_url)
@@ -217,6 +248,7 @@ function printMonitor(monitor: MonitorResponse): void {
     keyValue('Headers sent', monitor.check.header_names.join(', '))
   }
   keyValue('Every', `${monitor.check_interval_seconds}s`)
+  keyValue('Outage After', failureThresholdText(monitor.failure_threshold))
   if (monitor.probe_from_nodes) keyValue('Checked From', 'this server and worker nodes')
 }
 
@@ -249,6 +281,7 @@ export function registerTargetMonitorCommands(monitors: Command): void {
     .option('-i, --interval <seconds>', 'Check interval in seconds (default 60, at least 30)')
     .option('--keyword-absent', 'Fail when --keyword is present instead of missing')
     .option('--from-nodes', 'Also check from online worker nodes; down only when most locations agree')
+    .option('--failure-threshold <n>', 'Failed checks in a row before an outage opens, 1 to 10 (default 1)')
   for (const [flag, description] of CHECK_FLAGS) add.option(flag, description)
   add.option('--json', 'Output in JSON format').action(async (options: AddOptions) => {
     await requireAuth()
@@ -261,6 +294,13 @@ export function registerTargetMonitorCommands(monitors: Command): void {
     const interval = positive(options.interval, '--interval')
     if (typeof interval === 'string') {
       failure(interval)
+      return
+    }
+    let threshold: number | undefined
+    try {
+      threshold = failureThreshold(options.failureThreshold)
+    } catch (error) {
+      failure(error instanceof Error ? error.message : String(error))
       return
     }
     const projectId = parseId(options.projectId, '--project-id')
@@ -280,17 +320,20 @@ export function registerTargetMonitorCommands(monitors: Command): void {
           request,
           check_interval_seconds: interval,
           probe_from_nodes: options.fromNodes ?? false,
+          ...(threshold !== undefined ? { failure_threshold: threshold } : {}),
         },
       })
       if (error || !data) throw new Error(getErrorMessage(error))
       return data
     })
+    const unsaved = unsavedFailureThreshold(monitor.id, threshold, monitor.failure_threshold)
     if (options.json) {
       json(monitor)
-      return
+    } else {
+      if (!unsaved) success(`Monitoring ${monitor.check?.target ?? options.target}; the first check runs within a minute`)
+      printMonitor(monitor)
     }
-    success(`Monitoring ${monitor.check?.target ?? options.target}; the first check runs within a minute`)
-    printMonitor(monitor)
+    if (unsaved) failure(unsaved)
   })
 
   const update = monitors
@@ -307,6 +350,7 @@ export function registerTargetMonitorCommands(monitors: Command): void {
     .option('--resume', 'Start checking again')
     .option('--from-nodes', 'Also check from online worker nodes')
     .option('--no-from-nodes', 'Check from this server only')
+    .option('--failure-threshold <n>', 'Failed checks in a row before an outage opens, 1 to 10 (1 is the default)')
   for (const [flag, description] of CHECK_FLAGS) update.option(flag, description)
   update.option('--json', 'Output in JSON format').action(async (options: UpdateOptions) => {
     await requireAuth()
@@ -331,6 +375,13 @@ export function registerTargetMonitorCommands(monitors: Command): void {
       failure(interval)
       return
     }
+    let threshold: number | undefined
+    try {
+      threshold = failureThreshold(options.failureThreshold)
+    } catch (error) {
+      failure(error instanceof Error ? error.message : String(error))
+      return
+    }
     const monitor = await withSpinner('Saving monitor...', async () => {
       const { data, error } = await updateTargetMonitor({
         client,
@@ -346,17 +397,20 @@ export function registerTargetMonitorCommands(monitors: Command): void {
           check_interval_seconds: interval,
           is_active: options.pause ? false : options.resume ? true : null,
           probe_from_nodes: options.fromNodes ?? null,
+          failure_threshold: threshold ?? null,
         },
       })
       if (error || !data) throw new Error(getErrorMessage(error))
       return data
     })
+    const unsaved = unsavedFailureThreshold(monitor.id, threshold, monitor.failure_threshold)
     if (options.json) {
       json(monitor)
-      return
+    } else {
+      if (!unsaved) success(`Saved monitor ${monitor.id}${monitor.is_active ? '' : ' (paused)'}`)
+      printMonitor(monitor)
     }
-    success(`Saved monitor ${monitor.id}${monitor.is_active ? '' : ' (paused)'}`)
-    printMonitor(monitor)
+    if (unsaved) failure(unsaved)
   })
 
   monitors

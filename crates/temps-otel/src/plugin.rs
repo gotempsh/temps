@@ -610,10 +610,13 @@ impl OtelEnvMigrationPlan {
 
 /// Encrypt a credential the plan wants to persist. Without an
 /// `EncryptionService`, or if encryption fails, the credential is not
-/// persisted (never stored in plaintext) and the failure is logged.
+/// persisted (never stored in plaintext) and the failure is logged. Nor is it
+/// with a key that is not known to be the installation's own: it would not open
+/// once the right key is back, and the variable is read only once.
 fn encrypt_env_secret(
     plan: &EnvSettingMigration<temps_config::EnvSecret>,
     encryption: Option<&temps_core::EncryptionService>,
+    key_is_recorded: bool,
     env_var: &'static str,
 ) -> Option<String> {
     let EnvSettingMigration::Persist(secret) = plan else {
@@ -627,6 +630,14 @@ fn encrypt_env_secret(
         );
         return None;
     };
+    if !key_is_recorded {
+        error!(
+            env_var,
+            "{env_var} is migrated once this server's encryption key fits what is already \
+             encrypted in the database. Put the original encryption_key file back and restart"
+        );
+        return None;
+    }
     match encryption.encrypt_string(secret.expose()) {
         Ok(ciphertext) => Some(ciphertext),
         Err(e) => {
@@ -673,10 +684,13 @@ async fn resolve_otel_ingest_settings(
     config_service
         .mark_env_migrations_handled(&plan.settled_without_write())
         .await;
-    let access_ciphertext =
-        encrypt_env_secret(&plan.s3_access_key, encryption, "TEMPS_OTEL_S3_ACCESS_KEY");
-    let secret_ciphertext =
-        encrypt_env_secret(&plan.s3_secret_key, encryption, "TEMPS_OTEL_S3_SECRET_KEY");
+    let key_is_recorded = match encryption {
+        Some(encryption) => config_service.encryption_key_is_recorded(encryption).await,
+        None => false,
+    };
+    let seal = |plan, env_var| encrypt_env_secret(plan, encryption, key_is_recorded, env_var);
+    let access_ciphertext = seal(&plan.s3_access_key, "TEMPS_OTEL_S3_ACCESS_KEY");
+    let secret_ciphertext = seal(&plan.s3_secret_key, "TEMPS_OTEL_S3_SECRET_KEY");
 
     // Dry run against the snapshot: nothing to write means no transaction.
     let mut migrated = stored.clone();
@@ -1225,9 +1239,10 @@ impl TempsPlugin for OtelPlugin {
             // ── Storage backend selection ────────────────────────────
             //
             // When all four TEMPS_CLICKHOUSE_* env vars are set,
-            // ClickHouseOtelStorage is the backend for span telemetry.
-            // Non-span methods (metrics, logs, insights, health, quota)
-            // are always delegated to TimescaleDbStorage regardless.
+            // ClickHouseOtelStorage is the backend for spans, metrics and logs.
+            // The mutable control rows (insights, health summaries) stay in
+            // TimescaleDbStorage, which also serves the logs stored before
+            // ClickHouse was turned on until their retention removes them.
             // When ClickHouse is not configured, TimescaleDbStorage is
             // used for everything — the default, unchanged path.
             // The wire-compression mode every ClickHouse client of this process
@@ -1279,8 +1294,8 @@ impl TempsPlugin for OtelPlugin {
                 );
                 // Rows are stamped from the `observability_retention` setting
                 // (loaded before the first insert, refreshed in the
-                // background), so `otel_spans_days` / `otel_metrics_days`
-                // govern ClickHouse as they do TimescaleDB. A plugin (e.g. one
+                // background), so `otel_spans_days`, `otel_metrics_days`
+                // and `otel_logs_days` govern ClickHouse as they do TimescaleDB. A plugin (e.g. one
                 // implementing per-project data retention policies) can still
                 // replace it from `initialize_plugin_services` — see the
                 // `retention_resolver_slot` field doc for why a direct
@@ -3131,16 +3146,27 @@ mod tests {
             &temps_config::OtelIngestSettings::default(),
         );
         assert_eq!(
-            encrypt_env_secret(&plan.s3_secret_key, None, "TEMPS_OTEL_S3_SECRET_KEY"),
+            encrypt_env_secret(&plan.s3_secret_key, None, true, "TEMPS_OTEL_S3_SECRET_KEY"),
             None
         );
         let encryption = temps_core::EncryptionService::new(
             "0000000000000000000000000000000000000000000000000000000000000000",
         )
         .unwrap();
+        assert_eq!(
+            encrypt_env_secret(
+                &plan.s3_secret_key,
+                Some(&encryption),
+                false,
+                "TEMPS_OTEL_S3_SECRET_KEY"
+            ),
+            None,
+            "not with a key that may be the wrong one"
+        );
         let ciphertext = encrypt_env_secret(
             &plan.s3_secret_key,
             Some(&encryption),
+            true,
             "TEMPS_OTEL_S3_SECRET_KEY",
         )
         .expect("encrypted");

@@ -8,7 +8,9 @@ use utoipa::ToSchema;
 
 use super::edge_rules::{EdgeRulePurpose, HttpPolicy};
 use crate::registry::SetupField;
+use temps_core::environment_address::ReachExtent;
 pub use temps_core::gate::{GateAllowList, GateKind};
+use temps_core::UtcDateTime;
 
 /// Who an address is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
@@ -230,6 +232,76 @@ pub struct AddressReachability {
     /// `None` when any answer is public, and for every other verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_dns: Option<PrivateDns>,
+    /// What opening it from this server found, for an address that is not
+    /// known to be open from the internet. `None` for every other address.
+    /// `state` stays about the people the address is for: an address for
+    /// everyone that opens only on this server's network is not
+    /// `reachable` there, and is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<InternalReach>,
+    /// Who can open it, as far as Temps checked: `internet` for a reachable
+    /// public or signed-in address, `network` for a reachable private one
+    /// and for one Temps opened on this server's network, `this_computer`
+    /// for one that opens only on the computer Temps runs on. `None` when it
+    /// is not known to open for anyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<ReachExtent>,
+    /// When it stopped being open from the internet, for an address that
+    /// was and that DNS now points inside a network. It may open there
+    /// (`internal`), and is still a break for its visitors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub lost_internet_at: Option<UtcDateTime>,
+}
+
+impl AddressReachability {
+    /// [`Self::extent`], worked out from what the checks found.
+    pub fn reach_extent(&self) -> Option<ReachExtent> {
+        if self.state == ReachState::Reachable {
+            return Some(if self.audience.is_private() {
+                ReachExtent::Network
+            } else {
+                ReachExtent::Internet
+            });
+        }
+        self.internal
+            .as_ref()
+            .filter(|internal| internal.state == InternalState::Reachable)
+            .and_then(|internal| internal.extent)
+    }
+}
+
+/// What opening an address from this server found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InternalState {
+    /// The app answered at `url`.
+    Reachable,
+    /// The app did not answer there; `reason` says what happened.
+    NotReachable,
+    /// Temps did not try, or could not tell: the address is not this
+    /// server's, or a rule refused the check.
+    NotChecked,
+}
+
+/// An address opened from this server, the way a visitor on its network
+/// would: its DNS answer, the listener, the certificate and the app's own
+/// answer. It does not say whether another network or a VPN client gets in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InternalReach {
+    pub state: InternalState,
+    /// Who an address like it is for: `network` or `this_computer`. `None`
+    /// when it is not an address of this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<ReachExtent>,
+    /// The URL it opened at, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "http://myapp.example.internal:8080/")]
+    pub url: Option<String>,
+    pub reason: String,
+    /// What fixes it, when it did not open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ReachAction>,
 }
 
 /// The private ranges an address's DNS answers fall in, when every answer
@@ -783,8 +855,15 @@ pub enum RunResource {
         before: AddressAudience,
         after: AddressAudience,
     },
+    /// The `domains` row the run created for `domain`. Undo deletes the row
+    /// with id `domain_id` and nothing else, so a row created later under
+    /// any spelling of the name is never removed. `None` only in journals
+    /// written before the id was kept; undo then keeps the row, since a name
+    /// alone cannot prove which row the run made.
     Certificate {
         domain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain_id: Option<i32>,
     },
     /// A Cloudflare Access application the run created (ADR 065 D9). Undo
     /// deletes it only while its domain is still `hostname`, and asks
@@ -1043,7 +1122,7 @@ impl RunResource {
                 after.describe(),
                 before.describe()
             ),
-            RunResource::Certificate { domain } => format!("Certificate for {domain}"),
+            RunResource::Certificate { domain, .. } => format!("Certificate for {domain}"),
             RunResource::AccessApp { name, hostname, .. } => {
                 format!("Cloudflare Access app {name} for {hostname}")
             }
@@ -1394,6 +1473,11 @@ pub enum JournalState {
     /// A record the run changes holds a value neither it nor its `before`
     /// had: someone else wrote it. Nothing touches it until a user decides.
     Conflict,
+    /// Undo left it in place on purpose and is done with it: Temps cannot
+    /// show it is still the one the run created (a certificate record
+    /// journaled before its id was kept, or one an import replaced since).
+    /// Its [`UndoResult::kept`] says why; nothing retries it.
+    Kept,
 }
 
 /// A user's answer to a conflict (ADR 064 D4), journaled with the entry.
@@ -1492,13 +1576,102 @@ impl JournalEntry {
     }
 }
 
-/// What undoing one resource did.
+/// What undoing one resource did. Built only through [`UndoResult::done`],
+/// [`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a
+/// resource left in place on purpose always carries its reason in `kept`,
+/// so the run, the console and the audit never count it as removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UndoResult {
     pub resource: RunResource,
     pub label: String,
+    /// The resource is settled: removed, put back, or kept on purpose.
     pub ok: bool,
     pub error: Option<String>,
+    /// Set when undo left the resource in place on purpose, with why and
+    /// what the user can do about it; it was not removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+    /// Keeps struct literals out of other modules: every result goes
+    /// through a constructor.
+    #[serde(skip)]
+    sealed: Sealed,
+}
+
+/// Only this module can name it, so only it can build an [`UndoResult`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sealed;
+
+/// Whether a label tells the user undo left the resource in place, the
+/// wording [`UndoResult::kept`] is for.
+pub fn label_says_kept(label: &str) -> bool {
+    ["Kept ", "Left ", "Leaving ", "Preserved "]
+        .iter()
+        .any(|word| label.starts_with(word))
+}
+
+impl UndoResult {
+    /// Removed, or put back as it was.
+    pub fn done(resource: RunResource, label: impl Into<String>) -> Self {
+        let label = label.into();
+        debug_assert!(
+            !label_says_kept(&label),
+            "`{label}` says it was left in place: use UndoResult::kept with the reason"
+        );
+        Self {
+            resource,
+            label,
+            ok: true,
+            error: None,
+            kept: None,
+            sealed: Sealed,
+        }
+    }
+
+    /// Left in place on purpose: settled, never removed, and `why` says why
+    /// and what the user can do about it.
+    pub fn kept(resource: RunResource, label: impl Into<String>, why: impl Into<String>) -> Self {
+        Self {
+            resource,
+            label: label.into(),
+            ok: true,
+            error: None,
+            kept: Some(why.into()),
+            sealed: Sealed,
+        }
+    }
+
+    /// Not undone: still there, and undo again retries it.
+    pub fn failed(
+        resource: RunResource,
+        label: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        let label = label.into();
+        debug_assert!(
+            !label_says_kept(&label),
+            "`{label}` says it was left in place on purpose, but it failed"
+        );
+        Self {
+            resource,
+            label,
+            ok: false,
+            error: Some(error.into()),
+            kept: None,
+            sealed: Sealed,
+        }
+    }
+
+    /// [`Self::done`] or [`Self::failed`], as `outcome` went.
+    pub fn of(
+        resource: RunResource,
+        label: impl Into<String>,
+        outcome: Result<(), String>,
+    ) -> Self {
+        match outcome {
+            Ok(()) => Self::done(resource, label),
+            Err(error) => Self::failed(resource, label, error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

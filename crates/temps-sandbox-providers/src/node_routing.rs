@@ -502,6 +502,16 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
         self.local.default_resource_limits(backend)
     }
 
+    async fn default_image(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<Option<crate::DefaultImage>, AgentError> {
+        self.for_node(config.node_id)
+            .await?
+            .default_image(config)
+            .await
+    }
+
     /// Only this host's sandboxes: the relays that reach the control plane
     /// from inside a sandbox are not verified from worker nodes yet
     /// (ADR-048 §6), so a worker's sandbox reaches the API as a deployed
@@ -515,6 +525,10 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
 
     async fn attach_pty(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
         self.owner_of(handle).await?.attach_pty(handle).await
+    }
+
+    async fn attach_pty_sealed(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
+        self.owner_of(handle).await?.attach_pty_sealed(handle).await
     }
 
     async fn take_snapshot(
@@ -719,13 +733,11 @@ impl NodeProviderFactory for MtlsProviderFactory {
 /// network mode),
 /// resolved the same way `DockerSandboxConfig` resolves them locally.
 fn sandbox_defaults(settings: &temps_config::AgentSandboxSettings) -> RemoteSandboxDefaults {
-    let image = if settings.runtime == "custom" && !settings.custom_image.is_empty() {
-        settings.custom_image.clone()
-    } else {
-        super::docker::image_name_for_runtime(&settings.runtime)
-    };
     RemoteSandboxDefaults {
-        image: Some(image),
+        image: Some(super::docker::default_image_for(
+            &settings.runtime,
+            &settings.custom_image,
+        )),
         cpu_limit: Some(settings.cpu_limit),
         memory_limit_mb: Some(settings.memory_limit_mb),
         network_mode: Some(settings.network_mode.clone()),
@@ -943,6 +955,12 @@ mod tests {
                 },
             })
         }
+        async fn default_image(
+            &self,
+            _: &SandboxCreateConfig,
+        ) -> Result<Option<crate::DefaultImage>, AgentError> {
+            Ok(Some(crate::DefaultImage::of_release(self.label)))
+        }
         async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
             self.calls
                 .lock()
@@ -1106,6 +1124,14 @@ mod tests {
     async fn create_and_handle_calls_follow_the_node() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let router = router(&calls);
+
+        for (node, image) in [(Some(7), "worker7"), (None, "local")] {
+            let default = router.default_image(&config(node)).await.unwrap();
+            assert_eq!(
+                default.map(|default| default.reference).as_deref(),
+                Some(image)
+            );
+        }
 
         let remote = router.create(config(Some(7))).await.unwrap();
         assert_eq!(remote.node_id, Some(7));
@@ -1615,6 +1641,24 @@ mod tests {
         assert!(r.cache.read().await.contains_key(&7));
         r.provider_for(7).await.err().expect("offline");
         assert!(r.cache.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_with_credentials_goes_to_the_owning_node_and_never_falls_back_to_plain() {
+        let router = router(&Arc::new(Mutex::new(Vec::new())));
+        // `Recorder` implements neither attach, so the trait's defaults answer:
+        // sealed for a worker refuses, sealed on this host attaches as usual.
+        for (node_id, says) in [
+            (Some(7), ["worker7", "cannot encrypt"]),
+            (None, ["local", "interactive terminals are not supported"]),
+        ] {
+            let Err(error) = router.attach_pty_sealed(&worker_handle(node_id)).await else {
+                panic!("attached on node {node_id:?}");
+            };
+            for part in says {
+                assert!(error.to_string().contains(part), "{node_id:?}: {error}");
+            }
+        }
     }
 
     #[tokio::test]

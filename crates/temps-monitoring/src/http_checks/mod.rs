@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::{
     notifications::{
-        NotificationData, NotificationPriority, NotificationService, NotificationType,
+        NotificationData, NotificationPriority, NotificationScope, NotificationService,
+        NotificationSource, NotificationType,
     },
     EncryptionService,
 };
@@ -291,6 +292,12 @@ pub struct SetHttpCheckEnabled {
     pub enabled: bool,
 }
 
+/// `last_notified_fingerprint` of a check whose recovery reached no
+/// destination. A finding code is snake_case, so no result's fingerprint
+/// equals it: the next healthy run retries the recovery, and the next failure
+/// alerts even when it is the failure that was last delivered.
+const RECOVERY_PENDING_FINGERPRINT: &str = "pending:recovery";
+
 pub struct HttpChecksService {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,
@@ -334,11 +341,124 @@ impl HttpChecksService {
         }
         Ok(view)
     }
-    pub async fn capabilities(&self) -> HttpChecksCapabilities {
+    /// What a check of `project_id` can do; `alerts_configured` says whether
+    /// its alerts, which carry that project, the HTTP check source and the
+    /// severities [`Self::alert_severities`] gives, reach any destination
+    /// through the routes' filters and severity ranges.
+    pub async fn capabilities(&self, project_id: i32) -> HttpChecksCapabilities {
         HttpChecksCapabilities {
             detection_rule_count: self.detector.rule_count(),
-            alerts_configured: self.notifications.is_configured().await.unwrap_or(false),
+            alerts_configured: self.alerts_reach_a_destination(project_id).await,
             alerts_setup_path: "/settings/notifications".into(),
+        }
+    }
+
+    /// Whether an alert of some severity a check sends reaches a destination.
+    /// A route whose severity range covers none of them (critical only) does
+    /// not count. When the service cannot count destinations, falls back to
+    /// whether any route accepts the project and source.
+    async fn alerts_reach_a_destination(&self, project_id: i32) -> bool {
+        let scope = Self::alert_scope(project_id);
+        let mut uncounted = false;
+        for severity in Self::alert_severities() {
+            match self.notifications.destination_count(severity, &scope).await {
+                Ok(Some(count)) if count > 0 => return true,
+                Ok(Some(_)) => {}
+                Ok(None) => uncounted = true,
+                Err(error) => tracing::warn!(
+                    project_id,
+                    severity,
+                    %error,
+                    "Could not count the destinations of HTTP check alerts"
+                ),
+            }
+        }
+        uncounted
+            && self
+                .notifications
+                .is_configured_for(&scope)
+                .await
+                .unwrap_or(false)
+    }
+
+    /// The priority of the alert a check in `status` sends.
+    fn alert_priority(status: &CheckStatus) -> NotificationPriority {
+        if *status == CheckStatus::Error {
+            NotificationPriority::High
+        } else {
+            NotificationPriority::Normal
+        }
+    }
+
+    /// The severity the alert of a check in `status` is routed at: its
+    /// priority as notifications read it when no severity is set (high is
+    /// error, normal is warning).
+    fn alert_severity(status: &CheckStatus) -> &'static str {
+        match Self::alert_priority(status) {
+            NotificationPriority::Low => "info",
+            NotificationPriority::Normal => "warning",
+            NotificationPriority::High => "error",
+            NotificationPriority::Critical => "critical",
+        }
+    }
+
+    /// The severities a check's alerts are routed at
+    /// ([`Self::alert_severity`]), each once.
+    fn alert_severities() -> Vec<&'static str> {
+        let mut severities: Vec<&'static str> = [
+            CheckStatus::Healthy,
+            CheckStatus::Error,
+            CheckStatus::Warning,
+            CheckStatus::Unknown,
+        ]
+        .iter()
+        .map(Self::alert_severity)
+        .collect();
+        severities.sort_unstable();
+        severities.dedup();
+        severities
+    }
+
+    /// Whether the alert of a check of `project_id` in `status` would reach
+    /// a destination now: a route for its severity, project and kind, or
+    /// Temps Cloud.
+    ///
+    /// Asked before the alert is sent, because a send records the alert's
+    /// throttle window before it looks for destinations. An alert that
+    /// reaches nobody would spend that window, and stay throttled after a
+    /// route for it is added. Only a known "none" holds the alert back: an
+    /// answer that cannot be established counts as a destination, so a
+    /// failed read never makes the alert go quiet.
+    async fn alert_has_destination(&self, project_id: i32, status: &CheckStatus) -> bool {
+        let scope = Self::alert_scope(project_id);
+        let severity = Self::alert_severity(status);
+        match self.notifications.destination_count(severity, &scope).await {
+            Ok(Some(count)) => count > 0,
+            // The service cannot count: whether any route takes the project
+            // and kind is the closest it can say.
+            Ok(None) => self
+                .notifications
+                .is_configured_for(&scope)
+                .await
+                .unwrap_or(true),
+            Err(error) => {
+                tracing::warn!(
+                    project_id,
+                    severity,
+                    %error,
+                    "Could not count the destinations of an HTTP check alert; sending it anyway"
+                );
+                true
+            }
+        }
+    }
+
+    /// What a check's alert carries, which notification routes match on.
+    fn alert_scope(project_id: i32) -> NotificationScope {
+        NotificationScope {
+            project_id: Some(project_id),
+            environment_id: None,
+            source: Some(NotificationSource::HttpCheck),
         }
     }
     pub async fn set_enabled(
@@ -888,7 +1008,11 @@ impl HttpChecksService {
             && (result.status != CheckStatus::Unknown || unknowns >= 2);
         let mut notified = row.last_notified_fingerprint.clone();
         let mut retry = false;
-        if should_notify && self.notifications.is_configured().await.unwrap_or(false) {
+        if should_notify
+            && self
+                .alert_has_destination(row.project_id, &result.status)
+                .await
+        {
             let severity = match result.status {
                 CheckStatus::Healthy => "recovered",
                 CheckStatus::Error => "failed",
@@ -954,26 +1078,30 @@ impl HttpChecksService {
                 } else {
                     NotificationType::Alert
                 },
-                priority: if result.status == CheckStatus::Error {
-                    NotificationPriority::High
-                } else {
-                    NotificationPriority::Normal
-                },
+                priority: Self::alert_priority(&result.status),
                 metadata: [
                     ("project_id".into(), row.project_id.to_string()),
                     ("project_slug".into(), project_slug),
                     ("http_check_id".into(), row.id.to_string()),
                 ]
                 .into(),
+                project_id: Some(row.project_id),
+                source: Some(NotificationSource::HttpCheck),
                 ..Default::default()
             };
             match tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                self.notifications.send_notification(notification),
+                self.notifications.send_notification_confirmed(notification),
             )
             .await
             {
-                Ok(Ok(())) => notified = fingerprint,
+                Ok(Ok(true)) => notified = fingerprint.clone(),
+                // No route matched or the send was throttled: keep the old fingerprint so the next regular run tries again.
+                Ok(Ok(false)) => tracing::debug!(
+                    project_id = row.project_id,
+                    check_id = row.id,
+                    "HTTP check notification reached no destination; it stays pending"
+                ),
                 Ok(Err(_)) | Err(_) => {
                     retry = true;
                     tracing::warn!(
@@ -983,6 +1111,13 @@ impl HttpChecksService {
                     );
                 }
             }
+        }
+        // A recovery no destination took still ends the failure it recovers
+        // from: keeping that failure's fingerprint would suppress the next
+        // identical failure. Recorded as a pending recovery instead, which the
+        // next healthy run sends again and any failure replaces.
+        if result.status == CheckStatus::Healthy && notified != fingerprint {
+            notified = RECOVERY_PENDING_FINGERPRINT.to_string();
         }
         let regular = !(retry || (result.status == CheckStatus::Unknown && unknowns < 2));
         self.finish_run(&row, notified, regular, now).await
@@ -1125,6 +1260,8 @@ impl HttpChecksService {
 }
 
 #[cfg(test)]
+mod alert_delivery_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
@@ -1142,6 +1279,109 @@ mod tests {
         async fn is_configured(&self) -> Result<bool, NotificationError> {
             Ok(true)
         }
+    }
+    /// Routes only project 1's HTTP check alerts, while some route exists.
+    struct RoutedToProjectOne;
+    #[async_trait]
+    impl NotificationService for RoutedToProjectOne {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(&self, _: NotificationData) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn is_configured_for(
+            &self,
+            scope: &NotificationScope,
+        ) -> Result<bool, NotificationError> {
+            Ok(scope.project_id == Some(1) && scope.source == Some(NotificationSource::HttpCheck))
+        }
+    }
+    /// Counts one destination for the severities in `reached`, none otherwise.
+    struct RoutedAt(&'static [&'static str]);
+    #[async_trait]
+    impl NotificationService for RoutedAt {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(&self, _: NotificationData) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn is_configured_for(
+            &self,
+            _: &NotificationScope,
+        ) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn destination_count(
+            &self,
+            severity: &str,
+            scope: &NotificationScope,
+        ) -> Result<Option<usize>, NotificationError> {
+            assert_eq!(scope.source, Some(NotificationSource::HttpCheck));
+            Ok(Some(usize::from(self.0.contains(&severity))))
+        }
+    }
+    fn routed_service(notifications: impl NotificationService + 'static) -> HttpChecksService {
+        HttpChecksService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(EncryptionService::new_from_password(
+                "test-only-not-a-live-credential",
+            )),
+            Arc::new(notifications),
+        )
+        .unwrap()
+    }
+    /// HTTP checks alert at error (a failure) and warning (a warning,
+    /// recovery or inconclusive result), so a route that takes only critical
+    /// notifications delivers none of them.
+    #[tokio::test]
+    async fn capabilities_count_only_routes_covering_the_severities_checks_send() {
+        assert_eq!(
+            HttpChecksService::alert_severities(),
+            vec!["error", "warning"]
+        );
+        assert!(
+            !routed_service(RoutedAt(&["critical", "emergency"]))
+                .capabilities(1)
+                .await
+                .alerts_configured,
+            "a critical-only route never receives an HTTP check alert"
+        );
+        assert!(
+            routed_service(RoutedAt(&["warning"]))
+                .capabilities(1)
+                .await
+                .alerts_configured
+        );
+        assert!(
+            routed_service(RoutedAt(&["error"]))
+                .capabilities(1)
+                .await
+                .alerts_configured
+        );
+    }
+    #[tokio::test]
+    async fn capabilities_report_alerts_for_the_project_being_configured() {
+        let service = HttpChecksService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(EncryptionService::new_from_password(
+                "test-only-not-a-live-credential",
+            )),
+            Arc::new(RoutedToProjectOne),
+        )
+        .unwrap();
+        assert!(service.capabilities(1).await.alerts_configured);
+        assert!(
+            !service.capabilities(2).await.alerts_configured,
+            "a route for another project does not deliver this project's check alerts"
+        );
     }
     fn service(db: MockDatabase) -> HttpChecksService {
         HttpChecksService::new(
@@ -1995,6 +2235,30 @@ mod tests {
             Ok(true)
         }
     }
+    struct UnroutedNotifications(std::sync::Mutex<Vec<NotificationData>>);
+    #[async_trait]
+    impl NotificationService for UnroutedNotifications {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.0.lock().unwrap().push(notification);
+            Ok(())
+        }
+        async fn send_notification_confirmed(
+            &self,
+            notification: NotificationData,
+        ) -> Result<bool, NotificationError> {
+            self.0.lock().unwrap().push(notification);
+            Ok(false)
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+    }
     struct ResponseTransport(u16);
     #[async_trait]
     impl HttpCheckTransport for ResponseTransport {
@@ -2060,6 +2324,126 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn a_notification_no_route_accepted_is_not_recorded_as_sent() {
+        let mut service = service(
+            MockDatabase::new(DatabaseBackend::Postgres).append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ]),
+        );
+        let notifications = Arc::new(UnroutedNotifications(Default::default()));
+        service.notifications = notifications.clone();
+        service.transport = Arc::new(ResponseTransport(401));
+        let mut record = row();
+        let mut spec = temps_credential_checks::provider_presets().remove(0).spec;
+        spec.credential_header = None;
+        record.encrypted_spec = service
+            .encryption
+            .encrypt_string(&serde_json::to_string(&spec).unwrap())
+            .unwrap();
+        record.encrypted_credential = None;
+        record.lease_token = Some("test-lease".into());
+        service.execute(record).await.unwrap();
+        assert_eq!(notifications.0.lock().unwrap().len(), 1);
+        let db = Arc::try_unwrap(service.db).expect("the test holds the only connection");
+        let log = format!("{:?}", db.into_transaction_log());
+        let finish = log
+            .split("SET \\\"last_notified_fingerprint\\\" = $1")
+            .nth(1)
+            .expect("the run should be finished");
+        assert!(
+            finish.contains("values: Some(Values([String(Some(\"\")),"),
+            "the fingerprint must stay unsent when no destination accepted it: {finish}"
+        );
+    }
+
+    /// Runs `row` once against a server answering `status`, with
+    /// `notifications`, and returns the fingerprint the run stored.
+    async fn run_and_store(
+        notifications: Arc<dyn NotificationService>,
+        status: u16,
+        last_notified: &str,
+    ) -> String {
+        let mut service = service(
+            MockDatabase::new(DatabaseBackend::Postgres).append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ]),
+        );
+        service.notifications = notifications;
+        service.transport = Arc::new(ResponseTransport(status));
+        let mut record = row();
+        let mut spec = temps_credential_checks::provider_presets().remove(0).spec;
+        spec.credential_header = None;
+        record.encrypted_spec = service
+            .encryption
+            .encrypt_string(&serde_json::to_string(&spec).unwrap())
+            .unwrap();
+        record.encrypted_credential = None;
+        record.lease_token = Some("test-lease".into());
+        record.last_notified_fingerprint = last_notified.into();
+        service.execute(record).await.unwrap();
+        let db = Arc::try_unwrap(service.db).expect("the test holds the only connection");
+        let log = format!("{:?}", db.into_transaction_log());
+        let finish = log
+            .split("SET \\\"last_notified_fingerprint\\\" = $1")
+            .nth(1)
+            .expect("the run should be finished");
+        let stored = finish
+            .split("values: Some(Values([String(Some(\"")
+            .nth(1)
+            .and_then(|rest| rest.split("\")").next())
+            .expect("the stored fingerprint");
+        stored.to_string()
+    }
+
+    /// A failure is delivered, the check recovers while no route takes the
+    /// recovery, then the same failure comes back: it must alert again, not
+    /// be taken for the failure already delivered.
+    #[tokio::test]
+    async fn a_failure_after_an_undelivered_recovery_alerts_again() {
+        let delivered = Arc::new(RecordingNotifications(Default::default()));
+        let failed = run_and_store(delivered.clone(), 401, "").await;
+        assert_eq!(delivered.0.lock().unwrap().len(), 1);
+        assert_eq!(failed, "authentication_rejected");
+
+        let unrouted = Arc::new(UnroutedNotifications(Default::default()));
+        let recovered = run_and_store(unrouted.clone(), 200, &failed).await;
+        assert_eq!(unrouted.0.lock().unwrap().len(), 1, "the recovery is tried");
+        assert_ne!(
+            recovered, failed,
+            "an undelivered recovery must not keep the failure it recovers from"
+        );
+
+        let again = Arc::new(RecordingNotifications(Default::default()));
+        run_and_store(again.clone(), 401, &recovered).await;
+        {
+            let sent = again.0.lock().unwrap();
+            assert_eq!(sent.len(), 1, "the returning failure alerts");
+            assert!(sent[0].title.contains("failed"), "{}", sent[0].title);
+        }
+
+        // Still healthy on the next run: the pending recovery is sent then.
+        let later = Arc::new(RecordingNotifications(Default::default()));
+        let cleared = run_and_store(later.clone(), 200, &recovered).await;
+        assert_eq!(later.0.lock().unwrap().len(), 1);
+        assert!(later.0.lock().unwrap()[0].title.contains("recovered"));
+        assert_eq!(cleared, "");
+    }
+
     #[tokio::test]
     async fn stale_worker_does_not_notify_after_credential_rotation() {
         let mut service = service(

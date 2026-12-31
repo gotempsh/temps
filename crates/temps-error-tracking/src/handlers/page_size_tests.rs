@@ -15,7 +15,7 @@ use temps_authz::{AuthContext, RequireAuth, Role};
 use super::client_outcome_handler::{list_client_outcomes, ClientOutcomeQuery};
 use super::feedback_handler::{list_project_feedback, FeedbackQuery};
 use super::group_workflow_handler::tests::RecordingAuditLogger;
-use super::release_handler::{list_telemetry_releases, ReleaseQuery};
+use super::release_handler::{list_telemetry_releases, ReleaseQuery, ReleaseState};
 use super::types::AppState;
 use crate::services::{ErrorAlertService, ErrorTrackingService};
 
@@ -72,8 +72,18 @@ fn windowed(total_column: &str) -> MockDatabase {
 
 #[tokio::test]
 async fn the_release_list_accepts_a_zero_page_size() {
+    let db = Arc::new(windowed("total").into_connection());
+    let telemetry = crate::services::release_service::telemetry_over(
+        db.clone(),
+        Arc::new(temps_otel::test_support::MockOtelStorage::new()),
+    );
     let response = list_telemetry_releases(
-        state(windowed("total")),
+        State(Arc::new(ReleaseState {
+            releases: Arc::new(crate::services::release_service::ReleaseService::new(
+                db, telemetry,
+            )),
+            project_access_checker: None,
+        })),
         admin(),
         Path(1),
         Query(ReleaseQuery {

@@ -4,7 +4,7 @@
 //! Service row persistence, name and container reservation, and data-
 //! preservation guards.
 
-use crate::externalsvc::{ExternalService, ServiceConfig, ServiceType};
+use crate::externalsvc::{port_util, ExternalService, ServiceConfig, ServiceType};
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
@@ -13,6 +13,35 @@ use sea_orm::{
 };
 use std::collections::HashMap;
 use temps_entities::{external_services, service_members};
+use tracing::warn;
+
+/// The host ports a service is to have, against the ones its container is
+/// published on.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PublishedHostPorts {
+    /// The container is on every one of them.
+    Match,
+    /// It is not, so it has to be replaced to move there. Says which and how.
+    Differ(String),
+    /// There is no container to read them from, or its bindings are unclear.
+    Unknown,
+}
+
+/// Reserve the container names `service` gets as `name`. Resending the name it
+/// has is not a rename: one that shares a container name with another service
+/// since before that was refused stays editable.
+async fn reserve_renamed_containers(
+    txn: &sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
+    service: &external_services::Model,
+    name: &str,
+) -> Result<(), ExternalServiceError> {
+    if name == service.name {
+        return Ok(());
+    }
+    let containers = container_names_of(&service.service_type, &service.topology, name);
+    Ok(reserve_container_names(txn, encryption, name, containers, Some(service.id), None).await?)
+}
 
 impl ExternalServiceManager {
     /// A service's parameters as the encrypted JSON its `config` column
@@ -30,6 +59,80 @@ impl ExternalServiceManager {
             .map_err(|e| ExternalServiceError::InternalError {
                 reason: format!("Failed to encrypt config: {}", e),
             })
+    }
+
+    /// How the host ports in `parameters` compare with the ones `service`'s
+    /// existing local container is published on. Read-only.
+    pub(super) async fn published_host_ports(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> PublishedHostPorts {
+        // A worker's container is not on this daemon, and Temps never replaces
+        // an imported one.
+        if service.node_id.is_some()
+            || service.topology == "cluster"
+            || parameters.contains_key("container_name")
+        {
+            return PublishedHostPorts::Unknown;
+        }
+        let Ok(service_type) = ServiceType::from_str(&service.service_type) else {
+            return PublishedHostPorts::Unknown;
+        };
+        let (Ok(docker), Ok(instance)) = (
+            self.require_docker(),
+            self.create_service_instance_for_parameters(
+                service.name.clone(),
+                service_type,
+                parameters,
+            ),
+        ) else {
+            return PublishedHostPorts::Unknown;
+        };
+        let container = instance.get_docker_container_name();
+        let inspected = match docker
+            .inspect_container(
+                &container,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(inspected) => inspected,
+            // Nothing was created yet: there is nothing to replace.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return PublishedHostPorts::Unknown,
+            Err(error) => {
+                warn!(
+                    service_id = service.id,
+                    container = %container,
+                    error = %error,
+                    "Could not read the host ports of the service's container; a port it never \
+                     took will not be noticed"
+                );
+                return PublishedHostPorts::Unknown;
+            }
+        };
+        let port = |key: &str| {
+            parameters
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+        };
+        let api_port = format!("{}/tcp", instance.get_docker_internal_port());
+        // Only RustFS publishes a console, on the one port it can have.
+        let desired = [
+            (api_port.as_str(), port("port")),
+            ("9001/tcp", port("console_port")),
+        ];
+        let host_config = inspected.host_config.as_ref();
+        if let Some(drift) = port_util::host_port_drift(host_config, &desired) {
+            PublishedHostPorts::Differ(drift)
+        } else if port_util::publishes_host_ports(host_config, &desired) {
+            PublishedHostPorts::Match
+        } else {
+            PublishedHostPorts::Unknown
+        }
     }
 
     /// Refuse a change that recreates `service`'s local container with
@@ -454,14 +557,37 @@ impl ExternalServiceManager {
         Ok(updated)
     }
 
+    /// Refuses `name` for a new standalone service as creating it would. For a
+    /// caller that has more to create first: nothing is kept reserved.
+    pub async fn check_new_service_name(
+        &self,
+        service_type: crate::externalsvc::ServiceType,
+        name: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let txn = sea_orm::TransactionTrait::begin(self.db.as_ref()).await?;
+        let reserved = async {
+            reserve_service_name(&txn, name, None).await?;
+            let containers = container_names_of(&service_type.to_string(), "standalone", name);
+            reserve_container_names(&txn, &self.encryption_service, name, containers, None, None)
+                .await?;
+            Ok::<_, ExternalServiceError>(())
+        };
+        if let Err(error) = reserved.await {
+            return Err(rollback_before_error(txn, error).await);
+        }
+        txn.rollback().await?;
+        Ok(())
+    }
+
     /// Refuse a service name that is already taken or reserved, without
     /// keeping any lock: the check runs in a short transaction that is rolled
     /// back before this returns, so callers can go on to Docker work.
     pub(super) async fn ensure_service_name_available(
         &self,
-        service_id: i32,
+        service: &external_services::Model,
         name: &str,
     ) -> Result<(), ExternalServiceError> {
+        let service_id = service.id;
         let txn = begin_bounded_transaction(
             &self.db,
             service_id,
@@ -469,7 +595,11 @@ impl ExternalServiceManager {
             SERVICE_LOCK_TIMEOUT,
         )
         .await?;
-        if let Err(error) = reserve_service_name(&txn, name, Some(service_id)).await {
+        let reserved = async {
+            reserve_service_name(&txn, name, Some(service_id)).await?;
+            reserve_renamed_containers(&txn, &self.encryption_service, service, name).await
+        };
+        if let Err(error) = reserved.await {
             let error = lock_timeout_or_database_error(
                 service_id,
                 "checking the new name of",
@@ -496,6 +626,9 @@ impl ExternalServiceManager {
             .one(txn)
             .await?
             .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+        if let sea_orm::ActiveValue::Set(name) = &active.name {
+            reserve_renamed_containers(txn, &self.encryption_service, &current, name).await?;
+        }
         let parse =
             |encrypted: &str| -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
                 let json = self

@@ -542,6 +542,7 @@ fn parse_label_filters(s: &str) -> Vec<(String, String)> {
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -602,6 +603,7 @@ pub async fn query_metrics(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -637,6 +639,7 @@ pub async fn list_metric_names(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -678,6 +681,7 @@ pub async fn list_metric_label_keys(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -740,6 +744,7 @@ pub async fn list_metric_label_values(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -820,6 +825,7 @@ pub async fn query_traces(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -983,6 +989,7 @@ pub async fn query_trace_summaries(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1196,6 +1203,7 @@ fn parse_span_status_param(s: &str) -> Option<SpanStatusCode> {
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1250,6 +1258,7 @@ pub async fn get_trace(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1356,6 +1365,7 @@ pub async fn query_logs(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1402,6 +1412,7 @@ pub async fn list_insights(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1438,6 +1449,7 @@ pub async fn get_health(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1476,6 +1488,7 @@ pub async fn get_quota(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1698,6 +1711,7 @@ pub async fn get_pipeline_history(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1745,6 +1759,7 @@ pub async fn get_ingest_errors(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1846,6 +1861,7 @@ pub async fn query_genai_traces(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2086,6 +2102,7 @@ fn redact_unreadable_projects(
         (status = 403, description = "Insufficient permissions or deployment token",
          body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2169,6 +2186,7 @@ pub async fn get_cross_project_trace_siblings(
         (status = 403, description = "Insufficient permissions or deployment token",
          body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]

@@ -24,6 +24,18 @@ pub enum InboundError {
         domain: String,
     },
 
+    /// The caller does not administer the instance and no link lets the
+    /// project use the domain. An ID that does not exist is reported the same
+    /// way, so the answer says nothing about which domains there are.
+    #[error(
+        "Project {project_id} may not add addresses on receiving domain {inbound_domain_id}: an \
+         administrator must link the domain to the project first"
+    )]
+    DomainNotLinked {
+        inbound_domain_id: i32,
+        project_id: i32,
+    },
+
     #[error("Email domain {domain_id} not found")]
     EmailDomainNotFound { domain_id: i32 },
 
@@ -79,6 +91,44 @@ pub enum InboundError {
         reason: String,
     },
 
+    /// The sweep for messages without a notification could not list the
+    /// bucket.
+    #[error("Could not list the stored messages in s3://{bucket}: {reason}")]
+    BucketList { bucket: String, reason: String },
+
+    #[error(
+        "Stored object s3://{bucket}/{key} does not start with the headers SES writes for \
+         message {ses_message_id}, so it is not taken in"
+    )]
+    NotStoredBySes {
+        bucket: String,
+        key: String,
+        ses_message_id: String,
+    },
+
+    /// Nothing SES wrote says who a stored message was for, and what the
+    /// sender wrote is no proof.
+    #[error(
+        "SES did not record which address the stored message s3://{bucket}/{key} was sent to, so \
+         no project was given it"
+    )]
+    RecipientUnknown { bucket: String, key: String },
+
+    /// A stored message for an address created at about the same time. S3's
+    /// clock says when the message came, this host's when the address was
+    /// made, so which was first is not known.
+    #[error(
+        "Stored message s3://{bucket}/{key} arrived within {minutes} minutes of the creation of \
+         receiving address {address_id}, so it may have been sent to someone who had the address \
+         before; that address does not get it"
+    )]
+    AddressTooNew {
+        bucket: String,
+        key: String,
+        address_id: i32,
+        minutes: i64,
+    },
+
     #[error("Invalid SES receipt notification: {reason}")]
     InvalidNotification { reason: String },
 
@@ -118,11 +168,36 @@ impl InboundError {
             access_denied,
         }
     }
+
+    /// S3 did not list or read the bucket. A later run tries again, so one
+    /// such failure is a warning; the last one, and any other, is an error.
+    pub(crate) fn is_s3_failure(&self) -> bool {
+        matches!(self, Self::MessageFetch { .. } | Self::BucketList { .. })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failure_of_s3_is_tried_again_quietly() {
+        let (bucket, key) = ("mail".to_string(), "mail/1".to_string());
+        assert!(InboundError::MessageFetch {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            reason: "timeout".to_string(),
+        }
+        .is_s3_failure());
+        assert!(InboundError::BucketList {
+            bucket: bucket.clone(),
+            reason: "AccessDenied".to_string(),
+        }
+        .is_s3_failure());
+        assert!(!InboundError::RecipientUnknown { bucket, key }.is_s3_failure());
+        let database = InboundError::Database(sea_orm::DbErr::Custom("down".to_string()));
+        assert!(!database.is_s3_failure());
+    }
 
     #[test]
     fn access_denied_names_the_iam_action_to_grant() {

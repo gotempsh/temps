@@ -10,6 +10,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use bollard::Docker;
+use temps_docker_util::image_user::{
+    fetch_container_path, read_identity_files, resolve_image_user, IdentityFilesNeeded,
+    ImageFileError, ImageIdentity, ImageUserError,
+};
 use tracing::warn;
 
 /// Resolve the persistent root directory for materialized secret files.
@@ -271,41 +275,254 @@ pub fn parse_numeric_user_spec(spec: &str) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
+/// Why the owner of an image's secret files could not be decided.
+///
+/// Each case refuses the container instead of falling back to root: files
+/// owned by root with mode 0400 cannot be read by an image that runs as
+/// another user, and an image whose named user its own account files do
+/// not hold would not start anyway (Docker resolves `USER` from them).
+#[derive(Debug, thiserror::Error)]
+pub enum ImageOwnerError {
+    #[error(
+        "inspecting image '{image}' to find the user its secret files must belong to failed: \
+         {source}"
+    )]
+    Inspect {
+        image: String,
+        #[source]
+        source: bollard::errors::Error,
+    },
+    #[error(
+        "image '{image}' runs as USER '{user}', and the owner of its secret files cannot be \
+         set because its account files could not be read: {source}. Retry the deployment if \
+         the Docker daemon was busy, or use a numeric USER (for example USER 1000:1000)"
+    )]
+    AccountFiles {
+        image: String,
+        user: String,
+        #[source]
+        source: Box<AccountFilesError>,
+    },
+    #[error(
+        "image '{image}' runs as USER '{user}', which its own account files do not resolve, so \
+         the owner of its secret files cannot be set and Docker could not start it as that \
+         user: {source}. Add the user or group to the image or use a numeric USER (for \
+         example USER 1000:1000)"
+    )]
+    UnknownUser {
+        image: String,
+        user: String,
+        #[source]
+        source: ImageUserError,
+    },
+}
+
+/// Why an image's `/etc/passwd` and `/etc/group` could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountFilesError {
+    #[error("creating helper container {container} from image '{image}' failed: {source}")]
+    CreateHelper {
+        container: String,
+        image: String,
+        #[source]
+        source: bollard::errors::Error,
+    },
+    #[error("reading the account files of image '{image}' failed: {source}")]
+    Read {
+        image: String,
+        #[source]
+        source: ImageFileError,
+    },
+    #[error("reading the account files of image '{image}' timed out after {seconds}s")]
+    Timeout { image: String, seconds: u64 },
+    #[error("reading the account files of image '{image}' stopped before it finished: {source}")]
+    Interrupted {
+        image: String,
+        #[source]
+        source: tokio::task::JoinError,
+    },
+}
+
 /// The numeric `(uid, gid)` image `image` runs as, from its `Config.User`,
 /// so its secret files can be owned by that user.
 ///
-/// `(0, 0)` (Docker's default) when the image cannot be inspected or names
-/// a user that only the image's `/etc/passwd` could resolve; both cases are
-/// logged, since a nonroot image may then be unable to read its secrets.
-pub async fn image_owner(docker: &Docker, image: &str) -> (u32, u32) {
-    let inspect = match docker.inspect_image(image).await {
-        Ok(inspect) => inspect,
-        Err(e) => {
-            warn!(
-                "Failed to inspect image '{}' for secrets chown; defaulting to root: {}",
-                image, e
-            );
-            return (0, 0);
-        }
-    };
+/// A numeric `USER` (or none, root) is used as it is. A named user or group
+/// (`USER node`, `USER 1000:staff`) is resolved from the image's own
+/// `/etc/passwd` or `/etc/group`, reading only the file that part needs
+/// ([`account_files_needed`]): an image without the other one is as valid
+/// here as it is to Docker. When that is not possible the container is
+/// refused with the reason ([`ImageOwnerError`]), never given files its user
+/// cannot read.
+pub async fn image_owner(docker: &Docker, image: &str) -> Result<(u32, u32), ImageOwnerError> {
+    let inspect = docker
+        .inspect_image(image)
+        .await
+        .map_err(|source| ImageOwnerError::Inspect {
+            image: image.to_string(),
+            source,
+        })?;
     let user_spec = inspect
         .config
         .as_ref()
         .and_then(|c| c.user.as_deref())
         .unwrap_or("");
-    match parse_numeric_user_spec(user_spec) {
-        Some(pair) => pair,
-        None => {
+    if let Some(pair) = parse_numeric_user_spec(user_spec) {
+        return Ok(pair);
+    }
+    let files = image_account_files(docker, image, account_files_needed(user_spec)).await;
+    owner_from_account_files(image, user_spec, files)
+}
+
+/// The account files that decide the uid and gid of `spec`: `/etc/passwd`
+/// for a user given by name, `/etc/group` for a group given by name.
+fn account_files_needed(spec: &str) -> IdentityFilesNeeded {
+    let (user, group) = spec.trim().split_once(':').unwrap_or((spec.trim(), ""));
+    let named = |part: &str| !part.is_empty() && part.parse::<u32>().is_err();
+    IdentityFilesNeeded {
+        passwd: named(user),
+        group: named(group),
+    }
+}
+
+/// The owner of image `image`'s secret files for its named `user_spec`,
+/// from what reading its account files returned.
+pub fn owner_from_account_files(
+    image: &str,
+    user_spec: &str,
+    files: Result<ImageIdentity, AccountFilesError>,
+) -> Result<(u32, u32), ImageOwnerError> {
+    let files = files.map_err(|source| ImageOwnerError::AccountFiles {
+        image: image.to_string(),
+        user: user_spec.to_string(),
+        source: Box::new(source),
+    })?;
+    resolve_user_spec(user_spec, &files).map_err(|source| ImageOwnerError::UnknownUser {
+        image: image.to_string(),
+        user: user_spec.to_string(),
+        source,
+    })
+}
+
+/// How long reading an image's account files may take in all.
+const ACCOUNT_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How the helper container [`image_account_files`] creates is removed:
+/// forced (it was never started), with its anonymous volumes, which an
+/// image that declares a `VOLUME` gets on create and which would otherwise
+/// outlive it on every deployment.
+fn helper_remove_options() -> bollard::query_parameters::RemoveContainerOptions {
+    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+        .force(true)
+        .v(true)
+        .build()
+}
+
+/// Read the `needed` ones of `/etc/passwd` and `/etc/group` from image
+/// `image` (`None` for one the image does not have), through a container
+/// created from it and never started, removed on every path together with
+/// its anonymous volumes.
+///
+/// It runs as its own task, bounded by [`ACCOUNT_FILES_TIMEOUT`]: a caller
+/// that is cancelled (a cancelled deployment drops this future) stops
+/// waiting, and the container is still removed.
+pub async fn image_account_files(
+    docker: &Docker,
+    image: &str,
+    needed: IdentityFilesNeeded,
+) -> Result<ImageIdentity, AccountFilesError> {
+    let (docker, name) = (docker.clone(), image.to_string());
+    tokio::spawn(async move { read_and_remove_helper(&docker, &name, needed).await })
+        .await
+        .map_err(|source| AccountFilesError::Interrupted {
+            image: image.to_string(),
+            source,
+        })?
+}
+
+async fn read_and_remove_helper(
+    docker: &Docker,
+    image: &str,
+    needed: IdentityFilesNeeded,
+) -> Result<ImageIdentity, AccountFilesError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        "temps-account-files-{}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let config = bollard::models::ContainerCreateBody {
+        image: Some(image.to_string()),
+        // Never started: the entrypoint only has to make the create valid
+        // for an image that declares none.
+        entrypoint: Some(vec!["/temps-never-started".to_string()]),
+        cmd: Some(Vec::new()),
+        labels: Some(HashMap::from([
+            ("sh.temps.managed".to_string(), "true".to_string()),
+            ("sh.temps.purpose".to_string(), "account-files".to_string()),
+        ])),
+        network_disabled: Some(true),
+        ..Default::default()
+    };
+    let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
+        .name(&name)
+        .build();
+    let read = async {
+        docker
+            .create_container(Some(options), config)
+            .await
+            .map_err(|source| AccountFilesError::CreateHelper {
+                container: name.clone(),
+                image: image.to_string(),
+                source,
+            })?;
+        // Follows symbolic links: an image may keep its account files
+        // elsewhere and link to them (a Nix image links into its store).
+        read_identity_files(image, needed, |path| {
+            fetch_container_path(docker, &name, image, path)
+        })
+        .await
+        .map_err(|source| AccountFilesError::Read {
+            image: image.to_string(),
+            source,
+        })
+    };
+    let result = match tokio::time::timeout(ACCOUNT_FILES_TIMEOUT, read).await {
+        Ok(result) => result,
+        Err(_) => Err(AccountFilesError::Timeout {
+            image: image.to_string(),
+            seconds: ACCOUNT_FILES_TIMEOUT.as_secs(),
+        }),
+    };
+    if let Err(e) = docker
+        .remove_container(&name, Some(helper_remove_options()))
+        .await
+    {
+        // Not created at all is not a leak.
+        if !e.to_string().contains("No such container") {
             warn!(
-                "Image '{}' declares USER='{}' which is not numeric; \
-                 secrets will be owned by root and may be unreadable. \
-                 Use numeric UIDs (e.g. USER 1000:1000) for secrets \
-                 to work with this image.",
-                image, user_spec
+                "Failed to remove container {} after reading account files: {}",
+                name, e
             );
-            (0, 0)
         }
     }
+    result
+}
+
+/// Resolve a `USER` spec whose user or group is a name against an image's
+/// account files, with the lookup the microVM driver uses
+/// ([`resolve_image_user`]). An empty user (`:staff`) is root and an empty
+/// group (`app:`) is the user's own, as in [`parse_numeric_user_spec`].
+pub fn resolve_user_spec(spec: &str, files: &ImageIdentity) -> Result<(u32, u32), ImageUserError> {
+    let spec = spec.trim();
+    let spec = match spec.split_once(':') {
+        Some(("", group)) => format!("0:{group}"),
+        Some((user, "")) => user.to_string(),
+        _ => spec.to_string(),
+    };
+    resolve_image_user(&spec, files.passwd.as_deref(), files.group.as_deref())
+        .map(|user| (user.uid, user.gid))
 }
 
 /// The bind that mounts `dir` read-only at `/run/secrets`.
@@ -456,6 +673,612 @@ mod tests {
         write_secrets_to_host_dir(&dir, &secrets, None).unwrap();
         assert!(dir.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
+                          node:x:1000:1000:Linux User,,,:/home/node:/bin/sh\n\
+                          app:x:10001:10002::/app:/sbin/nologin\n";
+    const GROUP: &str = "root:x:0:\nstaff:x:50:\nnode:x:1000:\napp:x:10002:\n";
+
+    fn account_files(passwd: Option<&str>, group: Option<&str>) -> ImageIdentity {
+        ImageIdentity {
+            passwd: passwd.map(str::to_string),
+            group: group.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_named_user_resolves_from_the_images_account_files() {
+        let both = account_files(Some(PASSWD), Some(GROUP));
+        let passwd_only = account_files(Some(PASSWD), None);
+        let group_only = account_files(None, Some(GROUP));
+        for (spec, files, owner) in [
+            ("node", &both, (1000, 1000)),
+            // The primary group from passwd, not the uid.
+            ("app", &both, (10001, 10002)),
+            ("app:", &both, (10001, 10002)),
+            (" node:staff ", &both, (1000, 50)),
+            ("node:4242", &passwd_only, (1000, 4242)),
+            ("10001:staff", &both, (10001, 50)),
+            (":staff", &both, (0, 50)),
+            // Only the file the named part is in has to exist.
+            ("1000:staff", &group_only, (1000, 50)),
+            (":staff", &group_only, (0, 50)),
+            ("root:staff", &group_only, (0, 50)),
+        ] {
+            assert_eq!(resolve_user_spec(spec, files), Ok(owner), "{spec}");
+        }
+        // A name the files do not hold is not guessed, and a prefix of a
+        // name is not the name.
+        for (spec, files) in [
+            ("ghost", &both),
+            ("node:ghosts", &both),
+            ("node:staff", &passwd_only),
+            ("node:staff", &group_only),
+            ("nod", &both),
+        ] {
+            assert!(resolve_user_spec(spec, files).is_err(), "{spec}");
+        }
+    }
+
+    /// A hand-written `/etc/passwd` may stop after the gid; Docker takes the
+    /// missing fields as empty and starts the image.
+    #[test]
+    fn a_passwd_entry_without_its_last_fields_still_names_its_user() {
+        for line in ["app:x:10001:10002", "app:x:10001:10002:app"] {
+            assert_eq!(
+                resolve_user_spec("app", &account_files(Some(line), None)),
+                Ok((10001, 10002)),
+                "{line}"
+            );
+        }
+    }
+
+    /// `USER 1000:staff` needs `/etc/group` alone: an image without
+    /// `/etc/passwd` starts under Docker, so it gets its secret files too.
+    #[tokio::test]
+    async fn a_numeric_user_with_a_named_group_needs_no_passwd() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        fake.respond_archive("path=%2Fetc%2Fgroup", file_archive("group", GROUP));
+        let spec = "1000:staff";
+        let files = image_account_files(&fake.docker(), "app:1", account_files_needed(spec)).await;
+        assert_eq!(
+            owner_from_account_files("app:1", spec, files).unwrap(),
+            (1000, 50)
+        );
+    }
+
+    #[test]
+    fn only_the_account_files_a_user_needs_are_read() {
+        for (spec, passwd, group) in [
+            ("node", true, false),
+            ("node:4242", true, false),
+            ("node:staff", true, true),
+            ("1000:staff", false, true),
+            ("0:staff", false, true),
+            (" :staff ", false, true),
+        ] {
+            assert_eq!(
+                account_files_needed(spec),
+                IdentityFilesNeeded { passwd, group },
+                "{spec}"
+            );
+        }
+    }
+
+    /// A tar archive holding one symbolic link, as Docker returns for one.
+    fn link_archive(name: &str, target: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder.append_link(&mut header, name, target).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn file_archive(name: &str, text: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, name, text.as_bytes())
+            .unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    /// An image may link its account files elsewhere, absolutely or beside
+    /// them (Nix images do both). The user is found behind the links.
+    #[tokio::test]
+    async fn linked_account_files_are_followed() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        for (path, archive) in [
+            (
+                "%2Fetc%2Fpasswd",
+                link_archive("passwd", "/nix/store/accounts/passwd"),
+            ),
+            (
+                "%2Fnix%2Fstore%2Faccounts%2Fpasswd",
+                file_archive("passwd", PASSWD),
+            ),
+            ("%2Fetc%2Fgroup", link_archive("group", "group.real")),
+            ("%2Fetc%2Fgroup.real", file_archive("group.real", GROUP)),
+        ] {
+            fake.respond_archive(&format!("path={path}"), archive);
+        }
+        let files = image_account_files(&fake.docker(), "app:1", IdentityFilesNeeded::ALL)
+            .await
+            .unwrap();
+        assert_eq!(files.passwd.as_deref(), Some(PASSWD));
+        assert_eq!(files.group.as_deref(), Some(GROUP));
+    }
+
+    /// Links that lead back to themselves end in an error naming the file,
+    /// and a link to nothing is a missing file.
+    #[tokio::test]
+    async fn account_file_links_that_reach_no_file_are_refused() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        fake.respond_archive("path=%2Fetc%2Fpasswd", link_archive("passwd", "passwd"));
+        assert!(matches!(
+            image_account_files(&fake.docker(), "app:1", account_files_needed("node")).await,
+            Err(AccountFilesError::Read {
+                source: ImageFileError::SymlinkLoop { path, .. },
+                ..
+            }) if path == "/etc/passwd"
+        ));
+
+        fake.respond_archive("path=%2Fetc%2Fpasswd", link_archive("passwd", "/gone"));
+        let files =
+            image_account_files(&fake.docker(), "app:1", account_files_needed("node")).await;
+        assert_eq!(files.as_ref().unwrap(), &ImageIdentity::default());
+        let error = owner_from_account_files("app:1", "node", files).unwrap_err();
+        assert!(
+            error.to_string().contains("the image has no such file"),
+            "{error}"
+        );
+    }
+
+    /// A named user that cannot be resolved refuses the container with the
+    /// reason, never root: root-owned 0400 files are unreadable to it.
+    #[test]
+    fn a_named_user_that_cannot_be_resolved_is_refused_not_given_root() {
+        let files = || Ok(account_files(Some(PASSWD), Some(GROUP)));
+        assert_eq!(
+            owner_from_account_files("app:1", "node", files()).unwrap(),
+            (1000, 1000)
+        );
+
+        let error = owner_from_account_files("app:1", "ghost", files()).unwrap_err();
+        assert!(
+            matches!(&error, ImageOwnerError::UnknownUser { image, user, .. }
+                if image == "app:1" && user == "ghost"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("numeric USER"), "{error}");
+
+        let unreadable = Err(AccountFilesError::Timeout {
+            image: "app:1".to_string(),
+            seconds: 20,
+        });
+        let error = owner_from_account_files("app:1", "node", unreadable).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ImageOwnerError::AccountFiles { source, .. }
+                    if matches!(**source, AccountFilesError::Timeout { .. })
+            ),
+            "{error:?}"
+        );
+        // The underlying error stays reachable, not only as text.
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("timed out after 20s"), "{error}");
+    }
+
+    /// The helper container is removed with its anonymous volumes, which an
+    /// image declaring a `VOLUME` gets on create.
+    #[test]
+    fn the_account_files_helper_is_removed_with_its_volumes() {
+        let options = helper_remove_options();
+        assert!(options.force);
+        assert!(options.v, "anonymous volumes of the helper must be removed");
+    }
+
+    /// A cancelled deployment drops the lookup while its helper container
+    /// exists. The container is removed all the same.
+    #[tokio::test]
+    async fn a_cancelled_lookup_still_removes_its_helper() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        let docker = fake.docker();
+        tokio::select! {
+            biased;
+            () = async {
+                while fake.creates().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+            _ = image_account_files(&docker, "app:1", IdentityFilesNeeded::ALL) => panic!("finished before it was cancelled"),
+        }
+        let helper = fake.creates()[0].name.clone().expect("the helper's name");
+        let removal = async {
+            loop {
+                let calls = fake.calls();
+                if let Some(call) = calls.into_iter().find(|call| call.method == "DELETE") {
+                    return call;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let call = tokio::time::timeout(std::time::Duration::from_secs(10), removal)
+            .await
+            .expect("the helper is removed after the lookup is cancelled");
+        assert_eq!(call.path, format!("/containers/{helper}"));
+        assert!(call.query.contains("v=true"), "{}", call.query);
+    }
+
+    /// An image whose `USER` is a name (`USER nobody`) gets its secret files
+    /// owned by that user's uid and gid, not root's, so it can read them.
+    #[tokio::test]
+    async fn a_named_non_root_image_user_owns_its_secrets() {
+        use futures::StreamExt;
+        let Ok(docker) = Docker::connect_with_defaults() else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let base = "busybox:1.36";
+        let mut pull = docker.create_image(
+            Some(
+                bollard::query_parameters::CreateImageOptionsBuilder::default()
+                    .from_image(base)
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(step) = pull.next().await {
+            step.expect("pull busybox");
+        }
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        );
+        let source = format!("temps-named-user-src-{suffix}");
+        let repo = format!("temps-named-user-test-{suffix}");
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                        .name(&source)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(base.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source container");
+        let committed = docker
+            .commit_container(
+                bollard::query_parameters::CommitContainerOptionsBuilder::default()
+                    .container(&source)
+                    .repo(&repo)
+                    .tag("latest")
+                    .changes("USER nobody")
+                    .build(),
+                bollard::models::ContainerConfig::default(),
+            )
+            .await;
+        let image = format!("{repo}:latest");
+        // Kept as a result until the source container and the image are
+        // removed: a panic here would leave them behind.
+        let owner = match committed {
+            Ok(_) => Some(image_owner(&docker, &image).await),
+            Err(e) => {
+                println!("commit failed: {e}");
+                None
+            }
+        };
+        let _ = docker
+            .remove_container(
+                &source,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .build(),
+                ),
+            )
+            .await;
+        let _ = docker
+            .remove_image(
+                &image,
+                None::<bollard::query_parameters::RemoveImageOptions>,
+                None,
+            )
+            .await;
+        let owner = owner.map(|resolved| match resolved {
+            Ok(owner) => owner,
+            Err(e) => panic!("resolve the image's owner: {e}"),
+        });
+        // busybox: nobody:x:65534:65534
+        assert_eq!(owner, Some((65534, 65534)));
+        // The helper container is gone.
+        let leftovers = docker
+            .list_containers(Some(
+                bollard::query_parameters::ListContainersOptionsBuilder::default()
+                    .all(true)
+                    .filters(&HashMap::from([(
+                        "name".to_string(),
+                        vec![format!("temps-account-files-{}-", std::process::id())],
+                    )]))
+                    .build(),
+            ))
+            .await
+            .expect("list containers");
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// Runs `cmd` in a new container from `image`, with `binds`, as the
+    /// image's own `USER`, and returns its exit code and output. The
+    /// container is removed whatever happens.
+    async fn run_to_exit(
+        docker: &Docker,
+        name: &str,
+        image: &str,
+        cmd: Vec<String>,
+        binds: Vec<String>,
+    ) -> Result<(i64, String), bollard::errors::Error> {
+        use futures::StreamExt;
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                        .name(name)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(image.to_string()),
+                    cmd: Some(cmd),
+                    host_config: Some(bollard::models::HostConfig {
+                        binds: Some(binds),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let outcome = async {
+            docker
+                .start_container(
+                    name,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await?;
+            let code = match docker
+                .wait_container(
+                    name,
+                    None::<bollard::query_parameters::WaitContainerOptions>,
+                )
+                .next()
+                .await
+            {
+                Some(Ok(done)) => done.status_code,
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code,
+                Some(Err(e)) => return Err(e),
+                None => -1,
+            };
+            let mut output = String::new();
+            let mut logs = docker.logs(
+                name,
+                Some(
+                    bollard::query_parameters::LogsOptionsBuilder::default()
+                        .stdout(true)
+                        .stderr(true)
+                        .build(),
+                ),
+            );
+            while let Some(chunk) = logs.next().await {
+                output.push_str(&chunk?.to_string());
+            }
+            Ok((code, output))
+        }
+        .await;
+        let _ = docker
+            .remove_container(name, Some(helper_remove_options()))
+            .await;
+        outcome
+    }
+
+    /// End to end: an image whose `USER` is a name reads the secret file
+    /// delivered to it, through files that stay owner-only (`0400` in a
+    /// `0700` directory) rather than the world-readable fallback.
+    ///
+    /// The named user is given this process's own uid and gid, so the chown
+    /// succeeds without root and the strict modes are what the container
+    /// sees. Linux only: there the daemon shares this host's filesystem and
+    /// its ownership unchanged, which a desktop VM's file sharing does not.
+    #[tokio::test]
+    async fn a_named_non_root_image_user_reads_its_owner_only_secret_file() {
+        use futures::StreamExt;
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if !cfg!(target_os = "linux") {
+            println!("host ownership reaches the container unchanged only on Linux, skipping");
+            return;
+        }
+
+        let Ok(docker) = Docker::connect_with_defaults() else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let base = "busybox:1.36";
+        let mut pull = docker.create_image(
+            Some(
+                bollard::query_parameters::CreateImageOptionsBuilder::default()
+                    .from_image(base)
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(step) = pull.next().await {
+            step.expect("pull busybox");
+        }
+
+        let root = TempDir::new().expect("temp dir");
+        let meta = fs::metadata(root.path()).expect("temp dir metadata");
+        // As root any owner can be set; use one that is not root's.
+        let (uid, gid) = if meta.uid() == 0 {
+            (10001, 10001)
+        } else {
+            (meta.uid(), meta.gid())
+        };
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        );
+        let source = format!("temps-secret-read-src-{suffix}");
+        let repo = format!("temps-secret-read-test-{suffix}");
+        let image = format!("{repo}:latest");
+
+        // An image with a named user `app` holding that uid and gid, reusing
+        // the image's group of that gid if it has one.
+        let script = format!(
+            "g=$(awk -F: '$3=={gid}{{print $1}}' /etc/group); \
+             if [ -z \"$g\" ]; then addgroup -g {gid} app && g=app; fi; \
+             adduser -D -H -G \"$g\" -u {uid} app"
+        );
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                        .name(&source)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(base.to_string()),
+                    cmd: Some(vec!["sh".into(), "-c".into(), script]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create image builder");
+        // From here every failure is kept as an error until the builder
+        // container, and later the committed image, are removed: a panic
+        // before then would leave them behind.
+        let built: Result<i64, String> = async {
+            docker
+                .start_container(
+                    &source,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await
+                .map_err(|e| format!("start image builder: {e}"))?;
+            match docker
+                .wait_container(
+                    &source,
+                    None::<bollard::query_parameters::WaitContainerOptions>,
+                )
+                .next()
+                .await
+            {
+                Some(Ok(done)) => Ok(done.status_code),
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
+                    Ok(code)
+                }
+                other => Err(format!("waiting for the image builder failed: {other:?}")),
+            }
+        }
+        .await;
+        let committed = match built {
+            Ok(0) => Some(
+                docker
+                    .commit_container(
+                        bollard::query_parameters::CommitContainerOptionsBuilder::default()
+                            .container(&source)
+                            .repo(&repo)
+                            .tag("latest")
+                            .changes("USER app")
+                            .build(),
+                        bollard::models::ContainerConfig::default(),
+                    )
+                    .await,
+            ),
+            _ => None,
+        };
+        let _ = docker
+            .remove_container(&source, Some(helper_remove_options()))
+            .await;
+        match built {
+            Ok(0) => {}
+            Ok(code) => {
+                println!("could not add a user with uid {uid} to {base} (exit {code}), skipping");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        if let Some(Err(e)) = committed {
+            panic!("commit the image with a named user: {e}");
+        }
+
+        let outcome: Result<_, String> = async {
+            let owner = image_owner(&docker, &image)
+                .await
+                .map_err(|e| format!("resolve the image's owner: {e}"))?;
+            let dir = root.path().join("app-production-1");
+            let files = HashMap::from([("API_TOKEN".to_string(), "tok-7f3a9c".to_string())]);
+            write_secrets_to_host_dir(&dir, &files, Some(owner))
+                .map_err(|e| format!("write secrets: {e}"))?;
+            let mode = |path: &std::path::Path| {
+                fs::metadata(path)
+                    .map(|meta| meta.permissions().mode() & 0o777)
+                    .map_err(|e| format!("metadata of {}: {e}", path.display()))
+            };
+            let dir_mode = mode(&dir)?;
+            let file_mode = mode(&dir.join("API_TOKEN"))?;
+            let read = run_to_exit(
+                &docker,
+                &format!("temps-secret-read-{suffix}"),
+                &image,
+                vec!["cat".into(), "/run/secrets/API_TOKEN".into()],
+                vec![secrets_bind(&dir)],
+            )
+            .await
+            .map_err(|e| format!("run the reader: {e}"))?;
+            Ok((owner, dir_mode, file_mode, read))
+        }
+        .await;
+        let _ = docker
+            .remove_image(
+                &image,
+                None::<bollard::query_parameters::RemoveImageOptions>,
+                None,
+            )
+            .await;
+
+        let (owner, dir_mode, file_mode, (code, output)) = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(owner, (uid, gid), "the named user's uid and gid");
+        assert_eq!(dir_mode, 0o700, "owner-only directory, not the fallback");
+        assert_eq!(file_mode, 0o400, "owner-only file, not the fallback");
+        assert_eq!(code, 0, "the reader exited with {code}: {output}");
+        assert_eq!(output.trim(), "tok-7f3a9c");
     }
 
     #[test]

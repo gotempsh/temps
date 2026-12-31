@@ -112,6 +112,12 @@ pub fn postgres_cluster_member_container_name(name: &str, ordinal: i32) -> Strin
     format!("postgres-{name}-{ordinal}")
 }
 
+/// Container name of the failover monitor of the PostgreSQL HA cluster named
+/// `name`.
+pub fn postgres_cluster_monitor_container_name(name: &str) -> String {
+    format!("postgres-{name}-monitor")
+}
+
 /// Container name of a service named `name`. The single derivation shared by
 /// the engine and anything that must find its container without an instance.
 pub fn redis_container_name(name: &str) -> String {

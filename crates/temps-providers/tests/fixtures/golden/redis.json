@@ -26,6 +26,18 @@
         "Timeout": 5000000000
       },
       "HostConfig": {
+        "CapAdd": [
+          "CHOWN",
+          "DAC_OVERRIDE",
+          "FOWNER",
+          "KILL",
+          "SETGID",
+          "SETPCAP",
+          "SETUID"
+        ],
+        "CapDrop": [
+          "ALL"
+        ],
         "Init": true,
         "LogConfig": {
           "Config": {
@@ -59,6 +71,9 @@
       },
       "Image": "ghcr.io/gotempsh/redis-walg:8-trixie",
       "Labels": {
+        "sh.temps.environment": "",
+        "sh.temps.kind": "",
+        "sh.temps.owner_id": "",
         "temps.env_overrides": "",
         "temps.service_name": "golden",
         "temps.service_type": "redis"

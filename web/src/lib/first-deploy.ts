@@ -51,16 +51,26 @@ export function hasCompletedDeployment(
   return statistics?.has_completed_deployment === true
 }
 
-export type FirstDeployPhase = 'in_progress' | 'succeeded' | 'failed'
+export type FirstDeployPhase = 'in_progress' | 'succeeded' | 'paused' | 'failed'
 
-/** Collapse a deployment status into the three states the guide shows. */
+/**
+ * Collapse a deployment status into the states the guide shows. The server
+ * writes `pending`, `running` and `built` on the way, then one of the ends
+ * below. A status this version does not know counts as still going.
+ */
 export function firstDeployPhase(status: string | undefined): FirstDeployPhase {
   switch (status) {
+    // `deployed`: live again after someone paused and resumed it.
     // `superseded`: a later deployment replaced it, which only happens after
     // it went live.
     case 'completed':
+    case 'deployed':
     case 'superseded':
       return 'succeeded'
+    // It went live, and someone stopped it until they resume it: nothing of
+    // the deployment is left to wait for.
+    case 'paused':
+      return 'paused'
     case 'failed':
     case 'cancelled':
     case 'stopped':

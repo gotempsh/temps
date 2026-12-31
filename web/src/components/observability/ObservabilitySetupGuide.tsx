@@ -12,7 +12,9 @@ import {
 } from '@/components/onboarding/SetupGuide'
 import { Button } from '@/components/ui/button'
 import { CodeBlock } from '@/components/ui/code-block'
+import { IdentityModeGate } from '@/components/project/IdentityModeGate'
 import { CopySetupPromptButton } from '@/components/project/setup/PlainHttpSetup'
+import { useCookielessTracker } from '@/components/project/use-cookieless-tracker'
 import {
   analyticsSnippets,
   errorSnippets,
@@ -52,7 +54,9 @@ export function ObservabilitySetupGuide({
       </Link>
     </Button>
   )
-  const guide = guides[kind](setupLink, service?.id)
+  // The id in scope, not the loaded service's: the analytics snippets read
+  // the service's identity mode without waiting for its details.
+  const guide = guides[kind](setupLink, projectId ?? service?.id)
   return (
     <SetupGuide
       title={guide.title}
@@ -71,11 +75,29 @@ export function ObservabilitySetupGuide({
 
 type Guide = { title: string; description: string; steps: SetupGuideStep[] }
 
+/**
+ * The analytics snippets, for the chosen service's identity mode once it is
+ * read (never the fallback: a persistent service would get a tracker that
+ * stores nothing). With no service chosen, the new-project default,
+ * cookieless.
+ */
+function AnalyticsSnippetTabs({ projectId }: { projectId?: number }) {
+  const identity = useCookielessTracker(projectId ?? 0, projectId !== undefined)
+  if (projectId === undefined) {
+    return <SnippetTabs snippets={analyticsSnippets(true)} />
+  }
+  return (
+    <IdentityModeGate identity={identity}>
+      <SnippetTabs snippets={analyticsSnippets(identity.cookieless)} />
+    </IdentityModeGate>
+  )
+}
+
 const guides: Record<
   ObservabilityKind,
   (setupLink: (label: string) => ReactNode, projectId?: number) => Guide
 > = {
-  analytics: (setupLink) => ({
+  analytics: (setupLink, projectId) => ({
     title: 'No analytics yet',
     description: 'No visit arrived in the selected time range.',
     steps: [
@@ -88,7 +110,7 @@ const guides: Record<
       {
         title: 'Add the analytics script to your site',
         caption: 'It records page views, sessions and visitors.',
-        content: <SnippetTabs snippets={analyticsSnippets} />,
+        content: <AnalyticsSnippetTabs projectId={projectId} />,
       },
       {
         title: 'Visit a page',

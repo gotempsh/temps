@@ -29,12 +29,13 @@ use temps_config::deployment_config::DeploymentConfigExt;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, DatabaseConnection, DbBackend, DbErr, EntityTrait,
-    FromQueryResult, Statement,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbBackend, DbErr,
+    EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, TransactionTrait,
 };
 use serde::Serialize;
 use temps_core::docker_socket_grant::DockerSocketGrant;
 use temps_entities::deployment_config::DeploymentConfig;
+use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
 use temps_entities::environment_workload_isolation::{self, EnvironmentWorkloadIsolation};
 use temps_entities::environment_workload_mode::EnvironmentWorkloadMode;
 use temps_entities::node_resource_settings::{self, NodeResourcePolicy, SystemReserved};
@@ -73,6 +74,13 @@ pub enum WorkloadPlacementError {
 
     #[error("Node {node_id} not found")]
     NodeNotFound { node_id: i32 },
+
+    #[error(
+        "Environment {environment_id} delivers credentials as files, and a microVM cannot mount \
+         files under /run/secrets yet. Set its credential delivery back to env before setting \
+         its workload isolation to micro_vm"
+    )]
+    FileDeliveryNeedsProcess { environment_id: i32 },
 
     #[error("Invalid placement settings: {message}")]
     Validation { message: String },
@@ -1032,12 +1040,12 @@ impl WorkloadPlacementService {
         Ok(previous)
     }
 
-    async fn environment_isolation_row(
-        &self,
+    async fn isolation_row<C: sea_orm::ConnectionTrait>(
+        db: &C,
         environment_id: i32,
     ) -> Result<environment_workload_isolation::Model, WorkloadPlacementError> {
         environment_workload_isolation::Entity::find_by_id(environment_id)
-            .one(self.db.as_ref())
+            .one(db)
             .await
             .map_err(db_error("reading the environment's workload isolation"))?
             .filter(|environment| environment.deleted_at.is_none())
@@ -1049,30 +1057,57 @@ impl WorkloadPlacementService {
         &self,
         environment_id: i32,
     ) -> Result<EnvironmentWorkloadIsolation, WorkloadPlacementError> {
-        Ok(self
-            .environment_isolation_row(environment_id)
+        Ok(Self::isolation_row(self.db.as_ref(), environment_id)
             .await?
             .workload_isolation)
     }
 
     /// Set the environment's isolation; returns the previous one. Only
     /// `enforce` deployments honour it; `process` is the rollback.
+    ///
+    /// Changing to `micro_vm` is refused while the environment delivers its
+    /// credentials as files, the counterpart of
+    /// [`credential_delivery::file_unsupported`]: a microVM cannot mount them,
+    /// so its next deployment would fail. Both setters lock the environment's
+    /// row first, so neither can miss the other's write.
+    ///
+    /// [`credential_delivery::file_unsupported`]: crate::services::credential_delivery::file_unsupported
     pub async fn set_environment_workload_isolation(
         &self,
         environment_id: i32,
         isolation: EnvironmentWorkloadIsolation,
     ) -> Result<EnvironmentWorkloadIsolation, WorkloadPlacementError> {
-        let row = self.environment_isolation_row(environment_id).await?;
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(db_error("starting the workload isolation change"))?;
+        let environment = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::DeletedAt.is_null())
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(db_error("locking the environment"))?
+            .ok_or(WorkloadPlacementError::EnvironmentNotFound { environment_id })?;
+        let row = Self::isolation_row(&txn, environment_id).await?;
         let previous = row.workload_isolation;
         if previous != isolation {
+            if isolation == EnvironmentWorkloadIsolation::MicroVm
+                && environment.credential_delivery == EnvironmentCredentialDelivery::File
+            {
+                return Err(WorkloadPlacementError::FileDeliveryNeedsProcess { environment_id });
+            }
             let mut active: environment_workload_isolation::ActiveModel = row.into();
             active.workload_isolation = Set(isolation);
             active.updated_at = Set(Utc::now());
             active
-                .update(self.db.as_ref())
+                .update(&txn)
                 .await
                 .map_err(db_error("writing the environment's workload isolation"))?;
         }
+        txn.commit()
+            .await
+            .map_err(db_error("committing the environment's workload isolation"))?;
         Ok(previous)
     }
 
@@ -2758,6 +2793,65 @@ mod tests {
             Some(vec![CONTROL_PLANE_NODE_ID]),
             "{placed:?}"
         );
+
+        // File delivery and microVMs exclude each other in both directions.
+        service
+            .set_environment_workload_isolation(
+                environment.id,
+                EnvironmentWorkloadIsolation::Process,
+            )
+            .await
+            .expect("back to process");
+        let delivery =
+            crate::services::credential_delivery::EnvironmentCredentialDeliveryService::new(
+                db.clone(),
+            );
+        delivery
+            .set_mode(
+                project.id,
+                environment.id,
+                EnvironmentCredentialDelivery::File,
+            )
+            .await
+            .expect("a process environment may deliver files");
+        let refused = service
+            .set_environment_workload_isolation(
+                environment.id,
+                EnvironmentWorkloadIsolation::MicroVm,
+            )
+            .await
+            .expect_err("files cannot reach a microVM");
+        assert!(
+            matches!(
+                refused,
+                WorkloadPlacementError::FileDeliveryNeedsProcess { environment_id }
+                    if environment_id == environment.id
+            ),
+            "{refused}"
+        );
+        assert_eq!(
+            service
+                .environment_workload_isolation(environment.id)
+                .await
+                .expect("read after the refusal"),
+            EnvironmentWorkloadIsolation::Process,
+            "the refused write stored nothing"
+        );
+        delivery
+            .set_mode(
+                project.id,
+                environment.id,
+                EnvironmentCredentialDelivery::Env,
+            )
+            .await
+            .expect("back to env");
+        service
+            .set_environment_workload_isolation(
+                environment.id,
+                EnvironmentWorkloadIsolation::MicroVm,
+            )
+            .await
+            .expect("micro_vm is available again");
 
         let missing = service
             .set_environment_workload_isolation(i32::MAX, EnvironmentWorkloadIsolation::MicroVm)

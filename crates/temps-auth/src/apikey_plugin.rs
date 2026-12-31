@@ -11,14 +11,15 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
-use tracing::debug;
+use temps_core::{CredentialLimitsProvider, CredentialLimitsSlot};
+use tracing::{debug, info, warn};
 use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
@@ -28,11 +29,18 @@ use crate::{
 };
 
 /// API Key Plugin for managing API key operations
-pub struct ApiKeyPlugin;
+pub struct ApiKeyPlugin {
+    /// The slot the credential services read their limits from, kept from
+    /// `register_services` so `initialize_plugin_services` can move a
+    /// provider another plugin registered into it.
+    credential_limits_slot: OnceLock<Arc<CredentialLimitsSlot>>,
+}
 
 impl ApiKeyPlugin {
     pub fn new() -> Self {
-        Self
+        Self {
+            credential_limits_slot: OnceLock::new(),
+        }
     }
 }
 
@@ -54,12 +62,41 @@ impl TempsPlugin for ApiKeyPlugin {
         Box::pin(async move {
             // Get required dependencies from the service registry
             let db = context.require_service::<sea_orm::DatabaseConnection>();
+            // Startup registers the slot before any plugin, so every service
+            // that issues credentials holds the same one.
+            let limits_slot = context.require_service::<CredentialLimitsSlot>();
+            let _ = self.credential_limits_slot.set(limits_slot.clone());
 
             // Create ApiKeyService
-            let apikey_service = Arc::new(ApiKeyService::new(db.clone()));
+            let apikey_service =
+                Arc::new(ApiKeyService::new(db.clone()).with_credential_limits(limits_slot));
             context.register_service(apikey_service.clone());
 
             debug!("API Key plugin services registered successfully");
+            Ok(())
+        })
+    }
+
+    fn initialize_plugin_services<'a>(
+        &'a self,
+        context: &'a PluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
+        Box::pin(async move {
+            // Every plugin has registered by now. Optional on purpose: with
+            // no provider the slot keeps answering with the defaults.
+            let Some(slot) = self.credential_limits_slot.get() else {
+                return Ok(());
+            };
+            if let Some(provider) = context.get_service::<dyn CredentialLimitsProvider>() {
+                if slot.set(provider) {
+                    info!("API keys and project tokens follow the limits a plugin provides");
+                } else {
+                    warn!(
+                        "A plugin registered credential limits, but limits were already in \
+                         force; the registered ones are ignored"
+                    );
+                }
+            }
             Ok(())
         })
     }
@@ -114,6 +151,14 @@ impl TempsPlugin for ApiKeyPlugin {
                 "/api-keys/ai-harness/status",
                 get(apikey_handler::get_ai_harness_status),
             )
+            .route(
+                "/api-keys/limits",
+                get(apikey_handler::get_credential_limits),
+            )
+            // A key that was created or rotated is always audited.
+            .layer(axum::middleware::from_fn(
+                temps_core::completed_writes::run_writes_to_completion,
+            ))
             .with_state(apikey_state);
 
         Some(PluginRoutes::new(temps_authz::never_for_plugins(
@@ -139,7 +184,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_apikey_plugin_default() {
-        let apikey_plugin = ApiKeyPlugin;
+        let apikey_plugin = ApiKeyPlugin::default();
         assert_eq!(apikey_plugin.name(), "apikey");
     }
 

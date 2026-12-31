@@ -207,7 +207,7 @@ pub(super) fn default_topology() -> String {
 }
 
 /// Request spec for a single cluster member.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterMemberRequest {
     /// Service-type-specific role (e.g., "monitor", "primary", "replica")
     pub role: String,
@@ -1097,6 +1097,10 @@ pub struct ServiceHealthSnapshot {
     /// The still-open (firing or acknowledged) down alarm for this service.
     /// Only looked up once the failure streak reaches the alert threshold.
     pub down_alarm: Option<ServiceDownAlarm>,
+    /// The project the service's down alarm is raised for (its first linked
+    /// project, as the health monitor picks it), so the destinations it
+    /// reports are the ones that alarm's routes reach.
+    pub alarm_project_id: Option<i32>,
 }
 
 /// The open `external_service_down` alarm raised by the health monitor.

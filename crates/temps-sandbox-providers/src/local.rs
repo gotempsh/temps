@@ -328,6 +328,13 @@ impl SandboxProvider for LocalSandboxProvider {
         true // Local provider is always available
     }
 
+    async fn default_image(
+        &self,
+        _config: &SandboxCreateConfig,
+    ) -> Result<Option<super::DefaultImage>, AgentError> {
+        Ok(None)
+    }
+
     async fn image_status(&self) -> Result<(bool, String), AgentError> {
         Ok((true, "local (no container)".to_string()))
     }

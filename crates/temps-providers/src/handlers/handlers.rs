@@ -9,7 +9,7 @@ use super::types::AppState;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -24,7 +24,7 @@ use temps_core::{
     },
     problemdetails::Problem,
 };
-use temps_providers_core::service_errors::worker_node_required;
+use temps_providers_core::service_errors::{service_operation_refused, worker_node_required};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
@@ -43,12 +43,13 @@ use crate::handlers::types::{
     AddClusterMemberRequest, AvailableContainerInfo, ClusterHealthReportResponse,
     ClusterMemberHealthResponse, ContinuousArchiveSourceResponse, CreateExternalServiceRequest,
     EnvironmentVariableInfo, ExternalServiceDetails, ExternalServiceInfo, HealthCheckEntryResponse,
-    ImportExternalServiceRequest, LinkServiceRequest, MigrateS3ServiceRequest, ProjectServiceInfo,
-    ProviderMetadata, RepointContinuousArchiveSourceRequest, RetryClusterRequest,
-    RuntimeCredentialsResponse, SensitiveValueResponse, ServiceDownAlertResponse,
-    ServiceHealthResponse, ServiceHealthStatusBatchResponse, ServiceHealthStatusEntryResponse,
-    ServiceMemberInfo, ServiceParameter, ServiceTypeInfo, ServiceTypeParametersQuery,
-    ServiceTypeRoute, UpdateExternalServiceRequest, UpgradeExternalServiceRequest,
+    ImportExternalServiceRequest, KeptVolumeInfo, LinkServiceRequest, MigrateS3ServiceRequest,
+    ProjectServiceInfo, ProviderMetadata, RemovalWithKeptVolumes,
+    RepointContinuousArchiveSourceRequest, RetryClusterRequest, RuntimeCredentialsResponse,
+    SensitiveValueResponse, ServiceDownAlertResponse, ServiceHealthResponse,
+    ServiceHealthStatusBatchResponse, ServiceHealthStatusEntryResponse, ServiceMemberInfo,
+    ServiceParameter, ServiceTypeInfo, ServiceTypeParametersQuery, ServiceTypeRoute,
+    UpdateExternalServiceRequest, UpgradeExternalServiceRequest,
 };
 use crate::services::{DatabaseProvisioningConfig, EnvironmentVariableOptions, SwitchoverStatus};
 use temps_core::AuditContext;
@@ -67,8 +68,12 @@ pub(crate) fn external_service_problem(
     error: &crate::services::ExternalServiceError,
     detail: String,
 ) -> Problem {
+    if let crate::services::ExternalServiceError::SourceRefused(refusal) = error {
+        return Problem::from(refusal);
+    }
     engine_problem(error)
         .or_else(|| worker_node_required(error))
+        .or_else(|| service_operation_refused(error))
         .or_else(|| missing_resource_problem(error))
         .or_else(|| data_safety_problem(error))
         .or_else(|| service_name_problem(error))
@@ -148,6 +153,16 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        // The settings need a new container and the service runs on a worker
+        // node: a 409 naming them, with nothing stored or stopped.
+        E::WorkerContainerFixed { service_id, .. } => Some(
+            conflict()
+                .title("Change Needs A New Container")
+                .detail(error.to_string())
+                .value("error_code", "WORKER_CONTAINER_FIXED")
+                .value("service_id", *service_id)
+                .build(),
+        ),
         // A database that belongs to the other side (a sandbox's to a
         // deployment, or the reverse) was left untouched: a 409 naming the
         // database and what to rename or remove.
@@ -157,6 +172,15 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .detail(error.to_string())
                 .value("error_code", "SANDBOX_NAMESPACE_CONFLICT")
                 .value("service_id", *service_id)
+                .build(),
+        ),
+        // Nothing was made with a key that is not the installation's: a 409
+        // saying what to do.
+        E::EncryptionKeyDoesNotFit { .. } => Some(
+            conflict()
+                .title("Encryption Key Does Not Fit")
+                .detail(error.to_string())
+                .value("error_code", "ENCRYPTION_KEY_DOES_NOT_FIT")
                 .build(),
         ),
         // Archiving the service cannot be set up (an HA cluster): a 409
@@ -169,10 +193,19 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        E::RestoreMayBeWriting { restore_run_id, .. } => Some(
+            conflict()
+                .title("Restore May Still Be Running")
+                .detail(error.to_string())
+                .value("error_code", "RESTORE_MAY_BE_WRITING")
+                .value("restore_run_id", *restore_run_id)
+                .build(),
+        ),
         // Every other condition keeps its own classification.
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
@@ -183,6 +216,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -210,9 +244,15 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -229,11 +269,13 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
+        | E::SettingsRefused(_)
         | E::Engine { .. } => None,
     }
 }
@@ -244,6 +286,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. } => Some(
@@ -254,13 +297,15 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
                 .build(),
         ),
         // Other conditions retain the worker, placement or handler classification.
-        E::ServiceNotFound { .. }
+        E::RestoreMayBeWriting { .. }
+        | E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }
         | E::ClusterMemberNotFound { .. }
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -274,6 +319,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -287,9 +333,15 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -300,6 +352,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
@@ -307,11 +360,13 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
+        | E::SettingsRefused(_)
         | E::Engine { .. }
         | E::NoSandboxAccessEngine { .. }
         | E::SandboxAccessUnsupported { .. }
@@ -345,11 +400,14 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::SwitchoverFailed { .. } => "Switchover Not Completed",
         // The monitor still lists the member: retrying finishes it.
         E::ClusterMemberRemovalIncomplete { .. } => "Cluster Member Removal Incomplete",
+        // Nothing was changed: the monitor has to answer first.
+        E::ClusterMemberRemovalNeedsMonitor { .. } => "Failover Monitor Unavailable",
         E::ClusterMemberRemovalUnconfirmed { .. } => "Cluster Member Removal Unconfirmed",
         E::ClusterClaimTakenOver { .. } => "Cluster Taken Over",
         E::ClusterClaimUnconfirmed { .. } => "Cluster Claim Unconfirmed",
         E::LockTimeout { .. } => "Service Busy",
         E::HealthcheckSettingsBusy { .. } => "Healthcheck Settings Busy",
+        E::SettingsRefused(refusal) => return Some(refusal.to_problem()),
         // The service's container cannot resolve the overlay address its
         // backup would use: the operator recreates it, nothing failed.
         E::ClusterDnsUnavailable { .. } => "Service Container Lacks Cluster DNS",
@@ -371,7 +429,9 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         // (and `worker_node_required` owns the two "no daemon" variants).
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
+        | E::RestoreMayBeWriting { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
@@ -382,6 +442,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -398,6 +459,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
@@ -410,13 +472,21 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
+        // Classified by `service_operation_refused`.
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::Engine { .. } => return None,
     };
@@ -506,9 +576,16 @@ async fn list_available_containers(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesRead);
 
+    let reach = import_reach(
+        &auth,
+        &temps_auth::Permission::ExternalServicesRead,
+        state.project_access_checker.as_deref(),
+    )
+    .await?;
+
     let containers = state
         .external_service_manager
-        .list_available_containers()
+        .list_available_containers(&reach)
         .await
         .map_err(|e| {
             error!("Failed to list available containers: {}", e);
@@ -556,6 +633,12 @@ async fn import_external_service(
     Json(request): Json<ImportExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesCreate);
+    let reach = import_reach(
+        &auth,
+        &temps_auth::Permission::ExternalServicesCreate,
+        state.project_access_checker.as_deref(),
+    )
+    .await?;
 
     // Convert handler-layer request to service-layer request
     let service_type =
@@ -576,12 +659,18 @@ async fn import_external_service(
 
     let service = state
         .external_service_manager
-        .import_service_for_user(service_request, auth.user_id())
+        .import_service_for_user(service_request, auth.user_id(), &reach)
         .await
         .map_err(|e| {
             error!("Failed to import service: {}", e);
             if let Some(problem) = engine_problem(&e).or_else(|| service_name_problem(&e)) {
                 return problem;
+            }
+            if let crate::services::ExternalServiceError::ImportContainerNotFound { .. } = &e {
+                return bad_request()
+                    .title("Container Not Found")
+                    .detail(e.to_string())
+                    .build();
             }
             bad_request()
                 .detail(format!("Failed to import service: {}", e))
@@ -664,7 +753,13 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .route("/external-services/{id}/members", post(add_cluster_member))
         .route(
             "/external-services/{id}/members/{member_id}",
-            get(get_cluster_member).delete(remove_cluster_member),
+            // A removal goes to its end when the client disconnects, so its
+            // audit entry is written then too.
+            get(get_cluster_member)
+                .delete(remove_cluster_member)
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route(
             "/external-services/{id}/members/{member_id}/promote",
@@ -890,6 +985,47 @@ async fn resolve_external_service_list_scope(
         })
 }
 
+/// Whose containers the caller may be offered and import: those of what its own
+/// service list shows, and no project outside its credential. A key or plugin
+/// limited to projects stays limited when an administrator made it.
+pub(super) async fn import_reach(
+    auth: &temps_auth::AuthContext,
+    permission: &temps_auth::Permission,
+    checker: Option<&dyn temps_core::ProjectAccessChecker>,
+) -> Result<crate::services::ImportReach, Problem> {
+    use crate::services::ImportReach;
+
+    let only = auth
+        .project_id()
+        .map(|project_id| vec![project_id])
+        .or_else(|| auth.delegated_project_filter(permission));
+    if auth.is_deployment_token() {
+        return Ok(ImportReach::Projects {
+            hidden: Vec::new(),
+            only,
+            user_id: None,
+        });
+    }
+    Ok(
+        match resolve_external_service_list_scope(auth, checker).await? {
+            ExternalServiceListScope::FleetWide if only.is_none() => ImportReach::Everything,
+            ExternalServiceListScope::FleetWide => ImportReach::Projects {
+                hidden: Vec::new(),
+                only,
+                user_id: auth.user_id_opt(),
+            },
+            ExternalServiceListScope::ProjectLinked {
+                hidden_project_ids,
+                creator_user_id,
+            } => ImportReach::Projects {
+                hidden: hidden_project_ids,
+                only,
+                user_id: Some(creator_user_id),
+            },
+        },
+    )
+}
+
 /// Get external service details
 #[utoipa::path(
     get,
@@ -965,7 +1101,8 @@ fn refuse_assistant_supplied_secrets(
     responses(
         (status = 201, description = "Service created successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
-        (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore"),
+        (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -1027,13 +1164,15 @@ async fn create_service(
     // away -- a closed page, a dropped connection, a client timeout -- cancels
     // only this wait, never a service half created or created but unlinked
     // and unaudited (#2503).
-    let creation = tokio::spawn(create_service_and_follow_up(
-        app_state.clone(),
-        auth.user_id(),
-        metadata,
-        engine,
-        target_project_id,
-        service_config,
+    let creation = tokio::spawn(temps_core::saves::note_for_caller(
+        create_service_and_follow_up(
+            app_state.clone(),
+            auth.user_id(),
+            metadata,
+            engine,
+            target_project_id,
+            service_config,
+        ),
     ));
     match creation.await {
         Ok(result) => result,
@@ -1296,6 +1435,11 @@ fn service_deleted_audit(
             .map(ToString::to_string)
             .collect(),
         unrevoked_credential_project_ids: deletion.unrevoked_credential_project_ids.clone(),
+        kept_volumes: deletion
+            .kept_volumes
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         rollback_reason,
     }
 }
@@ -1319,6 +1463,7 @@ async fn rollback_unlinked_service(
         Ok(deletion) => {
             if !deletion.orphaned_containers.is_empty()
                 || !deletion.unrevoked_credential_project_ids.is_empty()
+                || !deletion.kept_volumes.is_empty()
             {
                 let audit = service_deleted_audit(
                     context,
@@ -1362,7 +1507,8 @@ async fn rollback_unlinked_service(
         (status = 200, description = "Service updated successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "A major upgrade is in progress, or duplicate service names prevent safe resource control"),
+        (status = 409, description = "The new name, or the container name that goes with it, belongs to another service or an active restore, a major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1656,6 +1802,7 @@ pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -
     use crate::services::ExternalServiceError as E;
     match e {
         E::Engine { .. } => engine_problem(e),
+        E::SourceRefused(refusal) => Some(Problem::from(refusal)),
         E::UpgradeRejected { .. } => Some(bad_request().detail(e.to_string()).build()),
         E::ServiceNotFound { .. } => Some(not_found().detail(e.to_string()).build()),
         E::UpgradeInProgress { .. } => Some(conflict().detail(e.to_string()).build()),
@@ -1679,6 +1826,7 @@ pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -
         (status = 400, description = "Invalid request or upgrade not supported"),
         (status = 404, description = "Service not found"),
         (status = 409, description = "A major upgrade is already in progress, or duplicate service names prevent safe resource control"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1866,6 +2014,7 @@ pub struct DeleteServiceQuery {
     path = "/external-services/{id}",
     tag = "External Services",
     responses(
+        (status = 200, description = "Service deleted, but data volumes of its members were left in place because another service may use them; they are listed", body = RemovalWithKeptVolumes),
         (status = 204, description = "Service deleted successfully"),
         (status = 400, description = "Cannot delete: service is still linked to projects (pass unlink=true)"),
         (status = 401, description = "Authentication required"),
@@ -1953,6 +2102,16 @@ fn deletion_not_prepared(service_id: i32) -> Problem {
         .build()
 }
 
+/// The answer to a removal: 204, or 200 naming the volumes it `kept`, which
+/// nothing in Temps knows of from here on.
+fn removed(kept: impl IntoIterator<Item = crate::services::KeptVolume>) -> Response {
+    let kept_volumes: Vec<KeptVolumeInfo> = kept.into_iter().map(Into::into).collect();
+    if kept_volumes.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    Json(RemovalWithKeptVolumes { kept_volumes }).into_response()
+}
+
 /// Delete the service (and its links, if `unlink`), audit it and take it off
 /// the networks of the projects it was linked to.
 async fn delete_and_reconcile(
@@ -1962,7 +2121,7 @@ async fn delete_and_reconcile(
     unlinked_projects: Vec<i32>,
     user_id: i32,
     metadata: RequestMetadata,
-) -> Result<StatusCode, Problem> {
+) -> Result<Response, Problem> {
     let id = service.id;
     // So its down alarms can be matched to it after the deletion clears
     // their `service_id` (see `resolve_deleted_service_alarms`). Refused,
@@ -2049,20 +2208,23 @@ async fn delete_and_reconcile(
         app_state.application_network_reconciler.as_ref(),
         id,
         &unlinked_projects,
+        &deletion.kept_volumes,
     )
     .await?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(removed(deletion.kept_volumes))
 }
 
 /// Reconcile the application network of every project service `service_id`
 /// was unlinked from, attempting each one. Each project fails closed on its
 /// own (its workspaces are stopped when revocation cannot be confirmed); the
-/// error names every project whose reconciliation failed.
+/// error names every project whose reconciliation failed, and the volumes the
+/// deletion `kept`: the answer that would list them is not sent then.
 async fn reconcile_unlinked_projects(
     reconciler: Option<&Arc<dyn temps_core::ApplicationDataNetworkReconciler>>,
     service_id: i32,
     unlinked_projects: &[i32],
+    kept: &[crate::services::KeptVolume],
 ) -> Result<(), Problem> {
     let mut failures = Vec::new();
     for project_id in unlinked_projects {
@@ -2073,13 +2235,19 @@ async fn reconcile_unlinked_projects(
     if failures.is_empty() {
         return Ok(());
     }
-    Err(internal_server_error()
-        .detail(format!(
-            "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
-            if failures.len() == 1 { "one project" } else { "several projects" },
-            failures.join("; ")
-        ))
-        .build())
+    let mut detail = format!(
+        "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
+        if failures.len() == 1 { "one project" } else { "several projects" },
+        failures.join("; ")
+    );
+    if !kept.is_empty() {
+        let kept: Vec<String> = kept.iter().map(ToString::to_string).collect();
+        detail.push_str(&format!(
+            ". Data volumes were left in place because another service may use them: {}",
+            kept.join("; ")
+        ));
+    }
+    Err(internal_server_error().detail(detail).build())
 }
 
 /// Check service health
@@ -2189,6 +2357,19 @@ async fn get_cluster_health(
     Ok((StatusCode::OK, Json(body)))
 }
 
+/// What a service's down alarm carries (the project the health monitor
+/// raises it for, no environment, the alarm's source), so routes filtered on
+/// another project or kind of alert do not count as its destinations.
+fn down_alarm_scope(alarm_project_id: Option<i32>) -> temps_core::notifications::NotificationScope {
+    temps_core::notifications::NotificationScope {
+        project_id: alarm_project_id,
+        environment_id: None,
+        source: Some(
+            temps_alarms::alarm_service::AlarmType::ExternalServiceDown.notification_source(),
+        ),
+    }
+}
+
 /// Build the health response, adding the down-alert state once the failure
 /// streak has reached the alert threshold.
 async fn service_health_response(
@@ -2199,12 +2380,13 @@ async fn service_health_response(
     let reached_threshold =
         snap.consecutive_failures >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT;
     let alarm = snap.down_alarm.clone();
+    let scope = down_alarm_scope(snap.alarm_project_id);
     let mut response = ServiceHealthResponse::from(snap);
     if reached_threshold {
         let severity = crate::health_monitor::DOWN_ALERT_SEVERITY.as_str();
         let destinations = match app_state
             .notification_service
-            .destination_count(severity)
+            .destination_count(severity, &scope)
             .await
         {
             Ok(count) => count,
@@ -2607,26 +2789,29 @@ async fn list_service_health_statuses(
         })
         .unwrap_or_default();
 
-    // When `ids` is omitted, fall back to every service the user can see.
-    let ids = if ids.is_empty() {
-        match app_state.external_service_manager.list_services().await {
-            Ok(svcs) => svcs.into_iter().map(|s| s.id).collect::<Vec<_>>(),
-            Err(e) => {
-                return Err(external_service_problem(
-                    &e,
-                    format!("Failed to list services: {}", e),
-                ))
-            }
+    // The same services as `list_services` shows, whether or not `ids` names them.
+    let scope =
+        resolve_external_service_list_scope(&auth, app_state.project_access_checker.as_deref())
+            .await?;
+    let statuses = match scope {
+        ExternalServiceListScope::FleetWide => {
+            app_state
+                .external_service_manager
+                .list_health_statuses(&ids)
+                .await
         }
-    } else {
-        ids
+        ExternalServiceListScope::ProjectLinked {
+            hidden_project_ids,
+            creator_user_id,
+        } => {
+            app_state
+                .external_service_manager
+                .list_project_accessible_health_statuses(&ids, &hidden_project_ids, creator_user_id)
+                .await
+        }
     };
 
-    match app_state
-        .external_service_manager
-        .list_health_statuses(&ids)
-        .await
-    {
+    match statuses {
         Ok(entries) => Ok((
             StatusCode::OK,
             Json(ServiceHealthStatusBatchResponse {
@@ -2728,9 +2913,10 @@ async fn start_service(
     request_body = RetryClusterRequest,
     responses(
         (status = 200, description = "Cluster retry initiated", body = ExternalServiceInfo),
-        (status = 400, description = "Service is not a failed cluster"),
+        (status = 400, description = "Service is not a failed cluster; it is still being created; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service not found"),
+        (status = 409, description = "Another service has the container name of the monitor on its node, or too few member numbers are free"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -2805,9 +2991,9 @@ async fn retry_cluster(
     responses(
         (status = 202, description = "Cluster member provisioning started", body = ServiceMemberInfo),
         (status = 400, description = "Validation failed (wrong topology, status, or role)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added"),
         (status = 404, description = "Service or requested node not found"),
-        (status = 409, description = "The member cannot be placed as requested, or this process has no local Docker daemon"),
+        (status = 409, description = "The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added"),
         (status = 500, description = "Internal server error")
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -2915,18 +3101,28 @@ async fn get_cluster_member(
 ///
 /// Refuses to remove the monitor (singleton), the current primary
 /// (failover first), or any member if the cluster would drop below the
-/// 2-data-member quorum required for HA. Stops + removes the container,
-/// deletes the row, and drops the Tier-2 DNS record.
+/// 2-data-member quorum required for HA. Drops it from the failover monitor,
+/// then removes its container and data, deletes the row, and drops the
+/// Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
+///
+/// If the member's node is offline, its container and data are left there. They
+/// are removed once the node is back and the monitor no longer lists the member;
+/// if the node is deleted before that, they stay on the host and may be the newest
+/// data: delete them by hand only once the monitor answers and no longer lists the
+/// member, or once the whole service is deleted. If the monitor cannot be read
+/// either, a first request still removes the member (204) without its confirmation,
+/// and a repeat of an unfinished one answers 409.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
     tag = "External Services",
     responses(
+        (status = 200, description = "Cluster member removed, but its data volume was left in place because another service may use it; it is listed", body = RemovalWithKeptVolumes),
         (status = 204, description = "Cluster member removed"),
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "The member is still being provisioned"),
+        (status = 409, description = "The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2969,12 +3165,13 @@ async fn remove_cluster_member(
                 service_name,
                 member_id,
                 orphaned_container: removal.orphaned_container.map(|c| c.to_string()),
+                kept_volume: removal.kept_volume.as_ref().map(ToString::to_string),
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok(StatusCode::NO_CONTENT)
+            Ok(removed(removal.kept_volume))
         }
         Err(e) => {
             error!(
@@ -3002,9 +3199,9 @@ async fn remove_cluster_member(
     responses(
         (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"),
+        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed"),
         (status = 500, description = "Internal error")
     ),
     params(
@@ -3396,6 +3593,7 @@ async fn run_to_completion<T: Send + 'static>(
     service_id: i32,
     work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
 ) -> Result<T, Problem> {
+    let work = temps_core::saves::note_for_caller(work);
     tokio::spawn(work).await.map_err(|error| {
         error!(service_id, operation, error = %error, "service operation stopped unexpectedly");
         internal_server_error()
@@ -3831,18 +4029,33 @@ async fn get_service_by_slug(
     // No project_id/service-id to scope against here; a deployment token has no
     // business resolving services by global slug. Require user/API-key auth.
     deny_deployment_token!(auth);
-    let service = match app_state
-        .external_service_manager
-        .get_service_by_slug(&slug)
-        .await
-    {
-        Ok(service) => service,
-        Err(e) => {
-            return Err(not_found()
-                .detail(format!("Service not found: {}", e))
-                .build());
+    // Among the services `list_services` shows.
+    let scope =
+        resolve_external_service_list_scope(&auth, app_state.project_access_checker.as_deref())
+            .await?;
+    let found = match scope {
+        ExternalServiceListScope::FleetWide => {
+            app_state
+                .external_service_manager
+                .get_service_by_slug(&slug)
+                .await
+        }
+        ExternalServiceListScope::ProjectLinked {
+            hidden_project_ids,
+            creator_user_id,
+        } => {
+            app_state
+                .external_service_manager
+                .get_project_accessible_service_by_slug(&slug, &hidden_project_ids, creator_user_id)
+                .await
         }
     };
+    let service = found.map_err(|e| match e {
+        crate::services::ExternalServiceError::ServiceNotFoundBySlug { .. } => not_found()
+            .detail(format!("Service not found: {}", e))
+            .build(),
+        _ => external_service_problem(&e, format!("Failed to get service: {}", e)),
+    })?;
     // .ok_or_else(|| (StatusCode::NOT_FOUND, Json("Service not found")).into_response());
     match app_state
         .external_service_manager
@@ -4435,6 +4648,8 @@ async fn update_service_log_ingestion(
         UpdateExternalServiceRequest,
         UpgradeExternalServiceRequest,
         MigrateS3ServiceRequest,
+        RemovalWithKeptVolumes,
+        KeptVolumeInfo,
         crate::services::S3MigrationReport,
         RepointContinuousArchiveSourceRequest,
         ContinuousArchiveSourceResponse,
@@ -4557,6 +4772,10 @@ mod tests {
                 legacy_container_name: None,
             }],
             unrevoked_credential_project_ids: vec![3],
+            kept_volumes: vec![crate::services::KeptVolume {
+                volume_name: "postgres-orders-1_data".to_string(),
+                node_id: None,
+            }],
         };
         let audit = service_deleted_audit(
             context.clone(),
@@ -4572,6 +4791,10 @@ mod tests {
             "'s3-assets' on node 'worker-4' (id 4)"
         );
         assert_eq!(json["unrevoked_credential_project_ids"][0], 3);
+        assert_eq!(
+            json["kept_volumes"][0],
+            "'postgres-orders-1_data' on the control plane"
+        );
         assert_eq!(json["rollback_reason"], "could not link it to project 3");
 
         let clean = service_deleted_audit(
@@ -4586,6 +4809,7 @@ mod tests {
         for field in [
             "orphaned_containers",
             "unrevoked_credential_project_ids",
+            "kept_volumes",
             "rollback_reason",
         ] {
             assert!(json.get(field).is_none(), "{field} omitted: {json}");
@@ -4645,6 +4869,107 @@ mod tests {
                 "{method} {path} does not declare a 400"
             );
         }
+    }
+
+    /// These refuse a service whose container name another one has.
+    #[test]
+    fn handlers_that_can_refuse_a_container_name_declare_the_409() {
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        for (method, path) in [
+            ("post", "/external-services"),
+            ("post", "/external-services/import"),
+            ("put", "/external-services/{id}"),
+            ("post", "/external-services/{id}/retry"),
+        ] {
+            let conflict = &spec["paths"][path][method]["responses"]["409"]["description"];
+            assert!(
+                conflict
+                    .as_str()
+                    .is_some_and(|text| text.contains("container")),
+                "{method} {path}: {conflict}"
+            );
+        }
+    }
+
+    /// The clean-up before the rebuild can end halfway, and a refusal then looks
+    /// like one from before it.
+    #[test]
+    fn a_refused_retry_does_not_promise_that_nothing_was_removed() {
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        let answers = &spec["paths"]["/external-services/{id}/retry"]["post"]["responses"];
+        for status in ["400", "409"] {
+            let text = answers[status]["description"].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{status}");
+            assert!(!text.contains("nothing was"), "{status}: {text}");
+        }
+        assert!(answers["400"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("may already have been removed")));
+    }
+
+    /// Other work on the cluster refuses a Retry as `ParameterValidationFailed`
+    /// (`ClusterWorkConflict::refusing_retry`), which is a 400.
+    #[test]
+    fn a_retry_beside_other_work_is_documented_with_its_status() {
+        let refused = crate::services::ExternalServiceError::ParameterValidationFailed {
+            service_id: 7,
+            reason: "a Retry is rebuilding cluster service 7".to_string(),
+        };
+        let status = super::cluster_operation_problem(&refused, "retry cluster").status_code;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        let answers = &spec["paths"]["/external-services/{id}/retry"]["post"]["responses"];
+        let mentions = |status: &str, what: &str| {
+            answers[status]["description"]
+                .as_str()
+                .is_some_and(|text| text.contains(what))
+        };
+        for what in [
+            "still being created",
+            "another Retry",
+            "removal of a member",
+            "in-place restore",
+        ] {
+            assert!(mentions(status.as_str(), what), "{what}");
+            assert!(!mentions("409", what), "{what}");
+        }
+        assert!(!mentions("409", "in progress"));
+    }
+
+    /// A volume nothing in Temps knows of any more is named in the answer to
+    /// the request that left it.
+    #[tokio::test]
+    async fn a_removal_answers_with_the_volumes_it_left() {
+        assert_eq!(removed(None).status(), StatusCode::NO_CONTENT);
+
+        let answer = removed([
+            crate::services::KeptVolume {
+                volume_name: "postgres-orders-1_data".to_string(),
+                node_id: None,
+            },
+            crate::services::KeptVolume {
+                volume_name: "postgres-orders-2_data".to_string(),
+                node_id: Some(3),
+            },
+        ]);
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        let kept = &body["kept_volumes"];
+        assert_eq!(kept[0]["volume_name"], "postgres-orders-1_data");
+        assert_eq!(kept[0].get("node_id"), None);
+        assert_eq!(kept[1]["node_id"], 3);
+        let reason = kept[1]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("docker volume rm postgres-orders-2_data"),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -4756,6 +5081,18 @@ mod tests {
     /// A delete that unlinked several projects reconciles every one of them,
     /// even when an earlier one fails: the service is already gone, so a
     /// retried delete could never reach a project skipped here.
+    #[test]
+    fn the_down_alarm_destinations_are_counted_for_its_project_and_source() {
+        let scope = down_alarm_scope(Some(12));
+        assert_eq!(scope.project_id, Some(12));
+        assert_eq!(scope.environment_id, None);
+        assert_eq!(
+            scope.source,
+            Some(temps_core::notifications::NotificationSource::Platform),
+            "an uptime-only route never receives a database-down alarm"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_reconciliation_still_reconciles_every_other_unlinked_project() {
         let recorder = Arc::new(RecordingNetworkReconciler {
@@ -4764,7 +5101,11 @@ mod tests {
         });
         let reconciler: Arc<dyn temps_core::ApplicationDataNetworkReconciler> = recorder.clone();
 
-        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100])
+        let kept = [crate::services::KeptVolume {
+            volume_name: "postgres-orders-1_data".to_string(),
+            node_id: Some(3),
+        }];
+        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100], &kept)
             .await
             .expect_err("a failed reconciliation is reported");
 
@@ -4777,6 +5118,11 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(
             detail.contains("project 99") && detail.contains("project 100"),
+            "{detail}"
+        );
+        // The service is gone: nothing else will name what it left.
+        assert!(
+            detail.contains("'postgres-orders-1_data' on node 3"),
             "{detail}"
         );
     }
@@ -4908,6 +5254,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let linked_service = project_services::Model {
             id: 1,
@@ -5031,6 +5378,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
             workload_mode: Default::default(),
         };
         let linked_service = project_services::Model {
@@ -5308,7 +5656,7 @@ mod tests {
     fn a_busy_member_node_is_a_retryable_conflict_not_a_500() {
         let error = crate::services::ExternalServiceError::NodeBusy {
             node: "worker-1".to_string(),
-            route: "/agent/services/exec".to_string(),
+            route: "/agent/services/operation".to_string(),
             detail: "Cannot execute command in 'postgres-orders-1': another operation already owns that container".to_string(),
         };
         let problem = cluster_operation_problem(&error, "promote cluster member");
@@ -5317,6 +5665,56 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("worker-1"), "{detail}");
         assert!(detail.contains("already owns that container"), "{detail}");
+    }
+
+    /// The three ways a managed-service operation is refused before anything
+    /// runs keep their own status on every endpoint that needs one.
+    #[test]
+    fn a_refused_service_operation_is_never_a_500() {
+        use crate::services::ExternalServiceError as E;
+        for (error, status, field, value) in [
+            (
+                E::HostPolicyDenied {
+                    source: temps_host_policy::HostPolicyDenied {
+                        capability: temps_host_policy::HostCapability::ContainerExec,
+                        node: "worker-1".to_string(),
+                    },
+                },
+                StatusCode::FORBIDDEN,
+                "capability",
+                "container_exec",
+            ),
+            (
+                E::ServiceOperationUnsupported {
+                    node: "worker-1".to_string(),
+                    operation: "drop_cluster_node",
+                },
+                StatusCode::CONFLICT,
+                "error_code",
+                "NODE_AGENT_UPDATE_REQUIRED",
+            ),
+            (
+                E::InvalidServiceOperation {
+                    container: "postgres-orders-1".to_string(),
+                    source: temps_service_protocol::ServiceOperationRefusal::InvalidParameter {
+                        operation: "drop_cluster_node",
+                        parameter: "node_name",
+                        rule: "must be a node name".to_string(),
+                    },
+                },
+                StatusCode::BAD_REQUEST,
+                "container",
+                "postgres-orders-1",
+            ),
+        ] {
+            for problem in [
+                cluster_operation_problem(&error, "promote cluster member"),
+                external_service_problem(&error, "fallback".to_string()),
+            ] {
+                assert_eq!(problem.status_code, status, "{error}");
+                assert_eq!(problem.body[field], value, "{error}");
+            }
+        }
     }
 
     #[test]
@@ -5331,6 +5729,35 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Choose a unique name"));
+    }
+
+    /// The answer says what to do, and not which service has the name: the
+    /// list of services hides some of them from a caller who may create one.
+    #[test]
+    fn a_taken_container_name_is_a_conflict_that_does_not_name_the_other_service() {
+        use crate::services::{ContainerNameOwner, ServiceIdentityReservationError};
+        let error = crate::services::ExternalServiceError::from(
+            ServiceIdentityReservationError::ContainerNameTaken {
+                name: "orders".to_string(),
+                container: "postgres-orders-1".to_string(),
+                owner: ContainerNameOwner::Service {
+                    id: 7,
+                    name: "archive".to_string(),
+                },
+            },
+        );
+        for problem in [
+            external_service_problem(&error, "fallback".to_string()),
+            cluster_operation_problem(&error, "retry cluster"),
+        ] {
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(problem.body["error_code"], "SERVICE_NAME_CONFLICT");
+            assert_eq!(
+                problem.body["detail"],
+                "Service 'orders' would use the Docker container name 'postgres-orders-1', which \
+                 another service already has. Choose another name."
+            );
+        }
     }
 
     /// Reported: re-pointing an HA cluster's archive source answered 500.
@@ -5348,6 +5775,19 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("'orders'"), "{detail}");
         assert!(detail.contains("HA cluster"), "{detail}");
+    }
+
+    #[test]
+    fn a_service_that_can_get_no_certificate_is_a_conflict() {
+        let error = crate::services::ExternalServiceError::EncryptionKeyDoesNotFit {
+            name: "orders".to_string(),
+            reason: crate::managed_tls::ManagedTlsError::KeyDoesNotFit.to_string(),
+        };
+        let problem = external_service_problem(&error, "fallback".to_string());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("'orders'"), "{detail}");
+        assert!(detail.contains("encryption_key file"), "{detail}");
     }
 
     #[test]
@@ -5561,6 +6001,30 @@ mod tests {
             detail.contains("service 7") && detail.contains("in progress"),
             "{detail}"
         );
+    }
+
+    /// The console and the CLI show `detail` as it is: it names the member
+    /// and says what to do.
+    #[test]
+    fn a_removal_refused_without_the_monitor_says_what_to_do() {
+        let error = crate::services::ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+            service_id: 7,
+            member_id: 8,
+            container_name: "postgres-ha-3".to_string(),
+            reason: "timed out after 5s".to_string(),
+        };
+        let problem = cluster_operation_problem(&error, "remove cluster member");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let shown = |key: &str| problem.body.get(key).and_then(|v| v.as_str()).unwrap();
+        assert_eq!(shown("title"), "Failover Monitor Unavailable");
+        for part in [
+            "'postgres-ha-3' (id 8)",
+            "Nothing was changed",
+            "Bring the monitor back, then remove the member",
+            "timed out after 5s",
+        ] {
+            assert!(shown("detail").contains(part), "{}", shown("detail"));
+        }
     }
 
     fn engine_error(
@@ -5829,6 +6293,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -6008,6 +6473,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let link = project_services::Model {
             id: 1,

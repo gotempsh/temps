@@ -9,7 +9,8 @@
 //! broadcast sender. When a connection closes, its receiver is dropped;
 //! the PTY + sender live on until explicit KILL or child-exit.
 //!
-//! The broadcast channel carries `Bytes` (shared, zero-copy fan-out). On
+//! The broadcast channel carries [`TabEvent`]s: output as `Bytes` (shared,
+//! zero-copy fan-out) and the child's exit as its own variant. On
 //! subscriber lag we drop the oldest frames — better than blocking the PTY
 //! reader and starving other subscribers of output.
 
@@ -36,6 +37,18 @@ const RING_BYTES: usize = 64 * 1024;
 /// backpressure without dropping on a mildly-slow subscriber.
 const BROADCAST_DEPTH: usize = 256;
 
+/// What the PTY-reader task fans out to subscribers.
+///
+/// Exit is a variant of its own, never an in-band marker: output is arbitrary
+/// bytes, so any marker byte can also start a chunk of real output (a binary
+/// file, a framed protocol) and would end the session early.
+#[derive(Clone, Debug)]
+enum TabEvent {
+    Output(Bytes),
+    /// JSON-encoded [`ExitEvent`].
+    Exit(Bytes),
+}
+
 struct Tab {
     kind: String,
     label: Option<String>,
@@ -45,7 +58,7 @@ struct Tab {
     ring: Mutex<Ring>,
     /// Fan-out to subscribers. PTY-reader task holds the sender; each
     /// connection keeps its own receiver.
-    tx: broadcast::Sender<Bytes>,
+    tx: broadcast::Sender<TabEvent>,
     /// Stdin half of the master fd, wrapped for concurrent writes from
     /// multiple subscribers. Writes are serialized by the mutex so two
     /// subscribers don't interleave INPUT frames mid-character.
@@ -164,13 +177,10 @@ impl Tabs {
             return Ok((existing, true));
         }
 
-        // Caller can override via the OPEN payload (tests on macOS need a
-        // minimal PATH + their own HOME); otherwise the shell gets the
-        // sandbox's own environment, see `default_shell_env`.
-        let env = req
-            .env
-            .clone()
-            .unwrap_or_else(|| default_shell_env(std::env::vars()));
+        // The shell gets the sandbox's own environment (`default_shell_env`)
+        // with whatever the OPEN payload adds on top: a session's
+        // credentials, or a test host's PATH and HOME.
+        let env = shell_env(req.env.clone(), std::env::vars());
         let cwd = req.cwd.as_deref().unwrap_or("/workspace");
         let pty = spawn_pty(&req.cmd, cwd, &env, req.cols.max(1), req.rows.max(1))?;
         let Pty {
@@ -231,7 +241,7 @@ async fn pty_reader_task(
                 // If every subscriber has disconnected `send` returns Err,
                 // which is fine — we just keep reading into the ring so the
                 // next attacher gets replay.
-                let _ = tab.tx.send(chunk);
+                let _ = tab.tx.send(TabEvent::Output(chunk));
             }
             Err(e) => {
                 tracing::debug!("pty read error on tab {tab_id}: {e}");
@@ -257,15 +267,7 @@ async fn pty_reader_task(
     // Fire the EXIT event as a JSON OP_EXIT frame broadcast to all
     // subscribers. Encode once, wrap as a Bytes.
     if let Ok(json) = serde_json::to_vec(&evt) {
-        // We reuse the OUTPUT channel to carry the EXIT frame; subscribers
-        // know to distinguish OUTPUT vs EXIT by the framed stream they sit
-        // on — but since we fan out on a raw broadcast<Bytes>, the
-        // connection-level task must tag it. Simpler: we use a sentinel
-        // tagged vec. Prefix a single 0xFE byte → "synthetic exit event".
-        let mut tagged = Vec::with_capacity(1 + json.len());
-        tagged.push(0xFE);
-        tagged.extend_from_slice(&json);
-        let _ = tab.tx.send(Bytes::from(tagged));
+        let _ = tab.tx.send(TabEvent::Exit(Bytes::from(json)));
     }
     tabs.remove(&tab_id).await;
 }
@@ -393,21 +395,19 @@ pub async fn handle_connection(tabs: Arc<Tabs>, stream: UnixStream) -> io::Resul
 
 async fn broadcast_forward(
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    mut rx: broadcast::Receiver<Bytes>,
+    mut rx: broadcast::Receiver<TabEvent>,
 ) {
     loop {
         match rx.recv().await {
-            Ok(chunk) => {
-                // 0xFE-prefixed synthetic = EXIT event; forward as OP_EXIT
-                // so the client knows the child died.
-                if !chunk.is_empty() && chunk[0] == 0xFE {
-                    let _ = write_frame(&mut *writer.lock().await, OP_EXIT, &chunk[1..]).await;
-                    // After EXIT, the PTY reader has already dropped the
-                    // tab; break so the connection can no-op INPUT/RESIZE
-                    // frames until the client either DETACHes or OPENs a
-                    // replacement.
-                    break;
-                }
+            Ok(TabEvent::Exit(json)) => {
+                // Forward as OP_EXIT so the client knows the child died.
+                let _ = write_frame(&mut *writer.lock().await, OP_EXIT, &json).await;
+                // After EXIT, the PTY reader has already dropped the tab;
+                // break so the connection can no-op INPUT/RESIZE frames until
+                // the client either DETACHes or OPENs a replacement.
+                break;
+            }
+            Ok(TabEvent::Output(chunk)) => {
                 if write_frame(&mut *writer.lock().await, OP_OUTPUT, &chunk)
                     .await
                     .is_err()
@@ -572,9 +572,102 @@ fn default_shell_env(
     env
 }
 
+/// The environment for a new tab: the sandbox's own ([`default_shell_env`])
+/// with `requested` layered on top, a requested value replacing an inherited
+/// one of the same name.
+///
+/// Layered, never substituted: a caller that adds one variable (a session
+/// credential) must not take away the sandbox's proxy settings and the
+/// owner's variables. On Docker the terminal handler re-imports those from
+/// the container anyway; in a microVM nothing else would bring them back.
+fn shell_env(
+    requested: Option<Vec<(String, String)>>,
+    inherited: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut env = default_shell_env(inherited);
+    for (key, value) in requested.unwrap_or_default() {
+        env.retain(|(k, _)| *k != key);
+        env.push((key, value));
+    }
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_env_is_layered_over_the_sandbox_environment() {
+        let inherited = vec![
+            ("HTTPS_PROXY".to_string(), "http://proxy:3128".to_string()),
+            ("OWNER_SETTING".to_string(), "kept".to_string()),
+            ("SHARED".to_string(), "from-sandbox".to_string()),
+        ];
+        let env = shell_env(
+            Some(vec![
+                ("SESSION_TOKEN".to_string(), "t".to_string()),
+                ("SHARED".to_string(), "from-session".to_string()),
+            ]),
+            inherited,
+        );
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("HTTPS_PROXY"), Some("http://proxy:3128"));
+        assert_eq!(get("OWNER_SETTING"), Some("kept"));
+        assert_eq!(get("SESSION_TOKEN"), Some("t"));
+        assert_eq!(get("SHARED"), Some("from-session"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "SHARED").count(), 1);
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+    }
+
+    #[test]
+    fn no_requested_env_is_the_sandbox_environment() {
+        let inherited = vec![("OWNER_SETTING".to_string(), "kept".to_string())];
+        assert_eq!(
+            shell_env(None, inherited.clone()),
+            default_shell_env(inherited)
+        );
+    }
+
+    /// Output that starts with the byte the agent once used as its in-band
+    /// exit marker (0xFE) is still output, and the session goes on to the
+    /// real exit.
+    #[tokio::test]
+    async fn output_starting_with_0xfe_is_not_an_exit() {
+        let (ours, theirs) = UnixStream::pair().expect("socket pair");
+        let (_r, w) = ours.into_split();
+        let (tx, rx) = broadcast::channel(8);
+        let forward = tokio::spawn(broadcast_forward(Arc::new(Mutex::new(w)), rx));
+        tx.send(TabEvent::Output(Bytes::from_static(&[0xFE, b'{', b'x'])))
+            .expect("send");
+        tx.send(TabEvent::Output(Bytes::from_static(b"more")))
+            .expect("send");
+        tx.send(TabEvent::Exit(Bytes::from_static(
+            br#"{"tab_id":"t","code":0,"signal":null}"#,
+        )))
+        .expect("send");
+        forward.await.expect("forward task");
+
+        let mut theirs = theirs;
+        let mut frames = Vec::new();
+        while let Some(frame) = read_frame(&mut theirs).await.expect("frame") {
+            frames.push(frame);
+        }
+        assert_eq!(
+            frames,
+            vec![
+                (OP_OUTPUT, vec![0xFE, b'{', b'x']),
+                (OP_OUTPUT, b"more".to_vec()),
+                (
+                    OP_EXIT,
+                    br#"{"tab_id":"t","code":0,"signal":null}"#.to_vec()
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn terminal_git_never_prompts_even_when_inherited_environment_enables_it() {

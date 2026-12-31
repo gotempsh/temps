@@ -45,8 +45,33 @@ There are two ways to configure it, and exactly one is in effect:
 There are no `temps serve` flags for the gate. Older `--help` text mentioned
 `--admin-allowed-ips` / `--admin-allowed-hosts`; those flags never existed.
 
-`GET /api/admin/gate-settings` returns the active rules and where they came
-from (`source`: `db`, `env` or `default`).
+`GET /api/admin/gate-settings` returns the active rules, where they came
+from (`source`: `db`, `env` or `default`) and whether they leave the console
+open to everyone (`open`).
+
+### Choose it at install time
+
+An interactive `temps setup` asks which addresses and host names may open the
+console. Pressing Enter on both questions leaves it open. A scripted install
+passes the answers as flags, or gets the console open and a warning:
+
+```bash
+temps setup --auto \
+  --console-allowed-ip 203.0.113.0/24 \
+  --console-allowed-host console.example.com
+```
+
+Both flags repeat or take commas. They replace the stored rules; without them,
+running `temps setup` again never changes an allowlist that is already stored.
+With an address list, setup also turns on trust for `X-Forwarded-For` from
+loopback, which the console needs to see the visitor's address behind Temps'
+own proxy. To reach the console through an SSH tunnel, add `127.0.0.1`, unless
+another reverse proxy runs on the same machine: its visitors would then all
+count as `127.0.0.1`.
+
+While the console is open to everyone, administrators see a notice in the
+console, the server logs a warning when it starts and once a day, and
+`temps doctor` and `temps settings admin-gate` report it.
 
 ### Answer only on the console's hostname
 

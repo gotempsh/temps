@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, AuditLogger, AuditOperation};
-use temps_workload::stream::StateAck;
+use temps_workload::stream::{StateAck, NODE_CAPABILITIES_HEADER, READ_ONLY_ROOT_CAPABILITY};
 use tracing::{error, warn};
 use utoipa::{OpenApi, ToSchema};
 
@@ -65,6 +65,9 @@ impl From<NodeStateError> for Problem {
                 .with_detail(error.to_string()),
             NodeStateError::InstanceNotOnNode { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Instance Not On Node")
+                .with_detail(error.to_string()),
+            NodeStateError::AgentTooOld { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Node Agent Too Old")
                 .with_detail(error.to_string()),
             NodeStateError::Plane { .. } => {
                 error!("node state stream: {error}");
@@ -245,7 +248,10 @@ async fn node_instance_env(
     Path((node_id, instance_id)): Path<(i32, i64)>,
 ) -> Result<impl IntoResponse, Problem> {
     authenticate_node(&state, &headers, node_id).await?;
-    let env = state.node_state.instance_env(node_id, instance_id).await?;
+    let env = state
+        .node_state
+        .instance_env(node_id, instance_id, applies_read_only_root(&headers))
+        .await?;
     let audit = NodeInstanceEnvironmentDeliveredAudit {
         context: AuditContext {
             user_id: 0,
@@ -263,6 +269,19 @@ async fn node_instance_env(
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(env),
     ))
+}
+
+/// Whether the agent asking says it applies a read-only root filesystem. An
+/// agent from before the setting sends no such header.
+fn applies_read_only_root(headers: &HeaderMap) -> bool {
+    headers
+        .get(NODE_CAPABILITIES_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|name| name.trim() == READ_ONLY_ROOT_CAPABILITY)
+        })
 }
 
 /// The node state stream's status and metrics
@@ -382,6 +401,22 @@ mod tests {
     }
 
     #[test]
+    fn only_an_agent_that_says_so_applies_a_read_only_root() {
+        let mut headers = HeaderMap::new();
+        assert!(!applies_read_only_root(&headers));
+        headers.insert(
+            NODE_CAPABILITIES_HEADER,
+            HeaderValue::from_static("something_else"),
+        );
+        assert!(!applies_read_only_root(&headers));
+        headers.insert(
+            NODE_CAPABILITIES_HEADER,
+            HeaderValue::from_static("something_else, read_only_root"),
+        );
+        assert!(applies_read_only_root(&headers));
+    }
+
+    #[test]
     fn errors_map_to_their_statuses() {
         let status = |error: NodeStateError| Problem::from(error).status_code;
         assert_eq!(
@@ -404,6 +439,13 @@ mod tests {
                 instance_id: 9
             }),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(NodeStateError::AgentTooOld {
+                node_id: 2,
+                instance_id: 9
+            }),
+            StatusCode::CONFLICT
         );
     }
 }

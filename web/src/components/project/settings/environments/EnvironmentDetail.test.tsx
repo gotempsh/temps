@@ -64,7 +64,8 @@ function renderDetail(
   initialEnvironment: EnvironmentResponse,
   client: QueryClient = newClient(),
   /** Read the environment from the server, as a reopened page does. */
-  fetched = false
+  fetched = false,
+  shownProject: ProjectResponse = project
 ) {
   return render(
     <QueryClientProvider client={client}>
@@ -79,7 +80,7 @@ function renderDetail(
       >
         <MemoryRouter>
           <EnvironmentDetail
-            project={project}
+            project={shownProject}
             environmentId={initialEnvironment.id}
             initialEnvironment={fetched ? undefined : initialEnvironment}
           />
@@ -114,6 +115,78 @@ test('environment settings neither show nor ask for the workload plane', async (
   expect(
     api.calls.filter((call) => WORKLOAD_PLANE_PATHS.includes(call.path))
   ).toEqual([])
+})
+
+const IMAGE_SOURCE = '/projects/3/environments/7/image-source'
+
+// Moving a project outside Temps keeps the image source it had. The settings
+// page is where that is said and where it is removed, so the card is asked
+// for there too.
+test('a project hosted elsewhere still shows the image its environment follows', async () => {
+  const api = mockApi({
+    [`GET ${IMAGE_SOURCE}`]: () =>
+      jsonResponse({
+        configured: true,
+        available: false,
+        unavailable_reason:
+          'Project 3 cannot follow an image: it runs outside Temps',
+        source: {
+          id: 1,
+          project_id: 3,
+          environment_id: 7,
+          image: 'ghcr.io/org/app',
+          registry_host: 'ghcr.io',
+          repository: 'org/app',
+          policy: 'tag',
+          tag: 'latest',
+          semver_range: null,
+          tag_pattern: null,
+          interval_seconds: 300,
+          paused: false,
+          next_scan_at: new Date(Date.now() + 3_600_000).toISOString(),
+          last_scan_at: null,
+          last_scan_status: null,
+          last_scan_error: null,
+          consecutive_failures: 0,
+          last_seen_tag: null,
+          last_seen_digest: null,
+          last_attempted_tag: null,
+          last_attempted_digest: null,
+          last_attempted_at: null,
+          configured_by: 1,
+          created_at: '2026-12-23T10:00:00Z',
+          updated_at: '2026-12-23T10:00:00Z',
+        },
+      }),
+  })
+  const view = renderDetail(environment, newClient(), false, {
+    ...project,
+    hosting: 'external',
+  } as unknown as ProjectResponse)
+
+  expect(
+    await view.findByText('This environment cannot follow an image')
+  ).toBeTruthy()
+  expect(view.getByRole('button', { name: 'Stop following' })).toBeTruthy()
+  expect(api.called('GET', IMAGE_SOURCE)).toBe(true)
+})
+
+test('a preview environment is not asked for an image source', async () => {
+  const api = mockApi({})
+  const view = renderDetail({
+    ...environment,
+    is_preview: true,
+  } as unknown as EnvironmentResponse)
+
+  await waitFor(() => {
+    expect(
+      api.calls.some((call) =>
+        call.path.startsWith('/internal/environments/7/volumes')
+      )
+    ).toBe(true)
+  })
+  expect(api.called('GET', IMAGE_SOURCE)).toBe(false)
+  expect(view.queryByText('Image source')).toBeNull()
 })
 
 // The page keeps the environment it was given and never refetches it, so a
@@ -574,4 +647,47 @@ test('a failed refresh after a save keeps the settings and an unsaved edit', asy
       .getByRole('switch', { name: 'Allow container exec' })
       .getAttribute('aria-checked')
   ).toBe('true')
+})
+
+test('renaming the subdomain asks again how far the address reaches', async () => {
+  let name = 'app-production'
+  mockApi({
+    'PATCH /projects/3/environments/7/subdomain': async (request) => {
+      name = ((await request.json()) as { subdomain: string }).subdomain
+      return jsonResponse({
+        ...environment,
+        subdomain: name,
+        main_url: `https://${name}.example.test`,
+      })
+    },
+    'GET /projects/3/environments/7/reachability': () =>
+      jsonResponse({
+        deployed: true,
+        state: 'reachable',
+        summary: `Public at ${name}.example.test`,
+        addresses: [
+          {
+            address: `${name}.example.test`,
+            audience: 'public',
+            source: 'generated',
+            state: 'reachable',
+            reason: '',
+            findings: [],
+          },
+        ],
+      }),
+  })
+  const view = renderDetail(environment)
+  await view.findByRole('link', { name: /app-production\.example\.test/ })
+
+  const field = view.getByRole('textbox', { name: 'Subdomain' })
+  fireEvent.change(field, { target: { value: 'shop' } })
+  await act(async () => {
+    fireEvent.submit(field.closest('form')!)
+  })
+
+  await view.findByRole('link', { name: /shop\.example\.test/ })
+  expect(
+    view.queryByRole('link', { name: /app-production\.example\.test/ })
+  ).toBeNull()
 })

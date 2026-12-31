@@ -742,10 +742,18 @@ async fn disable_removes_the_gateway_and_its_ingress_companion() {
         shared_secret: "this-instance".to_string(),
         ..settings.clone()
     };
+    // The same for an instance whose secret could not be stored.
+    UNSTORED_SECRET.get_or_init(|| "this-instance-unstored".to_string());
+    let unstored = PreviewGatewaySettings {
+        shared_secret: String::new(),
+        ..settings.clone()
+    };
     let kept = match foreign {
-        Ok(_) => disable(&held, &docker, &own)
-            .await
-            .map_err(anyhow::Error::from),
+        Ok(_) => match disable(&held, &docker, &own).await {
+            Ok(()) => disable(&held, &docker, &unstored).await,
+            Err(error) => Err(error),
+        }
+        .map_err(anyhow::Error::from),
         Err(error) => Err(error.into()),
     };
     let still_present = inspect(&docker, &gateway_name)
@@ -1019,6 +1027,125 @@ fn ensure_shared_secret_is_idempotent() {
     let first = ensure_shared_secret(dir.path()).unwrap();
     let second = ensure_shared_secret(dir.path()).unwrap();
     assert_eq!(first, second, "second call should return the same secret");
+}
+
+async fn settings_database(what: &str) -> Option<temps_test_utils::TestDatabase> {
+    match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => Some(database),
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping {what}: Docker unavailable: {error}");
+            None
+        }
+        Err(error) => panic!("{what} database failed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn the_stored_shared_secret_is_made_once_and_keeps_the_other_settings() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    let Some(database) = settings_database("shared secret test").await else {
+        return;
+    };
+    let db = database.db.as_ref();
+    let dir = TempDir::new().unwrap();
+    temps_entities::settings::Entity::delete_by_id(1)
+        .exec(db)
+        .await
+        .unwrap();
+    temps_entities::settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "preview_domain": "apps.example.com" })),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    // Two processes starting together agree on one secret.
+    let (first, second) = tokio::join!(
+        stored_or_new_shared_secret(db, dir.path()),
+        stored_or_new_shared_secret(db, dir.path())
+    );
+    let first = first.unwrap_or_else(|_| panic!("the first secret is stored"));
+    let second = second.unwrap_or_else(|_| panic!("the second read succeeds"));
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 64);
+
+    let stored = temps_entities::settings::Entity::find_by_id(1)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(stored["preview_gateway"]["shared_secret"], first.as_str());
+    assert_eq!(stored["preview_domain"], "apps.example.com");
+}
+
+/// A restart or an upgrade makes a new container from the settings, and a
+/// gateway without the secret does not start.
+#[tokio::test]
+async fn a_secret_that_could_not_be_stored_is_still_given_to_every_new_container() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_fails = || {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::settings::Model>::new()])
+            .append_query_errors([DbErr::Custom("refused".to_string())])
+            .into_connection()
+    };
+    let secret = ensure_shared_secret_db(&store_fails(), dir.path()).await;
+    assert!(!secret.is_empty());
+    let unstored = PreviewGatewaySettings::default();
+    assert_eq!(
+        PreviewGatewaySpec::from_settings(&unstored).shared_secret,
+        secret
+    );
+    let again = ensure_shared_secret_db(&store_fails(), dir.path()).await;
+    assert_eq!(again, secret, "the running gateway has the first one");
+
+    let stored = PreviewGatewaySettings {
+        shared_secret: "stored".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        PreviewGatewaySpec::from_settings(&stored).shared_secret,
+        "stored"
+    );
+}
+
+/// The same when the settings could not be read, or are damaged.
+#[tokio::test]
+async fn a_secret_the_settings_do_not_hold_is_remembered() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    let dir = tempfile::tempdir().unwrap();
+    let damaged = || temps_entities::settings::Model {
+        id: 1,
+        data: serde_json::Value::Null,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    for (what, db) in [
+        (
+            "unreadable",
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("no answer".to_string())]),
+        ),
+        (
+            "damaged",
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![damaged()], vec![damaged()]]),
+        ),
+    ] {
+        let secret = ensure_shared_secret_db(&db.into_connection(), dir.path()).await;
+        assert!(!secret.is_empty(), "{what}");
+        assert_eq!(
+            own_shared_secret(&PreviewGatewaySettings::default()),
+            secret,
+            "{what}"
+        );
+    }
 }
 
 #[test]

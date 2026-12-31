@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Building the route table from the database: `load_routes` and the seven
+//! Building the route table from the database: `load_routes` and the eight
 //! phases it runs in order, each reading one source of routes into the
 //! shared [`RouteLoadState`].
 
 use super::*;
-use sea_orm::{ColumnTrait, QueryFilter};
+use sea_orm::{ColumnTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
 use temps_config::deployment_config::EnvironmentDeploymentConfigExt;
-use temps_entities::{custom_routes, environment_domains, project_custom_domains, settings};
+use temps_entities::{
+    custom_routes, environment_domains, project_custom_domains, sandbox_preview_hosts, sandboxes,
+    settings,
+};
 
 /// Port overrides take precedence over the matching Compose service's
 /// detected path. Never borrow the first public service's path for another.
@@ -85,6 +88,8 @@ struct RouteLoadState {
     custom_route_candidates: Vec<(String, custom_routes::Model, UpstreamAddresses)>,
     /// Status-page hostnames (phase 7).
     status_page_hosts: HashMap<String, StatusPageHostRoute>,
+    /// Sandbox previews that may get a certificate (phase 8).
+    preview_cert_hosts: HashSet<String>,
     /// One-label `*.temps.local` names another owner holds in the DNS
     /// registry (a managed service, a node, a static record): an
     /// environment's subdomain alias yields to them and is not routed
@@ -295,6 +300,7 @@ impl CachedPeerTable {
             tls_wildcards_matcher: WildcardMatcher::new(),
             custom_route_candidates: Vec::new(),
             status_page_hosts: HashMap::new(),
+            preview_cert_hosts: HashSet::new(),
             taken_aliases: self.taken_alias_names().await?,
             silent_nodes: silent_nodes.clone(),
         };
@@ -321,6 +327,7 @@ impl CachedPeerTable {
         self.apply_custom_routes(&mut state);
         self.load_discovered_routes(&mut state).await?;
         self.load_status_page_host_routes(&mut state).await?;
+        self.load_preview_cert_hosts(&mut state).await;
 
         let AssembledRoutes {
             snapshot: new_snapshot,
@@ -458,15 +465,7 @@ impl CachedPeerTable {
         // gets a cert issued immediately rather than on the first failing handshake.
         let on_cert_eligible = self.on_cert_eligible_callback.lock().as_ref().cloned();
         if let Some(callback) = on_cert_eligible {
-            let cert_hosts: Vec<String> = self
-                .route_snapshot
-                .load()
-                .legacy
-                .exact
-                .iter()
-                .filter(|(host, r)| r.cert_eligible && !host.starts_with("*."))
-                .map(|(host, _)| host.clone())
-                .collect();
+            let cert_hosts = self.cert_eligible_hosts();
             if !cert_hosts.is_empty() {
                 tokio::spawn(async move {
                     callback(cert_hosts).await;
@@ -2319,6 +2318,52 @@ impl CachedPeerTable {
         Ok(())
     }
 
+    /// 8. Previews of sandboxes that still exist, for the ports someone with
+    ///    access asked for. Nothing to read unless on-demand TLS is enabled.
+    ///
+    /// A failed read keeps the previous set: a certificate that waits is no
+    /// reason to stop every route from loading.
+    async fn load_preview_cert_hosts(&self, state: &mut RouteLoadState) {
+        if !state.app_settings.on_demand_tls.enabled {
+            return;
+        }
+        let asked: Result<Vec<(String, i32)>, _> = sandbox_preview_hosts::Entity::find()
+            .select_only()
+            .column(sandboxes::Column::PublicId)
+            .column(sandbox_preview_hosts::Column::Port)
+            .join(
+                JoinType::InnerJoin,
+                sandbox_preview_hosts::Relation::Sandbox.def(),
+            )
+            .filter(sandboxes::Column::Status.ne("destroyed"))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await;
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(error) => {
+                warn!(
+                    %error,
+                    "Could not read the sandbox previews that may get a certificate; keeping the \
+                     previous ones"
+                );
+                state.preview_cert_hosts = self.route_snapshot.load().preview_cert_hosts.clone();
+                return;
+            }
+        };
+        let base = temps_core::public_hostname::base_domain(&state.preview_domain);
+        state.preview_cert_hosts = asked
+            .into_iter()
+            .filter_map(|(public_id, port)| {
+                let port = u16::try_from(port).ok()?;
+                Some(
+                    temps_core::public_hostname::sandbox_preview_hostname(&public_id, port, &base)
+                        .to_ascii_lowercase(),
+                )
+            })
+            .collect();
+    }
+
     /// Attach shared replica state and resolve each backend's probe policy.
     async fn prepare_replica_policies(
         &self,
@@ -2515,6 +2560,7 @@ impl CachedPeerTable {
             http_wildcards_matcher,
             tls_wildcards_matcher,
             status_page_hosts,
+            preview_cert_hosts,
             environments_cache,
             generated_hosts,
             project_custom_domain_hosts,
@@ -2781,6 +2827,7 @@ impl CachedPeerTable {
             private: private_routes,
             gated,
             sleeping_public_hosts,
+            preview_cert_hosts,
         });
 
         Ok(AssembledRoutes {
@@ -3562,7 +3609,52 @@ mod tests {
         Ok(())
     }
 
-    /// One rebuild with rows for all seven phases: each phase's hosts land in
+    /// Phase 8: with on-demand TLS on, the preview of a port that was asked for
+    /// may get a certificate while its sandbox exists. It gains no route.
+    #[tokio::test]
+    async fn preview_phase_admits_the_asked_for_ports_of_sandboxes_that_exist(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(database) = database_or_skip().await else {
+            return Ok(());
+        };
+        let test_db = TestDBMockOperations::new(database.db.clone()).await?;
+        let db = test_db.db.as_ref();
+        set_preview_domain(db).await?;
+        db.execute_unprepared(
+            "INSERT INTO sandboxes (id, public_id, name, status) VALUES \
+             (9101, 'sbx_00000000000000aa', 'live', 'running'), \
+             (9102, 'sbx_00000000000000bb', 'gone', 'destroyed'); \
+             INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES \
+             (9101, 3000), (9102, 3000);",
+        )
+        .await?;
+        let base = temps_core::public_hostname::base_domain(PREVIEW_DOMAIN);
+        let live = format!("ws-00000000000000aa-3000.{base}");
+
+        let table = CachedPeerTable::new(test_db.db.clone());
+        for enabled in [false, true] {
+            db.execute_unprepared(&format!(
+                "UPDATE settings SET data = (data::jsonb || \
+                 '{{\"on_demand_tls\": {{\"enabled\": {enabled}}}}}'::jsonb)::json"
+            ))
+            .await?;
+            table.load_routes().await?;
+            assert_eq!(table.is_preview_cert_host(&live), enabled);
+        }
+        assert!(table.cert_eligible_hosts().contains(&live));
+        assert!(table.get_route(&live).is_none());
+        for refused in [
+            format!("ws-00000000000000aa-3001.{base}"),
+            format!("ws-00000000000000bb-3000.{base}"),
+        ] {
+            assert!(!table.is_preview_cert_host(&refused), "{refused}");
+        }
+
+        test_db.cleanup().await?;
+        Ok(())
+    }
+
+    /// One rebuild with rows for the first seven phases: each phase's hosts land in
     /// the same snapshot.
     #[tokio::test]
     async fn every_loading_phase_contributes_to_one_rebuild(

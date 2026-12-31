@@ -3904,6 +3904,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let source = temps_entities::s3_sources::Model {
             id: 7,
@@ -4375,6 +4376,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
         .into_active_model()
         .insert(&db)
@@ -4677,6 +4679,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
         .into_active_model()
         .insert(db)
@@ -6011,6 +6014,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
 
         assert_eq!(
@@ -6835,6 +6839,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
         .into_active_model()
         .insert(&db)

@@ -253,6 +253,15 @@ impl IngestIdentity {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The first 16 bytes of the digest, as a storage key.
+    pub(crate) fn row_id(&self) -> u128 {
+        // `from_digest`, the only constructor, wrote 64 hexadecimal digits.
+        self.0
+            .get(..32)
+            .and_then(|digits| u128::from_str_radix(digits, 16).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// A single metric data point ready for storage.
@@ -510,6 +519,20 @@ impl std::fmt::Display for LogSeverity {
             LogSeverity::Warn => write!(f, "WARN"),
             LogSeverity::Error => write!(f, "ERROR"),
             LogSeverity::Fatal => write!(f, "FATAL"),
+        }
+    }
+}
+
+impl LogSeverity {
+    /// The severity stored as `text`. Every store writes the `Display` form.
+    pub(crate) fn from_stored(text: &str) -> Self {
+        match text {
+            "TRACE" => LogSeverity::Trace,
+            "DEBUG" => LogSeverity::Debug,
+            "WARN" => LogSeverity::Warn,
+            "ERROR" => LogSeverity::Error,
+            "FATAL" => LogSeverity::Fatal,
+            _ => LogSeverity::Info,
         }
     }
 }
@@ -1492,6 +1515,67 @@ pub struct LogQuery {
     pub offset: Option<u64>,
     #[serde(default)]
     pub attribute_filter: Option<LogAttributeFilter>,
+}
+
+/// Which recorded connections [`LogDestination`]s are grouped from.
+#[derive(Debug, Clone, Copy)]
+pub struct LogDestinationQuery {
+    /// Only the records the platform stored about this workload, whatever
+    /// project owns them: the caller authorized the workload itself.
+    pub workload: WorkloadRef,
+    /// Only connections that started at or after this.
+    pub start_time: DateTime<Utc>,
+    /// The most destinations returned, most used first.
+    pub limit: u32,
+}
+
+/// One destination a workload connected to, grouped from the platform's
+/// records of its outbound connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogDestination {
+    /// The host the workload asked for (`server.address`).
+    pub host: Option<String>,
+    /// The port it asked for (`server.port`), as recorded.
+    pub port: Option<String>,
+    /// The address that was connected to (`network.peer.address`).
+    pub address: Option<String>,
+    pub connections: u64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// Which releases to add up logs, spans and metric points for.
+#[derive(Debug, Clone)]
+pub struct ReleaseSignalQuery {
+    pub project_id: i32,
+    /// Only this release (`service.version`).
+    pub release: Option<String>,
+    pub start_time: DateTime<Utc>,
+    pub end_time: DateTime<Utc>,
+}
+
+/// What one release sent within a [`ReleaseSignalQuery`]'s window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseSignals {
+    pub release: String,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub logs: u64,
+    pub spans: u64,
+    pub metric_points: u64,
+    pub example_trace_id: Option<String>,
+    pub example_log_trace_id: Option<String>,
+    pub example_metric_name: Option<String>,
+}
+
+/// The [`ReleaseSignals`] of a backend that keeps telemetry outside
+/// PostgreSQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReleaseSignals {
+    pub releases: Vec<ReleaseSignals>,
+    /// PostgreSQL still holds logs of the window from before the backend was
+    /// turned on, which the log pages show too. They are not in `releases`.
+    pub postgres_holds_logs: bool,
 }
 
 /// An explicit-bucket histogram aggregated over a time bucket.

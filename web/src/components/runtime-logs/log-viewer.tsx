@@ -3,7 +3,11 @@
 
 'use client'
 
-import { ContainerInfoResponse, ProjectResponse } from '@/api/client'
+import {
+  ContainerInfoResponse,
+  ProjectResponse,
+  searchLogs,
+} from '@/api/client'
 import {
   getEnvironmentsOptions,
   listContainersOptions,
@@ -831,34 +835,22 @@ export default function LogViewer({
       try {
         const now = new Date()
         const start = new Date(now.getTime() - 60 * 60 * 1000) // last 1h
-        const body: Record<string, unknown> = {
-          project_id: project.id,
-          start_time: start.toISOString(),
-          end_time: now.toISOString(),
-          envs: [String(selectedTarget)],
-          page_size: 500,
-        }
-        const res = await fetch('/api/logs/search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify(body),
+        const { data } = await searchLogs({
+          body: {
+            project_id: project.id,
+            start_time: start.toISOString(),
+            end_time: now.toISOString(),
+            envs: [String(selectedTarget)],
+            page_size: 500,
+          },
           signal: abort.signal,
         })
-        if (!res.ok) return
-        const json = (await res.json()) as {
-          lines: Array<{
-            timestamp: string
-            level: string
-            service: string
-            message: string
-          }>
-        }
+        if (!data) return
         // Lines arrive ASC (oldest first → newest last), matching the
         // viewer's existing "newest at the bottom" assumption. We render
         // a single-line representation so the new format slots into the
         // existing string-based logs[] buffer without changes.
-        const formatted: LogEntry[] = json.lines.map((l) => {
+        const formatted: LogEntry[] = data.lines.map((l) => {
           const raw = showTimestamps
             ? `${l.timestamp} [${l.level}] ${l.service}: ${l.message}`
             : `[${l.level}] ${l.service}: ${l.message}`

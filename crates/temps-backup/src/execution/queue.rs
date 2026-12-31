@@ -72,15 +72,27 @@ SELECT id FROM updated_backup
     Ok(transitioned.is_some())
 }
 
-/// Cancel one backup and its child rows. Idempotent: returns `0` if the backup
-/// was already terminal. After flipping rows, calls
+/// What a cancellation changed. The changes are committed one by one, so a
+/// later step that fails is reported next to what was already done.
+#[derive(Debug, Default)]
+pub struct Cancellation {
+    /// The backups this call failed, in order.
+    pub backups: Vec<i32>,
+    /// Whether this call closed the schedule run.
+    pub run_closed: bool,
+    /// The step that failed after something had already changed.
+    pub failure: Option<BackupQueueError>,
+}
+
+/// Cancel one backup and its child rows. Idempotent: changes nothing if the
+/// backup was already terminal. After flipping rows, calls
 /// `mark_schedule_run_finished_if_done` so the parent `schedule_runs` row
-/// closes when this was the last live child.
+/// closes when this was the last live child. An error means nothing changed.
 pub async fn cancel_backup(
     db: &DatabaseConnection,
     backup_id: i32,
     reason: &str,
-) -> Result<u64, BackupQueueError> {
+) -> Result<Cancellation, BackupQueueError> {
     let transitioned =
         fail_live_backup(db, backup_id, reason)
             .await
@@ -89,18 +101,31 @@ pub async fn cancel_backup(
                 source: e,
             })?;
 
-    mark_schedule_run_finished_if_done(db, backup_id).await?;
-
-    Ok(u64::from(transitioned))
+    let closed = mark_schedule_run_finished_if_done(db, backup_id).await;
+    if !transitioned {
+        return closed.map(|run_closed| Cancellation {
+            run_closed,
+            ..Default::default()
+        });
+    }
+    let (run_closed, failure) = match closed {
+        Ok(run_closed) => (run_closed, None),
+        Err(error) => (false, Some(error)),
+    };
+    Ok(Cancellation {
+        backups: vec![backup_id],
+        run_closed,
+        failure,
+    })
 }
 
 /// Cancel every non-terminal backup belonging to a `schedule_runs` row.
-/// Returns the total number of child backups flipped.
+/// Stops at the first step that fails. An error means nothing changed.
 pub async fn cancel_schedule_run(
     db: &DatabaseConnection,
     schedule_run_id: i64,
     reason: &str,
-) -> Result<u64, BackupQueueError> {
+) -> Result<Cancellation, BackupQueueError> {
     use sea_orm::FromQueryResult;
 
     #[derive(FromQueryResult)]
@@ -132,22 +157,37 @@ SELECT id FROM backups
     // it again here could fail after every child was already failed, and the
     // caller would then never signal the engines to stop.
     if rows.is_empty() {
-        finish_schedule_run_if_done(db, schedule_run_id).await?;
-        return Ok(0);
+        return Ok(Cancellation {
+            run_closed: finish_schedule_run_if_done(db, schedule_run_id).await?,
+            ..Default::default()
+        });
     }
-    let mut cancelled: u64 = 0;
+    let mut cancellation = Cancellation::default();
     for row in rows {
-        cancelled += cancel_backup(db, row.id, reason).await?;
+        match cancel_backup(db, row.id, reason).await {
+            Ok(child) => {
+                cancellation.backups.extend(child.backups);
+                cancellation.run_closed |= child.run_closed;
+                cancellation.failure = child.failure;
+            }
+            Err(error) if cancellation.backups.is_empty() && !cancellation.run_closed => {
+                return Err(error)
+            }
+            Err(error) => cancellation.failure = Some(error),
+        }
+        if cancellation.failure.is_some() {
+            break;
+        }
     }
-    Ok(cancelled)
+    Ok(cancellation)
 }
 
 /// Close `schedule_run_id` when none of its backups is live. No-op when it is
-/// already closed or a backup still runs.
+/// already closed or a backup still runs. Returns whether this call closed it.
 pub async fn finish_schedule_run_if_done(
     db: &DatabaseConnection,
     schedule_run_id: i64,
-) -> Result<(), BackupQueueError> {
+) -> Result<bool, BackupQueueError> {
     let sql = r#"
 UPDATE schedule_runs sr
    SET finished_at = NOW()
@@ -160,26 +200,28 @@ UPDATE schedule_runs sr
           AND b.state IN ('pending', 'running')
    )
     "#;
-    db.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        sql,
-        vec![SValue::from(schedule_run_id)],
-    ))
-    .await
-    .map_err(|e| BackupQueueError::Database {
-        operation: "finish_schedule_run_if_done",
-        source: e,
-    })?;
-    Ok(())
+    let closed = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![SValue::from(schedule_run_id)],
+        ))
+        .await
+        .map_err(|e| BackupQueueError::Database {
+            operation: "finish_schedule_run_if_done",
+            source: e,
+        })?;
+    Ok(closed.rows_affected() > 0)
 }
 
 /// Close the parent `schedule_runs` row when all children have reached a
 /// terminal state. No-op when the backup has no `schedule_run_id`, when the
 /// `schedule_runs` row is already finished, or when a sibling is still live.
+/// Returns whether this call closed it.
 pub async fn mark_schedule_run_finished_if_done(
     db: &DatabaseConnection,
     backup_id: i32,
-) -> Result<(), BackupQueueError> {
+) -> Result<bool, BackupQueueError> {
     let sql = r#"
 UPDATE schedule_runs sr
    SET finished_at = NOW()
@@ -198,18 +240,19 @@ UPDATE schedule_runs sr
    )
     "#;
 
-    db.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        sql,
-        vec![SValue::from(backup_id)],
-    ))
-    .await
-    .map_err(|e| BackupQueueError::Database {
-        operation: "mark_schedule_run_finished_if_done",
-        source: e,
-    })?;
+    let closed = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![SValue::from(backup_id)],
+        ))
+        .await
+        .map_err(|e| BackupQueueError::Database {
+            operation: "mark_schedule_run_finished_if_done",
+            source: e,
+        })?;
 
-    Ok(())
+    Ok(closed.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -252,7 +295,8 @@ mod tests {
             .await
             .expect("cancel succeeds");
 
-        assert_eq!(flipped, 1);
+        assert_eq!(flipped.backups, [42]);
+        assert!(flipped.run_closed);
         let statements = statements(&db.into_transaction_log());
         assert_eq!(statements.len(), 2, "{statements:?}");
         assert!(statements[0].0.contains("UPDATE backups"), "{statements:?}");
@@ -285,7 +329,7 @@ mod tests {
             .await
             .expect("cancelling a finished backup is idempotent");
 
-        assert_eq!(flipped, 0);
+        assert!(flipped.backups.is_empty() && !flipped.run_closed);
     }
 
     /// A cancelled backup leaves no live row in either table, and a backup type
@@ -313,7 +357,7 @@ mod tests {
             .await
             .expect("cancel succeeds");
 
-        assert_eq!(flipped, 1);
+        assert_eq!(flipped.backups, [backup.id]);
         let parent = backups::Entity::find_by_id(backup.id)
             .one(db.as_ref())
             .await
@@ -335,7 +379,7 @@ mod tests {
         let again = cancel_backup(db.as_ref(), backup.id, "second cancel")
             .await
             .expect("idempotent");
-        assert_eq!(again, 0);
+        assert!(again.backups.is_empty());
 
         external_service_backups::Entity::delete_by_id(child.id)
             .exec(db.as_ref())
@@ -347,7 +391,7 @@ mod tests {
         let parent_only = cancel_backup(db.as_ref(), backup.id, "parent only")
             .await
             .expect("cancel a backup with no child row");
-        assert_eq!(parent_only, 1);
+        assert_eq!(parent_only.backups, [backup.id]);
     }
 
     #[tokio::test]
@@ -381,7 +425,8 @@ mod tests {
             .await
             .expect("cancel succeeds");
 
-        assert_eq!(cancelled, 2);
+        assert_eq!(cancelled.backups, [7, 9]);
+        assert!(cancelled.run_closed && cancelled.failure.is_none());
         let statements = statements(&db.into_transaction_log());
         // The last child's own close ends the run: no extra close follows,
         // so a failure there cannot stop the caller signalling the engines.
@@ -415,7 +460,7 @@ mod tests {
             .await
             .expect("cancel succeeds");
 
-        assert_eq!(cancelled, 0);
+        assert!(cancelled.backups.is_empty() && cancelled.run_closed);
         let statements = statements(&db.into_transaction_log());
         assert_eq!(statements.len(), 2, "{statements:?}");
         let (sql, values) = &statements[1];
@@ -424,6 +469,47 @@ mod tests {
         assert!(sql.contains("sr.finished_at IS NULL"), "{sql}");
         assert!(sql.contains("b.state IN ('pending', 'running')"), "{sql}");
         assert_eq!(values, &Some(Values(vec![SValue::from(55i64)])));
+    }
+
+    /// The first backup is already failed when the second cannot be: the
+    /// caller learns both.
+    #[tokio::test]
+    async fn cancel_schedule_run_reports_what_it_did_before_a_step_failed() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![
+                BTreeMap::from([("id", SValue::from(7))]),
+                BTreeMap::from([("id", SValue::from(9))]),
+            ]])
+            .append_query_results([transitioned(7)])
+            .append_query_errors([DbErr::Custom("connection reset".to_string())])
+            .append_exec_results([exec(0)])
+            .into_connection();
+
+        let cancelled = cancel_schedule_run(&db, 55, "schedule run cancelled")
+            .await
+            .expect("something was cancelled");
+
+        assert_eq!(cancelled.backups, [7]);
+        assert!(!cancelled.run_closed);
+        let Some(BackupQueueError::Database { operation, .. }) = &cancelled.failure else {
+            panic!("the failed step is reported: {cancelled:?}");
+        };
+        assert_eq!(*operation, "cancel_backup:update_backup");
+    }
+
+    #[tokio::test]
+    async fn cancel_backup_reports_the_cancelled_backup_when_its_run_cannot_be_closed() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([transitioned(42)])
+            .append_exec_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+
+        let cancelled = cancel_backup(&db, 42, "cancelled by user 7")
+            .await
+            .expect("the backup was cancelled");
+
+        assert_eq!(cancelled.backups, [42]);
+        assert!(cancelled.failure.is_some());
     }
 
     #[tokio::test]

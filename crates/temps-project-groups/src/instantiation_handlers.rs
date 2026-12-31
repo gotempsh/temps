@@ -66,6 +66,25 @@ pub struct InstantiationAppState {
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
 }
 
+/// Creating services here creates projects as steps of a larger run, which
+/// cannot be held for a second person (ADR-136). While the policy wants one
+/// for creating a project, the run is refused before it starts anything. The
+/// project service asks again where it inserts each project.
+async fn require_creation_not_held(
+    authorizer: &dyn temps_core::SensitiveActionAuthorizer,
+    auth: &temps_authz::context::AuthContext,
+) -> Result<(), Problem> {
+    let _: temps_core::Clearance = temps_authz::second_person::require_unheld(
+        authorizer,
+        auth,
+        temps_core::SensitiveAction::CreateProject,
+        "Create each service on its own with POST /projects or POST /projects/from-template, \
+         which wait for the approval.",
+    )
+    .await?;
+    Ok(())
+}
+
 pub fn router(state: Arc<InstantiationAppState>) -> Router {
     Router::new()
         .route("/templates/{slug}/instantiate", post(instantiate_template))
@@ -148,7 +167,18 @@ impl From<InstantiationError> for Problem {
             ),
             InstantiationError::SlugsExhausted { .. }
             | InstantiationError::DatabaseNameTaken { .. }
+            | InstantiationError::DatabaseBeingRestored { .. }
             | InstantiationError::RouteTaken { .. } => {
+                instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
+            }
+            InstantiationError::ExternalService(source)
+                if matches!(
+                    source.as_ref(),
+                    temps_providers::ExternalServiceError::ServiceNameConflict { .. }
+                        | temps_providers::ExternalServiceError::ServiceNameRestoreConflict { .. }
+                        | temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. }
+                ) =>
+            {
                 instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
             }
             InstantiationError::ServiceProjectDeleted { .. }
@@ -246,14 +276,14 @@ fn origin(metadata: &RequestMetadata) -> RequestOrigin {
 /// The stored instantiation for this key, if the caller sent it before.
 /// A key reused for something else is a client bug, reported as a conflict.
 async fn replay(
-    state: &InstantiationAppState,
+    engine: &InstantiationEngine,
     user_id: i32,
     key: &str,
     kind: &str,
     subject: Option<&str>,
     group_id: Option<i32>,
 ) -> Result<Option<InstantiationResponse>, Problem> {
-    let Some(existing) = state.engine.find_by_key(user_id, key.trim()).await? else {
+    let Some(existing) = engine.find_by_key(user_id, key.trim()).await? else {
         return Ok(None);
     };
     let same = existing.kind == kind
@@ -268,7 +298,27 @@ async fn replay(
             .detail("This idempotency_key was already used for a different request; send a new key")
             .build());
     }
-    Ok(Some(state.engine.describe(&existing)))
+    Ok(Some(engine.describe(&existing)))
+}
+
+/// Are the names of the databases `plan` creates free? If not, that may be
+/// because another request with the same `key`, stored since this one looked,
+/// has created them: `Some` is its instantiation, to return as any repetition
+/// does.
+pub(crate) async fn check_database_names_or_replay(
+    engine: &InstantiationEngine,
+    user_id: i32,
+    key: &str,
+    template_slug: &str,
+    plan: &crate::instantiation::InstantiationPlan,
+) -> Result<Option<InstantiationResponse>, Problem> {
+    let Err(taken) = engine.check_database_names(plan).await else {
+        return Ok(None);
+    };
+    match replay(engine, user_id, key, "template", Some(template_slug), None).await? {
+        Some(existing) => Ok(Some(existing)),
+        None => Err(taken.into()),
+    }
 }
 
 /// Store a new instantiation, handling the idempotency race.
@@ -300,7 +350,7 @@ async fn store_or_replay(
             if matches!(source.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) =>
         {
             // Race: the other requester won. Return their instantiation.
-            let replayed = replay(state, user_id, key, kind, subject, group_id)
+            let replayed = replay(&state.engine, user_id, key, kind, subject, group_id)
                 .await?
                 .ok_or_else(|| {
                     Problem::from(crate::error::ProjectGroupError::Internal {
@@ -381,8 +431,9 @@ async fn plan_service_slugs(
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Insufficient permissions, or a reserved slug only an instance admin may claim"),
         (status = 404, description = "Template or project not found"),
-        (status = 409, description = "The idempotency key was used for a different request"),
+        (status = 409, description = "The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created"),
         (status = 428, description = "A reserved slug requires a recently MFA-verified session"),
+        (status = 422, description = "A plugin does not allow the source of one of the services; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -395,13 +446,14 @@ pub async fn instantiate_template(
 ) -> Result<impl IntoResponse, Problem> {
     reject_deployment_token(&auth)?;
     require_template_creation_permissions(&auth)?;
+    require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     validate_idempotency_key(&request.idempotency_key)?;
     let group_id = match request.target {
         InstantiationTarget::ExistingProject { group_id } => Some(group_id),
         _ => None,
     };
     if let Some(existing) = replay(
-        &state,
+        &state.engine,
         auth.user_id(),
         &request.idempotency_key,
         "template",
@@ -582,12 +634,17 @@ pub async fn instantiate_template(
             ));
         }
         permission_guard!(auth, GitConnectionsRead);
-        // The fork runs later; a connection that is missing or not the
-        // caller's must fail now, before the project is created.
+        // The fork runs later; a connection the caller may not write through
+        // (missing, someone else's and not shared) must fail now, before the
+        // project is created.
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -699,6 +756,12 @@ pub async fn instantiate_template(
     validate_plan_variables(&plan, &secrets)?;
 
     let key = request.idempotency_key.trim();
+    if let Some(existing) =
+        check_database_names_or_replay(&state.engine, auth.user_id(), key, &slug, &plan).await?
+    {
+        return Ok((StatusCode::OK, Json(existing)));
+    }
+    state.engine.check_sources(&plan).await?;
     let (status, response) = store_or_replay(
         &state,
         auth.user_id(),
@@ -733,6 +796,7 @@ pub async fn instantiate_template(
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project group not found"),
         (status = 409, description = "The idempotency key was used for a different request"),
+        (status = 422, description = "A plugin does not allow the source of one of the services; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -745,9 +809,10 @@ pub async fn import_project_services(
 ) -> Result<impl IntoResponse, Problem> {
     reject_deployment_token(&auth)?;
     require_template_creation_permissions(&auth)?;
+    require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     validate_idempotency_key(&request.idempotency_key)?;
     if let Some(existing) = replay(
-        &state,
+        &state.engine,
         auth.user_id(),
         &request.idempotency_key,
         "import",
@@ -833,6 +898,7 @@ pub async fn import_project_services(
     plan.template.name = format!("Import into {}", group.group.name);
 
     let key = request.idempotency_key.trim();
+    state.engine.check_sources(&plan).await?;
     let (status, response) = store_or_replay(
         &state,
         auth.user_id(),
@@ -984,6 +1050,7 @@ pub async fn retry_instantiation(
 ) -> Result<impl IntoResponse, Problem> {
     reject_deployment_token(&auth)?;
     require_template_creation_permissions(&auth)?;
+    require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     let model = owned_instantiation(&state, &auth, id).await?;
     let current = state.engine.describe(&model);
     // Only stored states that can still make progress; anything else
@@ -1065,7 +1132,27 @@ pub async fn retry_instantiation(
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
+            .await
+            .map_err(Problem::from)?;
+    } else if let Some(connection_id) = connection_left_to_attach(&plan) {
+        // Its owner may have taken the connection back since the repository
+        // was created through it.
+        state
+            .engine
+            .git
+            .authorize(
+                &temps_git::ConnectionCaller::with_checked_permission(
+                    auth.user_id(),
+                    temps_git::ConnectionAccess::Read,
+                ),
+                connection_id,
+                temps_git::ConnectionAccess::Read,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -1098,6 +1185,17 @@ pub async fn retry_instantiation(
     response.status = InstantiationStatus::Running;
     response.error = None;
     Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+/// The connection of the repository `plan` created earlier, if a service that
+/// has yet to be created may be attached to it.
+pub(crate) fn connection_left_to_attach(plan: &InstantiationPlan) -> Option<i32> {
+    plan.fork.as_ref()?;
+    plan.services
+        .iter()
+        .any(|service| service.project_id.is_none())
+        .then(|| plan.repository.as_ref()?.git_provider_connection_id)
+        .flatten()
 }
 
 #[cfg(test)]
@@ -1138,6 +1236,30 @@ mod tests {
             }),
         });
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    }
+
+    /// The database's name is free, but its container is another service's.
+    #[test]
+    fn a_taken_container_name_is_a_conflict_that_says_what_to_do() {
+        let refused: temps_providers::ExternalServiceError =
+            temps_providers::ServiceIdentityReservationError::ContainerNameTaken {
+                name: "orders-1".into(),
+                container: "postgres-orders-1".into(),
+                owner: temps_providers::ContainerNameOwner::Service {
+                    id: 7,
+                    name: "orders".into(),
+                },
+            }
+            .into();
+        let problem = Problem::from(InstantiationError::StepFailed {
+            step: "database".into(),
+            source: Box::new(refused.into()),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("another service"), "{detail}");
+        assert!(!detail.contains("id 7"), "{detail}");
+        assert!(detail.contains("Choose another name"), "{detail}");
     }
 
     #[test]

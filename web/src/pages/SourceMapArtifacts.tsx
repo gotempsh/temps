@@ -29,7 +29,7 @@ export function SourceMapCredentials({
     <div className="space-y-6">
       <PageHeader
         title="Source map build credentials"
-        description="Create a project deployment token with full access for sentry-cli. Keep build tokens in CI secrets; browser bundles use only the public DSN."
+        description="Create a project deployment token with source_maps:write for sentry-cli. Keep build tokens in CI secrets; browser bundles use only the public DSN."
       />
       <DeploymentTokensSettings project={project} />
     </div>

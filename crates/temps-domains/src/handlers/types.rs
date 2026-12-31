@@ -68,6 +68,22 @@ pub struct DomainResponse {
     /// was recorded.
     #[serde(default)]
     pub failure_cause: Option<crate::CertFailureCause>,
+    /// Set when this domain duplicates another of the same name (they differ
+    /// only in case, from before names were stored lowercase): the name it
+    /// duplicates, the one that is used. A duplicate is never served,
+    /// renewed or issued for; delete it by id. `None` for a domain in use.
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    /// The id of the domain this one duplicates, while it exists.
+    #[serde(default)]
+    pub duplicate_of_id: Option<i32>,
+    /// When this domain was set aside as a duplicate.
+    #[serde(default)]
+    pub superseded_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The spelling this domain had before it was stored lowercase, when it
+    /// had another.
+    #[serde(default)]
+    pub original_domain: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -104,7 +120,7 @@ pub enum ProvisionResponse {
     #[serde(rename = "error")]
     Error(DomainError),
     #[serde(rename = "complete")]
-    Complete(DomainResponse),
+    Complete(Box<DomainResponse>),
     #[serde(rename = "pending")]
     Pending(DomainChallengeResponse),
 }
@@ -121,6 +137,9 @@ impl From<temps_entities::domains::Model> for DomainResponse {
                 .last_error_type
                 .as_deref()
                 .is_some_and(|kind| kind.starts_with("https://") || kind.starts_with("http://"));
+        let duplicate_of = domain
+            .superseded_at
+            .map(|_| temps_entities::domains::normalize_name(&domain.domain));
         let (last_error, last_error_type) = if holds_challenge_urls {
             (None, None)
         } else {
@@ -146,6 +165,12 @@ impl From<temps_entities::domains::Model> for DomainResponse {
                 .failure_cause
                 .as_deref()
                 .map(crate::CertFailureCause::from_stored),
+            duplicate_of,
+            duplicate_of_id: domain
+                .superseded_by_id
+                .filter(|_| domain.superseded_at.is_some()),
+            superseded_at: domain.superseded_at,
+            original_domain: domain.original_domain,
         }
     }
 }
@@ -190,6 +215,11 @@ impl From<crate::tls::models::Certificate> for DomainResponse {
             // lives on the `domains` row, surfaced via the other `From` impl.
             on_demand_backoff_until: None,
             failure_cause: None,
+            // Certificates are read from live rows only.
+            duplicate_of: None,
+            duplicate_of_id: None,
+            superseded_at: None,
+            original_domain: None,
         }
     }
 }
@@ -598,6 +628,9 @@ mod failure_cause_response_tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: failure_cause.map(str::to_string),
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         }

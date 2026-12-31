@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::engines::dispatch::ResolveEngineError;
+use crate::engines::dispatch::{rejected_check, ResolveEngineError};
 use crate::handlers::audit::{
-    AuditContext, BackupDeletedAudit, BackupRetentionCleanupAudit, BackupRunAudit,
-    BackupScheduleStatusChangedAudit, BackupScheduleUpdatedAudit, ExternalServiceBackupRunAudit,
-    S3SourceCreatedAudit, S3SourceDeletedAudit, S3SourceUpdatedAudit, ScheduleRunNowAudit,
+    AuditContext, BackupCancelledAudit, BackupDeletedAudit, BackupRetentionCleanupAudit,
+    BackupRunAudit, BackupScheduleCreatedAudit, BackupScheduleDeletedAudit,
+    BackupScheduleRunCancelledAudit, BackupScheduleStatusChangedAudit, BackupScheduleSummary,
+    BackupScheduleUpdatedAudit, ExternalServiceBackupRunAudit, S3SourceCreatedAudit,
+    S3SourceDefaultChangedAudit, S3SourceDeletedAudit, S3SourceUpdatedAudit, ScheduleRunNowAudit,
     ScheduleServiceDetachedAudit, ScheduleServicesAttachedAudit,
 };
 use crate::handlers::authz::{
@@ -19,9 +21,10 @@ use crate::handlers::authz::{
 use crate::handlers::types::BackupAppState;
 use crate::services::BackupTriggerParams;
 use crate::services::{
-    BackupAccessScope, BackupCapabilityError, BackupError, ChildBackupEntry, EnqueuedJob,
-    ExternalServiceBackupCapability, RetentionCleanupReport, ScheduleRunEntry, ScheduleRunJobEntry,
-    ScheduleRunListResponse, ScheduleRunResponse, ScheduleRunSummary, ScheduleRunSummaryList,
+    BackupAccessScope, BackupCancellation, BackupCapabilityError, BackupError, ChildBackupEntry,
+    EnqueuedJob, ExternalServiceBackupCapability, RetentionCleanupReport, ScheduleRunEntry,
+    ScheduleRunJobEntry, ScheduleRunListResponse, ScheduleRunResponse, ScheduleRunSummary,
+    ScheduleRunSummaryList,
 };
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -34,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_auth::{permission_guard, require_sensitive_action, Permission, RequireAuth};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::secret_string::SecretString;
@@ -58,6 +62,45 @@ impl From<ResolveEngineError> for Problem {
                     .with_title("Docker Unavailable")
                     .with_detail(error.to_string())
             }
+            // A refusal is the answer every endpoint gives for it, with what
+            // it stopped here. A rejected request (this server's token, a
+            // container the node does not have) needs someone to look at the
+            // node, not a retry. Anything else can pass. The last two can name
+            // the agent's address, so they are logged and not returned.
+            ResolveEngineError::WorkerCheckFailed {
+                service_id,
+                node_id,
+                ref source,
+                ..
+            } => match (
+                temps_providers::service_operation_refused(source),
+                rejected_check(source),
+            ) {
+                (Some(refused), _) => refused.with_detail(error.to_string()),
+                (None, Some(reason)) => {
+                    warn!(service_id, node_id, error = %source, "worker rejected the backup tool check");
+                    problemdetails::new(StatusCode::CONFLICT)
+                        .with_title("Backup Check Rejected By Node")
+                        .with_detail(format!(
+                            "The backup tools of service {service_id} could not be checked on \
+                             worker node {node_id}, and nothing was started: {reason}"
+                        ))
+                        .with_value("error_code", "NODE_REJECTED_BACKUP_CHECK")
+                }
+                (None, None) => {
+                    warn!(service_id, node_id, error = %source, "worker gave no answer to the backup tool check");
+                    temporarily_unavailable_problem(
+                        format!(
+                            "The backup tools of service {service_id} could not be checked on \
+                             worker node {node_id}, which decides the kind of backup. Nothing was \
+                             started. Check that the node and the service are running, then retry"
+                        ),
+                        SERVICE_CONTAINER_RETRY_AFTER_SECS,
+                    )
+                }
+            }
+            .with_value("service_id", service_id)
+            .with_value("node_id", node_id),
         }
     }
 }
@@ -121,6 +164,12 @@ impl From<BackupError> for Problem {
                 .with_title("Backup Schedule Targets Changed")
                 .with_detail(error.to_string()),
 
+            BackupError::ClusterBackupUnsupported { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Cluster Backup Not Supported Here")
+                    .with_detail(error.to_string())
+            }
+
             BackupError::Unsupported(_) => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup Cannot Be Safely Deleted")
                 .with_detail(error.to_string()),
@@ -169,12 +218,25 @@ impl From<BackupError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            // The same answer every endpoint gives for a refused operation.
+            BackupError::ServiceOperationRefused {
+                service_id,
+                ref source,
+            } => temps_providers::service_operation_refused(source)
+                .unwrap_or_else(|| {
+                    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .with_title("Service Check Failed")
+                })
+                .with_value("service_id", service_id)
+                .with_detail(error.to_string()),
+
             // The runtime's message names containers and hosts: log it, and
             // tell the client which service was busy and when to retry.
             BackupError::ServiceContainerUnavailable {
                 ref service_name,
                 ref container,
                 ref reason,
+                ..
             } => {
                 warn!(
                     service = %service_name,
@@ -183,13 +245,34 @@ impl From<BackupError> for Problem {
                     "managed service container could not run a backup command"
                 );
                 temporarily_unavailable_problem(
-                    format!(
-                        "Managed service '{service_name}' could not run the backup command in \
-                         its container; it may be restarting, stopping or being deleted. \
-                         Retry the request"
-                    ),
+                    error.client_message(),
                     SERVICE_CONTAINER_RETRY_AFTER_SECS,
                 )
+            }
+
+            BackupError::BackupStorageUnreadable { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Backup Storage Could Not Be Read")
+                    .with_value("failure", "object_storage")
+                    .with_detail(error.to_string())
+            }
+
+            // As above: the runtime's message is logged, not sent.
+            BackupError::BackupCleanupUnavailable {
+                ref backup_id,
+                ref problem,
+                ref reason,
+            } => {
+                error!(
+                    backup_id = %backup_id,
+                    problem = %problem,
+                    reason = %reason,
+                    "the control plane could not run the backup cleanup container"
+                );
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Backup Cleanup Container Could Not Run")
+                    .with_value("failure", "cleanup_container")
+                    .with_detail(error.client_message())
             }
 
             // A pool that could not hand out a connection, or a connection
@@ -302,6 +385,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::Schedule(_)
         | BackupError::NotFound { .. }
         | BackupError::Unsupported(_)
+        | BackupError::ClusterBackupUnsupported { .. }
         | BackupError::AlreadyInFlight { .. }
         | BackupError::ScheduleRunAlreadyInFlight { .. }
         | BackupError::BackupNotTerminal { .. }
@@ -312,7 +396,10 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::DefaultSourceConflict { .. }
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
+        | BackupError::BackupStorageUnreadable { .. }
+        | BackupError::BackupCleanupUnavailable { .. }
         | BackupError::ServiceClusterDnsUnavailable { .. }
+        | BackupError::ServiceOperationRefused { .. }
         | BackupError::Forbidden { .. } => {
             ("internal", "The backup operation could not be completed")
         }
@@ -2117,16 +2204,37 @@ async fn delete_s3_source(
 async fn set_default_s3_source(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsWrite);
     require_global_backup_admin(&app_state, &auth, "change the default S3 backup source")?;
 
-    let source = app_state
-        .backup_service
-        .set_default_s3_source(id)
-        .await
-        .map_err(Problem::from)?;
+    let context = audit_context(&auth, &metadata);
+    let operation = format!("make S3 source {id} the default");
+    let source = run_to_completion(operation, async move {
+        let change = app_state
+            .backup_service
+            .set_default_s3_source(id)
+            .await
+            .map_err(Problem::from)?;
+        // Choosing the source that already is the default changes nothing.
+        if change.previous.as_ref().map(|previous| previous.id) != Some(change.source.id) {
+            let audit = S3SourceDefaultChangedAudit {
+                context,
+                source_id: change.source.id,
+                name: change.source.name.clone(),
+                bucket_name: change.source.bucket_name.clone(),
+                previous_source_id: change.previous.as_ref().map(|previous| previous.id),
+                previous_source_name: change.previous.map(|previous| previous.name),
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(source_id = id, error = %e, "Failed to create audit log for a new default S3 source");
+            }
+        }
+        Ok(change.source)
+    })
+    .await?;
 
     Ok(Json(S3SourceResponse::from(source)))
 }
@@ -2143,9 +2251,10 @@ async fn set_default_s3_source(
     responses(
         (status = 200, description = "Connection test result", body = S3ConnectionTestResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 400, description = "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)", body = ProblemDetails),
         (status = 404, description = "S3 source or service not found", body = ProblemDetails),
+        (status = 409, description = "The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -2318,6 +2427,7 @@ fn schedule_backup_type_schema() -> utoipa::openapi::schema::Schema {
 async fn create_backup_schedule(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CreateBackupScheduleRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsCreate);
@@ -2341,34 +2451,48 @@ async fn create_backup_schedule(
         "create an initially ownerless backup schedule",
     )?;
 
-    match app_state
-        .backup_service
-        .create_backup_schedule(request, schedule_authority(&auth))
-        .await
-    {
-        Ok(schedule) => {
-            app_state.telemetry.report(
-                temps_core::telemetry::TelemetryEvent::new(
-                    temps_core::telemetry::TelemetryEventKind::BackupConfigured,
-                )
-                .with("backup_type", schedule.backup_type.clone())
-                .with("enabled", schedule.enabled)
-                .with("target_all_services", schedule.target_all_services)
-                .with("include_control_plane", schedule.include_control_plane)
-                .with("retention_period_days", schedule.retention_period)
-                .with("has_custom_timeout", schedule.max_runtime_secs.is_some())
-                .with("has_schedule", true),
-            );
-            Ok((
-                StatusCode::CREATED,
-                Json(BackupScheduleResponse::from(schedule)),
-            ))
+    let context = audit_context(&auth, &metadata);
+    let authority = schedule_authority(&auth);
+    let schedule = run_to_completion("create a backup schedule", async move {
+        let mut service_ids = request.service_ids.clone();
+        service_ids.sort_unstable();
+        service_ids.dedup();
+        let schedule = app_state
+            .backup_service
+            .create_backup_schedule(request, authority)
+            .await
+            .map_err(|e| {
+                error!("Failed to create backup schedule: {}", e);
+                Problem::from(e)
+            })?;
+        app_state.telemetry.report(
+            temps_core::telemetry::TelemetryEvent::new(
+                temps_core::telemetry::TelemetryEventKind::BackupConfigured,
+            )
+            .with("backup_type", schedule.backup_type.clone())
+            .with("enabled", schedule.enabled)
+            .with("target_all_services", schedule.target_all_services)
+            .with("include_control_plane", schedule.include_control_plane)
+            .with("retention_period_days", schedule.retention_period)
+            .with("has_custom_timeout", schedule.max_runtime_secs.is_some())
+            .with("has_schedule", true),
+        );
+        let audit = BackupScheduleCreatedAudit {
+            context,
+            schedule: BackupScheduleSummary::from(&schedule),
+            service_ids,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(schedule_id = schedule.id, error = %e, "Failed to create audit log for a new backup schedule");
         }
-        Err(e) => {
-            error!("Failed to create backup schedule: {}", e);
-            Err(Problem::from(e))
-        }
-    }
+        Ok(schedule)
+    })
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(BackupScheduleResponse::from(schedule)),
+    ))
 }
 
 /// Get a backup schedule by ID
@@ -2417,22 +2541,31 @@ async fn get_backup_schedule(
 async fn delete_backup_schedule(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, temps_core::problemdetails::Problem> {
     permission_guard!(auth, BackupsDelete);
     require_schedule_access(&app_state, &auth, id, Permission::BackupsDelete, "delete").await?;
     require_admin_for_instance_wide_schedule(&app_state, &auth, id, "delete").await?;
-    let result = app_state
-        .backup_service
-        .delete_backup_schedule(id, schedule_authority(&auth))
-        .await?;
-    if result {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(temps_core::error_builder::not_found()
-            .title("Backup schedule not found")
-            .build())
-    }
+    let context = audit_context(&auth, &metadata);
+    let authority = schedule_authority(&auth);
+    run_to_completion(format!("delete backup schedule {id}"), async move {
+        let schedule = app_state
+            .backup_service
+            .delete_backup_schedule(id, authority)
+            .await?;
+        let audit = BackupScheduleDeletedAudit {
+            context,
+            schedule: BackupScheduleSummary::from(&schedule),
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(schedule_id = id, error = %e, "Failed to create audit log for a deleted backup schedule");
+        }
+        Ok(())
+    })
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// List backups for a schedule
@@ -2587,6 +2720,7 @@ async fn list_schedule_runs(
     tag = "Backups",
     get,
     path = "/backups/schedule-runs/{id}/jobs",
+    params(ListScheduleRunJobsParams),
     responses(
         (status = 200, description = "Jobs for this scheduler run", body = Vec<ScheduleRunJobEntry>),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
@@ -2735,6 +2869,7 @@ pub struct CancelBackupResponse {
 async fn cancel_backup(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsDelete);
@@ -2751,20 +2886,83 @@ async fn cancel_backup(
     )
     .await?;
 
-    let cancelled = app_state
-        .backup_service
-        .cancel_backup(id, Some(auth.user_id()))
-        .await
-        .map_err(Problem::from)?;
+    let context = audit_context(&auth, &metadata);
+    // Read before anything changes, for the record of a run that is closed. A
+    // run deleted with its schedule leaves its backups: they can be cancelled,
+    // and there is no run left to close. A failed read must not keep the backup
+    // running, so it only costs the record the schedule.
+    let schedule_run = match scoped_backup.backup.schedule_run_id {
+        Some(run_id) => match app_state.backup_service.schedule_id_for_run(run_id).await {
+            Ok(schedule_id) => Some((run_id, Some(schedule_id))),
+            Err(BackupError::NotFound { .. }) => None,
+            Err(error) => {
+                error!(backup_id = id, schedule_run_id = run_id, error = %error, "Failed to read the schedule of a backup that is being cancelled");
+                Some((run_id, None))
+            }
+        },
+        None => None,
+    };
+    let cancelled = run_to_completion(format!("cancel backup {id}"), async move {
+        let user_id = context.user_id;
+        let BackupCancellation {
+            cancelled,
+            run_closed,
+            failure,
+        } = app_state
+            .backup_service
+            .cancel_backup(id, Some(user_id))
+            .await
+            .map_err(Problem::from)?;
 
-    tracing::info!(
-        backup_id = id,
-        cancelled,
-        user_id = auth.user_id(),
-        "cancel_backup: completed",
-    );
+        tracing::info!(
+            backup_id = id,
+            cancelled,
+            user_id,
+            "cancel_backup: completed",
+        );
+        // Cancelling a backup that had already ended changes nothing, unless
+        // its run was left open: that is then closed.
+        if cancelled > 0 {
+            let audit = BackupCancelledAudit {
+                context,
+                backup_id: id,
+                schedule_run_id: schedule_run.map(|(run_id, _)| run_id),
+                run_closed,
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(backup_id = id, error = %e, "Failed to create audit log for a cancelled backup");
+            }
+        } else if let Some((schedule_run_id, schedule_id)) = schedule_run.filter(|_| run_closed) {
+            record_cancelled_schedule_run(
+                &app_state,
+                BackupScheduleRunCancelledAudit {
+                    context,
+                    schedule_id,
+                    schedule_run_id,
+                    cancelled_backups: 0,
+                    run_closed,
+                },
+            )
+            .await;
+        }
+        // Recorded first: what was cancelled stays cancelled.
+        match failure {
+            Some(error) => Err(Problem::from(error)),
+            None => Ok(cancelled),
+        }
+    })
+    .await?;
 
     Ok((StatusCode::OK, Json(CancelBackupResponse { cancelled })).into_response())
+}
+
+async fn record_cancelled_schedule_run(
+    app_state: &BackupAppState,
+    audit: BackupScheduleRunCancelledAudit,
+) {
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!(schedule_run_id = audit.schedule_run_id, error = %e, "Failed to create audit log for a cancelled backup schedule run");
+    }
 }
 
 /// Cancel every non-terminal child backup belonging to a schedule run.
@@ -2790,6 +2988,7 @@ async fn cancel_backup(
 async fn cancel_schedule_run(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsDelete);
@@ -2816,18 +3015,47 @@ async fn cancel_schedule_run(
     )
     .await?;
 
-    let cancelled = app_state
-        .backup_service
-        .cancel_schedule_run(id, Some(auth.user_id()))
-        .await
-        .map_err(Problem::from)?;
+    let context = audit_context(&auth, &metadata);
+    let cancelled = run_to_completion(format!("cancel backup schedule run {id}"), async move {
+        let user_id = context.user_id;
+        let BackupCancellation {
+            cancelled,
+            run_closed,
+            failure,
+        } = app_state
+            .backup_service
+            .cancel_schedule_run(id, Some(user_id))
+            .await
+            .map_err(Problem::from)?;
 
-    tracing::info!(
-        schedule_run_id = id,
-        cancelled,
-        user_id = auth.user_id(),
-        "cancel_schedule_run: completed",
-    );
+        tracing::info!(
+            schedule_run_id = id,
+            cancelled,
+            user_id,
+            "cancel_schedule_run: completed",
+        );
+        // Cancelling a run that had already ended changes nothing. One that
+        // had not started a backup yet is closed with none to cancel.
+        if cancelled > 0 || run_closed {
+            record_cancelled_schedule_run(
+                &app_state,
+                BackupScheduleRunCancelledAudit {
+                    context,
+                    schedule_id: Some(schedule_id),
+                    schedule_run_id: id,
+                    cancelled_backups: cancelled,
+                    run_closed,
+                },
+            )
+            .await;
+        }
+        // Recorded first: what was cancelled stays cancelled.
+        match failure {
+            Some(error) => Err(Problem::from(error)),
+            None => Ok(cancelled),
+        }
+    })
+    .await?;
 
     Ok((StatusCode::OK, Json(CancelBackupResponse { cancelled })).into_response())
 }
@@ -2992,21 +3220,7 @@ async fn delete_backup(
     let (deleted, deleted_objects) = match app_state.backup_service.delete_backup(&id).await {
         Ok(result) => result,
         Err(error) => {
-            let (outcome, deleted_objects) = match &error {
-                BackupError::PartialDeletion {
-                    deleted_objects, ..
-                } => ("partial", *deleted_objects),
-                _ => ("failed", 0),
-            };
-            let failed = BackupDeletedAudit {
-                context: audit_context,
-                backup_id: existing.backup_id,
-                s3_source_id: existing.s3_source_id,
-                s3_location: existing.s3_location,
-                outcome: outcome.to_string(),
-                failure_reason: Some(error.to_string()),
-                deleted_objects,
-            };
+            let failed = failed_deletion_audit(audit_context, existing, &error);
             if let Err(audit_error) = app_state.audit_service.create_audit_log(&failed).await {
                 error!(error = %audit_error, "Failed to create backup deletion failure audit log");
             }
@@ -3187,7 +3401,7 @@ async fn cleanup_expired_backups(
                 partially_deleted_backup_ids: Vec::new(),
                 partially_deleted_backup_ids_truncated: false,
                 outcome: "failed".to_string(),
-                failure_reason: Some(error.to_string()),
+                failure_reason: Some(error.client_message()),
             };
             if let Err(audit_error) = app_state.audit_service.create_audit_log(&failed).await {
                 error!(error = %audit_error, "Failed to create retention cleanup failure audit log");
@@ -3562,9 +3776,10 @@ async fn update_backup_schedule(
         (status = 202, description = "Backup enqueued for async execution", body = ExternalServiceBackupResponse),
         (status = 400, description = "Invalid request", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service or S3 source not found", body = ProblemDetails),
-        (status = 409, description = "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started", body = ProblemDetails),
+        (status = 409, description = "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(
@@ -3619,7 +3834,7 @@ async fn run_external_service_backup(
     // agent, and needs none.
     let engine_key = app_state
         .backup_service
-        .resolve_engine_key(&service)
+        .resolve_engine_key_for_request(&service)
         .await
         .map_err(|e| {
             error!(service_id = id, error = %e, "run_external_service_backup: engine resolution failed");
@@ -3726,8 +3941,10 @@ async fn run_external_service_backup(
     responses(
         (status = 200, description = "What a backup run would do", body = ExternalServiceBackupPreflightResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service not found", body = ProblemDetails),
+        (status = 409, description = "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -3757,7 +3974,7 @@ async fn external_service_backup_preflight(
         .map_err(Problem::from)?;
     let engine_key = app_state
         .backup_service
-        .resolve_engine_key(&service)
+        .resolve_engine_key_for_request(&service)
         .await
         .map_err(Problem::from)?;
     let reason = app_state
@@ -3866,6 +4083,42 @@ async fn list_backup_alerts(
     Ok(Json(BackupAlertListResponse { alerts }))
 }
 
+/// The audit entry of a deletion that ended with `error`. Whoever may read the
+/// audit log is a client too, so it says what a client may read; the container
+/// runtime's message is in the server log.
+fn failed_deletion_audit(
+    context: AuditContext,
+    backup: temps_entities::backups::Model,
+    error: &BackupError,
+) -> BackupDeletedAudit {
+    let (outcome, deleted_objects) = match error {
+        BackupError::PartialDeletion {
+            deleted_objects, ..
+        } => ("partial", *deleted_objects),
+        _ => ("failed", 0),
+    };
+    BackupDeletedAudit {
+        context,
+        backup_id: backup.backup_id,
+        s3_source_id: backup.s3_source_id,
+        s3_location: backup.s3_location,
+        outcome: outcome.to_string(),
+        failure_reason: Some(error.client_message()),
+        deleted_objects,
+    }
+}
+
+fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
+    AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    }
+}
+
+#[cfg(test)]
+mod worker_check_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3951,6 +4204,95 @@ mod tests {
         );
     }
 
+    /// The audit log is read through the API as well, so it does not say more
+    /// than the response did.
+    #[test]
+    fn a_failed_deletion_is_audited_without_the_container_runtimes_message() {
+        let backup = temps_entities::backups::Model {
+            id: 7,
+            name: "Backup 7".to_string(),
+            backup_id: "backup-7".to_string(),
+            schedule_id: None,
+            schedule_run_id: None,
+            backup_type: "full".to_string(),
+            state: "completed".to_string(),
+            started_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+            s3_source_id: 1,
+            s3_location: "s3://bucket/path".to_string(),
+            error_message: None,
+            metadata: "{}".to_string(),
+            checksum: None,
+            compression_type: "lz4".to_string(),
+            created_by: 1,
+            expires_at: None,
+            size_bytes: Some(1024),
+            file_count: None,
+            tags: "[]".to_string(),
+        };
+        let audited = |error: BackupError| {
+            let context = AuditContext {
+                user_id: 1,
+                ip_address: None,
+                user_agent: "test".to_string(),
+            };
+            failed_deletion_audit(context, backup.clone(), &error)
+        };
+
+        let failed = audited(BackupError::BackupCleanupUnavailable {
+            backup_id: backup.backup_id.clone(),
+            problem: "Docker on the control plane did not answer".to_string(),
+            reason: "connect /internal/docker.sock".to_string(),
+        });
+        assert_eq!(
+            (failed.outcome.as_str(), failed.deleted_objects),
+            ("failed", 0)
+        );
+        let reason = failed.failure_reason.unwrap_or_default();
+        assert!(reason.contains("Docker on the control plane"), "{reason}");
+        assert!(!reason.contains("docker.sock"), "{reason}");
+
+        let partial = audited(BackupError::PartialDeletion {
+            backup_id: backup.backup_id.clone(),
+            deleted_objects: 1,
+            reason: "archive cleanup failed".to_string(),
+        });
+        assert_eq!(
+            (partial.outcome.as_str(), partial.deleted_objects),
+            ("partial", 1)
+        );
+    }
+
+    /// A deletion that cannot work yet says what is wrong instead of asking for
+    /// a retry, and keeps the container runtime's message in the log.
+    #[test]
+    fn a_backup_that_cannot_be_deleted_says_why() {
+        let problem = Problem::from(BackupError::BackupStorageUnreadable {
+            backup_id: "backup-7".to_string(),
+            s3_source: "offsite".to_string(),
+            reader: "the control plane".to_string(),
+            reason: "it did not answer within 35 seconds".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["failure"], "object_storage");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        for part in ["backup-7", "'offsite'", "the control plane", "35 seconds"] {
+            assert!(detail.contains(part), "{part} in {detail}");
+        }
+
+        let problem = Problem::from(BackupError::BackupCleanupUnavailable {
+            backup_id: "backup-7".to_string(),
+            problem: "Docker on the control plane did not answer".to_string(),
+            reason: "connect /internal/docker.sock".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["failure"], "cleanup_container");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("backup-7"), "{detail}");
+        assert!(detail.contains("Docker on the control plane"), "{detail}");
+        assert!(!detail.contains("internal"), "{detail}");
+    }
+
     /// A container that vanished under a WAL-G command (its service being
     /// stopped or deleted) is a retryable 503 naming the service, not a
     /// generic 500; the runtime's message, which names the container, stays
@@ -3961,6 +4303,7 @@ mod tests {
             service_name: "orders-db".to_string(),
             container: "temps-postgres-orders-db-internal".to_string(),
             reason: "No such container: temps-postgres-orders-db-internal".to_string(),
+            deleted_objects: 0,
         });
 
         assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);

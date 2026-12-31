@@ -230,8 +230,42 @@ impl WalgDeletionEngine {
         }
     }
 
-    fn archives(self) -> bool {
-        matches!(self, Self::Postgres | Self::PostgresCluster | Self::MariaDb)
+    /// Whether WAL-G for this engine deletes by user data and then collects
+    /// the WAL no backup needs. Every other build of WAL-G has neither: it
+    /// deletes by the exact name its own inventory gives the backup.
+    fn deletes_by_user_data(self) -> bool {
+        matches!(self, Self::Postgres | Self::PostgresCluster)
+    }
+
+    /// The fields of an inventory entry that hold the backup's name and the
+    /// user data Temps wrote, which differ between the builds of WAL-G.
+    fn inventory_fields(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Redis | Self::MongoDb => ("BackupName", "UserData"),
+            Self::Postgres | Self::PostgresCluster | Self::MariaDb => ("backup_name", "user_data"),
+        }
+    }
+
+    /// The image of the cleanup helper: this engine's own build of WAL-G.
+    fn helper_image(self) -> &'static str {
+        match self {
+            Self::Postgres | Self::PostgresCluster => "gotempsh/postgres-walg:18-bookworm",
+            Self::Redis => "ghcr.io/gotempsh/redis-walg:8-trixie",
+            Self::MongoDb => "gotempsh/mongodb-walg:8.0",
+            // Published by digest only.
+            Self::MariaDb => temps_image_pins::MARIADB_WALG.reference,
+        }
+    }
+
+    /// The database volumes [`Self::helper_image`] declares. The helper hides
+    /// them behind a tiny tmpfs: cleanup must not allocate a persistent volume.
+    fn helper_volumes(self) -> &'static [&'static str] {
+        match self {
+            Self::Postgres | Self::PostgresCluster => &["/var/lib/postgresql"],
+            Self::Redis => &[],
+            Self::MongoDb => &["/data/db", "/data/configdb"],
+            Self::MariaDb => &["/var/lib/mysql"],
+        }
     }
 
     pub(super) fn validate_repository(
@@ -299,12 +333,15 @@ pub(super) fn validated_walg_target(
     Ok(identity.walg_target_user_data)
 }
 
-/// Redis/MongoDB inventories use top-level sentinel objects. Never recursively
-/// infer a target name from arbitrary nested metadata or from backup timestamps.
+/// Redis, MongoDB and MariaDB inventories use top-level sentinel objects. Never
+/// recursively infer a target name from arbitrary nested metadata or from backup
+/// timestamps.
 fn stream_walg_target_name(
     repository: &serde_json::Value,
     target: &WalgTargetUserData,
+    engine: WalgDeletionEngine,
 ) -> Result<Option<String>, BackupError> {
+    let (name_field, user_data_field) = engine.inventory_fields();
     let entries = repository.as_array().ok_or_else(|| {
         BackupError::Validation(
             "WAL-G stream inventory is not an array; refusing deletion".to_string(),
@@ -312,9 +349,9 @@ fn stream_walg_target_name(
     })?;
     let mut found = None;
     for entry in entries {
-        let name = entry.get("BackupName").and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BackupError::Validation("WAL-G stream inventory contains an entry without BackupName; refusing deletion".to_string()))?;
-        let Some(user_data) = entry.get("UserData") else {
+        let name = entry.get(name_field).and_then(serde_json::Value::as_str)
+            .ok_or_else(|| BackupError::Validation(format!("WAL-G stream inventory contains an entry without {name_field}; refusing deletion")))?;
+        let Some(user_data) = entry.get(user_data_field) else {
             continue;
         };
         if user_data
@@ -349,18 +386,364 @@ fn stream_walg_target_name(
     Ok(found)
 }
 
+/// Refuse to delete a PostgreSQL backup another one is a delta of: `wal-g delete
+/// target` deletes the deltas along with it. Temps only takes full backups, but
+/// a repository may hold a delta that was taken by hand.
+fn refuse_walg_delta_parent(
+    repository: &serde_json::Value,
+    backup_id: &str,
+) -> Result<(), BackupError> {
+    let entries = repository.as_array().ok_or_else(|| {
+        BackupError::Validation(format!(
+            "The WAL-G inventory for backup {backup_id} is not an array; refusing deletion"
+        ))
+    })?;
+    let name = |entry: &serde_json::Value| {
+        entry
+            .get("backup_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                BackupError::Validation(format!(
+                    "The WAL-G inventory for backup {backup_id} has an entry without a name; \
+                     refusing deletion"
+                ))
+            })
+    };
+    for entry in entries {
+        if !json_contains_backup_identity(entry, backup_id) {
+            continue;
+        }
+        // `base_<wal>` for a full backup, `base_<wal>_D_<wal of its parent>`
+        // for a delta.
+        let target = name(entry)?;
+        let wal = target.strip_prefix("base_").unwrap_or(&target);
+        let wal = wal.split('_').next().unwrap_or(wal);
+        for other in entries {
+            let other = name(other)?;
+            if other
+                .split_once("_D_")
+                .is_some_and(|(_, parent)| parent.starts_with(wal))
+            {
+                return Err(BackupError::Unsupported(format!(
+                    "Backup {backup_id} was not deleted: backup '{other}' in the same storage is \
+                     a delta that needs it ('{target}') and would be deleted too"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_walg_delta_parent`] before each `attempt`, because another program
+/// can write a delta between two of them. After the first one a copy of the
+/// backup may be gone already, so refusing is then a partial deletion.
+fn refuse_delta_before_attempt(
+    attempt: u32,
+    repository: &serde_json::Value,
+    backup_id: &str,
+) -> Result<(), BackupError> {
+    refuse_walg_delta_parent(repository, backup_id).map_err(|error| {
+        if attempt == 1 {
+            return error;
+        }
+        BackupError::PartialDeletion {
+            backup_id: backup_id.to_string(),
+            deleted_objects: 0,
+            reason: format!("the deletion stopped before attempt {attempt}: {error}"),
+        }
+    })
+}
+
+/// Where the WAL-G commands of a deletion run.
+#[derive(Debug, Clone, Copy)]
+enum WalgRunner<'a> {
+    /// The database's own container, on this host.
+    Service(&'a str),
+    /// The temporary container of a deletion that cannot use one. `hint` says
+    /// why the storage may be out of its reach, when that is known.
+    Helper {
+        container: &'a str,
+        hint: Option<&'a str>,
+    },
+}
+
+/// How the helper reaches the storage.
+enum HelperNetwork {
+    /// From this host, as the control plane does. `hint` as in
+    /// [`WalgRunner::Helper`].
+    Local { hint: Option<String> },
+    /// Over the cluster network, where a managed store on another node is.
+    Overlay {
+        dns: Vec<String>,
+        overlay: Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>,
+    },
+}
+
+impl WalgRunner<'_> {
+    fn container(&self) -> &str {
+        match self {
+            Self::Service(container) | Self::Helper { container, .. } => container,
+        }
+    }
+
+    /// WAL-G could not be started at all.
+    fn unavailable(
+        &self,
+        service_name: &str,
+        backup_id: &str,
+        error: impl std::fmt::Display,
+    ) -> BackupError {
+        match self {
+            Self::Service(container) => {
+                service_container_unavailable(service_name, container, 0, error)
+            }
+            Self::Helper { .. } => {
+                helper_unavailable(backup_id, "WAL-G could not be started in it", error)
+            }
+        }
+    }
+
+    /// WAL-G could not be run once the deletion had begun, so the backup may be
+    /// gone in part. `step` says what was being done, and `deleted_objects` is 1
+    /// when the backup itself is known to be gone. The container runtime's
+    /// message is logged here and never sent to clients.
+    fn unavailable_after_delete(
+        &self,
+        service_name: &str,
+        backup_id: &str,
+        deleted_objects: u64,
+        step: &str,
+        error: impl std::fmt::Display,
+    ) -> BackupError {
+        match self {
+            // The caller goes on with the helper when the service is gone, and
+            // reports a partial deletion when it is not.
+            Self::Service(container) => {
+                service_container_unavailable(service_name, container, deleted_objects, error)
+            }
+            Self::Helper { .. } => {
+                error!(
+                    backup_id = %backup_id,
+                    step = %step,
+                    reason = %error,
+                    "the backup cleanup container failed after the deletion had begun"
+                );
+                BackupError::PartialDeletion {
+                    backup_id: backup_id.to_string(),
+                    deleted_objects,
+                    reason: format!(
+                        "the temporary container on the control plane failed while {step}. \
+                         Delete the backup again to finish; the server log has the details"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// WAL-G ran, but could not list the repository.
+    fn storage_unreadable(
+        &self,
+        service_name: &str,
+        backup_id: &str,
+        source: &S3Source,
+        mut reason: String,
+    ) -> BackupError {
+        let reader = match self {
+            Self::Service(_) => format!("the container of service '{service_name}'"),
+            Self::Helper { hint, .. } => {
+                if let Some(hint) = hint {
+                    reason.push_str(". ");
+                    reason.push_str(hint);
+                }
+                "the control plane, which deletes the backups of databases on worker nodes and of \
+                 deleted databases"
+                    .to_string()
+            }
+        };
+        BackupError::BackupStorageUnreadable {
+            backup_id: backup_id.to_string(),
+            s3_source: source.name.clone(),
+            reader,
+            reason,
+        }
+    }
+}
+
+/// The repository as `wal-g backup-list` prints it, or why it could not be read
+/// whole. The outer error means that WAL-G could not be started in `container`.
+async fn list_walg_repository(
+    docker: &bollard::Docker,
+    container: &str,
+    env: &[String],
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<Result<serde_json::Value, String>, crate::execution::engine_v2::BackupError> {
+    const LIST: &str = "timeout -k 5s 35s wal-g backup-list --json --detail";
+    let (output, cut) =
+        crate::engines::postgres_walg::run_walg_listing(docker, container, LIST, env, cancellation)
+            .await?;
+    Ok(if output.exit_code != 0 {
+        Err(walg_failure(&output))
+    } else if cut {
+        Err("its list of backups is too long to be read whole".to_string())
+    } else {
+        serde_json::from_str(&output.stdout)
+            .map_err(|error| format!("WAL-G printed a list that cannot be read: {error}"))
+    })
+}
+
+/// What a failed WAL-G command answered: its error lines, without the warnings
+/// it prints on every run, or that `timeout` ended it.
+fn walg_failure(output: &crate::engines::postgres_walg::ExecResult) -> String {
+    // 124: ended by `timeout`; 137: by the kill it sends after that.
+    if matches!(output.exit_code, 124 | 137) {
+        return "it did not answer within 35 seconds".to_string();
+    }
+    let errors: Vec<&str> = output
+        .stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("ERROR"))
+        .collect();
+    let text = if errors.is_empty() {
+        output.stderr.trim().to_string()
+    } else {
+        errors.join("; ")
+    };
+    let skip = text.chars().count().saturating_sub(500);
+    let tail: String = text.chars().skip(skip).collect();
+    format!("WAL-G exited with code {}: {tail}", output.exit_code)
+}
+
+/// The control plane could not run the cleanup helper; nothing was deleted.
+fn helper_unavailable(
+    backup_id: &str,
+    problem: impl Into<String>,
+    error: impl std::fmt::Display,
+) -> BackupError {
+    BackupError::BackupCleanupUnavailable {
+        backup_id: backup_id.to_string(),
+        problem: problem.into(),
+        reason: error.to_string(),
+    }
+}
+
+/// The error of a deletion that ended with `result` and left its helper behind.
+/// The container runtime's messages are logged and never sent to clients.
+///
+/// A deletion that failed before it removed anything keeps its own error, which
+/// says so; the helper ends and removes itself later.
+fn helper_not_removed(
+    backup_id: &str,
+    helper: &str,
+    result: Result<(), BackupError>,
+    error: &bollard::errors::Error,
+) -> BackupError {
+    error!(
+        backup_id = %backup_id,
+        helper = %helper,
+        result = ?result,
+        reason = %error,
+        "the backup cleanup container could not be removed"
+    );
+    let (deleted_objects, outcome) = match result {
+        Ok(()) => (1, "the backup itself is gone".to_string()),
+        Err(BackupError::PartialDeletion {
+            deleted_objects,
+            reason,
+            ..
+        }) => (deleted_objects, reason),
+        Err(error) => return error,
+    };
+    BackupError::PartialDeletion {
+        backup_id: backup_id.to_string(),
+        deleted_objects,
+        reason: format!(
+            "{}. The temporary container of the deletion could not be removed from the \
+             control plane; it carries the label temps.backup_cleanup_id={backup_id}. Delete the \
+             backup again to finish; the server log has the details",
+            outcome.trim_end_matches('.')
+        ),
+    }
+}
+
+/// Longest a download of the helper's image may take. It outlives the deletion
+/// that started it, so on a slow connection a later attempt finds the image.
+const HELPER_IMAGE_PULL: temps_docker_util::PullTimeouts = temps_docker_util::PullTimeouts {
+    idle: std::time::Duration::from_secs(120),
+    total: std::time::Duration::from_secs(1800),
+};
+
+/// The immutable ID of the helper's image, downloaded when it is not here yet.
+async fn helper_image_id(
+    docker: &bollard::Docker,
+    image_ref: &'static str,
+    backup_id: &str,
+) -> Result<String, BackupError> {
+    let image = match docker.inspect_image(image_ref).await {
+        Ok(image) => image,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => {
+            let puller = docker.clone();
+            let problem = || format!("its image {image_ref} could not be downloaded");
+            tokio::spawn(async move {
+                temps_image_pins::pull(&puller, image_ref, Some(HELPER_IMAGE_PULL)).await
+            })
+            .await
+            .map_err(|error| helper_unavailable(backup_id, problem(), error))?
+            .map_err(|error| helper_unavailable(backup_id, problem(), error.cause_text()))?;
+            docker.inspect_image(image_ref).await.map_err(|error| {
+                helper_unavailable(
+                    backup_id,
+                    format!("its image {image_ref} could not be read"),
+                    error,
+                )
+            })?
+        }
+        Err(error) => {
+            return Err(helper_unavailable(
+                backup_id,
+                "Docker on the control plane did not answer",
+                error,
+            ))
+        }
+    };
+    image.id.ok_or_else(|| {
+        helper_unavailable(
+            backup_id,
+            format!("its image {image_ref} has no immutable identity"),
+            "Docker returned no image ID",
+        )
+    })
+}
+
+/// WAL-G was told to delete, and the repository could not be read afterwards to
+/// see whether the backup is gone.
+fn unverified_deletion(backup_id: &str, last_delete_detail: &str, reason: &str) -> BackupError {
+    BackupError::PartialDeletion {
+        backup_id: backup_id.to_string(),
+        deleted_objects: 0,
+        reason: format!(
+            "wal-g repository verification failed after {last_delete_detail}: {reason}"
+        ),
+    }
+}
+
 /// A WAL-G command could not be run in `container` at all (as opposed to
 /// running and failing): the container is missing, stopped or restarting,
 /// typically because its service is being stopped or deleted right now.
 fn service_container_unavailable(
     service_name: &str,
     container: &str,
+    deleted_objects: u64,
     error: impl std::fmt::Display,
 ) -> BackupError {
     BackupError::ServiceContainerUnavailable {
         service_name: service_name.to_string(),
         container: container.to_string(),
         reason: error.to_string(),
+        deleted_objects,
     }
 }
 
@@ -375,50 +758,121 @@ impl BackupService {
         engine: WalgDeletionEngine,
     ) -> Result<(), BackupError> {
         if let Some(container) = container {
+            let runner = WalgRunner::Service(container);
             return self
-                .delete_walg_target(backup, source, service_name, container, target, engine)
+                .delete_walg_target(backup, source, service_name, runner, target, engine)
                 .await;
         }
-        // The helper has no database volume and never starts PostgreSQL. It
+        let backup_id = backup.backup_id.as_str();
+        // The helper has no database volume and never starts the database. It
         // executes only the existing identity-checked WAL-G deletion path.
         let docker = bollard::Docker::connect_with_local_defaults().map_err(|error| {
-            BackupError::ExternalService(format!(
-                "Failed to connect to Docker for orphan backup {} cleanup: {error}",
-                backup.backup_id
-            ))
+            helper_unavailable(
+                backup_id,
+                "the control plane has no Docker to run it on",
+                error,
+            )
         })?;
-        let image_ref = "gotempsh/postgres-walg:18-bookworm";
-        let image = match docker.inspect_image(image_ref).await {
-            Ok(image) => image,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                self.pull_postgres_image(image_ref).await.map_err(|error| {
-                    BackupError::ExternalService(format!(
-                        "Failed to pull WAL-G cleanup image for backup {}: {error}",
-                        backup.backup_id
-                    ))
+        // A managed store on a worker node is reached by its overlay name, as
+        // the database's own container did when it took the backup.
+        let reach = self
+            .external_service_manager
+            .container_s3_endpoint(source, None)
+            .await
+            .map_err(|error| {
+                helper_unavailable(
+                    backup_id,
+                    "the address of its storage could not be worked out",
+                    error,
+                )
+            })?;
+        let network = match &reach {
+            temps_providers::ContainerS3Endpoint::Overlay { endpoint } => {
+                let Some(dns) = temps_providers::cluster_dns::local_container_dns() else {
+                    return Err(helper_unavailable(
+                        backup_id,
+                        "its storage has a cluster name, and cluster DNS is not running on the \
+                         control plane",
+                        endpoint,
+                    ));
+                };
+                let overlay = temps_providers::services::OverlayRestoreNetwork::new(
+                    self.external_service_manager.clone(),
+                    endpoint,
+                )
+                .ok_or_else(|| {
+                    helper_unavailable(
+                        backup_id,
+                        "the address of its storage could not be worked out",
+                        endpoint,
+                    )
                 })?;
-                docker.inspect_image(image_ref).await.map_err(|error| {
-                    BackupError::ExternalService(format!(
-                        "Failed to inspect WAL-G cleanup image for backup {}: {error}",
-                        backup.backup_id
-                    ))
-                })?
+                HelperNetwork::Overlay {
+                    dns,
+                    overlay: Arc::new(overlay),
+                }
             }
-            Err(error) => {
-                return Err(BackupError::ExternalService(format!(
-                    "Failed to inspect WAL-G cleanup image for backup {}: {error}",
-                    backup.backup_id
-                )))
+            temps_providers::ContainerS3Endpoint::OverlayUnavailable { reason } => {
+                HelperNetwork::Local {
+                    hint: Some(reason.clone()),
+                }
             }
+            temps_providers::ContainerS3Endpoint::Configured => HelperNetwork::Local { hint: None },
         };
-        let image_id = image.id.ok_or_else(|| {
-            BackupError::Configuration(format!(
-                "WAL-G cleanup image for backup {} has no immutable image identity",
-                backup.backup_id
-            ))
-        })?;
+        let mut reached = source.clone();
+        reached.endpoint = reach.endpoint(source.endpoint.as_deref());
+        self.delete_walg_target_with_helper(
+            docker,
+            backup,
+            &reached,
+            service_name,
+            target,
+            engine,
+            network,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what is deleted, from where, and over which network"
+    )]
+    async fn delete_walg_target_with_helper(
+        &self,
+        docker: bollard::Docker,
+        backup: &Backup,
+        source: &S3Source,
+        service_name: &str,
+        target: &WalgTargetUserData,
+        engine: WalgDeletionEngine,
+        network: HelperNetwork,
+    ) -> Result<(), BackupError> {
+        let backup_id = backup.backup_id.as_str();
+        let image_id = helper_image_id(&docker, engine.helper_image(), backup_id).await?;
+        let mut tmpfs = std::collections::HashMap::from([(
+            "/tmp".to_string(),
+            "rw,noexec,nosuid,size=64m".to_string(),
+        )]);
+        tmpfs.extend(engine.helper_volumes().iter().map(|volume| {
+            (
+                volume.to_string(),
+                "rw,noexec,nosuid,size=1m,mode=1777".to_string(),
+            )
+        }));
+        let mut host_config = bollard::models::HostConfig {
+            auto_remove: Some(true),
+            readonly_rootfs: Some(true),
+            memory: Some(128 * 1024 * 1024),
+            pids_limit: Some(64),
+            cap_drop: Some(vec!["ALL".to_string()]),
+            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+            network_mode: Some(temps_core::NETWORK_NAME.to_string()),
+            tmpfs: Some(tmpfs),
+            ..Default::default()
+        };
+        if let HelperNetwork::Overlay { dns, .. } = &network {
+            temps_providers::cluster_dns::apply_to_host_config(&mut host_config, Some(dns.clone()));
+        }
         let helper = format!("temps-backup-cleanup-{}", Uuid::new_v4());
         let (created_id, mut helper_owner) = create_owned_walg_helper(
             docker.clone(),
@@ -429,33 +883,18 @@ impl BackupService {
                 entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
                 cmd: Some(vec!["sleep 360".to_string()]),
                 user: Some("65534:65534".to_string()),
-                labels: Some(std::collections::HashMap::from([(
-                    "temps.backup_cleanup_id".to_string(),
-                    backup.backup_id.clone(),
-                )])),
-                host_config: Some(bollard::models::HostConfig {
-                    auto_remove: Some(true),
-                    readonly_rootfs: Some(true),
-                    memory: Some(128 * 1024 * 1024),
-                    pids_limit: Some(64),
-                    cap_drop: Some(vec!["ALL".to_string()]),
-                    security_opt: Some(vec!["no-new-privileges:true".to_string()]),
-                    network_mode: Some(temps_core::NETWORK_NAME.to_string()),
-                    tmpfs: Some(std::collections::HashMap::from([
-                        ("/tmp".to_string(), "rw,noexec,nosuid,size=64m".to_string()),
-                        // Override the image's declared database volume;
-                        // cleanup must not allocate a persistent PGDATA.
-                        (
-                            "/var/lib/postgresql".to_string(),
-                            "rw,noexec,nosuid,size=1m,mode=1777".to_string(),
-                        ),
-                    ])),
-                    ..Default::default()
-                }),
+                labels: Some(temps_workload::labels::pinned(
+                    std::collections::HashMap::from([(
+                        "temps.backup_cleanup_id".to_string(),
+                        backup.backup_id.clone(),
+                    )]),
+                )),
+                host_config: Some(host_config),
                 ..Default::default()
             },
         )
-        .await?;
+        .await
+        .map_err(|error| helper_unavailable(backup_id, "it could not be created", error))?;
         let result = async {
             docker
                 .start_container(
@@ -463,13 +902,28 @@ impl BackupService {
                     None::<bollard::query_parameters::StartContainerOptions>,
                 )
                 .await
-                .map_err(|error| {
-                    BackupError::ExternalService(format!(
-                        "Failed to start orphan backup {} cleanup helper: {error}",
-                        backup.backup_id
-                    ))
-                })?;
-            self.delete_walg_target(backup, source, service_name, &helper, target, engine)
+                .map_err(|error| helper_unavailable(backup_id, "it could not be started", error))?;
+            let hint = match &network {
+                HelperNetwork::Local { hint } => hint.as_deref(),
+                HelperNetwork::Overlay { overlay, .. } => {
+                    let unreachable = |error| {
+                        helper_unavailable(
+                            backup_id,
+                            "its storage is on another node, and the control plane could not \
+                             reach it over the cluster network",
+                            error,
+                        )
+                    };
+                    overlay.attach(&helper).await.map_err(unreachable)?;
+                    overlay.await_routes(&helper).await.map_err(unreachable)?;
+                    None
+                }
+            };
+            let runner = WalgRunner::Helper {
+                container: &helper,
+                hint,
+            };
+            self.delete_walg_target(backup, source, service_name, runner, target, engine)
                 .await
         }
         .await;
@@ -493,7 +947,7 @@ impl BackupService {
                     ..
                 }
             ) {
-                return Err(BackupError::PartialDeletion { backup_id: backup.backup_id.clone(), deleted_objects: 0, reason: format!("WAL-G cleanup result: {result:?}; helper '{helper}' cleanup failed: {error}; inspect the helper labelled temps.backup_cleanup_id={} and remove only that owned helper if cleanup remains unsuccessful", backup.backup_id) });
+                return Err(helper_not_removed(backup_id, &helper, result, &error));
             }
         }
         helper_owner.armed = false;
@@ -505,10 +959,21 @@ impl BackupService {
         backup: &Backup,
         source: &S3Source,
         service_name: &str,
-        container: &str,
+        runner: WalgRunner<'_>,
         target_user_data: &WalgTargetUserData,
         engine: WalgDeletionEngine,
     ) -> Result<(), BackupError> {
+        let container = runner.container();
+        let unavailable = |error| runner.unavailable(service_name, &backup.backup_id, error);
+        let unavailable_after_delete = |deleted_objects, step, error| {
+            runner.unavailable_after_delete(
+                service_name,
+                &backup.backup_id,
+                deleted_objects,
+                step,
+                error,
+            )
+        };
         engine.validate_repository(
             &backup.s3_location,
             &source.bucket_name,
@@ -586,54 +1051,68 @@ impl BackupService {
         if source.effective_path_style(true).force_path_style {
             env.push("AWS_S3_FORCE_PATH_STYLE=true".to_string());
         }
+        if engine == WalgDeletionEngine::MongoDb {
+            // WAL-G for MongoDB refuses to start without one. Listing and
+            // deleting never connect to it.
+            env.push("MONGODB_URI=mongodb://127.0.0.1:27017".to_string());
+        }
         let cancellation = tokio_util::sync::CancellationToken::new();
+        // Nothing is deleted from a repository that cannot be read first.
+        let mut repository = match list_walg_repository(&docker, container, &env, &cancellation)
+            .await
+            .map_err(unavailable)?
+        {
+            Ok(repository) => repository,
+            Err(reason) => {
+                return Err(runner.storage_unreadable(
+                    service_name,
+                    &backup.backup_id,
+                    source,
+                    reason,
+                ))
+            }
+        };
         let mut identity_remains = true;
         let mut last_delete_detail = String::new();
         for attempt in 1..=3 {
             let mut attempt_env = env.clone();
-            let delete_command = if engine.archives() {
+            let delete_command = if engine.deletes_by_user_data() {
+                refuse_delta_before_attempt(attempt, &repository, &backup.backup_id)?;
                 "timeout -k 5s 35s wal-g delete target --target-user-data \"$WALG_TARGET_USER_DATA\" --confirm"
             } else {
-                let inventory = crate::engines::postgres_walg::run_walg_exec(
-                    &docker,
-                    container,
-                    "timeout -k 5s 35s wal-g backup-list --json --detail",
-                    &env,
-                    &cancellation,
-                )
-                .await
-                .map_err(|error| service_container_unavailable(service_name, container, error))?;
-                if inventory.exit_code != 0 {
-                    return Err(BackupError::ExternalService(format!(
-                        "Backup {} WAL-G stream inventory failed before deletion: {}",
-                        backup.backup_id, inventory.stderr
-                    )));
-                }
-                let repository: serde_json::Value = serde_json::from_str(&inventory.stdout)?;
-                let Some(name) = stream_walg_target_name(&repository, target_user_data)? else {
+                let Some(name) = stream_walg_target_name(&repository, target_user_data, engine)?
+                else {
                     // A successful complete inventory also makes retries after a
                     // committed remote delete safe: no matching snapshot remains.
                     return Ok(());
                 };
-                let recheck = crate::engines::postgres_walg::run_walg_exec(
-                    &docker,
-                    container,
-                    "timeout -k 5s 35s wal-g backup-list --json --detail",
-                    &env,
-                    &cancellation,
-                )
-                .await
-                .map_err(|error| service_container_unavailable(service_name, container, error))?;
-                if recheck.exit_code != 0
-                    || stream_walg_target_name(
-                        &serde_json::from_str::<serde_json::Value>(&recheck.stdout)?,
-                        target_user_data,
-                    )? != Some(name.clone())
-                {
+                let recheck = list_walg_repository(&docker, container, &env, &cancellation)
+                    .await
+                    .map_err(|error| {
+                        if attempt == 1 {
+                            unavailable(error)
+                        } else {
+                            unavailable_after_delete(0, "checking what is left of it", error)
+                        }
+                    })?;
+                let recheck = recheck.map_err(|reason| {
+                    if attempt == 1 {
+                        runner.storage_unreadable(service_name, &backup.backup_id, source, reason)
+                    } else {
+                        unverified_deletion(&backup.backup_id, &last_delete_detail, &reason)
+                    }
+                })?;
+                let unchanged = stream_walg_target_name(&recheck, target_user_data, engine)?
+                    .is_some_and(|listed| listed == name);
+                if !unchanged {
                     return Err(BackupError::Validation(format!("Backup {} WAL-G stream inventory changed before deletion; retry with a fresh inventory", backup.backup_id)));
                 }
                 attempt_env.push(format!("WALG_DELETE_BACKUP_NAME={name}"));
-                "timeout -k 5s 35s wal-g backup-delete \"$WALG_DELETE_BACKUP_NAME\" --confirm"
+                if engine == WalgDeletionEngine::MariaDb {
+                    "timeout -k 5s 35s wal-g delete target \"$WALG_DELETE_BACKUP_NAME\" --confirm"
+                } else {
+                    "timeout -k 5s 35s wal-g backup-delete \"$WALG_DELETE_BACKUP_NAME\" --confirm"
+                }
             };
             let result = crate::engines::postgres_walg::run_walg_exec(
                 &docker,
@@ -643,7 +1122,8 @@ impl BackupService {
                 &cancellation,
             )
             .await
-            .map_err(|error| service_container_unavailable(service_name, container, error))?;
+            // The connection can also break after WAL-G started to delete.
+            .map_err(|error| unavailable_after_delete(0, "deleting it", error))?;
             last_delete_detail = format!(
                 "attempt {} exited {}: {}",
                 attempt,
@@ -659,45 +1139,16 @@ impl BackupService {
             // matching full backup remains, even when delete reports success,
             // and repeat within the shared deadline if the repository held a
             // duplicate snapshot for the same Temps backup identity.
-            let list = crate::engines::postgres_walg::run_walg_exec(
-                &docker,
-                container,
-                "timeout -k 5s 35s wal-g backup-list --json --detail",
-                &env,
-                &cancellation,
-            )
-            .await
-            .map_err(|error| service_container_unavailable(service_name, container, error))?;
-            if list.exit_code != 0 {
-                return Err(BackupError::PartialDeletion {
-                    backup_id: backup.backup_id.clone(),
-                    deleted_objects: 0,
-                    reason: format!(
-                        "wal-g repository verification failed after {}: {}",
-                        last_delete_detail,
-                        if list.stderr.trim().is_empty() {
-                            list.stdout.trim()
-                        } else {
-                            list.stderr.trim()
-                        }
-                    ),
-                });
-            }
-            let repository: serde_json::Value = serde_json::from_str(&list.stdout).map_err(|error| {
-                BackupError::PartialDeletion {
-                    backup_id: backup.backup_id.clone(),
-                    deleted_objects: 0,
-                    reason: format!(
-                        "wal-g target deletion failed and repository state could not be parsed: {}; output: {}",
-                        error,
-                        list.stdout.trim()
-                    ),
-                }
-            })?;
-            identity_remains = if engine.archives() {
+            repository = list_walg_repository(&docker, container, &env, &cancellation)
+                .await
+                .map_err(|error| unavailable_after_delete(0, "checking what is left of it", error))?
+                .map_err(|reason| {
+                    unverified_deletion(&backup.backup_id, &last_delete_detail, &reason)
+                })?;
+            identity_remains = if engine.deletes_by_user_data() {
                 json_contains_backup_identity(&repository, &backup.backup_id)
             } else {
-                stream_walg_target_name(&repository, target_user_data)
+                stream_walg_target_name(&repository, target_user_data, engine)
                     .map_err(|error| BackupError::PartialDeletion {
                         backup_id: backup.backup_id.clone(),
                         deleted_objects: 0,
@@ -719,8 +1170,8 @@ impl BackupService {
                 ),
             });
         }
-        // Stream backups have no PostgreSQL WAL/MySQL binlog archive to collect.
-        if !engine.archives() {
+        // Stream backups have no PostgreSQL WAL to collect.
+        if !engine.deletes_by_user_data() {
             return Ok(());
         }
         let garbage = crate::engines::postgres_walg::run_walg_exec(
@@ -731,7 +1182,13 @@ impl BackupService {
             &cancellation,
         )
         .await
-        .map_err(|error| service_container_unavailable(service_name, container, error))?;
+        .map_err(|error| {
+            unavailable_after_delete(
+                1,
+                "removing the WAL that no backup needs any more; the backup itself is gone",
+                error,
+            )
+        })?;
         if garbage.exit_code != 0 {
             return Err(BackupError::PartialDeletion {
                 backup_id: backup.backup_id.clone(),
@@ -751,396 +1208,8 @@ impl BackupService {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::test_support::*;
-    use super::*;
+#[cfg(feature = "docker-tests")]
+mod worker_tests;
 
-    async fn fake_helper_docker(
-        create_failure: bool,
-    ) -> (
-        bollard::Docker,
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let deleted = Arc::new(tokio::sync::Notify::new());
-        let (server_started, server_release, server_deleted) =
-            (started.clone(), release.clone(), deleted.clone());
-        tokio::spawn(async move {
-            let mut created = false;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = [0u8; 8192];
-                let read = stream.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..read]);
-                let (status, body) = if request.starts_with("POST ")
-                    && request.contains("/containers/create")
-                {
-                    server_started.notify_one();
-                    server_release.notified().await;
-                    created = true;
-                    if create_failure {
-                        (
-                            "500 Internal Server Error",
-                            r#"{"message":"ambiguous create response"}"#,
-                        )
-                    } else {
-                        ("201 Created", r#"{"Id":"owned-helper-id","Warnings":[]}"#)
-                    }
-                } else if request.starts_with("DELETE ") {
-                    assert!(created, "a helper must have been committed before removal");
-                    assert!(
-                        request.contains("/containers/owned-helper-id?"),
-                        "cleanup must use the immutable owned ID: {request}"
-                    );
-                    assert!(request.contains("force=true") && request.contains("v=true"));
-                    ("204 No Content", "")
-                } else if created {
-                    (
-                        "200 OK",
-                        r#"{"Id":"owned-helper-id","Name":"/owned-helper","Config":{"Labels":{"temps.backup_cleanup_id":"owned-backup"}}}"#,
-                    )
-                } else {
-                    ("404 Not Found", r#"{"message":"No such container"}"#)
-                };
-                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                stream.write_all(response.as_bytes()).await.unwrap();
-                if request.starts_with("DELETE ") {
-                    server_deleted.notify_one();
-                    break;
-                }
-            }
-        });
-        let docker = bollard::Docker::connect_with_http(
-            &format!("http://{address}"),
-            10,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .unwrap();
-        (docker, started, release, deleted)
-    }
-
-    #[tokio::test]
-    async fn orphan_helper_cancellation_during_create_removes_unstarted_helper() {
-        let (docker, started, release, deleted) = fake_helper_docker(false).await;
-        let caller = tokio::spawn(create_owned_walg_helper(
-            docker,
-            "owned-helper".to_string(),
-            "owned-backup".to_string(),
-            Default::default(),
-        ));
-        time::timeout(std::time::Duration::from_secs(10), started.notified())
-            .await
-            .unwrap();
-        caller.abort();
-        assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
-        // Docker commits after the deletion request has been cancelled.
-        release.notify_one();
-        time::timeout(std::time::Duration::from_secs(10), deleted.notified())
-            .await
-            .expect("the unstarted helper must be removed after the create reply arrives");
-    }
-
-    #[tokio::test]
-    async fn orphan_helper_drop_before_start_removes_created_helper() {
-        let (docker, _, release, deleted) = fake_helper_docker(false).await;
-        release.notify_one();
-        let (_, owner) = create_owned_walg_helper(
-            docker,
-            "owned-helper".to_string(),
-            "owned-backup".to_string(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        drop(owner);
-        time::timeout(std::time::Duration::from_secs(10), deleted.notified())
-            .await
-            .expect("Created-state helpers have no idle expiry and require owned cleanup");
-    }
-
-    #[tokio::test]
-    async fn orphan_helper_ambiguous_create_failure_checks_label_before_cleanup() {
-        let (docker, _, release, deleted) = fake_helper_docker(true).await;
-        release.notify_one();
-        assert!(create_owned_walg_helper(
-            docker,
-            "owned-helper".to_string(),
-            "owned-backup".to_string(),
-            Default::default()
-        )
-        .await
-        .is_err());
-        time::timeout(std::time::Duration::from_secs(10), deleted.notified())
-            .await
-            .expect(
-                "a committed labelled helper must be removed after an ambiguous create failure",
-            );
-    }
-
-    #[test]
-    fn orphan_walg_cleanup_uses_consistent_retained_identity() {
-        let children = vec![
-            make_external_service_backup(1, 801, 101),
-            make_external_service_backup(2, 801, 101),
-        ];
-        assert_eq!(
-            retained_walg_service_identity(&children, 101, "backup-801").unwrap(),
-            ("service-101".to_string(), "postgres".to_string())
-        );
-        let engine =
-            WalgDeletionEngine::resolve("postgres_walg", "postgres", "backup-801").unwrap();
-        assert!(engine
-            .validate_repository(
-                "s3://bucket/external_services/postgres/service-101/walg",
-                "bucket",
-                "",
-                "service-101",
-            )
-            .is_ok());
-        assert!(engine
-            .validate_repository(
-                "s3://bucket/external_services/postgres/another-service/walg",
-                "bucket",
-                "",
-                "service-101",
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn renamed_live_service_keeps_original_walg_repository_identity() {
-        let child = make_external_service_backup(1, 801, 101);
-        let identity = deletion_walg_service_identity(
-            std::slice::from_ref(&child),
-            101,
-            "backup-801",
-            Some(("renamed-service", "postgres")),
-        )
-        .unwrap();
-        assert_eq!(
-            identity,
-            ("service-101".to_string(), "postgres".to_string())
-        );
-        let engine =
-            WalgDeletionEngine::resolve("postgres_walg", &identity.1, "backup-801").unwrap();
-        assert!(engine
-            .validate_repository(
-                "s3://bucket/owned/external_services/postgres/service-101/walg",
-                "bucket",
-                "owned",
-                &identity.0
-            )
-            .is_ok());
-        assert!(engine
-            .validate_repository(
-                "s3://bucket/owned/external_services/postgres/renamed-service/walg",
-                "bucket",
-                "owned",
-                &identity.0
-            )
-            .is_err());
-        assert!(engine
-            .validate_repository(
-                "s3://other/owned/external_services/postgres/service-101/walg",
-                "bucket",
-                "owned",
-                &identity.0
-            )
-            .is_err());
-        let mut legacy = child.clone();
-        legacy.service_name_snapshot = None;
-        legacy.service_type_snapshot = None;
-        assert_eq!(
-            deletion_walg_service_identity(
-                std::slice::from_ref(&legacy),
-                101,
-                "backup-801",
-                Some(("renamed-service", "postgres"))
-            )
-            .unwrap()
-            .0,
-            "renamed-service"
-        );
-        assert!(deletion_walg_service_identity(
-            std::slice::from_ref(&legacy),
-            101,
-            "backup-801",
-            None
-        )
-        .is_err());
-        legacy.service_type_snapshot = Some("postgres".to_string());
-        assert!(deletion_walg_service_identity(
-            &[child, legacy],
-            101,
-            "backup-801",
-            Some(("renamed-service", "postgres"))
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn orphan_walg_cleanup_refuses_missing_or_conflicting_provenance() {
-        let child = make_external_service_backup(1, 801, 101);
-        assert!(retained_walg_service_identity(&[], 101, "backup-801").is_err());
-        assert!(
-            retained_walg_service_identity(std::slice::from_ref(&child), 102, "backup-801")
-                .is_err()
-        );
-        let mut missing = child.clone();
-        missing.service_name_snapshot = None;
-        assert!(retained_walg_service_identity(&[missing], 101, "backup-801").is_err());
-        let mut conflicting = child.clone();
-        conflicting.service_type_snapshot = Some("redis".to_string());
-        assert!(retained_walg_service_identity(&[child, conflicting], 101, "backup-801").is_err());
-    }
-
-    #[test]
-    fn walg_deletion_preserves_engine_repository_and_managed_prefix() {
-        for (engine, service_type, namespace, archives) in [
-            ("postgres_walg", "postgres", "postgres", true),
-            ("postgres_cluster", "timescaledb", "postgres", true),
-            ("redis", "redis", "redis", false),
-            ("mongodb", "mongo", "mongodb", false),
-            ("mariadb_physical", "mariadb", "mariadb", true),
-        ] {
-            let plan = WalgDeletionEngine::resolve(engine, service_type, "backup-fixture").unwrap();
-            assert_eq!(plan.archives(), archives);
-            for prefix in ["", "tenant/managed-backups"] {
-                let root = build_s3_key(
-                    prefix,
-                    &format!("external_services/{namespace}/fixture/walg"),
-                );
-                assert!(plan
-                    .validate_repository(
-                        &format!("s3://bucket/{root}"),
-                        "bucket",
-                        prefix,
-                        "fixture"
-                    )
-                    .is_ok());
-                assert!(plan
-                    .validate_repository(&format!("s3://other/{root}"), "bucket", prefix, "fixture")
-                    .is_err());
-                assert!(plan
-                    .validate_repository(
-                        &format!("s3://bucket/{root}/another"),
-                        "bucket",
-                        prefix,
-                        "fixture"
-                    )
-                    .is_err());
-                assert!(plan
-                    .validate_repository(
-                        &format!("s3://bucket/{root}"),
-                        "bucket",
-                        prefix,
-                        "other-service"
-                    )
-                    .is_err());
-            }
-        }
-        let redis = WalgDeletionEngine::resolve("redis", "redis", "backup-fixture").unwrap();
-        assert!(redis
-            .validate_repository(
-                "s3://bucket/external_services/postgres/fixture/walg",
-                "bucket",
-                "",
-                "fixture"
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn walg_deletion_stream_inventory_is_exact_unique_and_path_safe() {
-        let target = WalgTargetUserData {
-            temps_backup_id: "00000000-0000-4000-8000-000000000001".to_string(),
-        };
-        let entry = json!({"BackupName":"stream_20260923T120000Z", "UserData":target});
-        assert_eq!(
-            stream_walg_target_name(&json!([entry.clone()]), &target).unwrap(),
-            Some("stream_20260923T120000Z".to_string())
-        );
-        assert!(stream_walg_target_name(&json!([entry.clone(), entry.clone()]), &target).is_err());
-        assert_eq!(stream_walg_target_name(&json!([]), &target).unwrap(), None);
-        assert!(stream_walg_target_name(&json!({}), &target).is_err());
-        assert!(stream_walg_target_name(&json!([{}]), &target).is_err());
-        for name in [
-            "../other",
-            "--all",
-            "stream_20269999T999999Z",
-            "stream_20260923T120000Z/",
-            "stream_20260923T120000Z;rm",
-        ] {
-            let mut unsafe_entry = entry.clone();
-            unsafe_entry["BackupName"] = json!(name);
-            assert!(stream_walg_target_name(&json!([unsafe_entry]), &target).is_err());
-        }
-        let mut other = entry.clone();
-        other["UserData"]["temps_backup_id"] = json!("00000000-0000-4000-8000-000000000002");
-        assert_eq!(
-            stream_walg_target_name(&json!([other, entry.clone()]), &target).unwrap(),
-            Some("stream_20260923T120000Z".to_string())
-        );
-        let mut augmented = entry;
-        augmented["UserData"]["extra"] = json!(true);
-        assert!(stream_walg_target_name(&json!([augmented]), &target).is_err());
-    }
-
-    #[test]
-    fn walg_deletion_rejects_unknown_or_mismatched_engine() {
-        for (engine, service_type) in [
-            ("unknown", "redis"),
-            ("redis", "postgres"),
-            ("postgres_walg", "redis"),
-            ("mariadb_dump", "mariadb"),
-        ] {
-            assert!(matches!(
-                WalgDeletionEngine::resolve(engine, service_type, "backup-fixture"),
-                Err(BackupError::Validation(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn walg_deletion_requires_exact_identity_and_independent_full_snapshot() {
-        let metadata = json!({"walg_identity_version":1, "walg_target_user_data":{"temps_backup_id":"00000000-0000-4000-8000-000000000001"}, "walg_full_backup":true});
-        assert_eq!(
-            validated_walg_target(&metadata, "00000000-0000-4000-8000-000000000001").unwrap(),
-            WalgTargetUserData {
-                temps_backup_id: "00000000-0000-4000-8000-000000000001".to_string(),
-            }
-        );
-        assert!(validated_walg_target(&metadata, "00000000-0000-4000-8000-000000000002").is_err());
-        for field in [
-            "walg_identity_version",
-            "walg_target_user_data",
-            "walg_full_backup",
-        ] {
-            let mut incomplete = metadata.clone();
-            incomplete.as_object_mut().unwrap().remove(field);
-            assert!(
-                validated_walg_target(&incomplete, "00000000-0000-4000-8000-000000000001").is_err(),
-                "{field}"
-            );
-        }
-        assert!(matches!(
-            validated_walg_target(&metadata, "not-a-uuid"),
-            Err(BackupError::Validation(_))
-        ));
-        let mut augmented = metadata.clone();
-        augmented["walg_target_user_data"]["unexpected"] = json!(true);
-        assert!(validated_walg_target(&augmented, "00000000-0000-4000-8000-000000000001").is_err());
-        let mut delta = metadata.clone();
-        delta["walg_full_backup"] = json!(false);
-        assert!(validated_walg_target(&delta, "00000000-0000-4000-8000-000000000001").is_err());
-        assert!(matches!(
-            validated_walg_target(&json!({}), "00000000-0000-4000-8000-000000000003"),
-            Err(BackupError::Unsupported(_))
-        ));
-    }
-}
+#[cfg(test)]
+mod tests;

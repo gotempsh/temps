@@ -27,6 +27,8 @@
 //! - **records** ([`records`]): one log record per connection, with OTel
 //!   semantic-convention attributes, marked as platform-observed;
 //! - **activity** ([`activity`]): one workload's records, newest first;
+//! - **proposals** ([`proposal`]): an allow-list from what a workload was
+//!   recorded connecting to, for an operator to review and apply;
 //! - **the node-0 recorder** ([`local`]): the control plane's own proxy for
 //!   the recorded workloads that run on this host;
 //! - **the node endpoint and the API types** ([`handlers`]).
@@ -47,6 +49,8 @@ pub mod handlers;
 pub mod ingest;
 pub mod local;
 pub mod plugin;
+pub mod proposal;
+pub mod proposal_handlers;
 pub mod records;
 pub mod service;
 pub mod sink;
@@ -60,6 +64,7 @@ pub use adapter::{RecordedWorkload, WorkloadEgressAdapter};
 pub use error::EgressRecordingError;
 pub use ingest::EgressIngestOutcome;
 pub use plugin::WorkloadEgressPlugin;
+pub use proposal::{EgressProposal, EgressProposalService, ProposalWarning};
 pub use service::{
     EgressLogStore, EgressRecordingNode, EgressRecordingService, EgressRecordingStatus,
     NodeRecordingCapabilities, CONTROL_PLANE_NODE_ID, NODES_SETUP_PATH,

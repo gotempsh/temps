@@ -309,6 +309,34 @@ describe('BlobClient', () => {
       );
     });
 
+    it('should keep a numeric first folder of a pathname', async () => {
+      const client = new BlobClient();
+      mockFetch.mockResolvedValueOnce(createMockResponse({}));
+
+      await client.del('2024/q1.csv');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          body: JSON.stringify({ pathnames: ['2024/q1.csv'] }),
+        })
+      );
+    });
+
+    it('should strip the project id from a blob URL', async () => {
+      const client = new BlobClient();
+      mockFetch.mockResolvedValueOnce(createMockResponse({}));
+
+      await client.del(['/api/blob/123/2024/q1.csv', `${TEST_API_URL}/api/blob/123/2024/q1.csv`]);
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          body: JSON.stringify({ pathnames: ['2024/q1.csv', '2024/q1.csv'] }),
+        })
+      );
+    });
+
     it('should handle empty array gracefully', async () => {
       const client = new BlobClient();
 
@@ -338,10 +366,10 @@ describe('BlobClient', () => {
         })
       );
 
-      const result = await client.head(`${TEST_API_URL}/api/blob/image.png`);
+      const result = await client.head(`${TEST_API_URL}/api/blob/7/image.png`);
 
       expect(mockFetch).toHaveBeenCalledWith(
-        `${TEST_API_URL}/api/blob/image.png`,
+        `${TEST_API_URL}/api/blob/7/image.png`,
         expect.objectContaining({
           method: 'HEAD',
           headers: expect.objectContaining({
@@ -364,7 +392,7 @@ describe('BlobClient', () => {
       mockFetch.mockResolvedValueOnce(createHeadResponse({}, false, 404));
 
       try {
-        await client.head('nonexistent.txt');
+        await client.head('/api/blob/7/nonexistent.txt');
         expect.fail('Expected BlobError to be thrown');
       } catch (error) {
         expect(error).toBeInstanceOf(BlobError);
@@ -382,12 +410,25 @@ describe('BlobClient', () => {
         })
       );
 
-      await client.head('https://api.temps.test/api/blob/folder/file.txt');
+      await client.head('https://api.temps.test/api/blob/7/folder/file.txt');
 
       expect(mockFetch).toHaveBeenCalledWith(
-        `${TEST_API_URL}/api/blob/folder/file.txt`,
+        `${TEST_API_URL}/api/blob/7/folder/file.txt`,
         expect.any(Object)
       );
+    });
+
+    it('should keep a numeric first folder of a pathname', async () => {
+      const client = new BlobClient({ projectId: 7 });
+      mockFetch.mockResolvedValueOnce(createHeadResponse({ 'content-type': 'text/csv' }));
+
+      const result = await client.head('2024/q1.csv');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${TEST_API_URL}/api/blob/7/2024/q1.csv`,
+        expect.any(Object)
+      );
+      expect(result.pathname).toBe('2024/q1.csv');
     });
   });
 
@@ -506,10 +547,10 @@ describe('BlobClient', () => {
       const mockResponse = createMockResponse('file content');
       mockFetch.mockResolvedValueOnce(mockResponse);
 
-      const result = await client.download(`${TEST_API_URL}/api/blob/file.txt`);
+      const result = await client.download(`${TEST_API_URL}/api/blob/7/file.txt`);
 
       expect(mockFetch).toHaveBeenCalledWith(
-        `${TEST_API_URL}/api/blob/file.txt`,
+        `${TEST_API_URL}/api/blob/7/file.txt`,
         expect.objectContaining({
           method: 'GET',
           headers: expect.objectContaining({
@@ -531,7 +572,7 @@ describe('BlobClient', () => {
       mockFetch.mockResolvedValueOnce(createErrorResponse('Not found', 'NOT_FOUND', 404));
 
       try {
-        await client.download('nonexistent.txt');
+        await client.download('/api/blob/7/nonexistent.txt');
         expect.fail('Expected BlobError to be thrown');
       } catch (error) {
         expect(error).toBeInstanceOf(BlobError);
@@ -539,6 +580,110 @@ describe('BlobClient', () => {
         expect((error as BlobError).status).toBe(404);
       }
     });
+
+    it('should keep a numeric first folder of a pathname', async () => {
+      const client = new BlobClient({ projectId: 7 });
+      mockFetch.mockResolvedValueOnce(createMockResponse('a,b'));
+
+      await client.download('2024/q1.csv');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${TEST_API_URL}/api/blob/7/2024/q1.csv`,
+        expect.any(Object)
+      );
+    });
+  });
+
+  describe('the project a blob is read from', () => {
+    const reads = {
+      head: (client: BlobClient, url: string) => client.head(url),
+      download: (client: BlobClient, url: string) => client.download(url),
+    };
+
+    for (const [name, read] of Object.entries(reads)) {
+      it(`${name} takes it from the blob URL when none is configured`, async () => {
+        const client = new BlobClient();
+        for (const url of ['/api/blob/123/2024/q1.csv', `${TEST_API_URL}/api/blob/123/2024/q1.csv`]) {
+          mockFetch.mockResolvedValueOnce(createHeadResponse({}));
+          await read(client, url);
+          expect(mockFetch).toHaveBeenLastCalledWith(
+            `${TEST_API_URL}/api/blob/123/2024/q1.csv`,
+            expect.any(Object)
+          );
+        }
+      });
+
+      it(`${name} prefers the configured one`, async () => {
+        mockFetch.mockResolvedValueOnce(createHeadResponse({}));
+        await read(new BlobClient({ projectId: 7 }), '/api/blob/123/a.txt');
+        expect(mockFetch).toHaveBeenCalledWith(`${TEST_API_URL}/api/blob/7/a.txt`, expect.any(Object));
+      });
+
+      it(`${name} asks for one instead of guessing it from a pathname`, async () => {
+        const client = new BlobClient();
+        for (const pathname of ['file.txt', '2024/q1.csv', '/api/blob/folder/file.txt']) {
+          const error = await read(client, pathname).catch((e: unknown) => e);
+          expect(error).toBeInstanceOf(BlobError);
+          expect((error as BlobError).code).toBe('MISSING_CONFIG');
+          expect((error as BlobError).message).toContain('TEMPS_PROJECT_ID');
+        }
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it(`${name} stays inside the folder it was given`, async () => {
+        const client = new BlobClient({ projectId: 7 });
+        for (const part of [
+          '..',
+          '.',
+          '%2e%2e',
+          '.%2E',
+          '%2e',
+          '../../../../projects/7',
+          'x/../../2/a.txt',
+          'x/..',
+          '..%2F2%2Fa.txt',
+          '%2e%2e%2f%2e%2e%2fa.txt',
+        ]) {
+          for (const base of ['', '/api/blob/7/', `${TEST_API_URL}/api/blob/7/`]) {
+            const error = await read(client, `${base}users/1/${part}`).catch((e: unknown) => e);
+            expect((error as BlobError).code, base + part).toBe('INVALID_INPUT');
+          }
+        }
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it(`${name} requests exactly the pathname it was given`, async () => {
+        const client = new BlobClient({ projectId: 7 });
+        for (const [pathname, requested] of [
+          ['a#b.txt', 'a%23b.txt'],
+          ['a?b.txt', 'a%3Fb.txt'],
+          ['a b/é.txt', 'a%20b/%C3%A9.txt'],
+          // Encoded by the caller
+          ['a%20b%23.txt', 'a%20b%23.txt'],
+          ['100%.txt', '100%25.txt'],
+          ['.env', '.env'],
+          ['a../..b/...', 'a../..b/...'],
+          // `new URL()` turns the first into a slash and drops the second
+          ['..\\..\\a.txt', '..%5C..%5Ca.txt'],
+          ['.\t./a.txt', '.%09./a.txt'],
+        ]) {
+          mockFetch.mockResolvedValueOnce(createHeadResponse({}));
+          await read(client, pathname);
+          const url = mockFetch.mock.lastCall?.[0] as string;
+          expect(url).toBe(`${TEST_API_URL}/api/blob/7/${requested}`);
+          // What is sent once the URL is resolved
+          expect(new URL(url).href).toBe(url);
+        }
+        const error = await read(client, '\ud800').catch((e: unknown) => e);
+        expect((error as BlobError).code).toBe('INVALID_INPUT');
+      });
+
+      it(`${name} leaves out the query and fragment of a full URL`, async () => {
+        mockFetch.mockResolvedValueOnce(createHeadResponse({}));
+        await read(new BlobClient(), `${TEST_API_URL}/api/blob/7/a b.txt?v=1/../2#top`);
+        expect(mockFetch).toHaveBeenCalledWith(`${TEST_API_URL}/api/blob/7/a%20b.txt`, expect.any(Object));
+      });
+    }
   });
 
   describe('copy', () => {
@@ -655,7 +800,7 @@ describe('Convenience Functions', () => {
           'content-length': '100',
         })
       );
-      const result = await blob.head('file.txt');
+      const result = await blob.head('/api/blob/7/file.txt');
       expect(result.contentType).toBe('text/plain');
     });
 
@@ -670,7 +815,7 @@ describe('Convenience Functions', () => {
     it('should download using blob.download', async () => {
       const mockResponse = createMockResponse('content');
       mockFetch.mockResolvedValueOnce(mockResponse);
-      const result = await blob.download('file.txt');
+      const result = await blob.download('/api/blob/7/file.txt');
       expect(result).toBe(mockResponse);
     });
 
@@ -717,7 +862,7 @@ describe('Convenience Functions', () => {
           'content-length': '5000',
         })
       );
-      const result = await head('document.pdf');
+      const result = await head('/api/blob/7/document.pdf');
       expect(result.contentType).toBe('application/pdf');
     });
 
@@ -732,7 +877,7 @@ describe('Convenience Functions', () => {
     it('should download using download()', async () => {
       const mockResponse = createMockResponse('data');
       mockFetch.mockResolvedValueOnce(mockResponse);
-      const result = await download('data.bin');
+      const result = await download('/api/blob/7/data.bin');
       expect(result).toBe(mockResponse);
     });
 
@@ -823,13 +968,22 @@ describe('BlobError', () => {
   it('should create missing config error for apiUrl', () => {
     const error = BlobError.missingConfig('apiUrl');
     expect(error.message).toContain('TEMPS_API_URL');
+    expect(error.message).not.toContain('Deployment tokens');
     expect(error.code).toBe('MISSING_CONFIG');
   });
 
   it('should create missing config error for token', () => {
     const error = BlobError.missingConfig('token');
     expect(error.message).toContain('TEMPS_API_TOKEN');
+    expect(error.message).toContain('when Blob is allowed in its Settings, under Deployment tokens, and the token there is active');
     expect(error.message).toContain('TEMPS_TOKEN');
+    expect(error.code).toBe('MISSING_CONFIG');
+  });
+
+  it('should create missing config error for projectId', () => {
+    const error = BlobError.missingConfig('projectId');
+    expect(error.message).toContain('TEMPS_PROJECT_ID');
+    expect(error.message).not.toContain('TEMPS_API_TOKEN');
     expect(error.code).toBe('MISSING_CONFIG');
   });
 

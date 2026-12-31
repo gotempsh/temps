@@ -10,6 +10,7 @@
 //! Features:
 //! - Domain management with DNS verification (SPF, DKIM)
 //! - Email sending with storage
+//! - Files attached to sent emails
 //! - Provider credential encryption
 
 #![cfg_attr(
@@ -19,12 +20,14 @@
         reason = "tests read fixture configuration (database/service URLs) from the environment"
     )
 )]
+pub mod attachments;
 pub mod dns;
 pub mod errors;
 pub mod handlers;
 pub mod plugin;
 pub mod providers;
 pub mod services;
+pub mod threading;
 
 // Re-export main types
 pub use errors::EmailError;

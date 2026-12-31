@@ -31,6 +31,8 @@ export interface PasswordPromptOptions {
 export interface ConfirmPromptOptions {
   message: string
   default?: boolean
+  /** Render the prompt on stderr so stdout stays machine-readable (`--json`). */
+  toStderr?: boolean
 }
 
 export interface SelectOption<T = string> {
@@ -93,13 +95,16 @@ export async function promptConfirm(options: ConfirmPromptOptions): Promise<bool
         'Run the command from a terminal, or pass --yes if the command supports it.'
     )
   }
-  const result = await confirm({
-    message: options.message,
-    default: options.default ?? false,
-    theme: {
-      prefix: colors.primary('?'),
+  const result = await confirm(
+    {
+      message: options.message,
+      default: options.default ?? false,
+      theme: {
+        prefix: colors.primary('?'),
+      },
     },
-  })
+    options.toStderr ? { output: process.stderr } : undefined
+  )
   return result
 }
 

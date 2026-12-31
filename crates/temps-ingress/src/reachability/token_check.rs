@@ -504,6 +504,20 @@ fn zone_field<'a>(answer: &'a Answer, zone: &str, path: &[&str]) -> Option<&'a s
         })
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The stand-in for Cloudflare's API a test's calls go to.
+    pub(crate) static TEST_API: String;
+}
+
+fn api() -> String {
+    #[cfg(test)]
+    if let Ok(api) = TEST_API.try_with(Clone::clone) {
+        return api;
+    }
+    API.to_string()
+}
+
 pub(crate) async fn call(
     http: &reqwest::Client,
     token: &str,
@@ -512,7 +526,7 @@ pub(crate) async fn call(
     body: Option<Value>,
 ) -> Answer {
     let mut request = http
-        .request(method, format!("{API}{path}"))
+        .request(method, format!("{}{path}", api()))
         .bearer_auth(token);
     if let Some(body) = body {
         request = request.json(&body);

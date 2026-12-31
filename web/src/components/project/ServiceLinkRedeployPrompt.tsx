@@ -13,10 +13,11 @@ import {
   redeployAvailability,
   environmentsToRedeploy,
   redeployCurrentDeployments,
-  redeploySummary,
+  notifyRedeploy,
   serviceLinkRedeployMessage,
   type ServiceLinkChange,
 } from '@/lib/service-link-redeploy'
+import { isApprovalsQuery } from '@/lib/approvals'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Info, Loader2, RefreshCw, Settings2, Upload, X } from 'lucide-react'
 import { Link } from 'react-router'
@@ -82,9 +83,10 @@ export function ServiceLinkRedeployPrompt({
       ),
     meta: { errorTitle: 'Failed to start the redeploy' },
     onSuccess: (outcomes) => {
-      const summary = redeploySummary(outcomes)
-      if (summary.started > 0) toast.success(summary.message)
-      else toast.warning(summary.message)
+      notifyRedeploy(outcomes, toast)
+      void queryClient.invalidateQueries({
+        predicate: (query) => isApprovalsQuery(query.queryKey),
+      })
       queryClient.invalidateQueries({
         queryKey: getProjectDeploymentsQueryKey({ path: { id: project.id } }),
       })

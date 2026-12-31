@@ -1028,8 +1028,8 @@ impl DockerSandboxProvider {
             };
 
             if !image_present {
-                // Load from the tarball. `docker load` imports all tags embedded
-                // in the tarball — the image will re-appear under `image_ref`.
+                // Load from the tarball, under `image_ref` whatever names the
+                // tarball carries.
                 tracing::info!(
                     image_ref = %image_ref,
                     path = %artifact.content_path.display(),
@@ -1076,53 +1076,17 @@ impl DockerSandboxProvider {
                         ),
                     }
                 })?;
-                let file_stream = futures::stream::try_unfold(file, |mut file| async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut chunk = vec![0u8; 1024 * 1024];
-                    let read = file.read(&mut chunk).await?;
-                    if read == 0 {
-                        Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(None)
-                    } else {
-                        chunk.truncate(read);
-                        Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(Some((
-                            bytes::Bytes::from(chunk),
-                            file,
-                        )))
-                    }
-                });
-
-                let mut load_stream = self.docker.import_image_stream(
-                    bollard::query_parameters::ImportImageOptionsBuilder::new()
-                        .quiet(true)
-                        .build(),
-                    file_stream,
-                    None,
-                );
-
-                while let Some(result) = futures::StreamExt::next(&mut load_stream).await {
-                    match result {
-                        Ok(info) => {
-                            if let Some(ref detail) = info.error_detail {
-                                let msg = detail
-                                    .message
-                                    .as_deref()
-                                    .unwrap_or("unknown docker load error");
-                                return Err(AgentError::SandboxExecFailed {
-                                    run_id: config.run_id,
-                                    sandbox_id: String::new(),
-                                    reason: format!("snapshot: docker load error: {}", msg),
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            return Err(AgentError::SandboxExecFailed {
-                                run_id: config.run_id,
-                                sandbox_id: String::new(),
-                                reason: format!("snapshot: docker load stream error: {}", e),
-                            });
-                        }
-                    }
-                }
+                temps_docker_util::image_archive::load_under_one_name(
+                    &self.docker,
+                    temps_docker_util::image_archive::file_stream(file),
+                    image_ref,
+                )
+                .await
+                .map_err(|error| AgentError::SandboxExecFailed {
+                    run_id: config.run_id,
+                    sandbox_id: String::new(),
+                    reason: format!("snapshot: {error}"),
+                })?;
 
                 self.docker
                     .inspect_image(expected_image_id)
@@ -1276,6 +1240,15 @@ mod tests {
             &format!("/images/{IMAGE_ID}/tag"),
             201,
             Value::Null,
+        );
+    }
+
+    fn tag_fails(fake: &FakeDocker) {
+        fake.respond(
+            Method::POST,
+            &format!("/images/{IMAGE_ID}/tag"),
+            500,
+            json!({ "message": "cannot tag" }),
         );
     }
 
@@ -1627,6 +1600,7 @@ mod tests {
     async fn a_failed_tag_removes_the_artifacts_this_attempt_published() {
         let (fake, provider) = fake_provider().await;
         export_succeeds(&fake);
+        tag_fails(&fake);
         let snapshots = tempfile::tempdir().expect("snapshots dir");
         let workspace = workspace_with(b"fn main() {}");
         let staged = staged(&fake, snapshots.path());
@@ -1635,7 +1609,7 @@ mod tests {
         let error = provider
             .write_snapshot_artifacts(staged, workspace.path(), snapshots.path(), 1024 * 1024)
             .await
-            .expect_err("the fake has no tag endpoint");
+            .expect_err("the tag call fails");
         let reason = snapshot_failure(error);
         assert!(
             reason.starts_with("snapshot: failed to tag image temps-snapshot/"),
@@ -1669,12 +1643,13 @@ mod tests {
         // attempt's tag failure must not delete what it did not create.
         let (fake, provider) = fake_provider().await;
         export_succeeds(&fake);
+        tag_fails(&fake);
         let staged = staged(&fake, snapshots.path());
         let paths = [staged.tmp_path.clone(), staged.workspace_tmp_path.clone()];
         let error = provider
             .write_snapshot_artifacts(staged, workspace.path(), snapshots.path(), 1024 * 1024)
             .await
-            .expect_err("the fake has no tag endpoint");
+            .expect_err("the tag call fails");
         let reason = snapshot_failure(error);
         assert!(reason.contains(&first.content_digest), "{reason}");
         assert_eq!(published_tars(snapshots.path()), before);

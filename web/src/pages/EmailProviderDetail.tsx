@@ -29,6 +29,7 @@ import {
 import { EmptyState } from '@/components/ui/empty-state'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   Button,
@@ -170,6 +171,7 @@ function EmailProviderDetailSkeleton({
 }
 
 export function EmailProviderDetail() {
+  const isAdmin = useIsInstanceAdmin()
   const { id: idParam } = useParams<{ id: string }>()
   const id = idParam ? parseInt(idParam, 10) : undefined
   const { setBreadcrumbs } = useBreadcrumbs()
@@ -294,10 +296,15 @@ export function EmailProviderDetail() {
         verdict={<Status tone={verdict.tone} label={verdict.label} />}
         actions={
           <>
-            <Button variant="outline" onClick={() => setIsTestDialogOpen(true)}>
-              <Send className="mr-2 size-4" />
-              Send test email
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="outline"
+                onClick={() => setIsTestDialogOpen(true)}
+              >
+                <Send className="mr-2 size-4" />
+                Send test email
+              </Button>
+            )}
             <Button variant="outline" onClick={() => setIsEditDialogOpen(true)}>
               Edit
             </Button>

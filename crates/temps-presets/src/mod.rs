@@ -702,6 +702,18 @@ pub fn get_preset_for_storage(
         .find(|candidate| candidate.stored_preset() == Some(preset)))
 }
 
+/// Whether deploying a project's source with this preset builds an image.
+///
+/// `false` for a plain static site, whose files are served as they are, and
+/// for a Compose project, where only its file says which services are built.
+pub fn builds_an_image(preset: PresetType, config: Option<&StoredPresetConfig>) -> bool {
+    preset != PresetType::DockerCompose
+        && get_preset_for_storage(preset, config)
+            .ok()
+            .flatten()
+            .is_none_or(|preset| preset.needs_container_build())
+}
+
 /// Public catalog slug corresponding to a stored project.
 ///
 /// Multi-provider Nixpacks configurations intentionally use the canonical

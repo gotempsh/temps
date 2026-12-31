@@ -52,6 +52,7 @@ import {
   rollbackPgUpgrade,
   startPgUpgrade,
   testWalArchiveTarget,
+  getWalAlarmCoverage,
   triggerServiceHealthCheck,
   updateHealthcheckDefaults,
   updateLinkDatabase,
@@ -351,6 +352,12 @@ export function registerServicesEndpoints(program: Command): void {
     path: { id: 'int' },
   })
 
+  endpoint(group, getWalAlarmCoverage, {
+    name: "wal-alarm-coverage",
+    description: "Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it",
+    path: { id: 'int' },
+  })
+
   endpoint(group, getWorkloadMode, {
     name: "get-workload-mode",
     description: "Get a database's workload mode (internal, operator-only)",
@@ -424,7 +431,7 @@ export function registerServicesEndpoints(program: Command): void {
 
   endpoint(group, startPgUpgrade, {
     name: "pg-upgrade start",
-    description: "Start a new PostgreSQL major-version upgrade for a service",
+    description: "Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)",
     path: { service_id: 'int' },
     body: {
       from_image: 'string!',

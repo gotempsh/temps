@@ -67,6 +67,14 @@ impl From<RestoreError> for Problem {
                     .with_detail(error.to_string())
                     .with_value("active_restore_run_id", restore_run_id)
             }
+            // To a client the same conflict: that run says when it ended.
+            RestoreError::EarlierRestoreMayRun { restore_run_id, .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_type("https://temps.sh/probs/restore-already-active")
+                    .with_title("Earlier Restore May Still Be Running")
+                    .with_detail(error.to_string())
+                    .with_value("active_restore_run_id", restore_run_id)
+            }
             RestoreError::DataImportActive {
                 data_import_run_id, ..
             } => problemdetails::new(StatusCode::CONFLICT)
@@ -74,6 +82,14 @@ impl From<RestoreError> for Problem {
                 .with_title("Data Import In Progress")
                 .with_detail(error.to_string())
                 .with_value("active_data_import_run_id", data_import_run_id),
+            RestoreError::DatabaseRestoreActive {
+                database_restore_id,
+                ..
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/database-restore-active")
+                .with_title("Database Restore In Progress")
+                .with_detail(error.to_string())
+                .with_value("active_database_restore_id", database_restore_id),
             RestoreError::RestoreNotActive { ref status, .. } => {
                 let status = status.clone();
                 problemdetails::new(StatusCode::CONFLICT)
@@ -137,7 +153,8 @@ impl From<RestoreError> for Problem {
             RestoreError::WalgRepositoryUnavailable { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("WAL-G repository unavailable")
                 .with_detail(error.to_string()),
-            RestoreError::RestoreSourceCredentials { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            RestoreError::RestoreSourceCredentials { .. }
+            | RestoreError::UnopenedS3Login { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("S3 credentials unavailable")
                 .with_detail(error.to_string()),
             RestoreError::WorkerCrashed { restore_run_id, ref phase, .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1216,6 +1233,7 @@ mod tests {
                 healthcheck_retries: None,
                 claim_token: None,
                 claim_heartbeat_at: None,
+                requested_members: None,
             }
         }
 
@@ -1247,6 +1265,7 @@ mod tests {
                     "databases": ["app", "postgres", "shop_prod"],
                     "roles": [{"name": "origin-admin", "superuser": true}],
                 })),
+                login_rules: None,
             }
         }
 
@@ -1476,6 +1495,26 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_that_may_still_run_is_a_409_that_names_it() {
+        let problem: Problem = RestoreError::EarlierRestoreMayRun {
+            service_id: 7,
+            restore_run_id: 42,
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(
+            problem.body.get("active_restore_run_id"),
+            Some(&serde_json::json!(42))
+        );
+        let detail = problem.body.get("detail").and_then(|d| d.as_str());
+        let detail = detail.unwrap_or_default();
+        assert!(
+            detail.contains("run 42") && detail.contains("service 7"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn record_run_failure_names_the_target_without_exposing_database_details() {
         let problem: Problem = RestoreError::RecordRunFailed {
             service_id: 7,
@@ -1651,6 +1690,15 @@ mod tests {
     fn internal_variants_map_to_500() {
         assert_eq!(
             status_for(RestoreError::Database(sea_orm::DbErr::Custom("x".into()))),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status_for(RestoreError::UnopenedS3Login {
+                field: "access key",
+                s3_source_id: 3,
+                source_name: "offsite".into(),
+                source: temps_core::EncryptionError::Encrypt,
+            }),
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(

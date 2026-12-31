@@ -23,6 +23,7 @@ mod build_failure;
 mod build_history;
 mod build_limits;
 mod build_output;
+mod build_stream;
 mod deployer;
 pub(crate) mod file_capabilities;
 mod guards;
@@ -36,6 +37,7 @@ mod static_archive;
 mod test_support;
 
 pub use build_limits::BuildResourceLimits;
+pub use image_builder::possible_build_args;
 pub(crate) use static_archive::unpack_static_archive_stream;
 
 use build_limits::LiveBuildLimits;

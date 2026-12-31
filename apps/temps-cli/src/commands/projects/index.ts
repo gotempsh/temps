@@ -10,6 +10,7 @@ import { updateProjectAction, updateSettingsAction, updateGitAction, updateConfi
 import { projectSourceAction } from './source.js'
 import { projectHostingAction } from './hosting.js'
 import { projectContainerSecurityAction } from './container-security.js'
+import { projectDeploymentAccessAction } from './deployment-access.js'
 import { projectIdenticalBuildsAction } from './identical-builds.js'
 import { projectGroupAction } from './group.js'
 import { registerProjectSecretsCommands } from './secrets.js'
@@ -62,6 +63,10 @@ export function registerProjectsCommands(program: Command): void {
       .option(
         '--delivery-provider <provider>',
         'Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`)'
+      )
+      .option(
+        '--api-access <access>',
+        'What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, full unless changed; change it later with `projects deployment-access`)'
       )
       .option('-y, --yes', 'Skip optional prompts (services, env vars, set-default)'),
   ).action(create)
@@ -166,13 +171,30 @@ export function registerProjectsCommands(program: Command): void {
 
   projects
     .command('container-security')
-    .description('Show or change which Linux capabilities the project\'s deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)')
+    .description('Show or change what the project\'s deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)')
     .option('-p, --project <project>', 'Project slug or ID')
     .option('--allow <capabilities...>', 'Allow these capabilities, e.g. NET_BIND_SERVICE (asks for confirmation)')
     .option('--remove <capabilities...>', 'Stop allowing these capabilities')
+    .option('--read-only-root', 'Make the root filesystem read-only, except /tmp and volumes (a deployment that runs in a microVM is refused while this is on)')
+    .option('--no-read-only-root', 'Make the root filesystem writable again')
+    .option('--writable-path <paths...>', 'Read-only root filesystem with these folders writable too, e.g. /run (replaces the saved ones)')
+    .option('--refuse-root-images', 'Fail a deployment whose image runs as root, or whose user cannot be told')
+    .option('--no-refuse-root-images', 'Deploy images that run as root again, with a warning')
     .option('--json', 'Output in JSON format')
     .option('-y, --yes', 'Skip the confirmation (for automation)')
     .action(projectContainerSecurityAction)
+
+  projects
+    .command('deployment-access')
+    .description(
+      'Show or change what the project\'s apps may do in the Temps API with the TEMPS_API_TOKEN deploys give them: nothing, only the features they use, or everything. Their telemetry keeps arriving either way'
+    )
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--mode <mode>', 'none, features or full (the default for new projects)')
+    .option('--features <list>', 'Comma-separated features the apps use, all of them, as the list replaces the one before: visitors, analytics, email, ai, flags, kv, blob, source_maps')
+    .option('--json', 'Output in JSON format')
+    .option('-y, --yes', 'Skip the confirmation (for automation)')
+    .action(projectDeploymentAccessAction)
 
   projects
     .command('identical-builds')

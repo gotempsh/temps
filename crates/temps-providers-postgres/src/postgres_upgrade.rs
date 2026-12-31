@@ -29,10 +29,13 @@ use bollard::Docker;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
 use temps_core::telemetry::{NoopTelemetryReporter, TelemetryReporter};
 use temps_deployment_logs::LogService;
-use temps_entities::postgres_major_upgrades;
+use temps_entities::{external_services, postgres_major_upgrades};
 use thiserror::Error;
 
 use super::postgres::{project_login::ProjectLoginAccess, shell_escape, validate_pg_username};
+
+/// Runs the copy and probe sidecars of an upgrade.
+const BUSYBOX_IMAGE: &str = "busybox:latest";
 
 /// Pre-upgrade backup provider trait.
 ///
@@ -84,6 +87,10 @@ pub trait PostgresContainerLifecycle: Send + Sync {
     /// Upgrade requests must name this exact image as their source so callers
     /// cannot use the upgrade API as an arbitrary image execution primitive.
     async fn docker_image(&self, service_id: i32) -> Result<String, String>;
+
+    /// May the service be upgraded to `image`? Asked before anything is
+    /// written: an upgrade that began is finished with the image it has.
+    async fn check_target_image(&self, image: &str) -> Result<(), temps_core::WorkloadSourceError>;
 
     /// The real container of a service imported from an existing one. Every
     /// other method here works on the derived `postgres-{name}` container, so
@@ -156,6 +163,10 @@ pub enum PostgresUpgradeError {
     )]
     ImportedService { service_id: i32, container: String },
 
+    /// A plugin refuses the new image, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
+
     #[error(
         "Refusing a major upgrade of PostgreSQL service {service_id}: it runs on worker node \
          {node_id}, and the migration runs its containers on this server's Docker. Nothing was \
@@ -163,6 +174,9 @@ pub enum PostgresUpgradeError {
          into it"
     )]
     WorkerNodeService { service_id: i32, node_id: i32 },
+
+    #[error("{}", cluster_major_change_refusal(*.service_id))]
+    ClusterService { service_id: i32 },
 
     #[error(
         "Cannot upgrade service {service_id} from {from_image} to {to_image}: OS family mismatch ({from_os} -> {to_os}). Cross-OS-family upgrades are unsupported."
@@ -190,6 +204,12 @@ pub enum PostgresUpgradeError {
 
     #[error("Pre-upgrade backup failed for service {service_id}: {reason}. Nothing was migrated and the database is unchanged; fix the cause and retry the upgrade")]
     PreBackupFailed { service_id: i32, reason: String },
+
+    #[error("Restore run {restore_run_id} may still be writing into service {service_id}, so the upgrade was not started. Temps checks every minute whether it ended; try again then. Restarting the service also ends it")]
+    RestoreMayBeWriting {
+        service_id: i32,
+        restore_run_id: i32,
+    },
 
     #[error("Another upgrade is already active for service {service_id} (upgrade {existing_upgrade_id}, status {status})")]
     ConcurrentUpgrade {
@@ -434,6 +454,48 @@ pub(crate) fn postgres_major_from_tag(tag: &str) -> Option<u32> {
         .ok()
 }
 
+/// Why the major version of cluster `service_id` is not changed, and what to do
+/// instead. A cluster's backups are physical, so they cannot carry its data
+/// into another major version.
+pub fn cluster_major_change_refusal(service_id: i32) -> String {
+    format!(
+        "Major version upgrades are not supported for PostgreSQL clusters, so service \
+         {service_id} was left as it is. To change the major version, create a new service that \
+         runs it, copy the data with pg_dump and pg_restore, then unlink your projects from the \
+         cluster, link them to the new service with the same database settings and redeploy \
+         them. A backup of the cluster cannot be used for this: it only restores into the same \
+         major version"
+    )
+}
+
+/// Refuse a major upgrade of a cluster: the migration replaces the one
+/// container of a standalone service, which a cluster does not have.
+pub fn refuse_cluster(service: &external_services::Model) -> Result<(), PostgresUpgradeError> {
+    if service.topology == "cluster" {
+        return Err(PostgresUpgradeError::ClusterService {
+            service_id: service.id,
+        });
+    }
+    Ok(())
+}
+
+/// Whether going from image `from` to image `to` changes the PostgreSQL major
+/// version. A digest after the tag does not count. `false` when either tag
+/// names no version, as `latest` does: nothing then says that it changes.
+pub fn changes_major_version(from: &str, to: &str) -> bool {
+    let major = |image: &str| {
+        image_major_version(
+            image
+                .split_once('@')
+                .map_or(image, |(tagged, _digest)| tagged),
+        )
+    };
+    match (major(from), major(to)) {
+        (Some(from), Some(to)) => from != to,
+        _ => false,
+    }
+}
+
 /// Validate every image/version invariant needed before an upgrade row may
 /// execute. This is shared by request validation, retry/resumption, and
 /// rollback so legacy or manually modified rows cannot bypass the checks.
@@ -665,6 +727,15 @@ impl PostgresUpgradeOrchestrator {
     pub async fn run(&self, upgrade_id: i32) -> Result<(), PostgresUpgradeError> {
         let mut row = self.load_upgrade(upgrade_id).await?;
 
+        // An upgrade a restart resumes was started before clusters were
+        // refused, and reaches no other check.
+        if let Some(service) = external_services::Entity::find_by_id(row.service_id)
+            .one(self.db.as_ref())
+            .await?
+        {
+            refuse_cluster(&service)?;
+        }
+
         // Defense in depth for retries and boot-time resumption: legacy or
         // manually modified rows must satisfy the same invariants as requests.
         validate_image_transition(
@@ -880,7 +951,8 @@ impl PostgresUpgradeOrchestrator {
             reason: e.to_string(),
         })?;
 
-        self.ensure_busybox_pulled(row).await?;
+        // Before the downtime starts: the copy cannot run without it.
+        self.ensure_busybox(row.id).await?;
         self.create_volume_if_missing(row, &rollback_volume).await?;
 
         // Stop the live container BEFORE copying so writes can't race the
@@ -956,11 +1028,10 @@ impl PostgresUpgradeOrchestrator {
         let dump_volume = format!("{}_pgdump_{}", container_name, row.id);
         let dump_container = format!("temps_pg_upgrade_{}_dumper", row.id);
 
-        self.ensure_busybox_pulled(row).await?;
         self.create_volume_if_missing(row, &dump_volume).await?;
 
         // Idempotency check: has a previous attempt already finished?
-        if self.dump_marker_present(&dump_volume).await? {
+        if self.dump_marker_present(row.id, &dump_volume).await? {
             self.log_info(&row.log_id, "phase=dump skipped (marker present)")
                 .await?;
             self.advance_phase(row.id, phase::NEW_CONTAINER).await?;
@@ -1002,6 +1073,7 @@ impl PostgresUpgradeOrchestrator {
 
         let cfg = bollard::models::ContainerCreateBody {
             image: Some(row.from_image.clone()),
+            labels: Some(crate::utils::pinned_labels(Default::default())),
             env: Some(env_vars),
             host_config: Some(bollard::models::HostConfig {
                 mounts: Some(vec![
@@ -1265,6 +1337,7 @@ impl PostgresUpgradeOrchestrator {
 
         let cfg = bollard::models::ContainerCreateBody {
             image: Some(row.to_image.clone()),
+            labels: Some(crate::utils::pinned_labels(Default::default())),
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string(), psql_cmd]),
             host_config: Some(bollard::models::HostConfig {
                 mounts: Some(vec![bollard::models::Mount {
@@ -1485,13 +1558,18 @@ impl PostgresUpgradeOrchestrator {
     /// marker written atomically by a prior successful pg_dumpall. Uses a
     /// throwaway busybox sidecar since we can't introspect volume contents
     /// directly via the Docker API.
-    async fn dump_marker_present(&self, dump_volume: &str) -> Result<bool, PostgresUpgradeError> {
+    async fn dump_marker_present(
+        &self,
+        upgrade_id: i32,
+        dump_volume: &str,
+    ) -> Result<bool, PostgresUpgradeError> {
+        let image = self.ensure_busybox(upgrade_id).await?;
         let probe_name = format!(
             "temps_pg_upgrade_probe_{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
         let cfg = bollard::models::ContainerCreateBody {
-            image: Some("busybox:latest".to_string()),
+            image: Some(image),
             entrypoint: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -1723,18 +1801,14 @@ impl PostgresUpgradeOrchestrator {
             .unwrap_or(-1))
     }
 
-    /// Pull `busybox:latest` for copy/init sidecars. Idempotent — Docker
-    /// returns fast if the image is already present.
-    async fn ensure_busybox_pulled(
-        &self,
-        row: &postgres_major_upgrades::Model,
-    ) -> Result<(), PostgresUpgradeError> {
-        crate::utils::pull_image_with_retry(&self.docker, "busybox:latest", None)
+    /// Make sure busybox is on the host for the copy and probe sidecars, and
+    /// return the image to create them from. Cheap once it is there, so every
+    /// sidecar asks for itself: Temps can have been updated, and with it the
+    /// digest, between an upgrade and its rollback.
+    async fn ensure_busybox(&self, upgrade_id: i32) -> Result<String, PostgresUpgradeError> {
+        crate::utils::ensure_helper_image(&self.docker, BUSYBOX_IMAGE)
             .await
-            .map_err(|e| PostgresUpgradeError::Docker {
-                upgrade_id: row.id,
-                reason: e,
-            })
+            .map_err(|reason| PostgresUpgradeError::Docker { upgrade_id, reason })
     }
 
     /// Create a named Docker volume. Ignores "already exists" — we treat
@@ -1778,6 +1852,7 @@ impl PostgresUpgradeOrchestrator {
         use futures::TryStreamExt;
         use std::time::{Duration, Instant};
 
+        let image = self.ensure_busybox(row.id).await?;
         let copy_container_name = format!(
             "temps_pg_upgrade_{}_copy_{}",
             row.id,
@@ -1785,7 +1860,7 @@ impl PostgresUpgradeOrchestrator {
         );
 
         let cfg = bollard::models::ContainerCreateBody {
-            image: Some("busybox:latest".to_string()),
+            image: Some(image),
             entrypoint: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -2098,34 +2173,11 @@ impl PostgresUpgradeOrchestrator {
         Ok(removed)
     }
 
-    /// Roll a completed upgrade back to its pre-upgrade PGDATA volume and
-    /// the old Docker image.
-    ///
-    /// Preconditions (enforced here so the caller gets typed errors rather
-    /// than a partially-applied rollback):
-    ///   - row exists and `status == completed`
-    ///   - `rollback_volume_name` is still set
-    ///   - `rollback_volume_expires_at` is in the future
-    ///
-    /// Steps:
-    ///   1. Stop + remove the current (new-version) container, keeping its
-    ///      volume intact in case we need to debug post-rollback.
-    ///   2. Copy the rollback volume's contents back into the live data
-    ///      volume. We overwrite rather than rename because Docker has no
-    ///      native volume rename and the live volume is the one referenced
-    ///      by the lifecycle's `create_and_start`.
-    ///   3. Persist `docker_image = from_image` so reconcile loops use the
-    ///      old tag.
-    ///   4. Boot the old-version container.
-    ///   5. Mark the row `rolled_back`, clear rollback metadata, remove the
-    ///      now-unused rollback volume.
-    ///
-    /// Idempotent against partial failure: step 2 is a full copy (not a
-    /// rename), and each Docker operation tolerates "already in that state".
-    pub async fn rollback(
+    /// The upgrade and its saved volume, when it can be rolled back now.
+    async fn rollbackable(
         &self,
         upgrade_id: i32,
-    ) -> Result<postgres_major_upgrades::Model, PostgresUpgradeError> {
+    ) -> Result<(postgres_major_upgrades::Model, String), PostgresUpgradeError> {
         let row = self.load_upgrade(upgrade_id).await?;
 
         validate_image_transition(
@@ -2181,6 +2233,44 @@ impl PostgresUpgradeOrchestrator {
                 });
             }
         }
+        Ok((row, rollback_volume))
+    }
+
+    /// Roll a completed upgrade back to its pre-upgrade PGDATA volume and
+    /// the old Docker image.
+    ///
+    /// Preconditions (enforced here so the caller gets typed errors rather
+    /// than a partially-applied rollback):
+    ///   - row exists and `status == completed`
+    ///   - `rollback_volume_name` is still set
+    ///   - `rollback_volume_expires_at` is in the future
+    ///
+    /// Steps:
+    ///   1. Stop + remove the current (new-version) container, keeping its
+    ///      volume intact in case we need to debug post-rollback.
+    ///   2. Copy the rollback volume's contents back into the live data
+    ///      volume. We overwrite rather than rename because Docker has no
+    ///      native volume rename and the live volume is the one referenced
+    ///      by the lifecycle's `create_and_start`.
+    ///   3. Persist `docker_image = from_image` so reconcile loops use the
+    ///      old tag.
+    ///   4. Boot the old-version container.
+    ///   5. Mark the row `rolled_back`, clear rollback metadata, remove the
+    ///      now-unused rollback volume.
+    ///
+    /// Idempotent against partial failure: step 2 is a full copy (not a
+    /// rename), and each Docker operation tolerates "already in that state".
+    pub async fn rollback(
+        &self,
+        upgrade_id: i32,
+    ) -> Result<postgres_major_upgrades::Model, PostgresUpgradeError> {
+        // The copy back needs busybox, and by then the live volume is gone.
+        // Asked for first, so that a host that cannot get it changes nothing.
+        // The download can take long enough for the saved volume to expire
+        // and be swept, so what may be rolled back is decided after it.
+        self.rollbackable(upgrade_id).await?;
+        self.ensure_busybox(upgrade_id).await?;
+        let (row, rollback_volume) = self.rollbackable(upgrade_id).await?;
 
         // Mark the row actively rolling back *before* touching any
         // container or volume, so `ensure_no_active_upgrade` blocks a
@@ -2380,6 +2470,8 @@ impl From<PostgresUpgradeError> for temps_core::problemdetails::Problem {
                 .with_title("Upgrade Not Found")
                 .with_detail(error.to_string()),
 
+            PostgresUpgradeError::SourceRefused(refusal) => refusal.into(),
+
             PostgresUpgradeError::WrongServiceType { .. }
             | PostgresUpgradeError::InvalidVersionTransition { .. }
             | PostgresUpgradeError::OsFamilyMismatch { .. }
@@ -2401,6 +2493,12 @@ impl From<PostgresUpgradeError> for temps_core::problemdetails::Problem {
                     .with_detail(error.to_string())
             }
 
+            PostgresUpgradeError::RestoreMayBeWriting { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Restore May Still Be Running")
+                    .with_detail(error.to_string())
+            }
+
             PostgresUpgradeError::SourceImageMismatch { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("PostgreSQL Service Changed")
@@ -2416,6 +2514,12 @@ impl From<PostgresUpgradeError> for temps_core::problemdetails::Problem {
             PostgresUpgradeError::WorkerNodeService { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Service Runs On A Worker Node")
+                    .with_detail(error.to_string())
+            }
+
+            PostgresUpgradeError::ClusterService { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Cluster Major Upgrade Not Supported")
                     .with_detail(error.to_string())
             }
 

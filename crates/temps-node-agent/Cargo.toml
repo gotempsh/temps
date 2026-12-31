@@ -20,6 +20,7 @@ ebpf = ["temps-workload-netpol/ebpf"]
 # Stops a cancelled cluster WAL-G backup this node runs.
 tokio-util = { workspace = true }
 temps-docker-util = { path = "../temps-docker-util" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-runtime-health = { path = "../temps-runtime-health" }
 temps-uptime-probe = { path = "../temps-uptime-probe" }
 arc-swap = { workspace = true }
@@ -49,6 +50,8 @@ temps-core = { path = "../temps-core" }
 temps-connector-pins = { path = "../temps-connector-pins" }
 temps-authz = { path = "../temps-authz" }
 temps-deployer = { path = "../temps-deployer" }
+# This worker's host policy file (ADR-135): enforced here, advertised in the heartbeat.
+temps-host-policy = { path = "../temps-host-policy" }
 temps-vulnerability-scanner = { path = "../temps-vulnerability-scanner" }
 temps-network = { path = "../temps-network" }
 temps-wireguard = { path = "../temps-wireguard" }
@@ -92,6 +95,10 @@ temps-providers = { path = "../temps-providers" }
 temps-docker-capture = { path = "../temps-docker-capture" }
 # ADR-055 Phase 4: `external_services` rows for the shadow-pass proof.
 temps-entities = { path = "../temps-entities" }
+# The control plane's side of a change to a service on a worker.
+temps-dns = { path = "../temps-dns" }
+temps-test-utils = { path = "../temps-test-utils" }
+sea-orm = { workspace = true }
 # Lists the bucket of the worker WAL-G proof.
 aws-sdk-s3 = { workspace = true }
 tempfile = { workspace = true }
