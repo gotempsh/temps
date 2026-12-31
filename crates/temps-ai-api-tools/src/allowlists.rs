@@ -1651,13 +1651,19 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // Transactional email providers (SES, Scaleway, SMTP): every credential
     // is a `SecretString` taken through a secret slot; the handlers need
     // `email_providers:create` / `email_providers:write`, mask credentials in
-    // responses and audit the write.
+    // responses and audit the write. Changing how an SMTP provider connects
+    // also needs an instance administrator.
     "create_email_provider",
     "update_email_provider",
+    // Sender domains, `email_domains:create` / `:write` on the instance.
+    // Importing or verifying one on an SMTP provider, which cannot check who
+    // controls it, also needs an instance administrator.
     "create_email_domain",
     "import_email_domain",
-    "setup_dns",
     "verify_domain",
+    // `email_domains:write` and `dns_providers:write`: it publishes the
+    // domain's records through a DNS provider, and audits what it created.
+    "setup_dns",
     // A project's own sender domain: a domain name and a provider id, no
     // credential. The handlers need `email_domains:create` / `:write` on that
     // project and audit the write, as the instance routes above do.
@@ -1665,13 +1671,18 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "verify_project_email_domain",
     "authorize_email_domain_project",
     "revoke_email_domain_project",
+    // A test email through a provider, and SES event tracking set up in the
+    // provider's AWS account: `email_providers:write` and an instance
+    // administrator.
     "test_provider",
     "setup_email_tracking",
-    // Receiving email: routing an address to a project, and a round-trip
-    // test that sends one probe message to the domain's own address.
-    // EmailDomainsCreate / EmailDomainsWrite on the instance.
+    // Receiving email: routing an address to a project needs
+    // `email_domains:write`, access to that project, and either a link from
+    // the domain to it or an instance administrator.
     "create_inbound_address",
     "update_inbound_address",
+    // A round-trip test sends one probe message to the domain's own address:
+    // `email_domains:write` and an instance administrator.
     "start_round_trip",
     // Alerting, checks and notifications
     "bulkUpdateProjectAlarms",
@@ -1837,6 +1848,7 @@ pub const AI_READ_SAFE_POSTS: &[&str] = &[
     // The receiving-setup plan: lists the AWS changes setup would make,
     // its blockers and the IAM policy. Reads AWS and the database, changes
     // and stores nothing; a POST only because it takes the domain and URL.
+    // Needs `email_domains:create` and an instance administrator.
     "plan_inbound_setup",
     // Backtest a metric-alert detector over historical data: replays the
     // metric against the band the evaluator would use and returns which

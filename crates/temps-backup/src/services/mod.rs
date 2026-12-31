@@ -9,6 +9,7 @@ pub mod database_backup;
 mod notifier;
 mod restore;
 mod restore_cancel;
+mod restore_login_rules;
 mod restore_reconcile;
 // `pub(crate)` so the upload path in `engines::v2_common::apply_object_tags`
 // can reuse `is_unsupported_error` to decide whether a tagging failure is
@@ -42,6 +43,9 @@ pub use restore::{
     RestoredDatabasesReport, RestoredDatabasesResponse, RestoredRole,
 };
 pub use restore_cancel::{cancellable_phases, run_is_destructive, RestoreCancellations};
+pub use restore_login_rules::{
+    rebuild_login_rules, LoginRulesReport, RestoredDatabaseServer, WaitingLoginRules,
+};
 pub use restore_reconcile::{
     active_restore_run_ids, reconcile_interrupted_restores, FenceTarget, ManagerRestoreFence,
     RestoreHelperFence, RestoreReconcileReport, WorkerRestoreResume, INTERRUPTED_STATUS,

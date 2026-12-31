@@ -1,3 +1,4 @@
+import { AdvancedSettings } from '@/components/settings/AdvancedSettings'
 import { SettingsSection } from '@/components/ui/settings-section'
 import {
   DEFAULT_STOP_TIMEOUT_SECONDS,
@@ -485,6 +486,14 @@ export function EnvironmentConfigurationCard({
   }
 
   const hasGitRepo = projectHasGitRepo(project)
+  // The overrides folded under "Advanced" that this environment sets.
+  const advancedSet = [
+    formData.request_timeout_seconds,
+    formData.sse_idle_timeout_seconds,
+    formData.websocket_idle_timeout_seconds,
+    formData.stop_timeout_seconds,
+    formData.max_concurrent_connections,
+  ].filter((value) => String(value ?? '').trim() !== '').length
   const isComposeProject = project.preset === 'docker-compose'
   const composePlacementPanel = (
     <ComposePlacementPanel
@@ -826,141 +835,149 @@ export function EnvironmentConfigurationCard({
           </div>
         </SettingsSection>
 
-        {/* Request Timeouts */}
-        <SettingsSection
-          id="setting-environment-timeouts"
-          title="Request timeouts"
-          icon={Clock}
+        {/* Blank means "inherit" for every field here, and most environments
+            leave them all blank: folded, and open whenever one is set. */}
+        <AdvancedSettings
+          summary="Request timeouts, stop timeout, connection limits"
+          set={advancedSet}
+          open={stopTimeoutError !== null}
         >
-          <p className="text-xs text-muted-foreground mb-4">
-            Override the global request timeout defaults for this environment.
-            Leave blank to inherit the service/global default (no timeout,
-            unless an operator configured one). Enter 0 to explicitly force no
-            timeout for this environment. Nonzero values are always clamped
-            server-side to the operator&apos;s global hard ceiling.
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <Label>Regular HTTP (seconds)</Label>
-              <Input
-                type="number"
-                min="0"
-                max="86400"
-                value={formData.request_timeout_seconds}
-                onChange={(e) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    request_timeout_seconds: e.target.value,
-                  }))
-                }
-                placeholder="Inherit"
-              />
+          {/* Request Timeouts */}
+          <SettingsSection
+            id="setting-environment-timeouts"
+            title="Request timeouts"
+            icon={Clock}
+          >
+            <p className="text-xs text-muted-foreground mb-4">
+              Override the global request timeout defaults for this environment.
+              Leave blank to inherit the service/global default (no timeout,
+              unless an operator configured one). Enter 0 to explicitly force no
+              timeout for this environment. Nonzero values are always clamped
+              server-side to the operator&apos;s global hard ceiling.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <Label>Regular HTTP (seconds)</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  max="86400"
+                  value={formData.request_timeout_seconds}
+                  onChange={(e) =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      request_timeout_seconds: e.target.value,
+                    }))
+                  }
+                  placeholder="Inherit"
+                />
+              </div>
+              <div>
+                <Label>SSE Idle (seconds)</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  max="86400"
+                  value={formData.sse_idle_timeout_seconds}
+                  onChange={(e) =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      sse_idle_timeout_seconds: e.target.value,
+                    }))
+                  }
+                  placeholder="Inherit"
+                />
+              </div>
+              <div>
+                <Label>WebSocket Idle (seconds)</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  max="86400"
+                  value={formData.websocket_idle_timeout_seconds}
+                  onChange={(e) =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      websocket_idle_timeout_seconds: e.target.value,
+                    }))
+                  }
+                  placeholder="Inherit"
+                />
+              </div>
             </div>
-            <div>
-              <Label>SSE Idle (seconds)</Label>
-              <Input
-                type="number"
-                min="0"
-                max="86400"
-                value={formData.sse_idle_timeout_seconds}
-                onChange={(e) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    sse_idle_timeout_seconds: e.target.value,
-                  }))
-                }
-                placeholder="Inherit"
-              />
-            </div>
-            <div>
-              <Label>WebSocket Idle (seconds)</Label>
-              <Input
-                type="number"
-                min="0"
-                max="86400"
-                value={formData.websocket_idle_timeout_seconds}
-                onChange={(e) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    websocket_idle_timeout_seconds: e.target.value,
-                  }))
-                }
-                placeholder="Inherit"
-              />
-            </div>
-          </div>
-        </SettingsSection>
+          </SettingsSection>
 
-        <SettingsSection
-          id="setting-environment-stop-timeout"
-          title="Stop timeout"
-          icon={Clock}
-        >
-          <p className="text-xs text-muted-foreground mb-4">
-            How long this environment&apos;s deployment gets to finish in-flight
-            work after its stop signal (SIGTERM unless the image sets
-            STOPSIGNAL), before it is killed: when a new deployment or a
-            rollback replaces it, and when you stop, restart, pause or tear it
-            down. Idle sleep keeps the default. Leave blank to follow the
-            project (default {DEFAULT_STOP_TIMEOUT_SECONDS} seconds).
-          </p>
-          <div className="w-full sm:w-[200px]">
-            <Label htmlFor="environment-stop-timeout">Seconds</Label>
-            <Input
-              id="environment-stop-timeout"
-              type="number"
-              min={MIN_STOP_TIMEOUT_SECONDS}
-              max={MAX_STOP_TIMEOUT_SECONDS}
-              value={formData.stop_timeout_seconds}
-              aria-invalid={stopTimeoutError !== null}
-              onChange={(e) => {
-                setStopTimeoutError(null)
-                setFormData((prev) => ({
-                  ...prev,
-                  stop_timeout_seconds: e.target.value,
-                }))
-              }}
-              placeholder="Inherit"
-            />
-            {stopTimeoutError && (
-              <p className="mt-1 text-xs text-destructive">
-                {stopTimeoutError}
-              </p>
-            )}
-          </div>
-        </SettingsSection>
+          <SettingsSection
+            id="setting-environment-stop-timeout"
+            title="Stop timeout"
+            icon={Clock}
+          >
+            <p className="text-xs text-muted-foreground mb-4">
+              How long this environment&apos;s deployment gets to finish
+              in-flight work after its stop signal (SIGTERM unless the image
+              sets STOPSIGNAL), before it is killed: when a new deployment or a
+              rollback replaces it, and when you stop, restart, pause or tear it
+              down. Idle sleep keeps the default. Leave blank to follow the
+              project (default {DEFAULT_STOP_TIMEOUT_SECONDS} seconds).
+            </p>
+            <div className="w-full sm:w-[200px]">
+              <Label htmlFor="environment-stop-timeout">Seconds</Label>
+              <Input
+                id="environment-stop-timeout"
+                type="number"
+                min={MIN_STOP_TIMEOUT_SECONDS}
+                max={MAX_STOP_TIMEOUT_SECONDS}
+                value={formData.stop_timeout_seconds}
+                aria-invalid={stopTimeoutError !== null}
+                onChange={(e) => {
+                  setStopTimeoutError(null)
+                  setFormData((prev) => ({
+                    ...prev,
+                    stop_timeout_seconds: e.target.value,
+                  }))
+                }}
+                placeholder="Inherit"
+              />
+              {stopTimeoutError && (
+                <p className="mt-1 text-xs text-destructive">
+                  {stopTimeoutError}
+                </p>
+              )}
+            </div>
+          </SettingsSection>
 
-        {/* Concurrent Connection Limit */}
-        <SettingsSection
-          id="setting-environment-connection-limits"
-          title="Connection limits"
-          icon={Gauge}
-        >
-          <p className="text-xs text-muted-foreground mb-4">
-            Cap on concurrent in-flight requests to this environment&apos;s
-            upstream. Protects the proxy&apos;s own connection budget from a
-            stalled or malicious app — mainly relevant when this environment
-            shares a node with other tenants. Leave blank to inherit the
-            service/global default (unlimited, unless an operator configured
-            one). Enter 0 to explicitly force unlimited for this environment.
-            Requests over the limit get an immediate 503 instead of queuing.
-          </p>
-          <div className="max-w-xs">
-            <Label>Max concurrent connections</Label>
-            <Input
-              type="number"
-              min="0"
-              value={formData.max_concurrent_connections}
-              onChange={(e) =>
-                setFormData((prev) => ({
-                  ...prev,
-                  max_concurrent_connections: e.target.value,
-                }))
-              }
-              placeholder="Inherit"
-            />
-          </div>
-        </SettingsSection>
+          {/* Concurrent Connection Limit */}
+          <SettingsSection
+            id="setting-environment-connection-limits"
+            title="Connection limits"
+            icon={Gauge}
+          >
+            <p className="text-xs text-muted-foreground mb-4">
+              Cap on concurrent in-flight requests to this environment&apos;s
+              upstream. Protects the proxy&apos;s own connection budget from a
+              stalled or malicious app — mainly relevant when this environment
+              shares a node with other tenants. Leave blank to inherit the
+              service/global default (unlimited, unless an operator configured
+              one). Enter 0 to explicitly force unlimited for this environment.
+              Requests over the limit get an immediate 503 instead of queuing.
+            </p>
+            <div className="max-w-xs">
+              <Label>Max concurrent connections</Label>
+              <Input
+                type="number"
+                min="0"
+                value={formData.max_concurrent_connections}
+                onChange={(e) =>
+                  setFormData((prev) => ({
+                    ...prev,
+                    max_concurrent_connections: e.target.value,
+                  }))
+                }
+                placeholder="Inherit"
+              />
+            </div>
+          </SettingsSection>
+        </AdvancedSettings>
 
         {/* Build location: always visible so operators learn builds can
             move off the control plane, even before a worker has joined. */}

@@ -34,6 +34,7 @@ for (const failedEndpoint of ['email-providers', 'email-domains'] as const) {
       provider_id: provider.id,
       domain: 'mail.example.test',
       status: 'verified',
+      needs_review: false,
       created_at: timestamp,
       updated_at: timestamp,
     }

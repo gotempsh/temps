@@ -35,6 +35,8 @@ interface ProjectSelectProps {
   allLabel?: string
   /** Project ids to omit from the list, e.g. ones already assigned elsewhere. */
   excludeIds?: number[]
+  /** When given, the only project ids to offer. */
+  onlyIds?: number[]
   placeholder?: string
   disabled?: boolean
   className?: string
@@ -57,6 +59,7 @@ export function ProjectSelect({
   allowAll = true,
   allLabel = 'All services',
   excludeIds,
+  onlyIds,
   placeholder = 'Select service…',
   disabled,
   className,
@@ -98,13 +101,14 @@ export function ProjectSelect({
 
   const projects = React.useMemo(() => {
     const excluded = excludeIds ? new Set(excludeIds) : null
+    const only = onlyIds ? new Set(onlyIds) : null
     return (projectsQuery.data?.projects ?? [])
-      .filter((p) => !excluded?.has(p.id))
+      .filter((p) => !excluded?.has(p.id) && (!only || only.has(p.id)))
       .slice()
       .sort((a, b) =>
         a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
       )
-  }, [projectsQuery.data?.projects, excludeIds])
+  }, [projectsQuery.data?.projects, excludeIds, onlyIds])
 
   const selected = React.useMemo(
     () => projects.find((p) => p.id === value) ?? null,

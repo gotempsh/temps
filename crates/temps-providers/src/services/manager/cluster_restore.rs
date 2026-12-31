@@ -40,9 +40,12 @@ use super::member_ownership::{
 use crate::externalsvc::postgres_cluster_walg_restore::{
     self as node, ClusterRestoreStage, StageFetch, StagedClusterBackup,
 };
+use crate::services::running_replay::{none_without_the_schema, RunId};
 use crate::services::*;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
 use temps_entities::{external_services, service_members};
 use temps_service_protocol::removal::{remove_service_container_only, ContainerRemoval};
 use tracing::{debug, error, info, warn};
@@ -694,7 +697,7 @@ impl ExternalServiceManager {
         staged: &[service_members::Model],
         planned: &[PlannedContainer],
     ) -> Result<Vec<service_members::Model>, String> {
-        use sea_orm::{QuerySelect, TransactionTrait};
+        use sea_orm::TransactionTrait;
 
         let read_error = |error: sea_orm::DbErr| {
             format!("could not claim the cluster for the teardown: {error}; nothing was removed")
@@ -708,13 +711,11 @@ impl ExternalServiceManager {
             .ok_or_else(|| format!("service {} no longer exists", service.id))?;
         // A Retry records itself before it releases this lock, and keeps the
         // record until its rebuild ends: a restore admitted while it runs
-        // must not replace the members it is recreating. Dropping `txn`
-        // rolls it back.
-        if self.cluster_work.is_retrying(service.id) {
+        // must not replace the members it is recreating. The same goes for the
+        // cluster's creation. Dropping `txn` rolls it back.
+        if let Some(building) = self.cluster_work.build_of(service.id) {
             return Err(format!(
-                "a Retry is rebuilding cluster '{}'; nothing was removed. Run the restore again \
-                 once the Retry has finished",
-                service.name
+                "{building}; nothing was removed. Run the restore again once that has ended"
             ));
         }
         let current = service_members::Entity::find()
@@ -1119,28 +1120,68 @@ pub(super) async fn active_in_place_restore_run<C: sea_orm::ConnectionTrait>(
             ),
         )
         .order_by_desc(Column::Id)
+        .select_only()
+        .column(Column::Id)
+        .into_model::<RunId>()
         .one(conn)
         .await?
         .map(|run| run.id))
 }
 
+/// Which control plane the restore runs a command reads belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreRecords {
+    /// The one that manages the services now.
+    Live,
+    /// One the same command has just restored: it tells what ran when it was
+    /// backed up, not what runs on this server.
+    FromBackup,
+}
+
 impl ExternalServiceManager {
-    /// Refuse an in-place restore of cluster `service_id` started outside a
-    /// restore run (the CLI) while a restore run restores it in place: its
-    /// teardown would remove the members that run is replacing, and its
-    /// cleanup the scratch copy that run is about to seed from. Call before
-    /// [`Self::restore_postgres_cluster`].
+    /// Whether the command line may restore `service` in place (see
+    /// [`Self::refuse_restore_during_in_place_run`]).
+    ///
+    /// A run that a restored control plane remembers does not keep a standalone
+    /// service from being restored: the command would find it again each time.
+    /// A replay that does run on this server still refuses another one, by the
+    /// lock it holds in the container.
+    pub async fn refuse_command_line_restore(
+        &self,
+        service: &external_services::Model,
+        records: RestoreRecords,
+    ) -> Result<(), ExternalServiceError> {
+        if records == RestoreRecords::FromBackup && service.topology != "cluster" {
+            return Ok(());
+        }
+        self.refuse_restore_during_in_place_run(service.id).await
+    }
+
+    /// Refuse an in-place restore of `service_id` started outside a restore run
+    /// (the CLI) while a restore run restores it in place, or the replay of one
+    /// may still be writing into it. On a cluster, its teardown would remove the
+    /// members that run is replacing, and its cleanup the scratch copy that run
+    /// is about to seed from. Call before [`Self::restore_postgres_cluster`] and
+    /// before a standalone restore.
     pub async fn refuse_restore_during_in_place_run(
         &self,
         service_id: i32,
     ) -> Result<(), ExternalServiceError> {
-        match active_in_place_restore_run(self.db.as_ref(), service_id).await? {
-            Some(run_id) => Err(ExternalServiceError::ParameterValidationFailed {
+        let active = active_in_place_restore_run(self.db.as_ref(), service_id).await;
+        if let Some(run_id) = none_without_the_schema(active)? {
+            return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
-                    "restore run {run_id} is restoring this cluster in place; nothing was \
+                    "restore run {run_id} is restoring this service in place; nothing was \
                      changed. Run this restore again once that run has finished, or cancel it"
                 ),
+            });
+        }
+        let replay = replay_that_may_run(self.db.as_ref(), service_id).await;
+        match none_without_the_schema(replay)? {
+            Some(restore_run_id) => Err(ExternalServiceError::RestoreMayBeWriting {
+                service_id,
+                restore_run_id,
             }),
             None => Ok(()),
         }
@@ -1605,7 +1646,7 @@ mod tests {
         assert!(reason.contains("nothing was removed"), "{reason}");
 
         drop(retry);
-        assert!(!manager.cluster_work.is_retrying(cluster_service().id));
+        assert_eq!(manager.cluster_work.build_of(cluster_service().id), None);
         manager
             .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
             .await
@@ -1809,6 +1850,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 
@@ -1859,7 +1901,11 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![restore_run(77, "in_place")]])
-                .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+                // No active run, and none whose replay may still be writing.
+                .append_query_results([
+                    Vec::<temps_entities::restore_runs::Model>::new(),
+                    Vec::new(),
+                ])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());

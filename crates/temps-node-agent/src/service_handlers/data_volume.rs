@@ -19,18 +19,31 @@ const ATTEMPTS: u32 = 2;
 /// How long to wait before Docker is asked again.
 const RETRY_AFTER: Duration = Duration::from_millis(250);
 
+/// Whether Docker may well answer when it is asked again: it could not be reached,
+/// or failed itself. What it refuses or does not have stays so.
+fn may_pass(error: &bollard::errors::Error) -> bool {
+    use bollard::errors::Error;
+    match error {
+        Error::DockerResponseServerError { status_code, .. } => {
+            matches!(status_code, 408 | 429 | 500..=599)
+        }
+        Error::RequestTimeoutError
+        | Error::IOError { .. }
+        | Error::HyperResponseError { .. }
+        | Error::HyperLegacyError { .. } => true,
+        _ => false,
+    }
+}
+
 /// Whether the data volume of service container `name` is there. Docker is asked
-/// once more after an error: [`LeftDataVolume::Unknown`] stops whatever the
-/// control plane was building.
+/// once more after an error that [may pass](may_pass): [`LeftDataVolume::Unknown`]
+/// stops whatever the control plane was building.
 pub(super) async fn look_up(docker: &bollard::Docker, name: &str) -> LeftDataVolume {
     let volume = format!("{name}_data");
     let again = RetryConfig::new(ATTEMPTS).with_base_delay(RETRY_AFTER);
     let inspected = tokio::time::timeout(
         LIMIT,
-        again.retry_if(
-            || docker.inspect_volume(&volume),
-            |error| !container_already_absent(error),
-        ),
+        again.retry_if(|| docker.inspect_volume(&volume), may_pass),
     )
     .await;
     match inspected {

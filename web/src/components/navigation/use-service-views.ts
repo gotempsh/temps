@@ -3,6 +3,8 @@
 
 import { Rocket } from 'lucide-react'
 import { useLocation, useSearchParams } from 'react-router'
+import { SERVICE_SECTION_AREA, isAreaOn } from '@/lib/console-areas/areas'
+import { useConsoleAreas } from '@/lib/console-areas/store'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import {
   projectEntityViewOf,
@@ -29,7 +31,8 @@ export interface ServiceRef {
  *
  * `listed` are the rows. A view known to hold nothing (no trace received, no
  * domain added) is in `unused` instead, offered under "Add", so what is not
- * set up stays one click away without a row that opens on an empty page.
+ * set up stays one click away without a row that opens on an empty page. So
+ * is a view of an area the reader switched off (`lib/console-areas`).
  */
 export function useServiceViews(service: ServiceRef): {
   listed: EntityView[]
@@ -54,16 +57,21 @@ export function useServiceViews(service: ServiceRef): {
           projectLocationFor(service, pathname.slice(root.length))
         )
       : undefined
-  const views: EntityView[] = projectEntityViewsFor(service).map((item) => ({
-    key: item.id,
-    title: item.title,
-    icon: item.icon,
-    to: `${root}/${item.tabs[0].url}${query}`,
-    active: item.id === shown?.id,
-    inUse: listsAsTab(statuses[item.id]),
-    missing: SERVICE_VIEW_MISSING[item.id],
-    tour: item.id,
-  }))
+  const areas = useConsoleAreas()
+  const views: EntityView[] = projectEntityViewsFor(service).map((item) => {
+    const area = SERVICE_SECTION_AREA[item.id]
+    return {
+      key: item.id,
+      title: item.title,
+      icon: item.icon,
+      to: `${root}/${item.tabs[0].url}${query}`,
+      active: item.id === shown?.id,
+      inUse: listsAsTab(statuses[item.id]),
+      missing: SERVICE_VIEW_MISSING[item.id],
+      areaOff: area && !isAreaOn(areas, area) ? area : undefined,
+      tour: item.id,
+    }
+  })
   if (service.source_type === 'external')
     views.push({
       key: 'hosting',
@@ -73,7 +81,10 @@ export function useServiceViews(service: ServiceRef): {
       active: onHosting,
       inUse: true,
     })
-  const isListed = (view: EntityView) => tourActive || view.inUse || view.active
+  // A view of an area the reader switched off is under "Add" whatever it
+  // holds; the one shown, and every view during the tour, is still a row.
+  const isListed = (view: EntityView) =>
+    tourActive || view.active || (view.inUse && !view.areaOff)
   return {
     listed: views.filter(isListed),
     unused: views.filter((view) => !isListed(view)),

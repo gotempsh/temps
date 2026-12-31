@@ -28,6 +28,10 @@ pub struct Model {
     pub provider_identity_id: Option<String>,
     pub last_verified_at: Option<DBDateTime>,
     pub verification_error: Option<String>,
+    /// When an administrator put this domain into use on a provider that
+    /// cannot check who controls it (SMTP). `None` on such a provider means
+    /// nobody has since Temps started recording it; the domain still sends.
+    pub trust_confirmed_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

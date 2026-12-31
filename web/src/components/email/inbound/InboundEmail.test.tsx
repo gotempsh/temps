@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { SignedIn } from '@/test/signed-in'
 import { InboundEmail } from './InboundEmail'
 import { receivableDomains } from './inbound-format'
 
@@ -131,10 +132,14 @@ const SPF_ONLY = {
   received_at: '2026-12-16T00:00:00Z',
 }
 
-function renderInbound(routes: Record<string, (request: Request) => Response>) {
+function renderInbound(
+  routes: Record<string, (request: Request) => Response>,
+  role = 'admin'
+) {
   const api = mockApi({
     'GET /email-providers': () => jsonResponse([SES]),
     'GET /email-domains': () => jsonResponse([VERIFIED]),
+    'GET /email-domains/7/projects': () => jsonResponse([]),
     'GET /email-inbound/addresses': () => jsonResponse(emptyPage),
     'GET /email-inbound/messages': () => jsonResponse(emptyPage),
     'GET /email-inbound/stats': () => jsonResponse(stats()),
@@ -150,9 +155,11 @@ function renderInbound(routes: Record<string, (request: Request) => Response>) {
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <MemoryRouter>
-        <InboundEmail />
-      </MemoryRouter>
+      <SignedIn role={role}>
+        <MemoryRouter>
+          <InboundEmail />
+        </MemoryRouter>
+      </SignedIn>
     </QueryClientProvider>
   )
   return { api, view }
@@ -180,6 +187,169 @@ test('unconfigured: says what receiving does and offers the verified domain', as
     view.getByText(/support@in\.example\.com is stored for a project/)
   ).toBeTruthy()
   expect(view.getByRole('button', { name: 'Receive mail' })).toBeTruthy()
+})
+
+test('someone who is not an administrator sees who can set receiving up', async () => {
+  const { view } = renderInbound(
+    { 'GET /email-inbound/domains': () => jsonResponse({ data: [] }) },
+    'user'
+  )
+  await waitFor(() => expect(view.getByText('in.example.com')).toBeTruthy())
+  expect(
+    view.getByText('An instance administrator can set this up')
+  ).toBeTruthy()
+  expect(view.queryByRole('button', { name: 'Receive mail' })).toBeNull()
+})
+
+test('only an administrator is offered what changes receiving', async () => {
+  const OTHER = { ...VERIFIED, id: 8, domain: 'more.example.com' }
+  const routes = {
+    'GET /email-domains': () => jsonResponse([VERIFIED, OTHER]),
+    'GET /email-inbound/domains': () =>
+      jsonResponse({ data: [receivingDomain()] }),
+    'GET /email-inbound/domains/3/health': () =>
+      jsonResponse({ overall: 'ok', sections: [] }),
+  }
+  for (const [role, allowed] of [
+    ['admin', true],
+    ['platform_admin', true],
+    ['user', false],
+  ] as const) {
+    const { view } = renderInbound(routes, role)
+    const days = await view.findByLabelText('Keep mail for (days)')
+    expect((days as HTMLInputElement).disabled).toBe(!allowed)
+    expect(view.queryByRole('button', { name: 'Save' }) !== null).toBe(allowed)
+    await waitFor(() =>
+      expect(
+        view.queryByTitle('Receive mail on another verified domain') !== null
+      ).toBe(allowed)
+    )
+
+    fireEvent.pointerDown(
+      view.getByLabelText('More actions for in.example.com'),
+      { button: 0, ctrlKey: false }
+    )
+    await view.findByText('Stop receiving')
+    expect(view.queryByText('Run setup again') !== null).toBe(allowed)
+    fireEvent.keyDown(view.getByText('Stop receiving'), { key: 'Escape' })
+
+    fireEvent.click(view.getByText('Health'))
+    const test = await view.findByText('Send test')
+    expect((test.closest('button') as HTMLButtonElement).disabled).toBe(
+      !allowed
+    )
+    cleanup()
+  }
+})
+
+const SHOP = { id: 5, name: 'Shop', slug: 'shop' }
+const BLOG = { id: 6, name: 'Blog', slug: 'blog' }
+
+/** Two receiving domains with stray mail; only `more.example.com` is linked. */
+const TWO_DOMAINS = {
+  'GET /email-inbound/domains': () =>
+    jsonResponse({
+      data: [
+        receivingDomain(),
+        receivingDomain({
+          id: 4,
+          email_domain_id: 8,
+          domain: 'more.example.com',
+        }),
+      ],
+    }),
+  'GET /email-domains/8/projects': () => jsonResponse([SHOP]),
+  'GET /projects': () =>
+    jsonResponse({ projects: [SHOP, BLOG], page: 1, per_page: 100, total: 2 }),
+  'GET /email-inbound/domains/3/unrouted': () => jsonResponse(strayMail(3)),
+  'GET /email-inbound/domains/4/unrouted': () => jsonResponse(strayMail(4)),
+}
+
+function strayMail(domain: number) {
+  return {
+    data: [
+      {
+        id: domain,
+        recipient: `sales@d${domain}.example.com`,
+        from_address: 'someone@sender.example.net',
+        subject: null,
+        received_at: '2026-12-16T00:00:00Z',
+      },
+    ],
+    page: 1,
+    page_size: 10,
+    total: 1,
+    total_pages: 1,
+  }
+}
+
+test('someone who is not an administrator is told a domain must be linked first', async () => {
+  const { view } = renderInbound(
+    {
+      ...TWO_DOMAINS,
+      'GET /email-domains/8/projects': () => jsonResponse([]),
+    },
+    'user'
+  )
+  await view.findByText(/ask an administrator to link a receiving domain/)
+  const add = view.getByRole('button', { name: 'Add address' })
+  expect((add as HTMLButtonElement).disabled).toBe(true)
+  await view.findByText('sales@d3.example.com')
+  expect(view.queryByRole('button', { name: 'Create address' })).toBeNull()
+})
+
+test('only linked domains and their services are offered for an address', async () => {
+  let created: unknown
+  const { view } = renderInbound(
+    {
+      ...TWO_DOMAINS,
+      'POST /email-inbound/domains/4/addresses': () => {
+        created = true
+        return jsonResponse(
+          { id: 1, local_part: 'support', project_id: 5 },
+          201
+        )
+      },
+    },
+    'user'
+  )
+  await view.findByText('sales@d3.example.com')
+  // Stray mail offers an address on the linked domain only.
+  const create = await view.findAllByRole('button', { name: 'Create address' })
+  expect(create.map((button) => button.title)).toEqual([
+    'Create sales@d4.example.com so its mail is kept',
+  ])
+
+  fireEvent.click(view.getByRole('button', { name: 'Add address' }))
+  const dialog = await view.findByRole('dialog')
+  expect(dialog.textContent).toContain('more.example.com')
+  expect(dialog.textContent).not.toContain('in.example.com')
+
+  fireEvent.click(view.getByLabelText('Project that owns this mail'))
+  fireEvent.click(await view.findByRole('option', { name: /Shop/ }))
+  fireEvent.click(view.getByLabelText('Project that owns this mail'))
+  await view.findByRole('option', { name: /Shop/ })
+  expect(view.queryByRole('option', { name: /Blog/ })).toBeNull()
+
+  fireEvent.change(view.getByPlaceholderText('support'), {
+    target: { value: 'support' },
+  })
+  fireEvent.submit(dialog.querySelector('form')!)
+  await waitFor(() => expect(created).toBe(true))
+})
+
+test('an administrator is offered every receiving domain and service', async () => {
+  const { api, view } = renderInbound(TWO_DOMAINS)
+  await waitFor(() =>
+    expect(
+      view.getAllByRole('button', { name: 'Create address' })
+    ).toHaveLength(2)
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Add address' }))
+  fireEvent.click(await view.findByLabelText('Project that owns this mail'))
+  await view.findByRole('option', { name: /Shop/ })
+  expect(view.getByRole('option', { name: /Blog/ })).toBeTruthy()
+  expect(api.called('GET', '/email-domains/8/projects')).toBe(false)
 })
 
 test('without an SES provider the onboarding names what is missing and links to fix it', async () => {

@@ -37,16 +37,19 @@ use chrono::{DateTime, SubsecRound, Utc};
 use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use temps_entities::{
     database_backup_schedules, database_backups, database_restores, external_services,
     project_services, s3_sources,
 };
+use temps_providers::services::replay_that_may_run;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+use super::restore::find_active_destructive_run;
 
 pub use engine::{
     is_reserved_database, is_safe_database_name, DatabaseDumpError, DatabaseEngine, ServerAccess,
@@ -898,45 +901,9 @@ impl DatabaseBackupService {
                 .await?;
         }
 
-        // Record the restore while holding the dump's row lock, which a
-        // delete also takes: either the delete sees this restore and refuses,
-        // or this sees the dump gone.
-        let txn = self.db.begin().await?;
-        let locked = database_backups::Entity::find_by_id(backup.id)
-            .filter(database_backups::Column::ProjectId.eq(project_id))
-            .lock_shared()
-            .one(&txn)
-            .await?
-            .ok_or(DatabaseBackupError::BackupNotFound {
-                project_id,
-                backup_id,
-            })?;
-        completed_location(&locked, "restored")?;
-        let row = database_restores::ActiveModel {
-            project_id: Set(project_id),
-            service_id: Set(service.id),
-            backup_id: Set(Some(backup.id)),
-            source_database: Set(backup.database_name.clone()),
-            target_database: Set(target.clone()),
-            overwrite: Set(exists),
-            status: Set(STATUS_PENDING.to_string()),
-            created_by: Set(user_id),
-            created_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(&txn)
-        .await
-        .map_err(|error| {
-            if DatabaseBackupError::is_unique_violation(&error) {
-                DatabaseBackupError::RestoreAlreadyActive {
-                    service_id: service.id,
-                    database: target.clone(),
-                }
-            } else {
-                DatabaseBackupError::Database(error)
-            }
-        })?;
-        txn.commit().await?;
+        let row = self
+            .record_restore(&backup, service.id, &target, exists, user_id)
+            .await?;
         info!(
             restore_id = row.id,
             backup_id,
@@ -949,6 +916,72 @@ impl DatabaseBackupService {
         let this = self.clone();
         let restore_id = row.id;
         tokio::spawn(async move { this.run_restore(restore_id).await });
+        Ok(row)
+    }
+
+    /// Record a restore of `backup` into `target`, unless something it must not
+    /// overlap with is under way.
+    async fn record_restore(
+        &self,
+        backup: &database_backups::Model,
+        service_id: i32,
+        target: &str,
+        exists: bool,
+        user_id: Option<i32>,
+    ) -> Result<database_restores::Model> {
+        // Record the restore while holding the dump's row lock, which a
+        // delete also takes: either the delete sees this restore and refuses,
+        // or this sees the dump gone.
+        let txn = self.db.begin().await?;
+        let locked = database_backups::Entity::find_by_id(backup.id)
+            .filter(database_backups::Column::ProjectId.eq(backup.project_id))
+            .lock_shared()
+            .one(&txn)
+            .await?
+            .ok_or(DatabaseBackupError::BackupNotFound {
+                project_id: backup.project_id,
+                backup_id: backup.id,
+            })?;
+        completed_location(&locked, "restored")?;
+        // An in-place restore of the service takes this lock before it looks for
+        // restores like this one, so only one of the two can start.
+        external_services::Entity::find_by_id(service_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(DatabaseBackupError::ServiceNotFound { service_id })?;
+        if let Some(restore_run_id) = in_place_restore_writing(&txn, service_id).await? {
+            txn.rollback().await?;
+            return Err(DatabaseBackupError::ServiceBeingRestored {
+                service_id,
+                restore_run_id,
+            });
+        }
+        let row = database_restores::ActiveModel {
+            project_id: Set(backup.project_id),
+            service_id: Set(service_id),
+            backup_id: Set(Some(backup.id)),
+            source_database: Set(backup.database_name.clone()),
+            target_database: Set(target.to_string()),
+            overwrite: Set(exists),
+            status: Set(STATUS_PENDING.to_string()),
+            created_by: Set(user_id),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await
+        .map_err(|error| {
+            if DatabaseBackupError::is_unique_violation(&error) {
+                DatabaseBackupError::RestoreAlreadyActive {
+                    service_id,
+                    database: target.to_string(),
+                }
+            } else {
+                DatabaseBackupError::Database(error)
+            }
+        })?;
+        txn.commit().await?;
         Ok(row)
     }
 
@@ -1382,6 +1415,17 @@ pub(crate) async fn restore_into(
         return Err(failure.into());
     }
     Ok(())
+}
+
+/// The restore run that writes into the whole service, or may still do so.
+async fn in_place_restore_writing<C: ConnectionTrait>(
+    conn: &C,
+    service_id: i32,
+) -> Result<Option<i32>> {
+    if let Some(run) = find_active_destructive_run(conn, service_id).await? {
+        return Ok(Some(run.id));
+    }
+    Ok(replay_that_may_run(conn, service_id).await?)
 }
 
 /// Refuse to replace one of the server's own databases, which a project's

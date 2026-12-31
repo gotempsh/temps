@@ -290,3 +290,41 @@ test('loosening a sign-in rule asks for the second factor and saves again', asyn
   await waitFor(() => expect(saves).toHaveLength(2))
   expect(saves[1].session_idle_minutes).toBeNull()
 })
+
+const advanced = (view: ReturnType<typeof render>) =>
+  view.container.querySelector(
+    'details[data-advanced-settings]'
+  ) as HTMLDetailsElement
+
+test('what few installs set is folded under Advanced while it is unset', async () => {
+  mockApi({
+    'GET /settings': () => jsonResponse({ session_lifetime_hours: 168 }),
+  })
+  const view = renderPage()
+  await waitFor(() => expect(advanced(view)).toBeTruthy())
+  const fold = advanced(view)
+  expect(fold.open).toBe(false)
+  expect(fold.querySelector('summary')?.textContent).toBe(
+    'AdvancedProxy client IP, trusted private networks'
+  )
+  expect(fold.querySelector('#trusted-private-network-settings')).toBeTruthy()
+  expect(fold.querySelector('#trust-loopback-forwarded-ip')).toBeTruthy()
+  // What every install decides stays in the open.
+  expect(fold.querySelector('#session-settings')).toBeNull()
+})
+
+test('an install that trusts a private network sees it without unfolding', async () => {
+  mockApi({
+    'GET /settings': () =>
+      jsonResponse({
+        session_lifetime_hours: 168,
+        trusted_private_networks: ['192.0.2.20/32'],
+        trust_loopback_forwarded_ip: true,
+      }),
+  })
+  const view = renderPage()
+  await waitFor(() => expect(advanced(view)?.open).toBe(true))
+  expect(advanced(view).querySelector('[data-advanced-set]')?.textContent).toBe(
+    '2 set'
+  )
+})

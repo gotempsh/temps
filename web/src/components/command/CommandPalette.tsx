@@ -8,6 +8,8 @@ import {
   listServicesInfiniteOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { GROUP_PAGE_SIZE } from '@/components/project-groups/useProjectGroups'
+import { offerAreaBack } from '@/components/console-areas/area-actions'
+import { AreaOffTag } from '@/components/console-areas/AreaOffTag'
 import { ServiceIcon } from '@/components/project/ServiceIcon'
 import {
   Command,
@@ -22,6 +24,7 @@ import {
 import { usePluginsContext } from '@/contexts/PluginsContext'
 import { useCanViewAuditLogs } from '@/hooks/useAuditAccess'
 import { useFrecency } from '@/hooks/useFrecency'
+import { useConsoleAreas } from '@/lib/console-areas/store'
 import { normalizeFrecency } from '@/lib/frecency'
 import { projectHasPage } from '@/lib/project-navigation'
 import { settingsSectionPath } from '@/lib/project-settings-sections'
@@ -55,6 +58,7 @@ import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { TERMS, groupHref } from '@/lib/terminology'
 import { groupSectionDestinations } from '@/lib/console-scope'
 import { ALERTS_URL } from '@/lib/server-navigation'
+import { WHATS_NEW_URL } from '@/lib/whats-new/seen'
 import {
   firstPaletteValue,
   issueCommandValue,
@@ -103,6 +107,7 @@ import {
   Key,
   KeyRound,
   Mail,
+  Megaphone,
   MessageSquare,
   Monitor,
   Network,
@@ -639,6 +644,19 @@ const settingsNavItems: NavigationItem[] = [
     url: '/ai-gateway/activity',
     icon: Activity,
     keywords: ['ai', 'activity', 'traces', 'telemetry', 'otel', 'spans'],
+  },
+  {
+    title: "What's new",
+    url: WHATS_NEW_URL,
+    icon: Megaphone,
+    keywords: [
+      'changelog',
+      'release notes',
+      'releases',
+      'updates',
+      'new features',
+      'changes',
+    ],
   },
   {
     // Always listed: Settings drops its Setup entry once the checklist is
@@ -1341,7 +1359,17 @@ export function CommandPalette() {
   const [search, setSearch] = useState('')
   // The highlighted row, controlled so it always matches the ranked list.
   const [activeValue, setActiveValue] = useState('')
-  const navigate = useNavigate()
+  const routerNavigate = useNavigate()
+  const consoleAreas = useConsoleAreas()
+  // Search opens every page, the ones of an area the reader switched off
+  // included; arriving there, it offers to list the area again.
+  const navigate = useCallback(
+    (url: string) => {
+      void routerNavigate(url)
+      offerAreaBack(consoleAreas, url)
+    },
+    [routerNavigate, consoleAreas]
+  )
   const location = useLocation()
   const { platformNavEntries, settingsNavEntries, projectNavEntries, plugins } =
     usePluginsContext()
@@ -2250,7 +2278,8 @@ export function CommandPalette() {
                       {entry.subtitle}
                     </span>
                   )}
-                  <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">
+                  <span className="ml-auto flex shrink-0 items-center gap-2 pl-2 text-xs text-muted-foreground">
+                    <AreaOffTag url={entry.key} />
                     {entry.category}
                   </span>
                 </CommandItem>
@@ -2349,6 +2378,9 @@ export function CommandPalette() {
                     >
                       <item.icon className="h-4 w-4" />
                       <span>{item.title}</span>
+                      <span className="ml-auto">
+                        <AreaOffTag url={item.url} />
+                      </span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -2373,6 +2405,9 @@ export function CommandPalette() {
                     >
                       <item.icon className="h-4 w-4" />
                       <span>{item.title}</span>
+                      <span className="ml-auto">
+                        <AreaOffTag url={item.url} />
+                      </span>
                     </CommandItem>
                   ))}
                 </CommandGroup>

@@ -18,6 +18,7 @@ import {
   KeyRound,
   LockKeyhole,
   Network,
+  PanelsTopLeft,
   Puzzle,
   RadioTower,
   ScrollText,
@@ -34,6 +35,7 @@ import {
 import type { ComponentType, ReactNode } from 'react'
 import { createElement, Fragment } from 'react'
 import type { ConsoleSettingsNavItem } from '@temps-sdk/console-kit'
+import { CONSOLE_AREAS_URL } from '@/lib/console-areas/areas'
 import { SETTINGS_AREA_GROUPS, areaOwnsPath } from '@/lib/server-navigation'
 import {
   AUDIT_LOGS_URL,
@@ -240,6 +242,24 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         icon: ArrowUpCircle,
         description: 'The running version and available updates.',
         keywords: ['update', 'upgrade', 'release'],
+      },
+      {
+        title: 'Console',
+        url: CONSOLE_AREAS_URL,
+        icon: PanelsTopLeft,
+        description: 'Which areas the menus list in this browser.',
+        keywords: [
+          'simple',
+          'advanced',
+          'show everything',
+          'hide',
+          'areas',
+          'menu',
+          'sidebar',
+          'tabs',
+          'customize',
+          'turn on',
+        ],
       },
       {
         title: 'Load balancer',

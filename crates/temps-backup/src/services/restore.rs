@@ -108,12 +108,33 @@ pub enum RestoreError {
     },
 
     #[error(
+        "Restore run {restore_run_id} may still be writing into service {service_id}, or Temps is \
+         putting back the access of its project logins. Temps checks every minute; start the \
+         restore again once run {restore_run_id} says that it has ended. Restarting the service \
+         also ends it."
+    )]
+    EarlierRestoreMayRun {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
+    #[error(
         "Service {service_id} is receiving imported data (data import {data_import_run_id}). \
          Wait for the import to finish, or cancel it, before restoring onto this service."
     )]
     DataImportActive {
         service_id: i32,
         data_import_run_id: i32,
+    },
+
+    #[error(
+        "A backup is being restored into database '{database}' of service {service_id} (database \
+         restore {database_restore_id}). Wait for it to finish before restoring the whole service."
+    )]
+    DatabaseRestoreActive {
+        service_id: i32,
+        database_restore_id: i32,
+        database: String,
     },
 
     #[error("Restore run {restore_run_id} is already {status}, so there is nothing to cancel")]
@@ -1831,6 +1852,7 @@ impl RestoreService {
             cancel_requested_by: Set(None),
             restored_login_encrypted: Set(None),
             restored_inventory: Set(None),
+            login_rules: Set(None),
         };
         let run = insert_restore_run(
             self.db.as_ref(),
@@ -4452,7 +4474,7 @@ async fn patch_service_credentials(
 /// destructive restore, the target service's row lock plus a check that no
 /// other destructive restore is active on it. A second destructive restore
 /// gets [`RestoreError::RestoreAlreadyActive`] naming the active run.
-async fn insert_restore_run(
+pub(super) async fn insert_restore_run(
     db: &DatabaseConnection,
     encryption: &temps_core::EncryptionService,
     run_active: temps_entities::restore_runs::ActiveModel,
@@ -4603,6 +4625,30 @@ async fn lock_and_insert_restore_run(
             return Err(RestoreError::RestoreAlreadyActive {
                 service_id: target_service_id,
                 restore_run_id: active.id,
+            });
+        }
+        // An ended run whose replay may still be writing.
+        if let Some(restore_run_id) =
+            temps_providers::services::replay_that_may_run(transaction, target_service_id).await?
+        {
+            return Err(RestoreError::EarlierRestoreMayRun {
+                service_id: target_service_id,
+                restore_run_id,
+            });
+        }
+        // So does the restore of one of its databases, which takes the same lock.
+        if let Some(restore) = temps_entities::database_restores::Entity::find()
+            .filter(temps_entities::database_restores::Column::ServiceId.eq(target_service_id))
+            .filter(
+                temps_entities::database_restores::Column::Status.is_in(ACTIVE_RESTORE_STATUSES),
+            )
+            .one(transaction)
+            .await?
+        {
+            return Err(RestoreError::DatabaseRestoreActive {
+                service_id: target_service_id,
+                database_restore_id: restore.id,
+                database: restore.target_database,
             });
         }
         // A data import writes into the same service. Imports take this same
@@ -4879,13 +4925,13 @@ pub(crate) const ACTIVE_RESTORE_STATUSES: [&str; 2] = ["pending", "running"];
 
 /// The active destructive restore (in-place, or PITR in place) on `service_id`,
 /// if any. At most one can exist.
-async fn find_active_destructive_run<C: sea_orm::ConnectionTrait>(
+pub(super) async fn find_active_destructive_run<C: sea_orm::ConnectionTrait>(
     conn: &C,
     service_id: i32,
-) -> Result<Option<temps_entities::restore_runs::Model>, RestoreError> {
+) -> Result<Option<temps_entities::restore_runs::Model>, sea_orm::DbErr> {
     use sea_orm::Condition;
     use temps_entities::restore_runs::{Column, Entity};
-    Ok(Entity::find()
+    Entity::find()
         .filter(Column::SourceServiceId.eq(service_id))
         .filter(Column::Status.is_in(ACTIVE_RESTORE_STATUSES))
         .filter(
@@ -4897,7 +4943,7 @@ async fn find_active_destructive_run<C: sea_orm::ConnectionTrait>(
         )
         .order_by_desc(Column::Id)
         .one(conn)
-        .await?)
+        .await
 }
 
 /// Whether an insert failed on the one-active-in-place-restore index.
@@ -7569,6 +7615,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         };
         let view: RestoreRunView = model.clone().into();
         assert!(view.cancellable);
@@ -7610,6 +7657,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         };
         let v: RestoreRunView = model.into();
         assert_eq!(v.id, 42);
@@ -7971,6 +8019,7 @@ mod tests {
             cancel_requested_by: Some(1),
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         };
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_exec_results([sea_orm::MockExecResult {
@@ -9075,6 +9124,7 @@ mod tests {
             cancel_requested_by: Set(None),
             restored_login_encrypted: Set(None),
             restored_inventory: Set(None),
+            login_rules: Set(None),
         }
     }
 
@@ -9814,6 +9864,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 

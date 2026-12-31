@@ -23,7 +23,7 @@ use testcontainers::ContainerAsync;
 use testcontainers::GenericImage;
 
 use crate::aws::{
-    ActiveRuleSet, AwsCallError, InboundAws, ObjectSummary, ReceiptRuleSummary, RuleSpec,
+    ActiveRuleSet, AwsCallError, InboundAws, ObjectPage, ReceiptRuleSummary, RuleSpec,
     SdkInboundAws, SesAccountState, SubscriptionState,
 };
 use crate::error::InboundError;
@@ -162,6 +162,33 @@ async fn the_sdk_client_works_against_localstack() {
     );
     let too_big = aws.get_object(&bucket, &key, 10).await.unwrap_err();
     assert!(too_big.to_string().contains("s3:GetObject"), "{too_big}");
+    // Page by page, as the recovery sweep reads a bucket.
+    let first = format!("{OBJECT_PREFIX}page-1");
+    let second = format!("{OBJECT_PREFIX}page-2");
+    for key in [&second, &first] {
+        put(&s3, &bucket, key, b"x".to_vec()).await;
+    }
+    let before = format!("{OBJECT_PREFIX}page-0");
+    let page = aws
+        .list_objects_after(&bucket, OBJECT_PREFIX, Some(&before), 1)
+        .await
+        .unwrap();
+    assert_eq!(page.objects[0].key, first);
+    assert_eq!(page.objects.len(), 1);
+    assert!(page.objects[0].last_modified_unix.is_some());
+    assert!(page.more);
+    let page = aws
+        .list_objects_after(&bucket, OBJECT_PREFIX, Some(&first), 1)
+        .await
+        .unwrap();
+    assert_eq!(page.objects[0].key, second);
+    assert!(!page.more);
+    for key in [&first, &second] {
+        aws.delete_object(&bucket, key).await.unwrap();
+    }
+    let error = aws.get_object(&bucket, &first, 100).await.unwrap_err();
+    assert!(error.is_missing_object(), "{error}");
+
     let listed = aws.list_objects(&bucket, OBJECT_PREFIX, 10).await.unwrap();
     assert_eq!(
         listed.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
@@ -299,13 +326,16 @@ impl InboundAws for LocalStackGaps {
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AwsCallError> {
         self.inner.delete_object(bucket, key).await
     }
-    async fn list_objects(
+    async fn list_objects_after(
         &self,
         bucket: &str,
         prefix: &str,
+        after: Option<&str>,
         limit: i32,
-    ) -> Result<Vec<ObjectSummary>, AwsCallError> {
-        self.inner.list_objects(bucket, prefix, limit).await
+    ) -> Result<ObjectPage, AwsCallError> {
+        self.inner
+            .list_objects_after(bucket, prefix, after, limit)
+            .await
     }
     async fn create_topic(&self, name: &str) -> Result<String, AwsCallError> {
         self.inner.create_topic(name).await
@@ -435,13 +465,16 @@ async fn setup_then_ingest_round_trips_through_localstack() {
     );
     let mailbox = MailboxService::new(db.clone(), fx.provider_service.clone(), factory);
     mailbox
-        .create_address(AddressInput {
-            inbound_domain_id: domain.id,
-            project_id: fx.project_id,
-            local_part: "support".into(),
-            name: None,
-            deliver_suspicious: false,
-        })
+        .create_address(
+            AddressInput {
+                inbound_domain_id: domain.id,
+                project_id: fx.project_id,
+                local_part: "support".into(),
+                name: None,
+                deliver_suspicious: false,
+            },
+            temps_email::services::DomainAuthority::InstanceAdmin,
+        )
         .await
         .unwrap();
 
