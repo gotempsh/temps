@@ -2044,3 +2044,36 @@ fn configurable_volume_and_env_file_rejections_name_their_check() {
         )
         .unwrap();
 }
+
+#[test]
+fn engine_sockets_cover_home_runtime_and_podman_machine_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let path = |suffix: &str| root.path().join(suffix);
+    std::fs::create_dir_all(path("run-user/1000")).unwrap();
+    std::fs::create_dir_all(path("tmp/podman")).unwrap();
+    std::fs::write(path("tmp/podman/dev-api.sock"), "").unwrap();
+    std::fs::write(path("tmp/podman/gvproxy.log"), "").unwrap();
+
+    let sockets = ComposeExecutor::engine_sockets(
+        Some(&path("home")),
+        Some(&path("xdg")),
+        &path("run-user"),
+        &[path("tmp")],
+    );
+    for expected in [
+        "home/.docker/run/docker.sock",
+        "home/.colima/default/docker.sock",
+        "home/.kiri/run/docker.sock",
+        "run-user/1000/podman/podman.sock",
+        "xdg/podman/podman.sock",
+        "tmp/podman/dev-api.sock",
+    ] {
+        assert!(sockets.contains(&path(expected)), "{expected}: {sockets:?}");
+    }
+    assert!(!sockets.contains(&path("tmp/podman/gvproxy.log")));
+
+    // Without a podman machine the temporary directory stays mountable.
+    std::fs::remove_file(path("tmp/podman/dev-api.sock")).unwrap();
+    let sockets = ComposeExecutor::engine_sockets(None, None, &path("run-user"), &[path("tmp")]);
+    assert!(!sockets.iter().any(|socket| socket.starts_with(path("tmp"))));
+}
