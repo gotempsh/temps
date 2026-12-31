@@ -19638,7 +19638,7 @@
           },
           "setup_path": {
             "description": "Console path where this can be changed, when a setting is the blocker",
-            "example": "/projects/my-app/environments?environment=1&view=settings#setting-environment-container-exec",
+            "example": "/projects/my-app/environments?env=production&view=settings#setting-environment-container-exec",
             "type": [
               "string",
               "null"

@@ -28,6 +28,7 @@ pub(super) struct CoreServices {
     pub(super) update_status: Arc<temps_core::UpdateStatusSlot>,
     pub(super) self_updater: Arc<crate::commands::serve::self_update::BinarySelfUpdater>,
     pub(super) host_policy: Arc<temps_host_policy::HostPolicy>,
+    pub(super) handoff_gates: temps_core::HandoffGates,
     pub(super) traefik_discovery: Arc<temps_deployer::traefik_discovery::TraefikDiscoveryHandle>,
     pub(super) additional_templates: Vec<PathBuf>,
     pub(super) on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
@@ -69,6 +70,7 @@ pub(super) async fn register_core_services(
         update_status,
         self_updater,
         host_policy,
+        handoff_gates,
         traefik_discovery,
         additional_templates,
         on_demand_waker,
@@ -155,6 +157,9 @@ pub(super) async fn register_core_services(
     // resolves it with `require_service` and hands it to the services that
     // perform a governed action. It is immutable; no plugin can replace it.
     service_context.register_service(host_policy);
+    // When this process stops, for the services that must finish something in
+    // a container first (open terminals).
+    service_context.register_service(Arc::new(handoff_gates));
     // The version this binary was built as, so the commands the server
     // generates for a new worker (the pairing command) install the release
     // it runs, as the console's Add worker panel does.

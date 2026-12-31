@@ -1878,10 +1878,14 @@ async fn handle_terminal_session(
     output_task.abort();
     // Without this the shell outlives its client and the monitor below holds
     // the container's operation slot, refusing every later terminal and exec.
-    if let Err(error) =
-        terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await
-    {
-        tracing::warn!(reason = %error, container_id = %container_id, exec_id = %exec_id, "Could not hang up a closed terminal; its shell may still be running");
+    match terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(container_id = %container_id, exec_id = %exec_id, "A closed terminal's shell did not confirm its exit after it was hung up; the container accepts no other terminal or command until it ends");
+        }
+        Err(error) => {
+            tracing::warn!(reason = %error, container_id = %container_id, exec_id = %exec_id, "Could not hang up a closed terminal; its shell may still be running");
+        }
     }
     monitor_exec_until_stopped(
         docker,
@@ -1896,11 +1900,9 @@ async fn handle_terminal_session(
 #[cfg(test)]
 mod terminal_tests {
     use super::*;
-    use bollard::models::ContainerCreateBody;
-    use bollard::query_parameters::{
-        CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
-    };
     use std::time::Duration;
+    use temps_test_containers::TestContainerExt;
+    use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
     use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 
     /// Docker keeps a shell running after its client disconnects, and that
@@ -1915,24 +1917,13 @@ mod terminal_tests {
                 return;
             }
         };
-        temps_docker_util::pull_image(&docker, temps_docker_util::PullSpec::new("busybox:1.36"))
+        // Removed when dropped, however this test ends.
+        let container = GenericImage::new("busybox", "1.36")
+            .with_cmd(["sleep", "300"])
+            .with_test_labels()
+            .start()
             .await
-            .expect("pull the test image");
-        let container = docker
-            .create_container(
-                None::<CreateContainerOptions>,
-                ContainerCreateBody {
-                    image: Some("busybox:1.36".to_string()),
-                    cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("create test container");
-        docker
-            .start_container(&container.id, None::<StartContainerOptions>)
-            .await
-            .expect("start test container");
+            .expect("start the test container");
 
         let runtime = Arc::new(temps_deployer::docker::DockerRuntime::new(
             Arc::new(docker.clone()),
@@ -1963,7 +1954,10 @@ mod terminal_tests {
             .expect("bind test agent");
         let address = listener.local_addr().expect("test agent address");
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let url = format!("ws://{address}/agent/containers/{}/terminal", container.id);
+        let url = format!(
+            "ws://{address}/agent/containers/{}/terminal",
+            container.id()
+        );
 
         let (mut first, _) = tokio_tungstenite::connect_async(&url)
             .await
@@ -1986,16 +1980,6 @@ mod terminal_tests {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        docker
-            .remove_container(
-                &container.id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("remove test container");
 
         assert!(
             matches!(while_open, Err(WsError::Http(ref response)) if response.status() == 429),

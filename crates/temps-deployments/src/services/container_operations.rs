@@ -13,6 +13,7 @@ use bollard::exec::StartExecResults;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
+use temps_core::{HandoffGates, ReleaseHold};
 use temps_docker_util::terminal_session;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
@@ -89,6 +90,21 @@ struct LocalShell {
     container_id: String,
     exec_id: String,
     session_id: String,
+    /// Ends the terminal when this process is about to exit.
+    exit: HandoffGates,
+    /// Makes that exit wait until the shell is hung up.
+    holds: Option<[ReleaseHold; 2]>,
+}
+
+/// What an exit that waits for a terminal says it is waiting for.
+const TERMINAL_HOLD: &str = "container terminal";
+
+/// Resolves when this process stops or hands over to its successor.
+async fn exiting(exit: &HandoffGates) {
+    tokio::select! {
+        () = exit.stop.wait() => {}
+        () = exit.drain.wait() => {}
+    }
 }
 
 impl Drop for LocalShell {
@@ -101,11 +117,13 @@ impl Drop for LocalShell {
         let container_id = std::mem::take(&mut self.container_id);
         let exec_id = std::mem::take(&mut self.exec_id);
         let session_id = std::mem::take(&mut self.session_id);
+        let holds = self.holds.take();
         runtime.spawn(async move {
+            let _holds = holds;
             match terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    warn!(container_id = %container_id, exec_id = %exec_id, "A closed terminal's shell is still running after it was hung up");
+                    warn!(container_id = %container_id, exec_id = %exec_id, "A closed terminal's shell did not confirm its exit after it was hung up; it may still be running");
                 }
                 Err(error) => {
                     warn!(container_id = %container_id, exec_id = %exec_id, %error, "Could not hang up a closed terminal; its shell may still be running");
@@ -134,6 +152,8 @@ pub struct LocalContainerOperations {
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     /// The workload plane, for the replicas Docker cannot see (a microVM).
     plane: Option<Arc<temps_workload_plane::WorkloadPlane>>,
+    /// Tells the terminals opened here that this process is about to exit.
+    exit: HandoffGates,
 }
 
 impl LocalContainerOperations {
@@ -147,7 +167,15 @@ impl LocalContainerOperations {
             log_service,
             deployer,
             plane: None,
+            exit: HandoffGates::standalone(),
         }
+    }
+
+    /// End the terminals opened here when `exit` says this process stops, and
+    /// have that exit wait for their shells to be hung up.
+    pub fn with_exit(mut self, exit: HandoffGates) -> Self {
+        self.exit = exit;
+        self
     }
 
     /// Serve a microVM replica's logs from the workload plane instead of
@@ -300,6 +328,11 @@ impl ContainerOperations for LocalContainerOperations {
             container_id: container_id.clone(),
             exec_id: exec.id,
             session_id,
+            exit: self.exit.clone(),
+            holds: Some([
+                self.exit.stop.hold(TERMINAL_HOLD),
+                self.exit.drain.hold(TERMINAL_HOLD),
+            ]),
         };
         let started = self
             .docker
@@ -735,6 +768,7 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
         docker,
         container_id,
         exec_id,
+        exit,
         ..
     } = &shell;
     debug!(container_id = %container_id, "Terminal session started");
@@ -773,54 +807,62 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
     });
 
     let idle_timeout = tokio::time::Duration::from_secs(15 * 60);
-    loop {
-        match tokio::time::timeout(idle_timeout, ws_receiver.next()).await {
-            Ok(Some(Ok(Message::Binary(data)))) => {
-                if docker_input.write_all(&data).await.is_err()
-                    || docker_input.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            Ok(Some(Ok(Message::Text(text)))) => {
-                if let Ok(control) = serde_json::from_str::<TerminalControl>(&text) {
-                    match control.r#type.as_str() {
-                        "resize" => {
-                            if let (Some(cols), Some(rows)) = (control.cols, control.rows) {
-                                if let Err(error) = docker
-                                    .resize_exec(
-                                        exec_id,
-                                        bollard::exec::ResizeExecOptions {
-                                            width: cols,
-                                            height: rows,
-                                        },
-                                    )
-                                    .await
-                                {
-                                    warn!(container_id = %container_id, %error, "Failed to resize terminal");
-                                }
-                            }
-                        }
-                        "input" => {
-                            if let Some(data) = control.data {
-                                if docker_input.write_all(data.as_bytes()).await.is_err() {
-                                    break;
-                                }
-                                let _ = docker_input.flush().await;
-                            }
-                        }
-                        _ => {}
+    let relay_input = async {
+        loop {
+            match tokio::time::timeout(idle_timeout, ws_receiver.next()).await {
+                Ok(Some(Ok(Message::Binary(data)))) => {
+                    if docker_input.write_all(&data).await.is_err()
+                        || docker_input.flush().await.is_err()
+                    {
+                        break;
                     }
-                } else if docker_input.write_all(text.as_bytes()).await.is_err() {
+                }
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Ok(control) = serde_json::from_str::<TerminalControl>(&text) {
+                        match control.r#type.as_str() {
+                            "resize" => {
+                                if let (Some(cols), Some(rows)) = (control.cols, control.rows) {
+                                    if let Err(error) = docker
+                                        .resize_exec(
+                                            exec_id,
+                                            bollard::exec::ResizeExecOptions {
+                                                width: cols,
+                                                height: rows,
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        warn!(container_id = %container_id, %error, "Failed to resize terminal");
+                                    }
+                                }
+                            }
+                            "input" => {
+                                if let Some(data) = control.data {
+                                    if docker_input.write_all(data.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = docker_input.flush().await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if docker_input.write_all(text.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+                Err(_) => {
+                    info!(container_id = %container_id, "Terminal timed out after 15 idle minutes");
                     break;
                 }
+                _ => {}
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-            Err(_) => {
-                info!(container_id = %container_id, "Terminal timed out after 15 idle minutes");
-                break;
-            }
-            _ => {}
+        }
+    };
+    tokio::select! {
+        () = relay_input => {}
+        () = exiting(exit) => {
+            info!(container_id = %container_id, "Closing a terminal because this process is stopping");
         }
     }
     output_task.abort();
@@ -838,109 +880,60 @@ struct TerminalControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use temps_test_containers::TestContainerExt;
+    use testcontainers::{runners::AsyncRunner, ContainerAsync, GenericImage, ImageExt};
 
-    /// A sleeping container for terminal tests, or `None` without Docker.
-    async fn sleeping_container(docker: &bollard::Docker) -> Option<String> {
-        const IMAGE: &str = "busybox:1.36";
+    /// A sleeping container, removed when dropped however its test ends, or
+    /// `None` without Docker.
+    async fn sleeping_container() -> Option<(Arc<bollard::Docker>, ContainerAsync<GenericImage>)> {
+        let docker = bollard::Docker::connect_with_defaults().ok()?;
         if docker.ping().await.is_err() {
             println!("Docker not available, skipping");
             return None;
         }
-        temps_docker_util::pull_image(docker, temps_docker_util::PullSpec::new(IMAGE))
-            .await
-            .expect("pull the test image");
-        let container = docker
-            .create_container(
-                None::<bollard::query_parameters::CreateContainerOptions>,
-                bollard::models::ContainerCreateBody {
-                    image: Some(IMAGE.to_string()),
-                    cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("create the test container")
-            .id;
-        docker
-            .start_container(
-                &container,
-                None::<bollard::query_parameters::StartContainerOptions>,
-            )
+        let container = GenericImage::new("busybox", "1.36")
+            .with_cmd(["sleep", "300"])
+            .with_test_labels()
+            .start()
             .await
             .expect("start the test container");
-        Some(container)
+        Some((Arc::new(docker), container))
     }
 
-    /// A browser that leaves while its terminal opens, or during the upgrade,
-    /// drops the session without ever serving it.
-    #[tokio::test]
-    async fn a_local_terminal_dropped_before_it_is_served_ends_its_shell() {
-        let Ok(docker) = bollard::Docker::connect_with_defaults() else {
-            println!("Docker client unavailable, skipping");
-            return;
-        };
-        let docker = Arc::new(docker);
-        let Some(container) = sleeping_container(&docker).await else {
-            return;
-        };
-        let terminal = local_operations(docker.as_ref().clone())
-            .open_terminal(container.clone())
+    async fn open_local_terminal(
+        operations: &LocalContainerOperations,
+        container_id: &str,
+    ) -> (TerminalSession, String) {
+        let terminal = operations
+            .open_terminal(container_id.to_string())
             .await
             .unwrap_or_else(|error| panic!("open the terminal: {error}"));
         let TerminalBackend::Local(local) = &terminal.0 else {
             panic!("a local container opened a remote terminal");
         };
         let exec_id = local.shell.exec_id.clone();
-
-        drop(terminal);
-
-        // An exit code, not only "not running": the shell may be yet to start.
-        let mut exit_code = None;
-        for _ in 0..100 {
-            exit_code = docker
-                .inspect_exec(&exec_id)
-                .await
-                .expect("inspect the shell")
-                .exit_code;
-            if exit_code.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        docker
-            .remove_container(
-                &container,
-                Some(bollard::query_parameters::RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("remove the test container");
-        assert!(exit_code.is_some(), "the shell must end with its terminal");
+        (terminal, exec_id)
     }
 
-    /// Docker keeps an exec running when its client goes away, so a closed
-    /// browser tab would leave its shell and its commands in the container.
-    #[tokio::test]
-    async fn closing_a_local_terminal_ends_what_it_was_running() {
-        let Ok(docker) = bollard::Docker::connect_with_defaults() else {
-            println!("Docker client unavailable, skipping");
-            return;
-        };
-        let docker = Arc::new(docker);
-        let Some(container) = sleeping_container(&docker).await else {
-            return;
-        };
-        let operations = Arc::new(local_operations(docker.as_ref().clone()));
-        let target = container.clone();
+    /// An exit code, not only "not running": the shell may be yet to start.
+    async fn exit_code(docker: &bollard::Docker, exec_id: &str) -> Option<i64> {
+        docker
+            .inspect_exec(exec_id)
+            .await
+            .expect("inspect the shell")
+            .exit_code
+    }
+
+    /// A browser with a terminal open, its shell showing a prompt.
+    async fn open_in_browser(
+        terminal: TerminalSession,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let terminal = Arc::new(std::sync::Mutex::new(Some(terminal)));
         let app = axum::Router::new().route(
             "/",
             axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
-                let terminal = operations
-                    .open_terminal(target)
-                    .await
-                    .unwrap_or_else(|error| panic!("open the terminal: {error}"));
+                let terminal = terminal.lock().expect("lock").take().expect("one browser");
                 ws.on_upgrade(move |socket| terminal.serve(socket))
             }),
         );
@@ -949,14 +942,85 @@ mod tests {
             .expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move { axum::serve(listener, app).await });
-
-        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+        let (mut browser, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
             .await
             .expect("connect");
-        tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+        tokio::time::timeout(std::time::Duration::from_secs(10), browser.next())
             .await
             .expect("the shell prints a prompt");
-        client
+        browser
+    }
+
+    /// A browser that leaves while its terminal opens, or during the upgrade,
+    /// drops the session without ever serving it.
+    #[tokio::test]
+    async fn a_local_terminal_dropped_before_it_is_served_ends_its_shell() {
+        let Some((docker, container)) = sleeping_container().await else {
+            return;
+        };
+        let operations = local_operations(docker.as_ref().clone());
+        let (terminal, exec_id) = open_local_terminal(&operations, container.id()).await;
+
+        drop(terminal);
+
+        let mut ended = false;
+        for _ in 0..100 {
+            ended = exit_code(&docker, &exec_id).await.is_some();
+            if ended {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(ended, "the shell must end with its terminal");
+    }
+
+    /// Nothing hangs a shell up once this process is gone, so an exit closes
+    /// its terminals and waits for their shells, whichever way it comes.
+    #[tokio::test]
+    async fn an_exit_waits_until_the_shells_of_its_terminals_have_ended() {
+        const EXIT_WAITS: std::time::Duration = std::time::Duration::from_secs(20);
+        let Some((docker, container)) = sleeping_container().await else {
+            return;
+        };
+        type Signal = fn(&HandoffGates) -> &temps_core::ReleaseSignal;
+        let exits: [(&str, Signal); 2] = [
+            ("shutdown", |gates| &gates.drain),
+            ("handoff", |gates| &gates.stop),
+        ];
+        for (exit, signal) in exits {
+            let gates = HandoffGates::standalone();
+            let operations = local_operations(docker.as_ref().clone()).with_exit(gates.clone());
+            let (open, open_exec) = open_local_terminal(&operations, container.id()).await;
+            let _browser = open_in_browser(open).await;
+            // Closed a moment earlier, its hang-up still under way.
+            let (closed, closed_exec) = open_local_terminal(&operations, container.id()).await;
+            drop(closed);
+
+            let outstanding = signal(&gates).release(EXIT_WAITS).await;
+
+            assert!(outstanding.is_empty(), "{exit}: {outstanding:?}");
+            assert!(
+                exit_code(&docker, &open_exec).await.is_some(),
+                "{exit}: the shell of an open terminal must not outlive the server"
+            );
+            assert!(
+                exit_code(&docker, &closed_exec).await.is_some(),
+                "{exit}: a hang-up under way must finish"
+            );
+        }
+    }
+
+    /// Docker keeps an exec running when its client goes away, so a closed
+    /// browser tab would leave its shell and its commands in the container.
+    #[tokio::test]
+    async fn closing_a_local_terminal_ends_what_it_was_running() {
+        let Some((docker, container)) = sleeping_container().await else {
+            return;
+        };
+        let operations = local_operations(docker.as_ref().clone());
+        let (terminal, _) = open_local_terminal(&operations, container.id()).await;
+        let mut browser = open_in_browser(terminal).await;
+        browser
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 // By path: busybox runs a bare `sleep` inside the shell.
                 "/bin/sleep 251\n".into(),
@@ -965,7 +1029,10 @@ mod tests {
             .expect("type");
         let running = || async {
             docker
-                .top_processes(&container, None::<bollard::query_parameters::TopOptions>)
+                .top_processes(
+                    container.id(),
+                    None::<bollard::query_parameters::TopOptions>,
+                )
                 .await
                 .expect("list processes")
                 .processes
@@ -981,7 +1048,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        drop(client);
+        drop(browser);
         let mut ended = false;
         for _ in 0..50 {
             ended = !running().await;
@@ -990,16 +1057,6 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        docker
-            .remove_container(
-                &container,
-                Some(bollard::query_parameters::RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("remove the test container");
         assert!(started, "the command must run while the terminal is open");
         assert!(ended, "the command must end with its terminal");
     }

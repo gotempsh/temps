@@ -12,7 +12,7 @@
 //! it starts, that [`hang_up`] uses to find the session's processes.
 
 use bollard::exec::StartExecOptions;
-use bollard::models::ExecConfig;
+use bollard::models::{ExecConfig, ExecInspectResponse};
 use bollard::Docker;
 use std::time::Duration;
 
@@ -51,7 +51,8 @@ const HANG_UP_FIRST_WAIT: Duration = Duration::from_millis(100);
 ///
 /// Docker accepts the attachment before it has started the shell, so a client
 /// that leaves at once leaves a shell that is still to appear. This therefore
-/// repeats until Docker reports the shell's exit, and returns whether it did.
+/// repeats until Docker reports the shell's exit code, and returns whether it
+/// did: `false` means the shell may still be running, or yet to start.
 pub async fn hang_up(
     docker: &Docker,
     container_id: &str,
@@ -61,9 +62,7 @@ pub async fn hang_up(
     let mut wait = HANG_UP_FIRST_WAIT;
     for _ in 0..HANG_UP_ATTEMPTS {
         let shell = docker.inspect_exec(exec_id).await?;
-        // A shell that has not started is not running either, but has no exit
-        // code yet.
-        if shell.running != Some(true) && shell.exit_code.is_some() {
+        if has_exited(&shell) {
             return Ok(true);
         }
         if shell.running == Some(true) {
@@ -72,7 +71,12 @@ pub async fn hang_up(
         tokio::time::sleep(wait).await;
         wait *= 2;
     }
-    Ok(docker.inspect_exec(exec_id).await?.running != Some(true))
+    Ok(has_exited(&docker.inspect_exec(exec_id).await?))
+}
+
+/// A shell that has not started is not running either, but has no exit code.
+fn has_exited(shell: &ExecInspectResponse) -> bool {
+    shell.running != Some(true) && shell.exit_code.is_some()
 }
 
 async fn signal_session(
@@ -104,9 +108,18 @@ async fn signal_session(
 /// Runs in the container as the shell's own user. SIGCONT follows so a
 /// suspended job gets to act on the SIGHUP. Processes whose environment is
 /// unreadable are skipped. The id is an argument, never part of the script.
+///
+/// It uses only what the shell itself provides, because an image that has a
+/// shell may have none of the usual tools. `read` skips the NULs that separate
+/// the variables, so the marker is looked for anywhere in what it returns.
 fn hang_up_command(session_id: &str) -> Vec<String> {
     let script = format!(
-        r#"found=$(for p in /proc/[0-9]*; do {{ tr '\0' '\n' < "$p/environ"; }} 2>/dev/null | grep -qx "{SESSION_ENV}=$1" && echo "${{p#/proc/}}"; done)
+        r#"found=
+for p in /proc/[0-9]*; do
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in *"{SESSION_ENV}=$1"*) found="$found ${{p#/proc/}}"; break ;; esac
+  done <"$p/environ"
+done 2>/dev/null
 [ -z "$found" ] && exit 0
 kill -HUP $found 2>/dev/null
 kill -CONT $found 2>/dev/null
@@ -124,7 +137,9 @@ exit 0"#
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{docker_or_skip, remove_container, start_sleeping_container};
+    use crate::test_support::{
+        docker_or_skip, remove_container, start_container, start_sleeping_container,
+    };
     use bollard::exec::StartExecResults;
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -178,6 +193,77 @@ mod tests {
             .expect("type into the shell");
         tokio::time::sleep(Duration::from_millis(500)).await;
         exec.id
+    }
+
+    /// An image can have a shell and none of the tools around it.
+    #[tokio::test]
+    async fn hang_up_needs_nothing_but_the_shell() {
+        let Some(docker) = docker_or_skip("hang_up_needs_nothing_but_the_shell").await else {
+            return;
+        };
+        // Whatever runs in this container finds no command by its name.
+        let container = start_container(
+            &docker,
+            "hang-up-bare",
+            &["/bin/sleep", "300"],
+            &["PATH=/none"],
+        )
+        .await;
+        let exec = docker
+            .create_exec(
+                &container,
+                ExecConfig {
+                    // The launcher of `exec_config` looks its shell up in PATH.
+                    cmd: Some(vec!["/bin/sh".to_string()]),
+                    ..exec_config("bare")
+                },
+            )
+            .await;
+        let hung_up = match &exec {
+            Ok(exec) => {
+                let started = docker.start_exec(&exec.id, detached_tty()).await;
+                started
+                    .map(|_| ())
+                    .and(hang_up(&docker, &container, &exec.id, "bare").await)
+            }
+            Err(_) => Ok(false),
+        };
+
+        remove_container(&docker, &container).await;
+
+        exec.expect("create the shell");
+        assert!(hung_up.expect("hang up the shell"), "the shell must exit");
+    }
+
+    /// Reporting such a shell as ended would hide one that then starts.
+    #[tokio::test]
+    async fn a_shell_that_has_not_started_is_not_reported_as_ended() {
+        let Some(docker) =
+            docker_or_skip("a_shell_that_has_not_started_is_not_reported_as_ended").await
+        else {
+            return;
+        };
+        let container = start_sleeping_container(&docker, "hang-up-unstarted").await;
+        let exec = docker
+            .create_exec(&container, exec_config("unstarted"))
+            .await;
+        let hung_up = match &exec {
+            Ok(exec) => hang_up(&docker, &container, &exec.id, "unstarted").await,
+            Err(_) => Ok(true),
+        };
+
+        remove_container(&docker, &container).await;
+
+        exec.expect("create the shell");
+        assert!(!hung_up.expect("look at the shell"));
+    }
+
+    fn detached_tty() -> Option<StartExecOptions> {
+        Some(StartExecOptions {
+            detach: true,
+            tty: true,
+            ..Default::default()
+        })
     }
 
     async fn is_running(docker: &Docker, exec_id: &str) -> bool {
@@ -245,16 +331,7 @@ mod tests {
         let (hung_up, started) =
             tokio::join!(hang_up(&docker, &container, &exec.id, "late"), async {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                docker
-                    .start_exec(
-                        &exec.id,
-                        Some(StartExecOptions {
-                            detach: true,
-                            tty: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
+                docker.start_exec(&exec.id, detached_tty()).await
             });
         let running = is_running(&docker, &exec.id).await;
 

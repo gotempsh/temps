@@ -46,7 +46,7 @@ pub struct ContainerTerminalCapabilityResponse {
     pub reason: Option<String>,
     /// Console path where this can be changed, when a setting is the blocker
     #[schema(
-        example = "/projects/my-app/environments?environment=1&view=settings#setting-environment-container-exec"
+        example = "/projects/my-app/environments?env=production&view=settings#setting-environment-container-exec"
     )]
     pub setup_path: Option<String>,
 }
@@ -99,11 +99,15 @@ pub async fn get_container_terminal_capability(
     Path((project_id, environment_id, container_id)): Path<(i32, i32, String)>,
     RequireAuth(auth): RequireAuth,
 ) -> Result<Json<ContainerTerminalCapabilityResponse>, Problem> {
-    permission_guard!(auth, EnvironmentsRead);
+    // Whoever may open the terminal may ask about it. Everyone else is told
+    // only what reading the environment shows them.
+    if !auth.has_permission(&temps_auth::Permission::ContainersExec) {
+        permission_guard!(auth, EnvironmentsRead);
+    }
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    let (container, _) = state
+    let (container, environment) = state
         .deployment_service
         .get_container_detail(project_id, environment_id, container_id)
         .await?;
@@ -161,7 +165,8 @@ pub async fn get_container_terminal_capability(
             ContainerTerminalBlocker::DisabledForEnvironment,
             "Container exec is turned off for this environment.",
             Some(format!(
-                "/projects/{project_slug}/environments?environment={environment_id}&view=settings#setting-environment-container-exec"
+                "/projects/{project_slug}/environments?env={}&view=settings#setting-environment-container-exec",
+                environment.slug
             )),
         )));
     }

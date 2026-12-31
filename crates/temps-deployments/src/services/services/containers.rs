@@ -325,7 +325,8 @@ impl DeploymentService {
                     self.docker_log_service.clone(),
                     self.deployer.clone(),
                 )
-                .with_plane(self.workload_plane.get().cloned()),
+                .with_plane(self.workload_plane.get().cloned())
+                .with_exit(self.exit.clone()),
             ));
         };
 

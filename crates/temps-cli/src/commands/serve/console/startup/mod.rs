@@ -148,6 +148,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             update_status,
             self_updater,
             host_policy,
+            handoff_gates: handoff_gates.clone(),
             traefik_discovery: traefik_discovery.clone(),
             additional_templates,
             on_demand_waker,

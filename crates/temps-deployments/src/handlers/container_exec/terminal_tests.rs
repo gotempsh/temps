@@ -58,9 +58,17 @@ impl ControlPlane {
         host_policy: LocalHostPolicy,
         exec_enabled: bool,
     ) -> Option<Self> {
-        let Ok(database) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Skipping terminal route test: no test database");
-            return None;
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            // A database that was asked for and does not work is a failure:
+            // skipping would pass every test here without running it.
+            Err(error) if temps_test_utils::external_database_configured() => {
+                panic!("the configured test database cannot be used: {error}")
+            }
+            Err(error) => {
+                println!("Skipping terminal route test: no test database: {error}");
+                return None;
+            }
         };
         let db = database.connection_arc();
         let now = chrono::Utc::now();
