@@ -1876,10 +1876,27 @@ async fn handle_terminal_session(
 
     let _ = docker_input.shutdown().await;
     output_task.abort();
-    // Without this the shell outlives its client and the monitor below holds
-    // the container's operation slot, refusing every later terminal and exec.
-    match terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await {
-        Ok(true) => {}
+    end_closed_terminal(docker, container_id, exec_id, &session_id, cleanup_guard).await;
+}
+
+/// End the shell of a terminal whose client is gone, and give the container's
+/// operation slot back once it has. Without this the shell outlives its client
+/// and keeps the slot, refusing every later terminal and exec.
+async fn end_closed_terminal(
+    docker: bollard::Docker,
+    container_id: String,
+    exec_id: String,
+    session_id: &str,
+    mut cleanup_guard: ExecCleanupGuard,
+) {
+    match terminal_session::hang_up(&docker, &container_id, &exec_id, session_id).await {
+        Ok(true) => {
+            // Asking Docker again could only go wrong: a failed answer makes
+            // the armed guard restart the container.
+            cleanup_guard.disarm();
+            tracing::info!(container_id = %container_id, exec_id = %exec_id, "Agent terminal session ended");
+            return;
+        }
         Ok(false) => {
             tracing::warn!(container_id = %container_id, exec_id = %exec_id, "A closed terminal's shell did not confirm its exit after it was hung up; the container accepts no other terminal or command until it ends");
         }
@@ -1986,6 +2003,135 @@ mod terminal_tests {
             "the slot is held while a terminal is open"
         );
         assert!(reopened, "a closed terminal must give its container back");
+    }
+
+    const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A Docker that has the container but cannot create a shell in it, and
+    /// whose one exec has exited, which it says only the first time.
+    async fn failing_docker() -> (bollard::Docker, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let inspections = Arc::new(AtomicUsize::new(0));
+        let counted = restarts.clone();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let (restarts, inspections) = (counted.clone(), inspections.clone());
+            async move {
+                let path = request.uri().path();
+                let failure = || {
+                    let body = serde_json::json!({ "message": "the engine is out of order" });
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+                };
+                if path.ends_with("/restart") {
+                    restarts.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                if path.ends_with(&format!("/containers/{CONTAINER_ID}/json")) {
+                    return Json(serde_json::json!({ "Id": CONTAINER_ID })).into_response();
+                }
+                if path.ends_with("/exec/exec-1/json")
+                    && inspections.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Json(serde_json::json!({ "Running": false, "ExitCode": 0 }))
+                        .into_response();
+                }
+                failure()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = bollard::Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("client");
+        (docker, restarts)
+    }
+
+    /// The upgrade already succeeded, so the reason travels as the event the
+    /// console shows, and the container is free again.
+    #[tokio::test]
+    async fn a_terminal_without_a_shell_says_why_before_it_closes() {
+        let (docker, _) = failing_docker().await;
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let taken = slots.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                let permit = taken.acquire_owned().await.expect("slot");
+                ws.on_upgrade(move |socket| {
+                    handle_terminal_session(socket, docker, CONTAINER_ID.to_string(), permit)
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (mut terminal, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+            .await
+            .expect("the upgrade succeeds");
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(message)) = terminal.next().await {
+                received.push(message);
+            }
+        })
+        .await
+        .expect("the terminal is closed");
+
+        let Some(WsMessage::Text(event)) = received.first() else {
+            panic!("expected the reason first, got {received:?}");
+        };
+        let event: serde_json::Value = serde_json::from_str(event.as_str()).expect("an event");
+        assert_eq!(event["type"], "error", "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("Could not start a shell"), "{message}");
+        assert!(message.contains("the engine is out of order"), "{message}");
+        assert!(
+            matches!(received[1..], [WsMessage::Close(_)]),
+            "{received:?}"
+        );
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    /// Regression: the exit was looked up a second time, and a Docker error
+    /// then restarted the container a closed terminal had left alone.
+    #[tokio::test]
+    async fn a_shell_known_to_have_ended_never_restarts_its_container() {
+        let (docker, restarts) = failing_docker().await;
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.expect("slot");
+        let guard = ExecCleanupGuard::new_without_capture(
+            docker.clone(),
+            "exec-1".to_string(),
+            CONTAINER_ID.to_string(),
+            None,
+            permit,
+        );
+
+        end_closed_terminal(
+            docker,
+            CONTAINER_ID.to_string(),
+            "exec-1".to_string(),
+            "session",
+            guard,
+        )
+        .await;
+
+        // A second look would release the slot too, after its restart.
+        tokio::time::timeout(Duration::from_secs(10), slots.acquire())
+            .await
+            .expect("the slot is given back")
+            .expect("the slot exists")
+            .forget();
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
 

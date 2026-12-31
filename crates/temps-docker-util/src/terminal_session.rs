@@ -45,6 +45,11 @@ pub fn exec_config(session_id: &str) -> ExecConfig {
 const HANG_UP_ATTEMPTS: u32 = 6;
 const HANG_UP_FIRST_WAIT: Duration = Duration::from_millis(100);
 
+/// How long [`hang_up`] waits for a shell that Docker accepted and has not
+/// started, and how often it looks. A loaded engine takes seconds.
+const START_WAIT: Duration = Duration::from_secs(60);
+const START_POLL: Duration = Duration::from_millis(250);
+
 /// End a session whose client is gone by sending its processes the SIGHUP a
 /// closed terminal window would. Processes that ignore it (`nohup`) keep
 /// running, as they would on any host.
@@ -59,19 +64,38 @@ pub async fn hang_up(
     exec_id: &str,
     session_id: &str,
 ) -> Result<bool, bollard::errors::Error> {
+    hang_up_started_within(START_WAIT, docker, container_id, exec_id, session_id).await
+}
+
+async fn hang_up_started_within(
+    start_wait: Duration,
+    docker: &Docker,
+    container_id: &str,
+    exec_id: &str,
+    session_id: &str,
+) -> Result<bool, bollard::errors::Error> {
+    let start_by = tokio::time::Instant::now() + start_wait;
     let mut wait = HANG_UP_FIRST_WAIT;
-    for _ in 0..HANG_UP_ATTEMPTS {
+    let mut attempts = 0;
+    loop {
         let shell = docker.inspect_exec(exec_id).await?;
         if has_exited(&shell) {
             return Ok(true);
         }
         if shell.running == Some(true) {
+            if attempts == HANG_UP_ATTEMPTS {
+                return Ok(false);
+            }
+            attempts += 1;
             signal_session(docker, container_id, session_id).await?;
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        } else if tokio::time::Instant::now() >= start_by {
+            return Ok(false);
+        } else {
+            tokio::time::sleep(START_POLL).await;
         }
-        tokio::time::sleep(wait).await;
-        wait *= 2;
     }
-    Ok(has_exited(&docker.inspect_exec(exec_id).await?))
 }
 
 /// A shell that has not started is not running either, but has no exit code.
@@ -248,7 +272,10 @@ mod tests {
             .create_exec(&container, exec_config("unstarted"))
             .await;
         let hung_up = match &exec {
-            Ok(exec) => hang_up(&docker, &container, &exec.id, "unstarted").await,
+            Ok(exec) => {
+                let wait = Duration::from_millis(500);
+                hang_up_started_within(wait, &docker, &container, &exec.id, "unstarted").await
+            }
             Err(_) => Ok(true),
         };
 
@@ -314,7 +341,8 @@ mod tests {
     }
 
     /// Docker answers the attachment before the shell exists, so a client can
-    /// be gone before there is anything to signal.
+    /// be gone before there is anything to signal, by longer than a running
+    /// shell gets to react.
     #[tokio::test]
     async fn hang_up_ends_a_shell_that_starts_after_its_client_left() {
         let Some(docker) =
@@ -330,7 +358,7 @@ mod tests {
 
         let (hung_up, started) =
             tokio::join!(hang_up(&docker, &container, &exec.id, "late"), async {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_secs(7)).await;
                 docker.start_exec(&exec.id, detached_tty()).await
             });
         let running = is_running(&docker, &exec.id).await;
