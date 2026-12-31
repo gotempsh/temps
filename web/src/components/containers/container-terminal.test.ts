@@ -4,7 +4,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { client } from '@/api/client/client.gen'
 import { restoreApiClient } from '@/test/api-client'
-import { containerTerminalUrl, describeSessionEnd } from './container-terminal'
+import {
+  containerTerminalUrl,
+  describeSessionEnd,
+  foreignApiHost,
+} from './container-terminal'
 
 describe('containerTerminalUrl', () => {
   const target = { projectId: '7', environmentId: '3', containerId: 'abc123' }
@@ -29,9 +33,10 @@ describe('containerTerminalUrl', () => {
       `wss://example.test/instance/api${path}`
     )
 
-    client.setConfig({ baseUrl: 'https://api.example.test/v1' })
-    expect(containerTerminalUrl(target, 'http://localhost:3000')).toBe(
-      `wss://api.example.test/v1${path}`
+    // Relative to the page, like the console's other requests.
+    client.setConfig({ baseUrl: './api' })
+    expect(containerTerminalUrl(target, 'https://example.test/edition/')).toBe(
+      `wss://example.test/edition/api${path}`
     )
   })
 
@@ -42,6 +47,18 @@ describe('containerTerminalUrl', () => {
         'http://localhost'
       )
     ).toEndWith('/containers/..%2Fx%3Fy/terminal')
+  })
+})
+
+describe('foreignApiHost', () => {
+  test('names the API host only when the page is on another one', () => {
+    const url = 'wss://api.example.test/v1/terminal'
+    expect(foreignApiHost(url, 'api.example.test')).toBeNull()
+    expect(foreignApiHost(url, 'console.example.test')).toBe('api.example.test')
+    // The server compares ports too.
+    expect(foreignApiHost(url, 'api.example.test:8443')).toBe(
+      'api.example.test'
+    )
   })
 })
 

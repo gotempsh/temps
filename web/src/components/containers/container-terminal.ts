@@ -10,10 +10,13 @@ interface TerminalTarget {
   containerId: string
 }
 
-/** Where the shell is served: under the API base URL the console is using. */
+/**
+ * Where the shell is served: under the API base URL the console is using,
+ * resolved against the page (`document.baseURI`) as its other requests are.
+ */
 export function containerTerminalUrl(
   { projectId, environmentId, containerId }: TerminalTarget,
-  origin: string
+  pageUrl: string
 ): string {
   const path = client.buildUrl({
     url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal',
@@ -23,9 +26,22 @@ export function containerTerminalUrl(
       container_id: containerId,
     },
   })
-  const url = new URL(path, origin)
+  const url = new URL(path, pageUrl)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   return url.href
+}
+
+/**
+ * The API's host when it is not the page's. The server refuses a terminal
+ * opened from a page on another host, since browsers apply no CORS to
+ * WebSockets, and the browser does not say why it was refused.
+ */
+export function foreignApiHost(
+  terminalUrl: string,
+  pageHost: string
+): string | null {
+  const { host } = new URL(terminalUrl)
+  return host === pageHost ? null : host
 }
 
 /** Why a session is over, given how its connection ended. */

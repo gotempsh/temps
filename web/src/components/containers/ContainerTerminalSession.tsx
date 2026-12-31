@@ -84,7 +84,7 @@ export function ContainerTerminalSession({
     const socket = new WebSocket(
       containerTerminalUrl(
         { projectId, environmentId, containerId },
-        window.location.origin
+        document.baseURI
       )
     )
     socket.binaryType = 'arraybuffer'

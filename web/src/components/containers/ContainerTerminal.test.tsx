@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import type { ContainerTerminalCapabilityResponse } from '@/api/client'
 import { getContainerTerminalCapabilityOptions } from '@/api/client/@tanstack/react-query.gen'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { client as apiClient } from '@/api/client/client.gen'
+import { restoreApiClient } from '@/test/api-client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
@@ -108,6 +110,14 @@ test('a microVM says it cannot be entered', () => {
   expect(screen.getByText(/Firecracker microVM/)).toBeTruthy()
 })
 
+async function refresh(client: QueryClient) {
+  await act(async () => {
+    await client.invalidateQueries()
+    // React Query tells its components on a later timer.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
+}
+
 test('a failed background check leaves an open shell alone', async () => {
   const api = mockApi({
     'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
@@ -117,11 +127,7 @@ test('a failed background check leaves an open shell alone', async () => {
   await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
   act(() => FakeWebSocket.opened[0].onopen?.())
 
-  await act(async () => {
-    await client.invalidateQueries()
-    // React Query tells its components on a later timer.
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  })
+  await refresh(client)
 
   expect(api.calls).toHaveLength(1)
   expect(client.getQueryCache().getAll()[0].state.status).toBe('error')
@@ -140,4 +146,38 @@ test('a first check that fails can be retried', async () => {
     await screen.findByText('Could not check terminal access')
   ).toBeTruthy()
   expect(FakeWebSocket.opened).toHaveLength(0)
+})
+
+test('a background check that refuses access closes the open shell', async () => {
+  mockApi({
+    'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
+      jsonResponse(
+        { title: 'Forbidden', detail: 'You no longer have this project.' },
+        403
+      ),
+  })
+  const client = renderTerminal({ available: true })
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  act(() => FakeWebSocket.opened[0].onopen?.())
+
+  await refresh(client)
+
+  expect(FakeWebSocket.opened[0].closed).toBe(true)
+  expect(FakeWebSocket.opened).toHaveLength(1)
+  expect(screen.getByText('You no longer have this project.')).toBeTruthy()
+})
+
+test('an API on another host is explained instead of failing to connect', async () => {
+  const saved = apiClient.getConfig()
+  apiClient.setConfig({ baseUrl: 'https://api.example.test/v1' })
+  try {
+    renderTerminal({ available: true })
+
+    expect(screen.getByText(/its API is on api\.example\.test/)).toBeTruthy()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(FakeWebSocket.opened).toHaveLength(0)
+  } finally {
+    cleanup()
+    restoreApiClient(saved)
+  }
 })

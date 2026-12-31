@@ -6,11 +6,14 @@ import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { problemDetail } from '@/lib/api-problem'
+import { httpStatusOf } from '@/lib/http-error-status'
 import { useQuery } from '@tanstack/react-query'
 import { SquareTerminal } from 'lucide-react'
 import { lazy, Suspense } from 'react'
 import { Link } from 'react-router'
 import { containerRuntimeLabel } from './container-runtime'
+import { containerTerminalUrl, foreignApiHost } from './container-terminal'
 
 // xterm.js is large and only needed once a terminal is actually opened.
 const ContainerTerminalSession = lazy(() =>
@@ -21,6 +24,9 @@ const ContainerTerminalSession = lazy(() =>
 
 const PURPOSE =
   'A terminal runs commands in the live container, such as "env" to check its variables or "ls" to inspect its files.'
+
+/** Answers that end access, unlike a failure to get an answer. */
+const REFUSED_STATUSES = [401, 403, 404]
 
 interface ContainerTerminalProps {
   projectId: string
@@ -39,6 +45,13 @@ export function ContainerTerminal({
   runtime,
 }: ContainerTerminalProps) {
   const supported = runtime === 'docker'
+  const apiHost = foreignApiHost(
+    containerTerminalUrl(
+      { projectId, environmentId, containerId },
+      document.baseURI
+    ),
+    window.location.host
+  )
   const { data, error, isPending, isLoadingError, refetch } = useQuery({
     ...getContainerTerminalCapabilityOptions({
       path: {
@@ -47,7 +60,7 @@ export function ContainerTerminal({
         container_id: containerId,
       },
     }),
-    enabled: supported && isRunning,
+    enabled: supported && isRunning && !apiHost,
   })
 
   if (!supported) {
@@ -68,16 +81,33 @@ export function ContainerTerminal({
     )
   }
 
+  if (apiHost) {
+    return (
+      <TerminalUnavailable
+        title="Terminals need the console on the API's address"
+        reason={`This page is on ${window.location.host} and its API is on ${apiHost}, which only accepts terminals from its own pages. Open the console on ${apiHost}, or serve the API under ${window.location.host}.`}
+      />
+    )
+  }
+
   if (isPending) return <TerminalSkeleton />
 
-  // Only without an answer: a failed background refresh must not take down a
-  // shell that is in use.
-  if (isLoadingError) {
+  // A failed background refresh must not take down a shell that is in use, but
+  // one that says access is gone must.
+  const refused = REFUSED_STATUSES.includes(httpStatusOf(error) ?? 0)
+  if (isLoadingError || refused) {
     return (
       <div className="px-4 py-6 sm:px-6 lg:px-8">
         <ErrorAlert
-          title="Could not check terminal access"
-          description={error.message}
+          title={
+            refused
+              ? 'Terminal not available'
+              : 'Could not check terminal access'
+          }
+          description={problemDetail(
+            error,
+            error?.message ?? 'The server gave no reason.'
+          )}
           retry={() => refetch()}
         />
       </div>
