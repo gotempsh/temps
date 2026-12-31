@@ -14,21 +14,26 @@
     reason = "integration-test helpers: panicking is how a test fails"
 )]
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use http::HeaderMap;
-use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseBackend, EntityTrait, Statement, TransactionTrait,
+};
 use sha2::Sha256;
 
 use temps_core::EncryptionService;
+use temps_entities::revenue_customers_state;
 use temps_revenue::{
     CreateIntegrationInput, CreateIntegrationOutcome, IngestOutcome, IntegrationView,
     ProviderRegistry, RevenueAnalyticsService, RevenueError, RevenueImportService,
     RevenueIngestionService, RevenueIntegrationService, STATUS_AWAITING_SECRET,
 };
 use temps_test_utils::TestDatabase;
+use tokio::task::JoinHandle;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -225,6 +230,186 @@ async fn out_of_order_event_does_not_revive_a_canceled_subscription() {
     let summary = analytics.summary(1004, "usd").await.expect("summary");
     assert_eq!(summary.active_subscriptions, 0);
     assert_eq!(summary.current_mrr_minor, 0);
+    assert_eq!(summary.churned_last_30d, 1);
+}
+
+/// Webhook of one subscription: event kind, subscription, status, unix time.
+type SubscriptionWebhook = (&'static str, &'static str, &'static str, i64);
+
+/// One customer's Stripe integration in a database of its own.
+struct ChurnFixture {
+    db: TestDatabase,
+    ingestion: Arc<RevenueIngestionService>,
+    path_token: String,
+}
+
+impl ChurnFixture {
+    const SIGNING_SECRET: &'static str = "whsec_test_secret_churn_0123456789";
+
+    /// `None` when Docker is unavailable.
+    async fn new() -> Option<Self> {
+        let db = try_test_db().await?;
+        let conn = db.connection_arc();
+        insert_project(conn.as_ref(), 1006, "churn").await;
+
+        let integrations = Arc::new(RevenueIntegrationService::new(
+            conn.clone(),
+            encryption(),
+            ProviderRegistry::default_registry(),
+        ));
+        let ingestion = Arc::new(RevenueIngestionService::new(
+            conn,
+            integrations.clone(),
+            ProviderRegistry::default_registry(),
+        ));
+        let integration = integrations
+            .create(CreateIntegrationInput {
+                project_id: 1006,
+                provider: "stripe".into(),
+                signing_secret: Some(Self::SIGNING_SECRET.into()),
+            })
+            .await
+            .expect("create integration")
+            .into_integration();
+        Some(Self {
+            db,
+            ingestion,
+            path_token: integration.webhook_path_token,
+        })
+    }
+
+    /// Start ingesting `webhook`.
+    fn deliver(&self, (kind, sub, status, created): SubscriptionWebhook) -> JoinHandle<()> {
+        let payload = stripe_subscription_event_payload(
+            &format!("evt_{kind}_{sub}"),
+            &format!("customer.subscription.{kind}"),
+            sub,
+            status,
+            created,
+        );
+        let (headers, body) = make_stripe_webhook(Self::SIGNING_SECRET, &payload);
+        let (ingestion, token) = (self.ingestion.clone(), self.path_token.clone());
+        tokio::spawn(async move {
+            let outcome = ingestion.ingest("stripe", &token, headers, body).await;
+            assert!(matches!(outcome, Ok(IngestOutcome::Ingested(1))));
+        })
+    }
+
+    /// The customer's active and churned counts, and the stored churn time
+    /// (unix seconds).
+    async fn churn(&self) -> (i64, i64, Option<i64>) {
+        let conn = self.db.connection_arc();
+        let summary = RevenueAnalyticsService::new(conn.clone())
+            .summary(1006, "usd")
+            .await
+            .expect("summary");
+        let customers = revenue_customers_state::Entity::find()
+            .all(conn.as_ref())
+            .await
+            .expect("customers");
+        assert_eq!(customers.len(), 1);
+        (
+            summary.active_customers,
+            summary.churned_last_30d,
+            customers[0].churned_at.map(|at| at.timestamp()),
+        )
+    }
+}
+
+/// The churn after ingesting `webhooks` one by one. `None` when Docker is
+/// unavailable.
+async fn churn_after(webhooks: &[SubscriptionWebhook]) -> Option<(i64, i64, Option<i64>)> {
+    let fixture = ChurnFixture::new().await?;
+    for webhook in webhooks {
+        fixture.deliver(*webhook).await.expect("ingest");
+    }
+    Some(fixture.churn().await)
+}
+
+#[tokio::test]
+async fn a_customer_churns_when_their_last_subscription_is_canceled() {
+    let now = Utc::now().timestamp();
+    let created_a = ("created", "sub_a", "active", now - 100);
+    let created_b = ("created", "sub_b", "active", now - 100);
+    let a_canceled = ("deleted", "sub_a", "canceled", now - 60);
+    let b_canceled = ("deleted", "sub_b", "canceled", now - 30);
+    let churned = (0, 1, Some(now - 30));
+    let cases = [
+        (vec![a_canceled], (1, 0, None)),
+        (vec![a_canceled, b_canceled], churned),
+        // Delivered in the wrong order: still dated at the later one.
+        (vec![b_canceled, a_canceled], churned),
+    ];
+    for (cancellations, expected) in cases {
+        let webhooks = [vec![created_a, created_b], cancellations].concat();
+        let Some(result) = churn_after(&webhooks).await else {
+            return;
+        };
+        assert_eq!(result, expected, "{webhooks:?}");
+    }
+}
+
+/// Deleting a customer cancels all of their subscriptions at once.
+#[tokio::test]
+async fn cancellations_in_flight_together_do_not_hide_the_churn() {
+    let Some(fixture) = ChurnFixture::new().await else {
+        return;
+    };
+    let now = Utc::now().timestamp();
+    for sub in ["sub_a", "sub_b"] {
+        let created = ("created", sub, "active", now - 100);
+        fixture.deliver(created).await.expect("ingest");
+    }
+
+    // The other webhook has canceled sub_b and has yet to commit.
+    let conn = fixture.db.connection_arc();
+    let other = conn.begin().await.expect("begin");
+    for sql in [
+        "SELECT id FROM revenue_customers_state FOR UPDATE",
+        "UPDATE revenue_subscriptions_state SET status = 'canceled', canceled_at = NOW() \
+         WHERE provider_subscription_id = 'sub_b'",
+    ] {
+        other.execute_unprepared(sql).await.expect("other webhook");
+    }
+    let delivery = fixture.deliver(("deleted", "sub_a", "canceled", now - 60));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    other.commit().await.expect("commit");
+    delivery.await.expect("ingest");
+
+    let (active, churned, _) = fixture.churn().await;
+    assert_eq!((active, churned), (0, 1));
+}
+
+#[tokio::test]
+async fn a_customer_with_a_live_subscription_is_not_churned() {
+    let now = Utc::now().timestamp();
+    let created = ("created", "sub_a", "active", now - 100);
+    let canceled = ("deleted", "sub_a", "canceled", now - 60);
+    let cases = [
+        // Comes back with a new subscription.
+        [created, canceled, ("created", "sub_b", "trialing", now)],
+        // An update newer than the cancellation was already applied.
+        [created, ("updated", "sub_a", "past_due", now), canceled],
+    ];
+    for webhooks in cases {
+        let Some(result) = churn_after(&webhooks).await else {
+            return;
+        };
+        assert_eq!(result, (1, 0, None), "{webhooks:?}");
+    }
+}
+
+/// Only a cancellation is churn: an unpaid subscription can still recover.
+#[tokio::test]
+async fn an_unpaid_subscription_is_not_churn() {
+    let now = Utc::now().timestamp();
+    let webhooks = [
+        ("created", "sub_a", "active", now - 100),
+        ("updated", "sub_a", "unpaid", now),
+    ];
+    if let Some(result) = churn_after(&webhooks).await {
+        assert_eq!(result, (1, 0, None));
+    }
 }
 
 /// `invoice.paid` for `sub_id` with one monthly line of `amount` minor units
