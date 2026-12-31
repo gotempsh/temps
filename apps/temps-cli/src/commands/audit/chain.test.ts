@@ -243,6 +243,21 @@ describe('saving an export', () => {
     expect(readdirSync(folder)).toEqual([])
   })
 
+  test('gives the reason the export failed, not what closing its file raised', async () => {
+    // A write still under way when the file is closed fails because of that.
+    const file = new Writable({
+      write(_chunk, _encoding, done) {
+        done()
+      },
+      destroy(_error, done) {
+        done(new Error('write after destroy'))
+      },
+    })
+    queueMicrotask(() => file.emit('open'))
+    const cut = streamOf(bytes(exported(3).slice(0, -1)))
+    await expect(saveExport(cut, join(folder, 'log.jsonl'), () => file)).rejects.toThrow('cut short')
+  })
+
   test('keeps the export of a log that was changed', async () => {
     const lines = exported(3)
     Object.assign(lines[2]!, { row_state: 'altered' })

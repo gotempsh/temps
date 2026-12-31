@@ -274,9 +274,11 @@ export async function saveExport(
     await publish(partial, path)
     return report
   } catch (error) {
+    // Closing the file fails a write still under way: that is not the reason.
+    const reason = fileError ?? error
     file.destroy()
     await rm(partial, { force: true })
-    throw fileError ?? error
+    throw reason
   }
 }
 
