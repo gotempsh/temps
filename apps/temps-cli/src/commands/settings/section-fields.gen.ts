@@ -27,7 +27,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   geo: ['build_epoch', 'last_check_at', 'last_check_status', 'last_error', 'last_refreshed_at', 'maxmind_license_key_encrypted', 'refresh_interval_hours', 'source', 'stale_lookup_days'],
   image_retention: ['default_hours', 'enabled'],
   kv: ['container_name'],
-  letsencrypt: ['email', 'environment'],
+  letsencrypt: ['email', 'environment', 'key_algorithm'],
   managed_service_healthchecks: ['interval_secs', 'retries', 'start_interval_secs', 'start_period_secs', 'timeout_secs'],
   mcp_server: ['enabled'],
   monitoring: ['clickhouse_url', 'enabled', 'retention_daily_years', 'retention_hourly_days', 'retention_raw_days', 'scrape_interval_secs', 'store'],

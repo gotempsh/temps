@@ -10,10 +10,11 @@ use instant_acme::{
 };
 use rcgen::{
     CertificateParams, CertificateSigningRequest, DistinguishedName, KeyPair,
-    PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use serde_json;
 use std::sync::Arc;
+use temps_config::CertificateKeyAlgorithm;
 use temps_core::UtcDateTime;
 use tracing::{debug, error, info};
 
@@ -462,6 +463,9 @@ pub(crate) async fn migrate_letsencrypt_mode(
 pub struct LetsEncryptProvider {
     repository: Arc<dyn CertificateRepository>,
     environment: AcmeEnvironmentSource,
+    /// Key of the certificates this provider orders, unless it follows the
+    /// settings ([`Self::with_settings`]).
+    key_algorithm: CertificateKeyAlgorithm,
     /// Optional PEM-encoded CA bundle to trust when connecting to the ACME
     /// directory. When `None` the default `hyper-rustls` client (native roots)
     /// is used. When `Some`, a custom hyper+hyper-rustls client is built with
@@ -506,13 +510,15 @@ impl LetsEncryptProvider {
         Self {
             repository,
             environment: AcmeEnvironmentSource::Fixed(LETSENCRYPT_PRODUCTION.to_string()),
+            key_algorithm: CertificateKeyAlgorithm::default(),
             custom_ca_pem,
             directory_url: overrides.directory_url,
             insecure_tls: overrides.insecure_tls,
         }
     }
 
-    /// Follow the `letsencrypt.environment` setting.
+    /// Follow the `letsencrypt.environment` and `letsencrypt.key_algorithm`
+    /// settings.
     pub fn with_settings(mut self, config_service: Arc<temps_config::ConfigService>) -> Self {
         self.environment = AcmeEnvironmentSource::Settings(config_service);
         self
@@ -521,6 +527,13 @@ impl LetsEncryptProvider {
     /// Use a fixed Let's Encrypt environment (`production` or `staging`).
     pub fn with_environment(mut self, environment: impl Into<String>) -> Self {
         self.environment = AcmeEnvironmentSource::Fixed(environment.into());
+        self
+    }
+
+    /// Order certificates with this key instead of the default one. Has no
+    /// effect on a provider that follows the settings.
+    pub fn with_key_algorithm(mut self, key_algorithm: CertificateKeyAlgorithm) -> Self {
+        self.key_algorithm = key_algorithm;
         self
     }
 
@@ -557,6 +570,27 @@ impl LetsEncryptProvider {
                     }
                 }
             }
+        }
+    }
+
+    /// The key for the certificate about to be ordered. A settings read
+    /// failure is an error: the certificate could not be stored either, and
+    /// another key than the chosen one would go unnoticed until the next
+    /// renewal. Read it before the ACME server is told anything, so that the
+    /// same order can be tried again.
+    pub async fn key_algorithm(&self) -> Result<CertificateKeyAlgorithm, ProviderError> {
+        match &self.environment {
+            AcmeEnvironmentSource::Fixed(_) => Ok(self.key_algorithm),
+            AcmeEnvironmentSource::Settings(config_service) => config_service
+                .get_settings()
+                .await
+                .map(|settings| settings.letsencrypt.key_algorithm)
+                .map_err(|e| {
+                    ProviderError::Configuration(format!(
+                        "could not read letsencrypt.key_algorithm, so no certificate was \
+                         requested: {e}"
+                    ))
+                }),
         }
     }
 
@@ -711,8 +745,9 @@ impl LetsEncryptProvider {
         domain: &str,
         order: &mut Order,
         challenge_type: &str,
+        key_algorithm: CertificateKeyAlgorithm,
     ) -> Result<Certificate, ProviderError> {
-        let (private_key, csr) = certificate_request(domain)?;
+        let (private_key, csr) = certificate_request(domain, key_algorithm)?;
 
         // Finalize order. In instant-acme 0.8.5 the CSR-based finalize is
         // `finalize_csr` (`finalize` is the rcgen-convenience variant that
@@ -1093,6 +1128,7 @@ impl CertificateProvider for LetsEncryptProvider {
             vec![Identifier::Dns(domain.to_string())]
         };
 
+        let key_algorithm = self.key_algorithm().await?;
         let (acme_account, _) = self.get_or_create_acme_account(email).await?;
 
         // Every step that could fail without an order is done: from here the
@@ -1111,7 +1147,12 @@ impl CertificateProvider for LetsEncryptProvider {
         if order.state().status == OrderStatus::Ready {
             info!("Order is already ready, generating certificate");
             let cert = self
-                .generate_certificate_from_order(domain, &mut order, challenge_type_str)
+                .generate_certificate_from_order(
+                    domain,
+                    &mut order,
+                    challenge_type_str,
+                    key_algorithm,
+                )
                 .await?;
             return Ok(ProvisioningResult::Certificate(cert));
         }
@@ -1142,7 +1183,12 @@ impl CertificateProvider for LetsEncryptProvider {
                 authz_count
             );
             let cert = self
-                .generate_certificate_from_order(domain, &mut order, challenge_type_str)
+                .generate_certificate_from_order(
+                    domain,
+                    &mut order,
+                    challenge_type_str,
+                    key_algorithm,
+                )
                 .await?;
             return Ok(ProvisioningResult::Certificate(cert));
         }
@@ -1170,6 +1216,7 @@ impl CertificateProvider for LetsEncryptProvider {
             challenge_data.challenge_type, domain, email
         );
 
+        let key_algorithm = self.key_algorithm().await?;
         let (acme_account, _) = self.get_or_create_acme_account(email).await?;
 
         // Load the existing order using the stored order URL
@@ -1283,7 +1330,7 @@ impl CertificateProvider for LetsEncryptProvider {
             ChallengeType::Http01 => "http-01",
             ChallengeType::Dns01 => "dns-01",
         };
-        self.generate_certificate_from_order(domain, &mut order, challenge_type_str)
+        self.generate_certificate_from_order(domain, &mut order, challenge_type_str, key_algorithm)
             .await
     }
 
@@ -1415,10 +1462,11 @@ impl From<super::errors::RepositoryError> for ProviderError {
     }
 }
 
-/// A fresh private key for `domain` and the signing request made with it. A
-/// wildcard's request also names its base domain.
+/// A fresh `key_algorithm` private key for `domain` and the signing request
+/// made with it. A wildcard's request also names its base domain.
 fn certificate_request(
     domain: &str,
+    key_algorithm: CertificateKeyAlgorithm,
 ) -> Result<(KeyPair, CertificateSigningRequest), ProviderError> {
     let names = if let Some(base_domain) = domain.strip_prefix("*.") {
         vec![domain.to_string(), base_domain.to_string()]
@@ -1428,7 +1476,11 @@ fn certificate_request(
     let mut params = CertificateParams::new(names)?;
     params.distinguished_name = DistinguishedName::new();
 
-    let private_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    // Named, not left to `rcgen`'s default, which changes between releases.
+    let private_key = KeyPair::generate_for(match key_algorithm {
+        CertificateKeyAlgorithm::EcdsaP384 => &PKCS_ECDSA_P384_SHA384,
+        CertificateKeyAlgorithm::EcdsaP256 => &PKCS_ECDSA_P256_SHA256,
+    })?;
     let csr = params.serialize_request(&private_key)?;
     Ok((private_key, csr))
 }
@@ -1438,29 +1490,137 @@ mod tests {
     use super::*;
     use crate::tls::repository::test_utils::MockCertificateRepository;
 
-    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to: a
-    /// custom ACME directory may refuse a key type it never saw before.
+    /// The key a certificate is ordered with, and that the request is for it.
     #[test]
-    fn a_public_certificate_is_requested_for_a_p256_key() {
+    fn a_public_certificate_is_requested_for_the_chosen_key() {
         use x509_parser::prelude::{FromDer, X509CertificationRequest};
 
-        for domain in ["app.example.com", "*.example.com"] {
-            let (key, csr) = certificate_request(domain).unwrap();
-            let pem = key.serialize_pem();
-            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
-            assert_eq!(
-                KeyPair::from_pem(&pem).unwrap().algorithm(),
-                &PKCS_ECDSA_P256_SHA256
-            );
+        for (chosen, expected) in [
+            (CertificateKeyAlgorithm::default(), &PKCS_ECDSA_P384_SHA384),
+            (CertificateKeyAlgorithm::EcdsaP384, &PKCS_ECDSA_P384_SHA384),
+            (CertificateKeyAlgorithm::EcdsaP256, &PKCS_ECDSA_P256_SHA256),
+        ] {
+            for domain in ["app.example.com", "*.example.com"] {
+                let (key, csr) = certificate_request(domain, chosen).unwrap();
+                let pem = key.serialize_pem();
+                assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+                assert_eq!(KeyPair::from_pem(&pem).unwrap().algorithm(), expected);
 
-            let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
-            let public_key = &request.certification_request_info.subject_pki;
-            assert_eq!(
-                public_key.subject_public_key.data.as_ref(),
-                key.public_key_raw(),
-                "the request is for the key that is stored"
-            );
+                let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
+                let public_key = &request.certification_request_info.subject_pki;
+                assert_eq!(
+                    public_key.subject_public_key.data.as_ref(),
+                    key.public_key_raw(),
+                    "the request is for the key that is stored"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_provider_orders_p384_unless_told_otherwise() {
+        let repo = Arc::new(MockCertificateRepository::new());
+        let provider = LetsEncryptProvider::new(repo.clone()).with_environment("staging");
+        assert_eq!(
+            provider.key_algorithm().await.unwrap(),
+            CertificateKeyAlgorithm::EcdsaP384
+        );
+        let provider =
+            LetsEncryptProvider::new(repo).with_key_algorithm(CertificateKeyAlgorithm::EcdsaP256);
+        assert_eq!(
+            provider.key_algorithm().await.unwrap(),
+            CertificateKeyAlgorithm::EcdsaP256
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_follows_the_settings_uses_the_stored_key() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({ "letsencrypt": { "key_algorithm": "ecdsa-p256" } }),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let config_service = temps_config::ConfigService::new(
+            Arc::new(shim_test_server_config(std::env::temp_dir())),
+            Arc::new(db),
+        );
+        let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
+            .with_settings(Arc::new(config_service));
+        assert_eq!(
+            provider.key_algorithm().await.unwrap(),
+            CertificateKeyAlgorithm::EcdsaP256
+        );
+    }
+
+    /// The default is not used in place of a choice nobody could read.
+    #[tokio::test]
+    async fn no_key_is_picked_when_the_settings_cannot_be_read() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("connection lost".to_string())])
+            .into_connection();
+        let config_service = temps_config::ConfigService::new(
+            Arc::new(shim_test_server_config(std::env::temp_dir())),
+            Arc::new(db),
+        );
+        let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
+            .with_settings(Arc::new(config_service));
+        let error = provider.key_algorithm().await.unwrap_err();
+        assert!(matches!(error, ProviderError::Configuration(_)), "{error}");
+        assert!(error.to_string().contains("connection lost"), "{error}");
+    }
+
+    /// A validated order that is then not finalized cannot be tried again, so
+    /// the choice is read before an order is sent or its challenge submitted.
+    #[tokio::test]
+    async fn an_unreadable_key_choice_leaves_the_order_untouched() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lost = || DbErr::Custom("connection lost".to_string());
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([lost(), lost()])
+            .into_connection();
+        let config_service = temps_config::ConfigService::new(
+            Arc::new(shim_test_server_config(std::env::temp_dir())),
+            Arc::new(db),
+        );
+        // No answer is expected from this directory: nothing may ask it.
+        let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
+            .with_directory_url("https://127.0.0.1:1/directory")
+            .with_settings(Arc::new(config_service));
+
+        let sent = AtomicBool::new(false);
+        let error = provider
+            .provision_announcing_order(
+                "app.example.com",
+                ChallengeType::Http01,
+                "ops@example.com",
+                &|| sent.store(true, Ordering::SeqCst),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("key_algorithm"), "{error}");
+        assert!(!sent.load(Ordering::SeqCst), "no order is sent");
+
+        let challenge = ChallengeData {
+            challenge_type: ChallengeType::Http01,
+            domain: "app.example.com".to_string(),
+            token: "token".to_string(),
+            key_authorization: "authorization".to_string(),
+            validation_url: None,
+            dns_txt_records: vec![],
+            order_url: Some("https://127.0.0.1:1/order/1".to_string()),
+        };
+        let error = provider
+            .complete_challenge("app.example.com", &challenge, "ops@example.com")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("key_algorithm"), "{error}");
     }
 
     #[tokio::test]

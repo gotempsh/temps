@@ -180,3 +180,38 @@ test('saving the external URL asks again whether deployed apps reach Temps', asy
   )
   expect(api.called('PUT', '/settings')).toBe(true)
 })
+
+test('the certificate key is shown as stored and survives saving another setting', async () => {
+  const stored = {
+    ...SETTINGS,
+    letsencrypt: { ...SETTINGS.letsencrypt, key_algorithm: 'ecdsa-p256' },
+  } as PlatformSettings
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  seed(client)
+  client.setQueryData(['platform-settings'], stored)
+  let sent: unknown
+  mockApi({
+    'GET /settings': () => jsonResponse(stored),
+    'PUT /settings': async (request) => {
+      sent = await request.json()
+      return jsonResponse(stored)
+    },
+  })
+  const view = renderWith(client, '/settings')
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('#letsencrypt-key-algorithm')?.textContent
+    ).toContain('P-256')
+  )
+  fireEvent.input(
+    view.container.querySelector('#letsencrypt-email') as HTMLInputElement,
+    { target: { value: 'ops@example.com' } }
+  )
+  fireEvent.submit(view.container.querySelector('form') as HTMLFormElement)
+  await waitFor(() => expect(sent).toBeDefined())
+  expect(sent).toMatchObject({
+    letsencrypt: { email: 'ops@example.com', key_algorithm: 'ecdsa-p256' },
+  })
+})
