@@ -16,6 +16,7 @@ use temps_core::{
 use temps_database::DbConnection;
 use temps_entities::{audit_logs, ip_geolocations, users};
 use temps_geo::IpAddressService;
+use tokio::sync::Notify;
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy)]
@@ -199,7 +200,7 @@ pub const PERMISSION_DENIED_RETENTION_DAYS: i64 = 90;
 pub const PERMISSION_DENIED_PRUNE_BATCH_SIZE: u64 = 2_048;
 pub const PERMISSION_DENIED_PRUNE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60 * 60);
-const PERMISSION_DENIED_OPERATION: &str = "PERMISSION_DENIED";
+pub(crate) const PERMISSION_DENIED_OPERATION: &str = "PERMISSION_DENIED";
 /// Written by `temps-analytics` when a visitor enrichment changes a visitor.
 /// A deployment token can trigger these from any address if it leaks, so like
 /// permission denials they keep the IP in the audit JSON without creating a
@@ -239,6 +240,9 @@ pub struct AuditService {
     /// Set once the vault audit backfill is seen complete; it never reverts,
     /// so later reads skip the check.
     attribution_ready: AtomicBool,
+    /// Wakes the sealer that links new rows into the audit chain (ADR-139).
+    /// `None` in one-shot tools: the server links their rows on its next pass.
+    chain_signal: Option<Arc<Notify>>,
     /// Where stored rows are offered to a consumer (security notifications).
     /// Empty until one installs itself, and in tools that have none.
     event_tap: Arc<AuditEventTap>,
@@ -250,8 +254,16 @@ impl AuditService {
             db,
             ip_service,
             attribution_ready: AtomicBool::new(false),
+            chain_signal: None,
             event_tap: Arc::new(AuditEventTap::new()),
         }
+    }
+
+    /// Raise `signal` once a stored row is durable, so it is linked into the
+    /// audit chain at once. Raising it never waits and cannot fail the write.
+    pub fn with_chain_signal(mut self, signal: Arc<Notify>) -> Self {
+        self.chain_signal = Some(signal);
+        self
     }
 
     /// Offer every stored row to the sink installed on `event_tap`.
@@ -393,6 +405,9 @@ impl AuditService {
             network,
             recorded_at,
         } = stored;
+        if let Some(signal) = &self.chain_signal {
+            signal.notify_one();
+        }
         if let Some(sink) = self.event_tap.sink_for(&row.operation_type) {
             sink.offer(AuditedEvent {
                 audit_log_id: row.id,

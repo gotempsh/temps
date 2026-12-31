@@ -144,6 +144,7 @@ export function categorize(op: string): Category {
     op === 'JOIN_TOKEN_GENERATED' ||
     op === 'JOIN_TOKEN_REVOKED' ||
     op === 'LOGS_PURGED' ||
+    op === 'AUDIT_LOG_EXPORTED' ||
     op === 'API_KEY_CREATED' ||
     op === 'DNS_PROVIDER_CREATED' ||
     op === 'GIT_PROVIDER_CREATED' ||

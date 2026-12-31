@@ -1048,6 +1048,17 @@ fn every_column_tied_to_its_row_is_accounted_for() {
     }
 }
 
+/// Temps makes the key that seals the audit log once and never replaces it:
+/// finding one says nothing about secrets somebody entered since.
+#[test]
+fn the_audit_log_key_is_not_one_somebody_entered() {
+    let column = ENCRYPTED_COLUMNS
+        .iter()
+        .find(|column| column.table == "audit_chain_state")
+        .unwrap();
+    assert_eq!(origin(column, &[]), Origin::Lasting);
+}
+
 /// Every name in the list is a column there is.
 #[test]
 fn the_columns_temps_fills_itself_are_listed_columns() {
