@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { toast } from 'sonner'
@@ -11,6 +15,7 @@ import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import type { UserResponse } from '@/api/client/types.gen'
+import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { PluginAiTools } from './PluginAiTools'
 
 installBrowserWindow()
@@ -41,7 +46,7 @@ function mount(
   open = true,
   role = 'admin',
   defaultOpen = false,
-  onConnect?: () => void
+  connectUrl?: string
 ) {
   const client = new QueryClient({
     defaultOptions: {
@@ -71,7 +76,7 @@ function mount(
           <PluginAiTools
             name="reports"
             openForLink={defaultOpen ? 'entry' : null}
-            onConnect={onConnect}
+            connectUrl={connectUrl}
           />
         </MemoryRouter>
       </AuthContext.Provider>
@@ -305,18 +310,186 @@ test('does not request or show admin consent settings for non-administrators', a
   expect(requests).toBe(0)
 })
 
+test('a change is saved at once when the browser reports no connection', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  let submitted: unknown
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...settings, enabled: true }),
+    'PUT /x/plugins/reports/ai-tools': async (request) => {
+      submitted = await request.json()
+      return jsonResponse(settings)
+    },
+  })
+  onlineManager.setOnline(false)
+  try {
+    const view = mount()
+    // The instance answers all the same: it is on this machine.
+    const allow = await view.findByRole('checkbox', {
+      name: 'Allow AI to use these tools',
+    })
+    expect(allow.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(allow)
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    // Taking access away is not left waiting for the connection to return.
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1))
+    expect(submitted).toMatchObject({ enabled: false })
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
+test('what changed while there was no connection is read when it returns', async () => {
+  let enabled = false
+  let reads = 0
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      return jsonResponse({ ...settings, enabled })
+    },
+  })
+  const view = mount()
+  const allow = await view.findByRole('checkbox', {
+    name: 'Allow AI to use these tools',
+  })
+  expect(allow.getAttribute('aria-checked')).toBe('false')
+  try {
+    onlineManager.setOnline(false)
+    // Someone else allows it meanwhile.
+    enabled = true
+    onlineManager.setOnline(true)
+    await waitFor(() => expect(allow.getAttribute('aria-checked')).toBe('true'))
+    expect(reads).toBe(2)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
+test('a read that began before a save does not put back what the save replaced', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  let reads = 0
+  let answer: (response: Response) => void = () => {}
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      if (reads === 1) return jsonResponse(settings)
+      // The read made when the connection returns is slow, and what it
+      // brings was read before the save.
+      return new Promise<Response>((resolve) => {
+        answer = resolve
+      })
+    },
+    'PUT /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...settings, enabled: true }),
+  })
+  const view = mount()
+  const allow = await view.findByRole('checkbox', {
+    name: 'Allow AI to use these tools',
+  })
+  try {
+    onlineManager.setOnline(false)
+    fireEvent.click(allow)
+    onlineManager.setOnline(true)
+    await waitFor(() => expect(reads).toBe(2))
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1))
+    answer(jsonResponse(settings))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // Access is on, and both the dialog and the control still say so.
+    expect(allow.getAttribute('aria-checked')).toBe('true')
+    expect(
+      view.getByRole('button', { ...trigger, hidden: true }).textContent
+    ).toContain('On')
+    expect(reads).toBe(2)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
+test('as a dialog alone it shows no control and reads nothing beside the page it is on', async () => {
+  let reads = 0
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      return jsonResponse(settings)
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  // The page it is on has read the setting already.
+  await client.fetchQuery(pluginAiToolsOptions('reports'))
+  const tree = (asked: string | null) => (
+    <QueryClientProvider client={client}>
+      <AuthContext.Provider
+        value={{
+          user: { role: 'admin' } as UserResponse,
+          isLoading: false,
+          error: null,
+          logout: async () => {},
+          refetch: () => {},
+        }}
+      >
+        <MemoryRouter>
+          <PluginAiTools name="reports" dialogOnly openForLink={asked} />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    </QueryClientProvider>
+  )
+  const view = render(tree(null))
+  expect(view.queryByRole('button', trigger)).toBeNull()
+  expect(view.queryByRole('dialog')).toBeNull()
+  // The page opens it.
+  view.rerender(tree('asked-1'))
+  expect(await view.findByRole('dialog')).toBeTruthy()
+  expect(view.getByText('List reports')).toBeTruthy()
+  try {
+    onlineManager.setOnline(false)
+    onlineManager.setOnline(true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(reads).toBe(1)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
 test('says coding agents use the tools too, and leads to connecting one', async () => {
   mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
-  let connecting = 0
-  const view = mount(true, 'admin', false, () => connecting++)
+  const view = mount(true, 'admin', false, '/connect/reports')
   const said = view.getByText(/coding agents connected through Temps/)
   // Turning it off does not reach an agent connected to the plugin itself.
   expect(said.textContent).toContain(
     'keeps access until its API key is deleted'
   )
-  fireEvent.click(await view.findByRole('button', { name: 'Connect agent' }))
-  expect(connecting).toBe(1)
-  await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())
+  // A link: it can be opened in another tab, or its address copied.
+  const connect = await view.findByRole('link', { name: 'Connect agent' })
+  expect(connect.getAttribute('href')).toBe('/connect/reports')
+  // Opened in another tab, this page and its dialog stay as they are.
+  fireEvent.click(connect, { metaKey: true })
+  fireEvent.click(connect, { ctrlKey: true })
+  expect(view.getByRole('dialog')).toBeTruthy()
+})
+
+test('a choice that is not saved yet is not left behind for connecting an agent', async () => {
+  mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
+  const view = mount(true, 'admin', false, '/connect/reports')
+  await view.findByRole('link', { name: 'Connect agent' })
+  const allow = view.getByRole('checkbox', {
+    name: /Allow AI to use these tools/,
+  })
+  fireEvent.click(allow)
+  // Nothing leads away while the choice is pending.
+  expect(view.queryByRole('link', { name: 'Connect agent' })).toBeNull()
+  const held = view.getByRole('button', {
+    name: 'Connect agent',
+  }) as HTMLButtonElement
+  expect(held.disabled).toBe(true)
+  expect(held.title).toBe('Save the change first')
+  fireEvent.click(held)
+  expect(view.getByRole('dialog')).toBeTruthy()
+  // Put back as it was saved, nothing is pending.
+  fireEvent.click(allow)
+  expect(view.getByRole('link', { name: 'Connect agent' })).toBeTruthy()
 })
 
 test('a plugin without tools offers no agent to connect', async () => {
@@ -324,7 +497,8 @@ test('a plugin without tools offers no agent to connect', async () => {
     'GET /x/plugins/reports/ai-tools': () =>
       jsonResponse({ ...settings, tools: [] }),
   })
-  const view = mount(true, 'admin', false, () => {})
+  const view = mount(true, 'admin', false, '/connect/reports')
   await view.findByText('This plugin declares no AI tools.')
+  expect(view.queryByRole('link', { name: 'Connect agent' })).toBeNull()
   expect(view.queryByRole('button', { name: 'Connect agent' })).toBeNull()
 })

@@ -16,6 +16,7 @@ pub mod commands;
 pub(crate) mod database_url_source;
 mod docker_context;
 mod file_limit;
+pub(crate) mod host_audit;
 pub(crate) mod inherited_sockets;
 mod key_providers;
 pub mod otel_export;

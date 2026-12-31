@@ -107,9 +107,11 @@ const WRITERS: &[(&str, &[&str])] = &[
     ),
     (
         "temps-cli/src/commands/setup.rs",
+        &["dns_providers.credentials", "domains.private_key"],
+    ),
+    (
+        "temps-cli/src/commands/setup/git_provider.rs",
         &[
-            "dns_providers.credentials",
-            "domains.private_key",
             "git_provider_connections.access_token",
             "git_providers.webhook_secret",
         ],
@@ -759,7 +761,8 @@ const CALLS: &[(&str, usize)] = &[
     ),
     ("temps-cli/src/commands/domain.rs", 1),
     ("temps-cli/src/commands/serve/stateless.rs", 1),
-    ("temps-cli/src/commands/setup.rs", 4),
+    ("temps-cli/src/commands/setup.rs", 2),
+    ("temps-cli/src/commands/setup/git_provider.rs", 2),
     ("temps-cloud-client/src/state.rs", 1),
     ("temps-config/src/app_settings/mod.rs", 1),
     ("temps-config/src/app_settings/otel_backup.rs", 1),

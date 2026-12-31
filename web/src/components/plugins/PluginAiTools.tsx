@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Bot } from 'lucide-react'
+import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
@@ -74,7 +75,8 @@ export function PluginAiTools({
   name,
   openForLink = null,
   historyStep = null,
-  onConnect,
+  connectUrl,
+  dialogOnly = false,
   className,
 }: {
   name: string
@@ -94,8 +96,14 @@ export function PluginAiTools({
    * dialog is open.
    */
   historyStep?: string | null
-  /** Opens the prompt that connects an agent to these tools. */
-  onConnect?: () => void
+  /** Where an agent is connected to these tools. */
+  connectUrl?: string
+  /**
+   * For a page that reads the setting itself and opens this with
+   * `openForLink`: the dialog without the control, and no read of its own
+   * beside the page's.
+   */
+  dialogOnly?: boolean
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
@@ -120,7 +128,15 @@ export function PluginAiTools({
   const { queryKey } = pluginAiToolsOptions(name)
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
-  const tools = useQuery({ ...pluginAiToolsOptions(name), enabled: isAdmin })
+  const tools = useQuery({
+    ...pluginAiToolsOptions(name),
+    enabled: isAdmin,
+    ...(dialogOnly && {
+      refetchOnMount: false,
+      retryOnMount: false,
+      refetchOnReconnect: false,
+    }),
+  })
   const form = useForm({
     defaultValues: { enabled: false, actor_id: '', installation_revision: '' },
     resolver: zodResolver(consentSchema),
@@ -136,6 +152,10 @@ export function PluginAiTools({
       })
   }, [tools.data, dirty, form])
   const save = useMutation({
+    // Sent like the read it follows, whatever the browser reports of its
+    // connection: held back, it would stay on "Saving" and take effect
+    // some time later, when nobody is looking.
+    networkMode: 'always',
     mutationFn: async (body: z.infer<typeof consentSchema>) => {
       if (!tools.data)
         throw new Error('Load plugin settings before changing AI access.')
@@ -147,7 +167,11 @@ export function PluginAiTools({
         })
       ).data
     },
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
+      // A read that began before the save answered may bring what was there
+      // before it (the one made when the connection returns, for one). It
+      // is ended first, so it cannot put that back over what was saved.
+      await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, data)
       form.reset({
         enabled: data.enabled,
@@ -180,26 +204,28 @@ export function PluginAiTools({
   const toolCount = tools.data?.tools.length ?? 0
   return (
     <>
-      <Button
-        // Where the command palette's entry for this setting points.
-        id="setting-plugin-ai-tools"
-        variant="outline"
-        size="sm"
-        className={cn('h-7 gap-2 px-2.5', className)}
-        title={tools.isPending ? undefined : summary.title}
-        onClick={() => setOpen('button')}
-      >
-        <Bot className="size-3.5" aria-hidden="true" />
-        <span className="max-sm:sr-only">AI access</span>
-        {tools.isPending ? (
-          <Skeleton className="h-3 w-6" />
-        ) : (
-          <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
-            <StatusDot tone={summary.tone} />
-            {summary.label}
-          </span>
-        )}
-      </Button>
+      {!dialogOnly && (
+        <Button
+          // Where the command palette's entry for this setting points.
+          id="setting-plugin-ai-tools"
+          variant="outline"
+          size="sm"
+          className={cn('h-7 gap-2 px-2.5', className)}
+          title={tools.isPending ? undefined : summary.title}
+          onClick={() => setOpen('button')}
+        >
+          <Bot className="size-3.5" aria-hidden="true" />
+          <span className="max-sm:sr-only">AI access</span>
+          {tools.isPending ? (
+            <Skeleton className="h-3 w-6" />
+          ) : (
+            <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
+              <StatusDot tone={summary.tone} />
+              {summary.label}
+            </span>
+          )}
+        </Button>
+      )}
       <Dialog
         open={open !== null}
         // Radix reports only a close here: the dialog has no trigger.
@@ -322,18 +348,26 @@ export function PluginAiTools({
                     Claude Code, Codex and other agents use these tools over
                     MCP.
                   </p>
-                  {onConnect && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setOpen(null)
-                        onConnect()
-                      }}
-                    >
-                      Connect agent
-                    </Button>
-                  )}
+                  {connectUrl &&
+                    (dirty ? (
+                      // It leaves this page, and a choice not saved yet
+                      // would be left behind with it.
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled
+                        title="Save the change first"
+                      >
+                        Connect agent
+                      </Button>
+                    ) : (
+                      // A link, so it can be opened elsewhere or copied.
+                      // Following it here leaves the page and this dialog
+                      // with it; opened in another tab, the dialog stays.
+                      <Button asChild variant="outline" size="sm">
+                        <Link to={connectUrl}>Connect agent</Link>
+                      </Button>
+                    ))}
                 </div>
               )}
             </div>

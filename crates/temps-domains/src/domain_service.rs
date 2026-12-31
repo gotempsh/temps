@@ -20,6 +20,7 @@ use temps_entities::tls_acme_certificates;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
+use self::lookup::DomainLookup;
 pub(crate) use self::versions::CertificateVersion;
 use self::versions::{newer_certificate_kept, ChallengeRequest, FailedOrder};
 use crate::tls::{
@@ -516,24 +517,8 @@ pub struct DomainService {
     dns01_wiring: Option<dns01::Dns01Wiring>,
     /// Challenge requests for one domain take turns (see `challenge_locks`).
     challenge_locks: Arc<challenge_locks::ChallengeLocks>,
-}
-
-/// How a challenge operation finds its `domains` row.
-#[derive(Debug, Clone, Copy)]
-enum DomainLookup<'a> {
-    /// By hostname: the row currently holding that name.
-    Name(&'a str),
-    /// By primary key: exactly that row, or `NotFound`.
-    Id(i32),
-}
-
-impl std::fmt::Display for DomainLookup<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Name(name) => f.write_str(name),
-            Self::Id(id) => write!(f, "domain id {id}"),
-        }
-    }
+    /// Told of each ACME write; set with [`Self::with_acme_write_observer`].
+    acme_write_observer: Option<AcmeWriteObserver>,
 }
 
 impl DomainService {
@@ -553,6 +538,7 @@ impl DomainService {
             dns01_propagation: Arc::new(dns01::PublicResolvers),
             dns01_wiring: None,
             challenge_locks: Arc::default(),
+            acme_write_observer: None,
         }
     }
 
@@ -1123,6 +1109,9 @@ impl DomainService {
                         receipt,
                     );
                 }
+                let is_new = replaced
+                    .as_ref()
+                    .is_none_or(|old_order| old_order.order_url != new_order_url);
                 if let Some(old_order) =
                     replaced.filter(|old_order| old_order.order_url != new_order_url)
                 {
@@ -1185,6 +1174,9 @@ impl DomainService {
 
                 let domain = domain_active.update(&txn).await?;
                 txn.commit().await?;
+                if is_new {
+                    self.acme_written(AcmeWrite::OrderPlaced);
+                }
 
                 self.record_renewal_attempt(
                     domain_id,
@@ -1262,6 +1254,7 @@ impl DomainService {
                 }
                 temps_entities::acme_orders::supersede_pending(&txn, domain_id).await?;
                 txn.commit().await?;
+                self.acme_written(AcmeWrite::CertificateStored);
 
                 self.record_renewal_attempt(
                     domain_id,
@@ -1357,38 +1350,6 @@ impl DomainService {
         domain_id: i32,
     ) -> Result<domains::Model, DomainServiceError> {
         self.find_domain(DomainLookup::Id(domain_id)).await
-    }
-
-    async fn find_domain(
-        &self,
-        target: DomainLookup<'_>,
-    ) -> Result<domains::Model, DomainServiceError> {
-        match target {
-            DomainLookup::Name(name) => domains::Entity::find()
-                .filter(domains::live_named([name]))
-                .one(self.db.as_ref())
-                .await?
-                .ok_or_else(|| DomainServiceError::NotFound(name.to_string())),
-            DomainLookup::Id(id) => {
-                let row = domains::Entity::find_by_id(id)
-                    .one(self.db.as_ref())
-                    .await?
-                    .ok_or_else(|| DomainServiceError::NotFound(format!("domain id {id}")))?;
-                // Every caller issues a certificate: never for a duplicate,
-                // which nothing serves.
-                if row.superseded_at.is_some() {
-                    let live = domains::find_live(self.db.as_ref(), &row.domain)
-                        .await?
-                        .map(|live| (live.id, live.domain));
-                    return Err(DomainServiceError::Superseded {
-                        domain_id: row.id,
-                        domain: row.domain,
-                        live,
-                    });
-                }
-                Ok(row)
-            }
-        }
     }
 
     /// Step 3: Complete the challenge (after user has added DNS record)
@@ -1640,6 +1601,7 @@ impl DomainService {
                 let updated_domain = match saved {
                     Ok(updated) => {
                         txn.commit().await?;
+                        self.acme_written(AcmeWrite::CertificateStored);
                         updated
                     }
                     Err(e) => {
@@ -2067,8 +2029,8 @@ impl DomainService {
         let domain = Self::locked_domain(&txn, domain_id).await?;
         let domain_name_owned = domain.domain.clone();
         let domain_name = domain_name_owned.as_str();
-        if let Some(order) = temps_entities::acme_orders::latest_for_update(&txn, domain_id).await?
-        {
+        let removed = temps_entities::acme_orders::latest_for_update(&txn, domain_id).await?;
+        if let Some(order) = &removed {
             Self::delete_order_on(&txn, domain_id, &order.order_url).await?;
         }
 
@@ -2112,6 +2074,9 @@ impl DomainService {
 
         let updated_domain = domain_active.update(&txn).await?;
         txn.commit().await?;
+        if removed.is_some() {
+            self.acme_written(AcmeWrite::OrderRemoved);
+        }
 
         // Call provider's cancel_order (mostly for logging)
         let _ = self.cert_provider.cancel_order(domain_name).await;
@@ -3191,15 +3156,18 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+mod acme_writes;
 mod challenge_locks;
 mod dns01;
 mod dns01_provider;
 #[cfg(test)]
 mod dns01_renewal_e2e;
+mod lookup;
 #[cfg(test)]
 mod overtaken_tests;
 mod versions;
 
+pub use acme_writes::{AcmeWrite, AcmeWriteObserver};
 pub use dns01::{
     Dns01Automation, Dns01ManualReason, Dns01Outcome, Dns01Policy, Dns01PropagationCheck,
     Dns01ProviderSource,
@@ -8306,6 +8274,7 @@ mod tests {
             repository.clone(),
             encryption_service,
         );
+        let (service, writes) = observed(service);
         let row = service
             .create_domain("replaced-order.example.org", "http-01")
             .await
@@ -8333,6 +8302,125 @@ mod tests {
             replacement.is_some(),
             "the replacement order is left to be finalized"
         );
+        assert_eq!(
+            take_writes(&writes),
+            [AcmeWrite::OrderPlaced, AcmeWrite::CertificateStored],
+            "the order placed by someone else is not reported"
+        );
+
+        service
+            .cancel_order("replaced-order.example.org")
+            .await
+            .expect("cancel the replacement");
+        assert_eq!(take_writes(&writes), [AcmeWrite::OrderRemoved]);
+        service
+            .cancel_order("replaced-order.example.org")
+            .await
+            .expect("nothing left to cancel");
+        assert_eq!(take_writes(&writes), []);
+
+        // Someone else removes the order between this cancel's read of it and
+        // its delete.
+        service
+            .request_challenge_for_id(row.id, "ops@example.com")
+            .await
+            .expect("another order");
+        take_writes(&writes);
+        let other = db.begin().await.expect("transaction");
+        temps_entities::acme_orders::Entity::delete_many()
+            .filter(temps_entities::acme_orders::Column::DomainId.eq(row.id))
+            .exec(&other)
+            .await
+            .expect("remove the order elsewhere");
+        let (cancelled, ()) =
+            tokio::join!(service.cancel_order("replaced-order.example.org"), async {
+                wait_for_lock_wait(db.as_ref()).await;
+                other.commit().await.expect("commit");
+            });
+        cancelled.expect("the order is gone either way");
+        assert_eq!(take_writes(&writes), [], "removed by someone else");
+    }
+
+    /// Wait until another connection to this database waits for a row lock.
+    async fn wait_for_lock_wait(db: &DatabaseConnection) {
+        use sea_orm::ConnectionTrait;
+        for _ in 0..200 {
+            let waiting = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1",
+                ))
+                .await
+                .expect("read activity");
+            if waiting.is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("nothing waited for the lock");
+    }
+
+    type Writes = Arc<std::sync::Mutex<Vec<AcmeWrite>>>;
+
+    fn observed(service: DomainService) -> (DomainService, Writes) {
+        let writes = Writes::default();
+        let log = writes.clone();
+        let service = service
+            .with_acme_write_observer(Arc::new(move |write| log.lock().unwrap().push(write)));
+        (service, writes)
+    }
+
+    fn take_writes(writes: &Writes) -> Vec<AcmeWrite> {
+        std::mem::take(&mut *writes.lock().unwrap())
+    }
+
+    /// A finalize that fails reports nothing, whatever another process stored
+    /// for the same domain while the CA was answering.
+    #[tokio::test]
+    async fn a_failed_finalize_does_not_report_what_another_process_stored() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping ACME write test: {e}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        let repository: Arc<dyn CertificateRepository> =
+            Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+                db.clone(),
+                encryption_service.clone(),
+            ));
+        let (service, writes) = observed(DomainService::new(
+            db.clone(),
+            Arc::new(ReplacedWhileFinalizingProvider {
+                db: db.clone(),
+                repository: repository.clone(),
+            }),
+            repository.clone(),
+            encryption_service,
+        ));
+        let row = service
+            .create_domain("imported.example.org", "http-01")
+            .await
+            .expect("create domain");
+
+        // No order of its own, and a certificate somebody else stored.
+        let mut imported: domains::ActiveModel = row.into();
+        imported.certificate = Set(Some("imported-elsewhere".to_string()));
+        imported.update(db.as_ref()).await.expect("import");
+        let result = service
+            .complete_challenge("imported.example.org", "ops@example.com")
+            .await;
+        assert!(result.is_err(), "there is no order to finalize: {result:?}");
+        assert_eq!(take_writes(&writes), []);
     }
 
     /// A superseded duplicate of `name`, as the canonical-row migration
