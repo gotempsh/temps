@@ -433,7 +433,8 @@ export function letsEncryptRows(letsencrypt: {
     ['Environment', letsencrypt.environment || 'staging'],
     [
       'Certificate key',
-      letsencrypt.key_algorithm === 'ecdsa-p256' ? 'ECDSA P-256' : 'ECDSA P-384',
+      // A server from before the setting does not send it, and uses P-256.
+      letsencrypt.key_algorithm === 'ecdsa-p384' ? 'ECDSA P-384' : 'ECDSA P-256',
     ],
   ]
 }

@@ -177,8 +177,8 @@ test("settings show names the key of new Let's Encrypt certificates", () => {
     new Map(letsEncryptRows({ environment: 'production', key_algorithm })).get('Certificate key')
   expect(shown('ecdsa-p256')).toBe('ECDSA P-256')
   expect(shown('ecdsa-p384')).toBe('ECDSA P-384')
-  // A server from before the setting does not send it.
-  expect(shown()).toBe('ECDSA P-384')
+  // A server from before the setting does not send it, and uses P-256.
+  expect(shown()).toBe('ECDSA P-256')
 })
 
 describe('describeGeoRefreshState', () => {
