@@ -3,8 +3,10 @@
 
 import {
   ConnectAgentPanel,
+  type ConnectWay,
   type PluginToolCounts,
 } from '@/components/agent-handoff/ConnectAgentPanel'
+import { PluginAiTools } from '@/components/plugins/PluginAiTools'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -17,14 +19,10 @@ import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { pluginServesMcpOptions } from '@/hooks/usePluginServesMcp'
 import { PLUGINS_URL, RUNNING_PLUGINS_URL } from '@/lib/add-plugin-navigation'
 import { connectsDirectly } from '@/lib/agent-mcp-connect'
-import {
-  pluginAiToolSetting,
-  projectSettingUrl,
-} from '@/lib/project-settings-index'
 import { PageHeader } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
 import { Puzzle } from 'lucide-react'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router'
 
 /**
@@ -48,6 +46,11 @@ export function PluginConnectPage() {
     // The plugin's own page sets none: left here, this trail would name it.
     return () => setBreadcrumbs([])
   }, [setBreadcrumbs, name, displayName])
+  // What the reader chose is kept here, above what is taken down while the
+  // list of plugins cannot be read: when the plugin is listed again the page
+  // returns to their choice, not to the one it starts on, which may be an
+  // agent acting on its own. Kept by plugin: one's is not carried to another.
+  const [choice, setChoice] = useState<{ plugin: string; way: ConnectWay }>()
   return (
     <div className="w-full min-w-0 space-y-6">
       <PageHeader title={title} />
@@ -56,8 +59,12 @@ export function PluginConnectPage() {
           <Skeleton className="h-64 w-full" />
         </div>
       ) : plugin ? (
-        // Keyed by plugin: a choice made for one is not carried to another.
-        <PluginConnect key={name} name={name} />
+        <PluginConnect
+          key={name}
+          name={name}
+          chosen={choice?.plugin === name ? choice.way : null}
+          onChoose={(way) => setChoice({ plugin: name, way })}
+        />
       ) : (
         <Alert>
           <Puzzle className="size-4" />
@@ -74,8 +81,19 @@ export function PluginConnectPage() {
   )
 }
 
-function PluginConnect({ name }: { name: string }) {
+function PluginConnect({
+  name,
+  chosen,
+  onChoose,
+}: {
+  name: string
+  chosen: ConnectWay | null
+  onChoose: (way: ConnectWay) => void
+}) {
   const isAdmin = useIsInstanceAdmin()
+  // Each press of the notice's "AI access" opens the dialog, here: leaving
+  // for the plugin's page to allow it would leave the choice made behind.
+  const [asked, setAsked] = useState(0)
   // Administrators only: nobody else is told what the plugin's tools are,
   // and for them the prompt itself says what an administrator has to allow.
   const tools = useQuery({
@@ -146,14 +164,25 @@ function PluginConnect({ name }: { name: string }) {
                 Agents see its tools marked disabled, and cannot run them until
                 it is allowed.
               </p>
-              <Button asChild variant="outline" size="sm" className="mt-2">
-                <Link to={projectSettingUrl(pluginAiToolSetting(name))}>
-                  AI access
-                </Link>
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                onClick={() => setAsked((times) => times + 1)}
+              >
+                AI access
               </Button>
             </>
           ) : undefined
         }
+        chosen={chosen}
+        onChoose={onChoose}
+      />
+      {/* Shares this page's read of the setting, and saves into it. */}
+      <PluginAiTools
+        name={name}
+        dialogOnly
+        openForLink={asked > 0 ? `asked-${asked}` : null}
       />
     </>
   )

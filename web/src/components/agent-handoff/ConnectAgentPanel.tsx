@@ -29,7 +29,8 @@ import { resolveHandoffOrigin } from './handoff-origin'
  * follows from the answer: the endpoint a plugin serves itself, where
  * nothing asks first, or Temps, which leaves out what an answer excludes.
  */
-type Way = 'direct' | 'approve' | 'look' | 'own'
+export type ConnectWay = 'direct' | 'approve' | 'look' | 'own'
+type Way = ConnectWay
 
 const WAYS: Record<Way, { route: McpRoute; access: McpAccess }> = {
   direct: { route: 'plugin', access: 'write' },
@@ -124,6 +125,8 @@ export function ConnectAgentPanel({
   tools,
   whole = false,
   aiAccessOff,
+  chosen: kept,
+  onChoose,
 }: {
   plugin?: string
   /**
@@ -137,6 +140,12 @@ export function ConnectAgentPanel({
   whole?: boolean
   /** Shown when the plugin's tools are not allowed yet: how to allow them. */
   aiAccessOff?: ReactNode
+  /**
+   * What the reader chose, for a page that keeps it itself so that it
+   * outlasts this panel, with `onChoose`. Left out, the panel keeps it.
+   */
+  chosen?: ConnectWay | null
+  onChoose?: (way: ConnectWay) => void
 }) {
   const promptId = useId()
   const isAdmin = useIsInstanceAdmin()
@@ -149,7 +158,9 @@ export function ConnectAgentPanel({
   // What the reader chose stays, whatever is read or asked again later.
   // Until they choose, the start follows what is known, so the choice shown
   // and what is said about the plugin never disagree.
-  const [chosen, setChosen] = useState<Way | null>(null)
+  const [own, setOwn] = useState<Way | null>(null)
+  const chosen = onChoose ? (kept ?? null) : own
+  const setChosen = onChoose ?? setOwn
   const offered = choices(plugin, direct, tools)
   const way =
     chosen !== null && offered.some((choice) => choice.value === chosen)

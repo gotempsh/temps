@@ -76,6 +76,7 @@ export function PluginAiTools({
   openForLink = null,
   historyStep = null,
   connectUrl,
+  dialogOnly = false,
   className,
 }: {
   name: string
@@ -97,6 +98,12 @@ export function PluginAiTools({
   historyStep?: string | null
   /** Where an agent is connected to these tools. */
   connectUrl?: string
+  /**
+   * For a page that reads the setting itself and opens this with
+   * `openForLink`: the dialog without the control, and no read of its own
+   * beside the page's.
+   */
+  dialogOnly?: boolean
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
@@ -121,7 +128,15 @@ export function PluginAiTools({
   const { queryKey } = pluginAiToolsOptions(name)
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
-  const tools = useQuery({ ...pluginAiToolsOptions(name), enabled: isAdmin })
+  const tools = useQuery({
+    ...pluginAiToolsOptions(name),
+    enabled: isAdmin,
+    ...(dialogOnly && {
+      refetchOnMount: false,
+      retryOnMount: false,
+      refetchOnReconnect: false,
+    }),
+  })
   const form = useForm({
     defaultValues: { enabled: false, actor_id: '', installation_revision: '' },
     resolver: zodResolver(consentSchema),
@@ -189,26 +204,28 @@ export function PluginAiTools({
   const toolCount = tools.data?.tools.length ?? 0
   return (
     <>
-      <Button
-        // Where the command palette's entry for this setting points.
-        id="setting-plugin-ai-tools"
-        variant="outline"
-        size="sm"
-        className={cn('h-7 gap-2 px-2.5', className)}
-        title={tools.isPending ? undefined : summary.title}
-        onClick={() => setOpen('button')}
-      >
-        <Bot className="size-3.5" aria-hidden="true" />
-        <span className="max-sm:sr-only">AI access</span>
-        {tools.isPending ? (
-          <Skeleton className="h-3 w-6" />
-        ) : (
-          <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
-            <StatusDot tone={summary.tone} />
-            {summary.label}
-          </span>
-        )}
-      </Button>
+      {!dialogOnly && (
+        <Button
+          // Where the command palette's entry for this setting points.
+          id="setting-plugin-ai-tools"
+          variant="outline"
+          size="sm"
+          className={cn('h-7 gap-2 px-2.5', className)}
+          title={tools.isPending ? undefined : summary.title}
+          onClick={() => setOpen('button')}
+        >
+          <Bot className="size-3.5" aria-hidden="true" />
+          <span className="max-sm:sr-only">AI access</span>
+          {tools.isPending ? (
+            <Skeleton className="h-3 w-6" />
+          ) : (
+            <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
+              <StatusDot tone={summary.tone} />
+              {summary.label}
+            </span>
+          )}
+        </Button>
+      )}
       <Dialog
         open={open !== null}
         // Radix reports only a close here: the dialog has no trigger.

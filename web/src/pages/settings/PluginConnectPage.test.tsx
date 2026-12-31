@@ -16,7 +16,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import type { UserResponse } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import {
@@ -99,7 +99,7 @@ function page(
     'POST /x/reports/mcp': () => jsonResponse(INITIALIZED),
     ...routes,
   })
-  const view = render(
+  const tree = (plugins: PluginManifest[]) => (
     <QueryClientProvider client={client}>
       <AuthContext.Provider
         value={{
@@ -112,12 +112,12 @@ function page(
       >
         <PluginsContext.Provider
           value={{
-            plugins: PLUGINS,
+            plugins,
             isLoading: loading,
             platformNavEntries: [],
             settingsNavEntries: [],
             projectNavEntries: [],
-            getPlugin: (name) => PLUGINS.find((plugin) => plugin.name === name),
+            getPlugin: (name) => plugins.find((plugin) => plugin.name === name),
           }}
         >
           <BreadcrumbProvider>
@@ -132,13 +132,27 @@ function page(
               </Routes>
               <Where />
               <Trail />
+              {/* As the console's own navigation leads from one to another. */}
+              {plugins.map((plugin) => (
+                <Link
+                  key={plugin.name}
+                  to={`/settings/plugins/${plugin.name}/connect`}
+                >
+                  {`Open ${plugin.display_name}`}
+                </Link>
+              ))}
             </MemoryRouter>
           </BreadcrumbProvider>
         </PluginsContext.Provider>
       </AuthContext.Provider>
     </QueryClientProvider>
   )
-  return Object.assign(api, { unmount: view.unmount })
+  const view = render(tree(PLUGINS))
+  return Object.assign(api, {
+    unmount: view.unmount,
+    /** The plugins the console lists from now on. */
+    list: (plugins: PluginManifest[]) => view.rerender(tree(plugins)),
+  })
 }
 
 const prompt = async () =>
@@ -254,21 +268,86 @@ test('someone who is not an administrator is not asked for the tools', async () 
   expect(asked).toBe(0)
 })
 
-test('AI access that is off leads to where it is allowed', async () => {
+test('AI access that is off is allowed from here, and the choice made stays', async () => {
+  let saved: unknown
+  let reads = 0
   page({
-    'GET /x/plugins/reports/ai-tools': () =>
-      jsonResponse({ ...AI_TOOLS, enabled: false }),
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      return jsonResponse({ ...AI_TOOLS, enabled: false })
+    },
+    'PUT /x/plugins/reports/ai-tools': async (request) => {
+      saved = await request.json()
+      return jsonResponse(AI_TOOLS)
+    },
   })
   await prompt()
   // The plugin's own endpoint does not need it.
   expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
+  expect(screen.queryByRole('dialog')).toBeNull()
   fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
   const off = screen.getByText('AI access is off for this plugin')
   const alert = off.closest('[role="alert"]') as HTMLElement
-  fireEvent.click(within(alert).getByRole('link', { name: 'AI access' }))
+  fireEvent.click(within(alert).getByRole('button', { name: 'AI access' }))
+  // Allowed in a dialog on this page: the reader is not sent to the
+  // plugin's page, from where they would return to the starting choice.
+  const dialog = await screen.findByRole('dialog')
   expect(screen.getByTestId('where').textContent).toBe(
-    '/plugins/reports#setting-plugin-ai-tools'
+    '/settings/plugins/reports/connect'
   )
+  fireEvent.click(
+    within(dialog).getByRole('checkbox', {
+      name: 'Allow AI to use these tools',
+    })
+  )
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(saved).toMatchObject({ enabled: true }))
+  await waitFor(() =>
+    expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
+  )
+  // Still only looking, and no agent acting on its own in the prompt.
+  expect(
+    screen
+      .getByRole('radio', { name: 'Look only', hidden: true })
+      .getAttribute('aria-checked')
+  ).toBe('true')
+  expect(await prompt()).not.toContain('--write')
+  expect(await prompt()).not.toContain('--plugin reports')
+  // The dialog shares the page's read of the setting: none of its own.
+  expect(reads).toBe(1)
+})
+
+test('a choice made is kept while the list of plugins cannot be read', async () => {
+  const api = page()
+  expect(await prompt()).toContain('--write')
+  expect(chosen('Act on its own')).toBe('true')
+  fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
+  expect(await prompt()).not.toContain('--write')
+  // A read of the list that fails leaves the console with none for a while.
+  api.list([])
+  expect(screen.getByText("Plugin isn't loaded")).toBeTruthy()
+  api.list(PLUGINS)
+  // Listed again, the plugin is asked again and the page is back on what
+  // the reader chose: not on an agent that acts on its own.
+  expect(await screen.findByRole('radio', { name: 'Look only' })).toBeTruthy()
+  expect(chosen('Look only')).toBe('true')
+  expect(chosen('Act on its own')).toBe('false')
+  expect(await prompt()).not.toContain('--write')
+  expect(await prompt()).not.toContain('--plugin reports')
+})
+
+test('a choice made for one plugin is not carried to another', async () => {
+  const OTHER = { ...REPORTS, name: 'ledger', display_name: 'Ledger' }
+  const api = page({
+    'GET /x/plugins/ledger/ai-tools': () => jsonResponse(AI_TOOLS),
+    'POST /x/ledger/mcp': () => jsonResponse(INITIALIZED),
+  })
+  await prompt()
+  fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
+  api.list([...PLUGINS, OTHER])
+  fireEvent.click(screen.getByRole('link', { name: 'Open Ledger' }))
+  expect(await prompt()).toContain('--plugin ledger')
+  expect(chosen('Act on its own')).toBe('true')
 })
 
 test('AI access that could not be read is said, and read again from here', async () => {
@@ -631,10 +710,7 @@ test('the trail names this page while it is open, and no longer after', async ()
   expect(screen.getByTestId('trail').textContent).toBe(
     'Plugins / Reports / Connect agent'
   )
-  fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
-  fireEvent.click(screen.getByRole('link', { name: 'AI access' }))
-  expect(screen.getByTestId('where').textContent).toBe(
-    '/plugins/reports#setting-plugin-ai-tools'
-  )
+  fireEvent.click(screen.getByRole('link', { name: 'API keys' }))
+  expect(screen.getByTestId('where').textContent).toBe('/settings/keys')
   expect(screen.getByTestId('trail').textContent).toBe('')
 })

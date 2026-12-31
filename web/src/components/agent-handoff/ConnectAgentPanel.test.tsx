@@ -16,7 +16,11 @@ import type { UserResponse } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
-import { ConnectAgentPanel, type PluginToolCounts } from './ConnectAgentPanel'
+import {
+  ConnectAgentPanel,
+  type ConnectWay,
+  type PluginToolCounts,
+} from './ConnectAgentPanel'
 
 installBrowserWindow()
 afterEach(() => {
@@ -29,6 +33,8 @@ type Props = {
   servesMcp?: boolean
   tools?: PluginToolCounts
   whole?: boolean
+  chosen?: ConnectWay | null
+  onChoose?: (way: ConnectWay) => void
   aiAccessOff?: ReactNode
 }
 
@@ -197,6 +203,26 @@ test('pressing another choice selects that one, not the one it replaced', async 
   expect(chosen('Ask before each change')).toBe('true')
   panel.shown({ ...read, tools: { read: 3, write: 1 } })
   expect(chosen('Ask before each change')).toBe('true')
+})
+
+test('a page that keeps the choice is told of it, and its word is what shows', async () => {
+  const read = { plugin: 'reports', servesMcp: true }
+  const told: string[] = []
+  const onChoose = (way: ConnectWay) => told.push(way)
+  // Nothing chosen yet: the panel starts where it would by itself.
+  const panel = mount({ ...read, chosen: null, onChoose })
+  await text()
+  expect(chosen('Act on its own')).toBe('true')
+  fireEvent.click(choice('Look only'))
+  expect(told[told.length - 1]).toBe('look')
+  // The page has not taken it up, so nothing moved.
+  expect(chosen('Act on its own')).toBe('true')
+  panel.shown({ ...read, chosen: 'look', onChoose })
+  expect(chosen('Look only')).toBe('true')
+  expect(await text()).not.toContain('--write')
+  // A choice the page kept that is no longer offered gives way to the start.
+  panel.shown({ plugin: 'reports', servesMcp: false, chosen: 'own', onChoose })
+  expect(chosen('Look only')).toBe('true')
 })
 
 test('its own tools are offered with a key that only reads, too', async () => {

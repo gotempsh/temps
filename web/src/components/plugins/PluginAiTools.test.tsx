@@ -15,6 +15,7 @@ import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import type { UserResponse } from '@/api/client/types.gen'
+import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { PluginAiTools } from './PluginAiTools'
 
 installBrowserWindow()
@@ -400,6 +401,53 @@ test('a read that began before a save does not put back what the save replaced',
       view.getByRole('button', { ...trigger, hidden: true }).textContent
     ).toContain('On')
     expect(reads).toBe(2)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
+test('as a dialog alone it shows no control and reads nothing beside the page it is on', async () => {
+  let reads = 0
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      return jsonResponse(settings)
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  // The page it is on has read the setting already.
+  await client.fetchQuery(pluginAiToolsOptions('reports'))
+  const tree = (asked: string | null) => (
+    <QueryClientProvider client={client}>
+      <AuthContext.Provider
+        value={{
+          user: { role: 'admin' } as UserResponse,
+          isLoading: false,
+          error: null,
+          logout: async () => {},
+          refetch: () => {},
+        }}
+      >
+        <MemoryRouter>
+          <PluginAiTools name="reports" dialogOnly openForLink={asked} />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    </QueryClientProvider>
+  )
+  const view = render(tree(null))
+  expect(view.queryByRole('button', trigger)).toBeNull()
+  expect(view.queryByRole('dialog')).toBeNull()
+  // The page opens it.
+  view.rerender(tree('asked-1'))
+  expect(await view.findByRole('dialog')).toBeTruthy()
+  expect(view.getByText('List reports')).toBeTruthy()
+  try {
+    onlineManager.setOnline(false)
+    onlineManager.setOnline(true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(reads).toBe(1)
   } finally {
     onlineManager.setOnline(true)
   }
