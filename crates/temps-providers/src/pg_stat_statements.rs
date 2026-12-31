@@ -551,8 +551,9 @@ impl PgStatStatementsService {
     ///   `docker.create_volume` which is idempotent — the volume is never
     ///   recreated fresh.
     ///
-    /// Note: the caller (handler) must perform the ownership check
-    /// (`assert_service_owned_by_caller`) before invoking this method.
+    /// Note: the caller (handler) must check the caller's permission on the
+    /// service (`assert_service_permission_for_caller`) before invoking this
+    /// method.
     pub async fn enable_pg_stat_statements(
         &self,
         service_id: i32,
@@ -601,8 +602,9 @@ impl PgStatStatementsService {
     /// execute `pg_stat_statements_reset()`; managed providers may require an
     /// elevated provider-specific role.
     ///
-    /// Note: the caller (handler) must perform the ownership check
-    /// (`assert_service_owned_by_caller`) before invoking this method.
+    /// Note: the caller (handler) must check the caller's permission on the
+    /// service (`assert_service_permission_for_caller`) before invoking this
+    /// method.
     pub async fn reset_pg_stat_statements(
         &self,
         service_id: i32,

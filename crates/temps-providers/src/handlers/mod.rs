@@ -19,6 +19,8 @@ pub mod query_handlers;
 pub mod server_tls_handlers;
 #[cfg(test)]
 mod service_access_tests;
+#[cfg(test)]
+mod service_permission_tests;
 pub mod types;
 pub mod workload_handlers;
 pub use audit::*;

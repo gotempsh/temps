@@ -50,7 +50,7 @@ use temps_auth::Permission;
 use temps_auth::{permission_guard, RequireAuth};
 use temps_core::{
     error_builder::{bad_request, forbidden, internal_server_error, not_found, ErrorBuilder},
-    problemdetails::Problem,
+    problemdetails::{PermissionDenialKind, Problem},
     AuditContext, RequestMetadata, UtcDateTime,
 };
 use temps_entities::{external_services, monitoring_alert_rules};
@@ -820,7 +820,8 @@ async fn create_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     validate_comparator(&request.comparator)?;
     validate_severity(&request.severity)?;
@@ -926,7 +927,8 @@ async fn update_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     if let Some(ref comp) = request.comparator {
         validate_comparator(comp)?;
@@ -1018,7 +1020,8 @@ async fn delete_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     let result = monitoring_alert_rules::Entity::delete_many()
         .filter(monitoring_alert_rules::Column::Id.eq(rule_id))
@@ -1077,7 +1080,8 @@ pub(super) async fn toggle_service_metrics(
     // before mutating it. Without this, any ExternalServicesWrite holder could
     // toggle monitoring on another tenant's service — and enabling it
     // provisions a new `si_` ingest key and restarts that service's container.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     if request.enabled {
         // Look up the service engine so we can seed the right default rules.
@@ -2430,6 +2434,9 @@ fn validate_severity(sev: &str) -> Result<(), Problem> {
 /// Returns `Ok(())` if the caller may access the service, or `Err(Problem)`
 /// with a 404 (service not found / not linked to caller's project) or 403
 /// (linked, but caller's team has no grant on any of its projects).
+///
+/// For handlers that read a service. One that changes it calls
+/// [`assert_service_permission_for_caller`].
 pub(crate) async fn assert_service_owned_by_caller(
     service_id: i32,
     auth: &temps_auth::AuthContext,
@@ -2440,7 +2447,8 @@ pub(crate) async fn assert_service_owned_by_caller(
 
 /// [`assert_service_owned_by_caller`], plus: when project-scoped roles are
 /// configured, a session/API-key/CLI caller must hold `required` *within* a
-/// project the service is linked to, not just be a member of one. The
+/// project the service is linked to, not just be a member of one. Any one
+/// linked project is enough, as for linking the service to another project. The
 /// instance-level `permission_guard!` alone would let a member whose project
 /// role is read-only change a service of that project.
 pub(crate) async fn assert_service_permission_for_caller(
@@ -2530,8 +2538,14 @@ async fn authorize_service_caller(
     match required {
         None => session_caller_may_access_linked_projects(auth, &project_ids, checker).await,
         Some(required) => {
-            session_caller_has_permission_on_linked_projects(auth, &project_ids, checker, &required)
-                .await
+            session_caller_has_permission_on_linked_projects(
+                service_id,
+                auth,
+                &project_ids,
+                checker,
+                &required,
+            )
+            .await
         }
     }
 }
@@ -2586,7 +2600,12 @@ async fn session_caller_may_access_linked_projects(
 /// Per linked project: `Some(perms)` decides on its own (holds `required` or
 /// not); `None` (no scoped opinion) falls back to membership. Both lookups
 /// are batched, and any checker error or omitted project denies.
+///
+/// A refusal is recorded once per request, with the permission that no linked
+/// project gave. A failed lookup is logged here; the answer only says that the
+/// check could not be made.
 async fn session_caller_has_permission_on_linked_projects(
+    service_id: i32,
     auth: &temps_auth::AuthContext,
     project_ids: &[i32],
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
@@ -2605,14 +2624,16 @@ async fn session_caller_has_permission_on_linked_projects(
         .await
         .map_err(|error| {
             error!(
+                service_id,
+                user_id = auth.user_id(),
+                required_permission = %required,
                 project_ids = ?project_ids,
                 error = %error,
                 "external service permission resolution failed closed"
             );
             internal_server_error()
-                .detail(format!(
-                    "Could not verify project permissions for external service access: {error}"
-                ))
+                .title("Project Permission Check Failed")
+                .detail("Could not verify project permissions; please try again")
                 .build()
         })?;
     if effective.values().any(
@@ -2634,14 +2655,16 @@ async fn session_caller_has_permission_on_linked_projects(
             .await
             .map_err(|error| {
                 error!(
+                    service_id,
+                    user_id = auth.user_id(),
+                    required_permission = %required,
                     project_ids = ?membership_only,
                     error = %error,
                     "external service membership resolution failed closed"
                 );
                 internal_server_error()
-                    .detail(format!(
-                        "Could not verify project access for external service: {error}"
-                    ))
+                    .title("Project Access Check Failed")
+                    .detail("Could not verify project access; please try again")
                     .build()
             })?;
         if membership_only
@@ -2656,6 +2679,7 @@ async fn session_caller_has_permission_on_linked_projects(
         .detail(format!(
             "The external service is not linked to a project where you have the {required} permission"
         ))
+        .permission_denial(PermissionDenialKind::ProjectPermission, Some(required))
         .build())
 }
 
@@ -3531,6 +3555,7 @@ mod tests {
         };
 
         let problem = session_caller_has_permission_on_linked_projects(
+            17,
             &test_session_auth(temps_auth::Role::User),
             &[99],
             Some(&checker),
@@ -3577,6 +3602,7 @@ mod tests {
         let required = Permission::ExternalServicesWrite;
 
         session_caller_has_permission_on_linked_projects(
+            17,
             &auth,
             &[10, 11],
             Some(&checker),
@@ -3586,6 +3612,7 @@ mod tests {
         .expect("membership of the unscoped project 11 authorizes");
 
         let problem = session_caller_has_permission_on_linked_projects(
+            17,
             &auth,
             &[10],
             Some(&checker),
@@ -3600,6 +3627,7 @@ mod tests {
     async fn service_mutation_fails_closed_when_permissions_cannot_be_resolved() {
         let checker = MixedServicePermissionChecker { fail: true };
         let problem = session_caller_has_permission_on_linked_projects(
+            17,
             &test_session_auth(temps_auth::Role::User),
             &[11],
             Some(&checker),
@@ -3621,6 +3649,7 @@ mod tests {
         };
 
         session_caller_has_permission_on_linked_projects(
+            17,
             &test_session_auth(temps_auth::Role::User),
             &[99],
             Some(&checker),
