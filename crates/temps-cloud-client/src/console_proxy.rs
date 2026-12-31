@@ -833,6 +833,7 @@ async fn stop_requested(
     enabled: &mut watch::Receiver<bool>,
     cancel: &mut watch::Receiver<bool>,
 ) -> CycleOutcome {
+    let is_cancelled = cancel.clone();
     let disabled = async {
         while enabled.changed().await.is_ok() {
             if !*enabled.borrow() {
@@ -865,7 +866,12 @@ async fn stop_requested(
     };
     tokio::select! {
         biased;
-        () = disabled => CycleOutcome::Disconnected,
+        // During a shutdown it cuts the requests, but the worker still ends:
+        // the shutdown is announced only once.
+        () = disabled => match *is_cancelled.borrow() {
+            true => CycleOutcome::Cancelled,
+            false => CycleOutcome::Disconnected,
+        },
         () = shut_down => CycleOutcome::Cancelled,
     }
 }
@@ -3600,6 +3606,46 @@ mod tests {
         }
         assert!(stopping.elapsed() < REQUEST_DRAIN_TIMEOUT);
         tokio::time::timeout(Duration::from_secs(5), harness.join)
+            .await
+            .expect("the worker must stop")
+            .expect("worker");
+    }
+
+    /// Turning access off while a shutdown waits for a request cuts that
+    /// request, and the worker still ends.
+    #[tokio::test]
+    async fn access_turned_off_during_a_shutdown_ends_the_worker_at_once() {
+        let Some((backend_url, mut server_rx)) = fake_cloud_server().await else {
+            return;
+        };
+        let harness = Harness::start(&backend_url).await;
+        harness
+            .set_router(axum::Router::new().route(
+                "/hang",
+                get(|| async {
+                    std::future::pending::<()>().await;
+                    "never"
+                }),
+            ))
+            .await;
+        let mut cloud = server_rx.recv().await.expect("worker must connect");
+        cloud_handshake(&mut cloud).await;
+        send_oidc_config(&mut cloud).await;
+        send_control(
+            &mut cloud,
+            ConsoleStreamOpen::KIND,
+            &open_request(test_uuid(23), "GET", "/hang"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        harness.cancel_tx.send(true).expect("cancel must send");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!harness.join.is_finished(), "it waits for the request");
+        harness.enabled_tx.send(false).expect("disable must send");
+
+        // Well before the request's time is up.
+        tokio::time::timeout(REQUEST_DRAIN_TIMEOUT / 2, harness.join)
             .await
             .expect("the worker must stop")
             .expect("worker");
