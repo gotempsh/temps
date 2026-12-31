@@ -40,13 +40,18 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
     'start' | 'stop' | 'restart' | null
   >(null)
 
+  const currentContainersOptions = listContainersOptions({
+    path: {
+      project_id: project.id,
+      environment_id: parseInt(environmentId || '0'),
+    },
+  })
+  const refreshCurrentContainers = () =>
+    queryClient.invalidateQueries({
+      queryKey: currentContainersOptions.queryKey,
+    })
   const currentContainersQuery = useQuery({
-    ...listContainersOptions({
-      path: {
-        project_id: project.id,
-        environment_id: parseInt(environmentId || '0'),
-      },
-    }),
+    ...currentContainersOptions,
     enabled: !!environmentId && deploymentId === null,
     staleTime: 5000,
     // The terminal opens once the container runs, whoever starts it.
@@ -91,6 +96,8 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
   const handleTabChange = (tab: ContainerTab) => {
     searchParams.set('tab', tab)
     setSearchParams(searchParams, { replace: true })
+    // Whether it can open must not wait for the next check.
+    if (tab === 'terminal') void refreshCurrentContainers()
   }
 
   const handleSelectContainer = (id: string) => {
@@ -196,16 +203,7 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
           action={actionType}
           containerId={selectedContainer.container_id}
           onClose={() => setActionType(null)}
-          onSuccess={() => {
-            queryClient.invalidateQueries({
-              queryKey: listContainersOptions({
-                path: {
-                  project_id: project.id,
-                  environment_id: parseInt(environmentId),
-                },
-              }).queryKey,
-            })
-          }}
+          onSuccess={() => void refreshCurrentContainers()}
         />
       )}
     </div>
