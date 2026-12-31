@@ -216,6 +216,22 @@ fn handshake_on(
         .map_err(|error| error.to_string())
 }
 
+/// The limit is in the listener's own settings. The handshakes below also pass
+/// when only Pingora's preset refuses the old versions.
+#[test]
+fn the_public_listener_sets_tls_1_2_as_its_oldest_version() {
+    let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+    let mut settings = public_tls_settings(Box::new(OneCertificate {
+        certificate: X509::from_pem(ca.cert_pem.as_bytes()).unwrap(),
+        key: PKey::private_key_from_pem(ca.key_pem.as_bytes()).unwrap(),
+    }))
+    .unwrap();
+    assert_eq!(
+        settings.min_proto_version(),
+        Some(pingora_openssl::ssl::SslVersion::TLS1_2)
+    );
+}
+
 /// TLS 1.0 and 1.1 are refused by the listener, and TLS 1.2 is the oldest
 /// version it serves.
 #[tokio::test(flavor = "multi_thread")]

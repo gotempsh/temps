@@ -723,6 +723,17 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
+    /// The limit is in the listener's own settings. The handshakes below also
+    /// pass when only Pingora's preset refuses the old versions.
+    #[test]
+    fn the_edge_listener_sets_tls_1_2_as_its_oldest_version() {
+        let mut settings = listener_tls_settings(Arc::new(EdgeCertStore::new())).unwrap();
+        assert_eq!(
+            settings.min_proto_version(),
+            Some(pingora_openssl::ssl::SslVersion::TLS1_2)
+        );
+    }
+
     /// TLS 1.0 and 1.1 are refused by the listener, and TLS 1.2 is the oldest
     /// version it serves.
     #[tokio::test(flavor = "multi_thread")]
