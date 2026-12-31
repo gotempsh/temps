@@ -465,6 +465,10 @@ async function showSettings(options: { json?: boolean }): Promise<void> {
   if (appSettings.letsencrypt) {
     keyValue('Email', appSettings.letsencrypt.email || colors.muted('Not set'))
     keyValue('Environment', appSettings.letsencrypt.environment || 'staging')
+    keyValue(
+      'Certificate key',
+      appSettings.letsencrypt.key_algorithm === 'ecdsa-p256' ? 'ECDSA P-256' : 'ECDSA P-384',
+    )
   } else {
     info('Not configured')
   }

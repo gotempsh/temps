@@ -20,7 +20,10 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import type { PublicIngressStatusResponse } from '@/api/client/types.gen'
+import type {
+  CertificateKeyAlgorithm,
+  PublicIngressStatusResponse,
+} from '@/api/client/types.gen'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { usePublicIngress } from '@/hooks/usePublicIngress'
@@ -168,6 +171,7 @@ export function Settings() {
       letsencrypt: {
         email: '',
         environment: 'production',
+        key_algorithm: 'ecdsa-p384',
       },
     },
   })
@@ -185,6 +189,10 @@ export function Settings() {
   const letsencryptEnvironment = useWatch({
     control,
     name: 'letsencrypt.environment',
+  })
+  const certificateKeyAlgorithm = useWatch({
+    control,
+    name: 'letsencrypt.key_algorithm',
   })
 
   useEffect(() => {
@@ -210,6 +218,7 @@ export function Settings() {
         letsencrypt: {
           email: settings.letsencrypt?.email || '',
           environment: settings.letsencrypt?.environment || 'production',
+          key_algorithm: settings.letsencrypt?.key_algorithm || 'ecdsa-p384',
         },
       })
     }
@@ -406,8 +415,8 @@ export function Settings() {
                 </Select>
                 <p className="text-sm text-muted-foreground">
                   Use Always only when Temps terminates TLS. Always never
-                  redirects while the installation is set to external TLS (a
-                  CDN or reverse proxy terminates it), which would loop.
+                  redirects while the installation is set to external TLS (a CDN
+                  or reverse proxy terminates it), which would loop.
                 </p>
                 <Disclosure label="How automatic redirects work">
                   <p>
@@ -537,6 +546,35 @@ export function Settings() {
                   testing.
                 </p>
               )}
+            </div>
+
+            <div className="space-y-2 pt-4">
+              <Label htmlFor="letsencrypt-key-algorithm">Certificate key</Label>
+              <Select
+                value={certificateKeyAlgorithm}
+                onValueChange={(value: CertificateKeyAlgorithm) =>
+                  setValue('letsencrypt.key_algorithm', value, {
+                    shouldDirty: true,
+                  })
+                }
+              >
+                <SelectTrigger id="letsencrypt-key-algorithm">
+                  <SelectValue placeholder="Select key type" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ecdsa-p384">
+                    ECDSA P-384 (recommended)
+                  </SelectItem>
+                  <SelectItem value="ecdsa-p256">
+                    ECDSA P-256 (less CPU per connection)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-sm text-muted-foreground">
+                Used for certificates issued or renewed from now on. Existing
+                certificates keep their key until they renew. On-demand
+                certificates follow a change after Temps restarts.
+              </p>
             </div>
 
             <SettingsSection title="Advanced DNS settings" icon={ShieldCheck}>

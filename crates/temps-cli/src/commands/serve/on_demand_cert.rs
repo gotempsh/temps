@@ -292,7 +292,8 @@ pub async fn build_on_demand_cert_manager(
     ));
     let cert_provider = Arc::new(
         LetsEncryptProvider::new(repository.clone())
-            .with_environment(settings.letsencrypt.environment.clone()),
+            .with_environment(settings.letsencrypt.environment.clone())
+            .with_key_algorithm(settings.letsencrypt.key_algorithm),
     );
     // The DNS preflight keeps an environment URL whose hostname has no DNS
     // record yet (e.g. a base domain with only an apex record, no wildcard)

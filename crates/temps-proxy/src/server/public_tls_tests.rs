@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The key exchange the public HTTPS listener negotiates (ADR-129), measured
-//! against a real Pingora listener built from [`public_tls_settings`].
+//! The TLS versions and key exchange the public HTTPS listener negotiates
+//! (ADR-129), measured against a real Pingora listener built from [`public_tls_settings`].
 
 use super::public_tls_settings;
 use async_trait::async_trait;
@@ -188,4 +188,52 @@ async fn the_public_listener_still_serves_a_classical_only_visitor() {
         key_exchange(&listener, classical).await,
         (rustls::ProtocolVersion::TLSv1_3, NamedGroup::X25519)
     );
+}
+
+/// Handshake with the listener at `address` as a client that speaks only
+/// `version`. `Err` holds the reason it failed.
+fn handshake_on(
+    address: SocketAddr,
+    version: pingora_openssl::ssl::SslVersion,
+) -> Result<(), String> {
+    use pingora_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+    // The certificate is not what is tested, and OpenSSL's default security
+    // level would stop this client from offering TLS 1.0 or 1.1 at all.
+    builder.set_verify(SslVerifyMode::NONE);
+    builder.set_cipher_list("ALL:@SECLEVEL=0").unwrap();
+    builder.set_min_proto_version(Some(version)).unwrap();
+    builder.set_max_proto_version(Some(version)).unwrap();
+    let socket = std::net::TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    builder
+        .build()
+        .connect(HOST, socket)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// TLS 1.0 and 1.1 are refused by the listener, and TLS 1.2 is the oldest
+/// version it serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_listener_refuses_tls_before_1_2() {
+    use pingora_openssl::ssl::SslVersion;
+
+    let listener = public_listener().await;
+    let address = listener.address;
+    tokio::task::spawn_blocking(move || {
+        handshake_on(address, SslVersion::TLS1_2).expect("TLS 1.2 is served");
+        for old in [SslVersion::TLS1, SslVersion::TLS1_1] {
+            let refusal = handshake_on(address, old).expect_err("an old version is refused");
+            assert!(
+                refusal.contains("alert protocol version"),
+                "{old:?} has to be refused by the listener for its version: {refusal}"
+            );
+        }
+    })
+    .await
+    .unwrap();
 }

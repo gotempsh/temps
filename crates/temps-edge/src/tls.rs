@@ -11,6 +11,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use pingora_core::listeners::TlsAccept;
 use pingora_core::protocols::tls::TlsRef;
+use pingora_core::OrErr;
 use pingora_openssl::pkey::PKey;
 use pingora_openssl::ssl::NameType;
 use pingora_openssl::x509::X509;
@@ -343,6 +344,14 @@ pub(crate) fn listener_tls_settings(
 ) -> pingora_core::Result<pingora_core::listeners::tls::TlsSettings> {
     let callbacks: Box<dyn TlsAccept + Send + Sync> = Box::new(EdgeTlsAccept::new(cert_store));
     let mut settings = pingora_core::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
+    // TLS 1.0 and 1.1 are refused. Set here rather than left to the preset
+    // Pingora starts from, which a release could change.
+    settings
+        .set_min_proto_version(Some(pingora_openssl::ssl::SslVersion::TLS1_2))
+        .or_err(
+            pingora_core::ErrorType::InternalError,
+            "could not set TLS 1.2 as the oldest version of the edge listener",
+        )?;
     settings.enable_h2();
     Ok(settings)
 }
@@ -350,6 +359,8 @@ pub(crate) fn listener_tls_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
+    use std::time::Duration;
 
     #[test]
     fn test_cert_store_empty() {
@@ -526,16 +537,26 @@ mod tests {
 
     const HOST: &str = "app.example.test";
 
-    /// Handshake with a real listener built from [`listener_tls_settings`],
-    /// serving a certificate for [`HOST`] out of the store, as a client on
-    /// `provider`. Returns the TLS version and key exchange group agreed.
-    async fn key_exchange(
-        provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> (rustls::ProtocolVersion, rustls::NamedGroup) {
+    /// A running listener built from [`listener_tls_settings`], serving a
+    /// certificate for [`HOST`] out of the store.
+    struct EdgeListener {
+        address: SocketAddr,
+        ca_pem: String,
+        shutdown: tokio::sync::watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for EdgeListener {
+        fn drop(&mut self) {
+            let _ = self.shutdown.send(true);
+            self.task.abort();
+        }
+    }
+
+    async fn edge_listener() -> EdgeListener {
         use pingora_core::services::Service as _;
         use rustls::pki_types::pem::PemObject;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-        use std::time::Duration;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
         let sans = [HOST.to_string()];
@@ -584,17 +605,34 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        EdgeListener {
+            address,
+            ca_pem: ca.cert_pem,
+            shutdown,
+            task,
+        }
+    }
 
+    /// Handshake with a listener as a client on `provider`. Returns the TLS
+    /// version and key exchange group agreed.
+    async fn key_exchange(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (rustls::ProtocolVersion, rustls::NamedGroup) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, ServerName};
+
+        let listener = edge_listener().await;
+        let address = listener.address;
         let mut roots = rustls::RootCertStore::empty();
         roots
-            .add(CertificateDer::from_pem_slice(ca.cert_pem.as_bytes()).unwrap())
+            .add(CertificateDer::from_pem_slice(listener.ca_pem.as_bytes()).unwrap())
             .unwrap();
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let agreed = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut connection = rustls::ClientConnection::new(
                 Arc::new(config),
                 ServerName::try_from(HOST).unwrap(),
@@ -618,10 +656,7 @@ mod tests {
             )
         })
         .await
-        .unwrap();
-        let _ = shutdown.send(true);
-        task.abort();
-        agreed
+        .unwrap()
     }
 
     /// A visitor that offers the post-quantum hybrid, as current browsers
@@ -660,5 +695,53 @@ mod tests {
             key_exchange(classical).await,
             (rustls::ProtocolVersion::TLSv1_3, rustls::NamedGroup::X25519)
         );
+    }
+
+    /// Handshake with the listener at `address` as a client that speaks only
+    /// `version`. `Err` holds the reason it failed.
+    fn handshake_on(
+        address: SocketAddr,
+        version: pingora_openssl::ssl::SslVersion,
+    ) -> Result<(), String> {
+        use pingora_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        // The certificate is not what is tested, and OpenSSL's default security
+        // level would stop this client from offering TLS 1.0 or 1.1 at all.
+        builder.set_verify(SslVerifyMode::NONE);
+        builder.set_cipher_list("ALL:@SECLEVEL=0").unwrap();
+        builder.set_min_proto_version(Some(version)).unwrap();
+        builder.set_max_proto_version(Some(version)).unwrap();
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        builder
+            .build()
+            .connect(HOST, socket)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// TLS 1.0 and 1.1 are refused by the listener, and TLS 1.2 is the oldest
+    /// version it serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_edge_listener_refuses_tls_before_1_2() {
+        use pingora_openssl::ssl::SslVersion;
+
+        let listener = edge_listener().await;
+        let address = listener.address;
+        tokio::task::spawn_blocking(move || {
+            handshake_on(address, SslVersion::TLS1_2).expect("TLS 1.2 is served");
+            for old in [SslVersion::TLS1, SslVersion::TLS1_1] {
+                let refusal = handshake_on(address, old).expect_err("an old version is refused");
+                assert!(
+                    refusal.contains("alert protocol version"),
+                    "{old:?} has to be refused by the listener for its version: {refusal}"
+                );
+            }
+        })
+        .await
+        .unwrap();
     }
 }

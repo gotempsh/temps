@@ -10,10 +10,11 @@ use instant_acme::{
 };
 use rcgen::{
     CertificateParams, CertificateSigningRequest, DistinguishedName, KeyPair,
-    PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use serde_json;
 use std::sync::Arc;
+use temps_config::CertificateKeyAlgorithm;
 use temps_core::UtcDateTime;
 use tracing::{debug, error, info};
 
@@ -462,6 +463,9 @@ pub(crate) async fn migrate_letsencrypt_mode(
 pub struct LetsEncryptProvider {
     repository: Arc<dyn CertificateRepository>,
     environment: AcmeEnvironmentSource,
+    /// Key of the certificates this provider orders, unless it follows the
+    /// settings ([`Self::with_settings`]).
+    key_algorithm: CertificateKeyAlgorithm,
     /// Optional PEM-encoded CA bundle to trust when connecting to the ACME
     /// directory. When `None` the default `hyper-rustls` client (native roots)
     /// is used. When `Some`, a custom hyper+hyper-rustls client is built with
@@ -506,13 +510,15 @@ impl LetsEncryptProvider {
         Self {
             repository,
             environment: AcmeEnvironmentSource::Fixed(LETSENCRYPT_PRODUCTION.to_string()),
+            key_algorithm: CertificateKeyAlgorithm::default(),
             custom_ca_pem,
             directory_url: overrides.directory_url,
             insecure_tls: overrides.insecure_tls,
         }
     }
 
-    /// Follow the `letsencrypt.environment` setting.
+    /// Follow the `letsencrypt.environment` and `letsencrypt.key_algorithm`
+    /// settings.
     pub fn with_settings(mut self, config_service: Arc<temps_config::ConfigService>) -> Self {
         self.environment = AcmeEnvironmentSource::Settings(config_service);
         self
@@ -521,6 +527,13 @@ impl LetsEncryptProvider {
     /// Use a fixed Let's Encrypt environment (`production` or `staging`).
     pub fn with_environment(mut self, environment: impl Into<String>) -> Self {
         self.environment = AcmeEnvironmentSource::Fixed(environment.into());
+        self
+    }
+
+    /// Order certificates with this key instead of the default one. Has no
+    /// effect on a provider that follows the settings.
+    pub fn with_key_algorithm(mut self, key_algorithm: CertificateKeyAlgorithm) -> Self {
+        self.key_algorithm = key_algorithm;
         self
     }
 
@@ -554,6 +567,27 @@ impl LetsEncryptProvider {
                             LETSENCRYPT_PRODUCTION, e
                         );
                         LETSENCRYPT_PRODUCTION.to_string()
+                    }
+                }
+            }
+        }
+    }
+
+    /// The key for the certificate about to be ordered. A settings read
+    /// failure uses the default rather than failing the order.
+    async fn key_algorithm(&self) -> CertificateKeyAlgorithm {
+        match &self.environment {
+            AcmeEnvironmentSource::Fixed(_) => self.key_algorithm,
+            AcmeEnvironmentSource::Settings(config_service) => {
+                match config_service.get_settings().await {
+                    Ok(settings) => settings.letsencrypt.key_algorithm,
+                    Err(e) => {
+                        let default = CertificateKeyAlgorithm::default();
+                        error!(
+                            "Failed to read letsencrypt.key_algorithm; using {:?}: {}",
+                            default, e
+                        );
+                        default
                     }
                 }
             }
@@ -712,7 +746,7 @@ impl LetsEncryptProvider {
         order: &mut Order,
         challenge_type: &str,
     ) -> Result<Certificate, ProviderError> {
-        let (private_key, csr) = certificate_request(domain)?;
+        let (private_key, csr) = certificate_request(domain, self.key_algorithm().await)?;
 
         // Finalize order. In instant-acme 0.8.5 the CSR-based finalize is
         // `finalize_csr` (`finalize` is the rcgen-convenience variant that
@@ -1415,10 +1449,11 @@ impl From<super::errors::RepositoryError> for ProviderError {
     }
 }
 
-/// A fresh private key for `domain` and the signing request made with it. A
-/// wildcard's request also names its base domain.
+/// A fresh `key_algorithm` private key for `domain` and the signing request
+/// made with it. A wildcard's request also names its base domain.
 fn certificate_request(
     domain: &str,
+    key_algorithm: CertificateKeyAlgorithm,
 ) -> Result<(KeyPair, CertificateSigningRequest), ProviderError> {
     let names = if let Some(base_domain) = domain.strip_prefix("*.") {
         vec![domain.to_string(), base_domain.to_string()]
@@ -1428,7 +1463,11 @@ fn certificate_request(
     let mut params = CertificateParams::new(names)?;
     params.distinguished_name = DistinguishedName::new();
 
-    let private_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    // Named, not left to `rcgen`'s default, which changes between releases.
+    let private_key = KeyPair::generate_for(match key_algorithm {
+        CertificateKeyAlgorithm::EcdsaP384 => &PKCS_ECDSA_P384_SHA384,
+        CertificateKeyAlgorithm::EcdsaP256 => &PKCS_ECDSA_P256_SHA256,
+    })?;
     let csr = params.serialize_request(&private_key)?;
     Ok((private_key, csr))
 }
@@ -1438,29 +1477,47 @@ mod tests {
     use super::*;
     use crate::tls::repository::test_utils::MockCertificateRepository;
 
-    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to: a
-    /// custom ACME directory may refuse a key type it never saw before.
+    /// The key a certificate is ordered with, and that the request is for it.
     #[test]
-    fn a_public_certificate_is_requested_for_a_p256_key() {
+    fn a_public_certificate_is_requested_for_the_chosen_key() {
         use x509_parser::prelude::{FromDer, X509CertificationRequest};
 
-        for domain in ["app.example.com", "*.example.com"] {
-            let (key, csr) = certificate_request(domain).unwrap();
-            let pem = key.serialize_pem();
-            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
-            assert_eq!(
-                KeyPair::from_pem(&pem).unwrap().algorithm(),
-                &PKCS_ECDSA_P256_SHA256
-            );
+        for (chosen, expected) in [
+            (CertificateKeyAlgorithm::default(), &PKCS_ECDSA_P384_SHA384),
+            (CertificateKeyAlgorithm::EcdsaP384, &PKCS_ECDSA_P384_SHA384),
+            (CertificateKeyAlgorithm::EcdsaP256, &PKCS_ECDSA_P256_SHA256),
+        ] {
+            for domain in ["app.example.com", "*.example.com"] {
+                let (key, csr) = certificate_request(domain, chosen).unwrap();
+                let pem = key.serialize_pem();
+                assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+                assert_eq!(KeyPair::from_pem(&pem).unwrap().algorithm(), expected);
 
-            let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
-            let public_key = &request.certification_request_info.subject_pki;
-            assert_eq!(
-                public_key.subject_public_key.data.as_ref(),
-                key.public_key_raw(),
-                "the request is for the key that is stored"
-            );
+                let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
+                let public_key = &request.certification_request_info.subject_pki;
+                assert_eq!(
+                    public_key.subject_public_key.data.as_ref(),
+                    key.public_key_raw(),
+                    "the request is for the key that is stored"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_provider_orders_p384_unless_told_otherwise() {
+        let repo = Arc::new(MockCertificateRepository::new());
+        let provider = LetsEncryptProvider::new(repo.clone()).with_environment("staging");
+        assert_eq!(
+            provider.key_algorithm().await,
+            CertificateKeyAlgorithm::EcdsaP384
+        );
+        let provider =
+            LetsEncryptProvider::new(repo).with_key_algorithm(CertificateKeyAlgorithm::EcdsaP256);
+        assert_eq!(
+            provider.key_algorithm().await,
+            CertificateKeyAlgorithm::EcdsaP256
+        );
     }
 
     #[tokio::test]

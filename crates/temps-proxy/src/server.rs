@@ -18,6 +18,7 @@ use pingora_core::listeners::tls::TlsSettings;
 use pingora_core::listeners::{L4BufferSettings, ListenerConfig, TlsAccept};
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::server::configuration::Opt;
+use pingora_core::OrErr;
 use pingora_openssl::ssl::{NameType, SslContextBuilder};
 use pingora_proxy::ProxyServiceBuilder;
 use std::any::Any;
@@ -1121,8 +1122,21 @@ pub fn setup_proxy_server(
     Ok(())
 }
 
+/// Refuse a visitor that offers nothing newer than TLS 1.1. Set here rather
+/// than left to the preset Pingora starts from, which a release could change.
+fn refuse_tls_before_1_2(tls_settings: &mut TlsSettings) -> pingora::Result<()> {
+    use pingora_openssl::ssl::SslVersion;
+    tls_settings
+        .set_min_proto_version(Some(SslVersion::TLS1_2))
+        .or_err(
+            pingora_core::ErrorType::InternalError,
+            "could not set TLS 1.2 as the oldest version of the public listener",
+        )
+}
+
 /// The TLS settings of the public HTTPS listener: the certificate is chosen
-/// per handshake by `callbacks`, HTTP/2 is offered through ALPN, and OpenSSL
+/// per handshake by `callbacks`, TLS 1.0 and 1.1 are refused
+/// ([`refuse_tls_before_1_2`]), HTTP/2 is offered through ALPN, and OpenSSL
 /// reads whole records per `recv` ([`read_records_in_one_recv`]).
 ///
 /// No key exchange group list is set, on purpose: the listener then offers
@@ -1135,6 +1149,7 @@ fn public_tls_settings(
     callbacks: Box<dyn TlsAccept + Send + Sync>,
 ) -> pingora::Result<TlsSettings> {
     let mut tls_settings = TlsSettings::with_callbacks(callbacks)?;
+    refuse_tls_before_1_2(&mut tls_settings)?;
     // HTTP/2 via ALPN (Application-Layer Protocol Negotiation).
     tls_settings.enable_h2();
     // The listener has no read buffer of its own (`DOWNSTREAM_READ_BUFFER`).

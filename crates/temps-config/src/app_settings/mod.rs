@@ -1637,6 +1637,22 @@ pub struct ScreenshotSettings {
 pub struct LetsEncryptSettings {
     pub email: Option<String>,
     pub environment: String,
+    /// Private key of the certificates ordered from now on. A certificate
+    /// already issued keeps its key until it is renewed.
+    pub key_algorithm: CertificateKeyAlgorithm,
+}
+
+/// The private key Temps generates for a public certificate (ADR-129, D6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum CertificateKeyAlgorithm {
+    /// ECDSA on P-384.
+    #[default]
+    #[serde(rename = "ecdsa-p384")]
+    EcdsaP384,
+    /// ECDSA on P-256: cheaper handshakes, on a curve certificate
+    /// authorities are retiring.
+    #[serde(rename = "ecdsa-p256")]
+    EcdsaP256,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -2839,6 +2855,7 @@ impl Default for LetsEncryptSettings {
         Self {
             email: None,
             environment: "production".to_string(),
+            key_algorithm: CertificateKeyAlgorithm::default(),
         }
     }
 }

@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # ADR-129: Post-quantum cryptography migration
 
-**Status:** Proposed — D1 implemented
+**Status:** Proposed — D1 and the leaf keys of D6 implemented
 **Date:** 2026-12-03
 
 ## Context
@@ -56,7 +56,7 @@ request, and all three rested on the same curve class.
 
 | Key Temps creates | Algorithm | Lifetime |
 |---|---|---|
-| Public certificate leaf keys (ACME) | P-256 (`rcgen`'s default) | Per renewal |
+| Public certificate leaf keys (ACME) | P-256 (`rcgen`'s default); P-384 since D6 | Per renewal |
 | ACME account key | P-256, fixed inside `instant-acme` | Long-lived |
 | Cluster CA, node leaves, node API leaf (`node_pki`) | P-256 | No expiry set, so `rcgen`'s default end date: the year 4096 |
 | Managed-service CA and server certificates (`managed_service_pki`) | P-256 | CA 10 years, server certificate 1 year |
@@ -576,17 +576,31 @@ rotation it carries both.
 
 ### D6. Public certificates: P-384 leaf keys, and the ACME account key
 
-Leaf keys. `providers.rs` builds the CSR itself with `KeyPair::generate()`,
-so switching to P-384 is one call. It is not shipped with D1 for three
-reasons. It puts a signature that is about five times slower on the proxy's
-per-handshake path, which matters on the 1 vCPU target and has to be measured
-on OpenSSL, not assumed from the table above. A custom ACME directory may not
-issue for P-384 keys, and a hard-coded switch would fail its renewals with no
-way back. And both point at the same answer: the leaf key algorithm is a
-setting, on the row that already configures certificate issuance, with P-384
-as the default for new orders, P-256 selectable, and a fallback to P-256 with
-a visible warning when a directory rejects the key. Keys change at the next
-renewal, so nothing is reissued early.
+Leaf keys (implemented). `letsencrypt.key_algorithm` names the key of every
+certificate ordered from Let's Encrypt: `ecdsa-p384`, the default, or
+`ecdsa-p256`. An instance whose settings predate it gets the default. Keys
+change at the next renewal, so nothing is reissued early, and certificates
+somebody imported keep the key they came with.
+
+It is a setting and not a constant because a P-384 signature costs the proxy
+more on every full handshake: about 9 times a P-256 one on OpenSSL 3.6 on an
+Apple arm64 laptop (8,900 against 78,800 a second on one core), and still a
+quarter of an RSA-2048 one (2,400 a second), which many servers use. x86 has
+not been measured. An operator whose proxy is short of CPU can go back to
+P-256, which browsers still accept for a site's own key.
+
+There is no automatic fallback to P-256. Let's Encrypt is the only directory
+an operator can choose and it issues for P-384; the directory override exists
+for the test harness.
+
+This is separate from the browsers' decision to stop trusting P-256
+**certificate authorities** on 15 March 2027, which does not look at the leaf
+key. Let's Encrypt signs with P-384 and RSA authorities only.
+
+Listeners. `temps-proxy` and `temps-edge` set TLS 1.2 as the oldest version
+they serve. The preset Pingora starts from already refused TLS 1.0 and 1.1;
+stating it, with a test against a real listener, keeps a new Pingora or
+OpenSSL from changing it.
 
 Account key. `instant-acme` 0.8.5 generates and loads P-256 keys only
 (`ECDSA_P256_SHA256_FIXED_SIGNING` in `Key::generate_pkcs8` and
@@ -675,7 +689,7 @@ A client that offers the hybrid gains nothing from a server that does not.
    deployment secrets.
 5. D4 and D5 together: the algorithm setting is only useful with a rotation
    that can apply it to a running cluster.
-6. D6 leaf keys; the account key when upstream allows it.
+6. D6: the leaf keys are done; the account key when upstream allows it.
 7. D7.
 
 Items 1 to 4 are the key-exchange half: after them, nothing recorded between
@@ -698,7 +712,8 @@ Temps components can be opened by breaking a 256-bit curve alone.
 | An end that holds a key refuses a peer without one, and reconfiguring a peer without naming a key keeps the key | Same setup |
 | D2's activation rules converge under every loss and stop | Argued in D2, not run; D2 ships the state machine with an exhaustive test |
 | D2 on the macOS worker path | Not run. It is the same kernel implementation, driven through `wg` in the Docker VM |
-| P-384 signing cost on the proxy's OpenSSL | Not measured; a precondition of D6 |
+| P-384 signing cost on OpenSSL 3.6 (D6) | `openssl speed` on one Apple arm64 laptop. Not measured on x86 or on the vendored build |
+| The public listeners refuse TLS 1.0 and 1.1 | Tests against a real Pingora listener for `temps-proxy` and `temps-edge`, with an OpenSSL client that speaks only that version |
 
 ## Alternatives considered
 

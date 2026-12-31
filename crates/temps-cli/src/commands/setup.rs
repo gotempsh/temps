@@ -27,7 +27,7 @@ use eager_dns::issuance_contact;
 use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopback_zone};
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
-use temps_config::AppSettings;
+use temps_config::{AppSettings, CertificateKeyAlgorithm};
 use temps_core::outbound::OutboundCall;
 use temps_core::{url_validation::validate_ipv4, EncryptionService};
 use temps_dns::providers::credentials::{
@@ -1394,6 +1394,17 @@ async fn import_external_certificate(
     }
 }
 
+/// The key the operator chose for new certificates. Setup can run again on an
+/// instance that already has settings.
+async fn stored_key_algorithm(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<CertificateKeyAlgorithm, sea_orm::DbErr> {
+    let stored = settings::Entity::find_by_id(1).one(db).await?;
+    Ok(stored
+        .map(|row| AppSettings::from_json(row.data).letsencrypt.key_algorithm)
+        .unwrap_or_default())
+}
+
 /// Update application settings with preview domain and external URL
 async fn update_app_settings(
     db: &sea_orm::DatabaseConnection,
@@ -2592,13 +2603,13 @@ impl SetupCommand {
             ));
         let cert_provider: std::sync::Arc<dyn temps_domains::tls::CertificateProvider> =
             std::sync::Arc::new(
-                LetsEncryptProvider::new(repository.clone()).with_environment(
-                    if self.letsencrypt_staging {
+                LetsEncryptProvider::new(repository.clone())
+                    .with_environment(if self.letsencrypt_staging {
                         "staging"
                     } else {
                         "production"
-                    },
-                ),
+                    })
+                    .with_key_algorithm(rt.block_on(stored_key_algorithm(&db))?),
             );
         let domain_service = DomainService::new(
             db.clone(),
@@ -3973,6 +3984,38 @@ mod tests {
                 .expect("bound settings JSON");
             assert_eq!(saved["external_tls"], serde_json::json!(enabled));
             assert_eq!(saved["admin_gate"]["enabled"], serde_json::json!(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_orders_certificates_with_the_key_already_chosen() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let now = chrono::Utc::now();
+        let row = |data| settings::Model {
+            id: 1,
+            data,
+            created_at: now,
+            updated_at: now,
+        };
+        for (stored, expected) in [
+            (vec![], CertificateKeyAlgorithm::EcdsaP384),
+            (
+                vec![row(
+                    serde_json::json!({"letsencrypt": {"environment": "staging"}}),
+                )],
+                CertificateKeyAlgorithm::EcdsaP384,
+            ),
+            (
+                vec![row(
+                    serde_json::json!({"letsencrypt": {"key_algorithm": "ecdsa-p256"}}),
+                )],
+                CertificateKeyAlgorithm::EcdsaP256,
+            ),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([stored])
+                .into_connection();
+            assert_eq!(stored_key_algorithm(&db).await.unwrap(), expected);
         }
     }
 
