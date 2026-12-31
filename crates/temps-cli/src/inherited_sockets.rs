@@ -160,10 +160,28 @@ impl Registry {
         Some((socket.listener.try_clone(), socket.address))
     }
 
-    fn holds(&self, addresses: &[SocketAddr]) -> bool {
-        self.sockets
-            .iter()
-            .any(|socket| addresses.iter().any(|asked| same(asked, &socket.address)))
+    /// Which of `listeners`, each the addresses one console listener is
+    /// configured for, get an inherited socket once all of them are bound:
+    /// one each, on exactly the address or else on one that overlaps it
+    /// ([`Self::take`], [`Self::take_overlapping`]).
+    fn covers(&self, listeners: &[Vec<SocketAddr>]) -> Vec<bool> {
+        let mut free: Vec<SocketAddr> = self.sockets.iter().map(|socket| socket.address).collect();
+        let mut covered = vec![false; listeners.len()];
+        for matches in [same, overlap] {
+            for (covered, asked) in covered.iter_mut().zip(listeners) {
+                if *covered {
+                    continue;
+                }
+                let found = free
+                    .iter()
+                    .position(|socket| asked.iter().any(|asked| matches(asked, socket)));
+                if let Some(found) = found {
+                    free.swap_remove(found);
+                    *covered = true;
+                }
+            }
+        }
+        covered
     }
 
     fn unused(&self) -> Vec<SocketAddr> {
@@ -393,19 +411,24 @@ pub(crate) fn take_overlapping(
 /// while the console restarts. Empty when every one of them is covered.
 pub(crate) fn not_inherited<'a>(addresses: &[&'a str]) -> Vec<&'a str> {
     let registry = registry();
-    addresses
+    if registry.sockets.is_empty() {
+        // Nothing to compare with: not worth a lookup.
+        return addresses.to_vec();
+    }
+    let resolved: Vec<Vec<SocketAddr>> = addresses
         .iter()
-        .copied()
-        .filter(|address| {
-            if registry.sockets.is_empty() {
-                return true;
-            }
-            let resolved: Vec<SocketAddr> = address
+        .map(|address| {
+            address
                 .to_socket_addrs()
                 .map(Iterator::collect)
-                .unwrap_or_default();
-            !registry.holds(&resolved)
+                .unwrap_or_default()
         })
+        .collect();
+    addresses
+        .iter()
+        .zip(registry.covers(&resolved))
+        .filter(|(_, covered)| !covered)
+        .map(|(address, _)| *address)
         .collect()
 }
 
@@ -536,7 +559,7 @@ mod tests {
 
         assert!(registry.take(&[v4]).is_none());
         assert!(registry.take_overlapping(&[v4]).is_none());
-        assert!(registry.holds(&[v4, address]));
+        assert_eq!(registry.covers(&[vec![v4, address]]), [true]);
         assert!(registry.take(&[address]).is_some());
     }
 
@@ -555,6 +578,28 @@ mod tests {
         assert!(!overlap(&wildcard, &"[::1]:8081".parse().unwrap()));
         assert!(!overlap(&loopback, &other));
         assert!(!overlap(&loopback, &"0.0.0.0:8082".parse().unwrap()));
+    }
+
+    /// The console serves on an overlapping socket too, so requests to that
+    /// address wait like those to an equal one.
+    #[test]
+    fn a_wider_socket_covers_an_address_like_an_equal_one_but_only_one() {
+        let registry = registry_with(&["0.0.0.0:0", "127.0.0.1:0"]);
+        let ports = [0, 1].map(|index| registry.sockets[index].address.port());
+        let at = |host: [u8; 4], port: u16| vec![SocketAddr::from((host, port))];
+
+        assert_eq!(registry.covers(&[at([127, 0, 0, 1], ports[0])]), [true]);
+        assert_eq!(
+            registry.covers(&[
+                at([127, 0, 0, 1], ports[0]),
+                // The equal one gets the socket, whatever the order.
+                at([0, 0, 0, 0], ports[0]),
+                at([127, 0, 0, 1], ports[1]),
+                at([127, 0, 0, 2], ports[1]),
+                Vec::new(),
+            ]),
+            [false, true, true, false, false]
+        );
     }
 
     #[test]

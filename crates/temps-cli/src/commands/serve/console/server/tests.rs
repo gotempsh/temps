@@ -27,6 +27,23 @@ fn app() -> Router {
             }),
         )
         .route("/stuck", get(std::future::pending::<&'static str>))
+        // Its head and first bytes are out long before its last ones.
+        .route(
+            "/trickle",
+            get(|| async {
+                Body::from_stream(futures::stream::unfold(0u32, |step| async move {
+                    let part = match step {
+                        0 => "begun",
+                        1 => {
+                            tokio::time::sleep(Duration::from_millis(700)).await;
+                            "ended"
+                        }
+                        _ => return None,
+                    };
+                    Some((Ok::<_, Infallible>(part), step + 1))
+                }))
+            }),
+        )
         .route(
             "/events",
             get(|| async {
@@ -188,6 +205,98 @@ async fn a_client_that_keeps_an_idle_connection_delays_the_exit_only_so_long() {
     assert_eq!(pooled.read_to_end(&mut rest).await.unwrap(), 0);
 }
 
+/// The response to the last request before the exit does not say
+/// `Connection: close` when it began earlier, so the client keeps the
+/// connection for as long as it keeps any, counted from the end of it.
+#[tokio::test]
+async fn a_connection_is_kept_for_the_full_idle_time_after_its_last_response() {
+    let (server, address, _serving) = listening().await;
+    let mut pooled = TcpStream::connect(address).await.unwrap();
+    pooled
+        .write_all(request("GET", "/trickle", "").as_bytes())
+        .await
+        .unwrap();
+    read_until(&mut pooled, "begun").await;
+    let bounds = ExitBounds {
+        idle: Duration::from_millis(900),
+        ..ExitBounds::RESTART
+    };
+
+    let settling = tokio::spawn({
+        let server = server.clone();
+        async move { server.settle(&bounds).await }
+    });
+    // Takes most of `bounds.idle`.
+    read_until(&mut pooled, "ended").await;
+    let ended = Instant::now();
+    settling.await.unwrap();
+    assert!(
+        ended.elapsed() >= bounds.idle - Duration::from_millis(100),
+        "the client had {:?} to let go of the connection",
+        ended.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn settling_has_an_end_whatever_the_connections_do() {
+    let (server, address, _serving) = listening().await;
+    let mut stuck = TcpStream::connect(address).await.unwrap();
+    stuck
+        .write_all(request("GET", "/stuck", "").as_bytes())
+        .await
+        .unwrap();
+    // Ends after the time for requests is up, and its client keeps it.
+    let mut late = TcpStream::connect(address).await.unwrap();
+    late.write_all(request("GET", "/trickle", "").as_bytes())
+        .await
+        .unwrap();
+    read_until(&mut late, "begun").await;
+    let mut pooled = TcpStream::connect(address).await.unwrap();
+    exchange(&mut pooled, "GET", "/", "").await.unwrap();
+    let bounds = ExitBounds {
+        requests: Duration::from_millis(300),
+        idle: Duration::from_millis(600),
+        ..ExitBounds::RESTART
+    };
+
+    let started = Instant::now();
+    server.settle(&bounds).await;
+    assert!(
+        started.elapsed() < bounds.settling() + Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Read as two numbers, a stream that starts between them hides the request.
+#[test]
+fn a_request_in_progress_is_never_taken_for_a_stream() {
+    let connection = Arc::new(Connection::default());
+    assert_eq!(connection.activity(), Activity::Idle);
+    let request = RequestInProgress::start(connection.clone());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let mut stream = RequestInProgress::start(connection.clone());
+                stream.is_stream();
+            }
+        });
+        let misread = (0..500_000)
+            .filter(|_| connection.activity() != Activity::Busy)
+            .count();
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(misread, 0);
+    });
+
+    let mut stream = RequestInProgress::start(connection.clone());
+    stream.is_stream();
+    drop(request);
+    assert_eq!(connection.activity(), Activity::Streaming);
+    drop(stream);
+    assert_eq!(connection.activity(), Activity::Idle);
+}
+
 #[tokio::test]
 async fn a_connection_accepted_right_before_the_close_is_answered() {
     let (server, address, serving) = listening().await;
@@ -260,6 +369,12 @@ async fn a_request_that_never_ends_is_cut_once_its_time_is_up() {
         "{:?}",
         closing.elapsed()
     );
+    // Cut: the client is not left waiting for an answer that never comes.
+    let mut chunk = [0; 64];
+    let read = tokio::time::timeout(Duration::from_secs(2), stuck.read(&mut chunk))
+        .await
+        .expect("the connection is closed");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
 }
 
 #[tokio::test]

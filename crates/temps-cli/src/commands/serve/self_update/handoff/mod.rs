@@ -60,8 +60,14 @@ const CONTROL_CONNECT_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the predecessor waits for its own listeners and background tasks
 /// to stop before telling the successor to take them anyway. Bounded because
 /// the public ports have already moved: a subsystem that will not stop must
-/// not keep the rest of the platform down.
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// not keep the rest of the platform down. Above every bound the console has
+/// for its own part, or the successor would be told to bind a port that is
+/// still in use.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(45);
+const _: () = assert!(
+    RELEASE_TIMEOUT.as_secs()
+        > crate::commands::serve::console::LISTENERS_RELEASED_WITHIN.as_secs()
+);
 
 /// How long the predecessor waits for the successor to report that it bound
 /// the released listeners.
@@ -266,6 +272,29 @@ impl InheritedListeners {
             serde_json::to_vec(self).map_err(std::io::Error::other)?,
         )
     }
+
+    /// [`Self::write`] for a successor about to start. Fails, with the reason
+    /// to abort the handoff, only when the successor cannot do without it: it
+    /// can choose another tunnel origin port, but it does not know of console
+    /// sockets nobody names, and cannot bind their addresses because they are
+    /// still open.
+    fn announce(&self, paths: &HandoffPaths) -> Result<(), String> {
+        let Err(error) = self.write(paths) else {
+            return Ok(());
+        };
+        if !self.console_sockets.is_empty() {
+            return Err(format!(
+                "Could not tell the new version which console sockets it inherits, in {}: {error}",
+                paths.inherited_listeners().display()
+            ));
+        }
+        warn!(
+            %error,
+            "Could not record which listeners the new version inherits; it will choose its own \
+             tunnel origin port"
+        );
+        Ok(())
+    }
 }
 
 /// What the predecessor needs to run a handoff, assembled at startup and
@@ -355,12 +384,11 @@ async fn run_handoff(
             }),
         console_sockets: crate::inherited_sockets::descriptors(),
     };
-    if let Err(error) = inherited.write(paths) {
-        warn!(
-            %error,
-            "Could not record which listeners the new version inherits; it will choose its own \
-             tunnel origin port"
-        );
+    if let Err(reason) = inherited.announce(paths) {
+        return HandoffOutcome::Aborted {
+            reason,
+            successor_log: None,
+        };
     }
 
     let mut successor = match Successor::spawn(binary_path, paths, inherited.console_sockets) {

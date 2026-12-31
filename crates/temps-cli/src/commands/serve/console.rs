@@ -2472,6 +2472,7 @@ mod startup;
 
 mod usage_inventory;
 pub use startup::start_console_api;
+pub(in crate::commands::serve) use startup::LISTENERS_RELEASED_WITHIN;
 
 /// Test-only: the allowlists in `temps_ai_api_tools::allowlists` checked
 /// against the real API documents this binary serves.

@@ -28,7 +28,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -51,8 +51,8 @@ pub(crate) struct ExitBounds {
     /// Requests in progress when the exit began. New requests are still
     /// answered meanwhile.
     pub(crate) requests: Duration,
-    /// Idle connections, for their client to close. New requests are still
-    /// answered meanwhile.
+    /// Idle connections, for their client to close, counted for each from
+    /// when it became idle. New requests are still answered meanwhile.
     pub(crate) idle: Duration,
     /// Requests that arrived while the others finished. New connections wait
     /// for this one.
@@ -78,6 +78,12 @@ impl ExitBounds {
         idle: Duration::ZERO,
         ..Self::RESTART
     };
+
+    /// The most [`ConsoleServer::settle`] takes: the last request it waits for
+    /// ends just in time, and its connection is idle from then on.
+    pub(crate) const fn settling(&self) -> Duration {
+        self.requests.saturating_add(self.idle)
+    }
 }
 
 /// How often the exit looks at what is still open. It happens once per
@@ -101,10 +107,11 @@ enum Phase {
 /// What one connection is doing. Requests touch only the atomics.
 #[derive(Debug, Default)]
 struct Connection {
-    /// Requests whose response has not been sent completely.
-    requests: AtomicUsize,
-    /// Those of them that are event streams.
-    streams: AtomicUsize,
+    /// Requests whose response has not been sent completely: those that end
+    /// in the lower half, event streams in the upper one. One number, so that
+    /// a reader never combines two moments and takes a busy connection for one
+    /// that only streams.
+    in_progress: AtomicU64,
     /// It has carried a request.
     used: AtomicBool,
     http2: AtomicBool,
@@ -122,16 +129,17 @@ enum Activity {
     Idle,
 }
 
+/// One request that ends, in [`Connection::in_progress`].
+const REQUEST: u64 = 1;
+/// One event stream, in [`Connection::in_progress`].
+const STREAM: u64 = 1 << 32;
+
 impl Connection {
     fn activity(&self) -> Activity {
-        let requests = self.requests.load(Ordering::Acquire);
-        let streams = self.streams.load(Ordering::Acquire);
-        if requests > streams {
-            Activity::Busy
-        } else if streams > 0 {
-            Activity::Streaming
-        } else {
-            Activity::Idle
+        match self.in_progress.load(Ordering::Acquire) {
+            0 => Activity::Idle,
+            in_progress if in_progress % STREAM == 0 => Activity::Streaming,
+            _ => Activity::Busy,
         }
     }
 }
@@ -139,33 +147,34 @@ impl Connection {
 /// Counts one request on its connection for as long as its response lives.
 struct RequestInProgress {
     connection: Arc<Connection>,
-    stream: bool,
+    /// What it counts as: [`REQUEST`] or [`STREAM`].
+    counted: u64,
 }
 
 impl RequestInProgress {
     fn start(connection: Arc<Connection>) -> Self {
-        connection.requests.fetch_add(1, Ordering::AcqRel);
+        connection.in_progress.fetch_add(REQUEST, Ordering::AcqRel);
         connection.used.store(true, Ordering::Release);
         Self {
             connection,
-            stream: false,
+            counted: REQUEST,
         }
     }
 
+    /// Its response is an event stream. Called at most once.
     fn is_stream(&mut self) {
-        self.stream = true;
-        self.connection.streams.fetch_add(1, Ordering::AcqRel);
+        self.counted = STREAM;
+        self.connection
+            .in_progress
+            .fetch_add(STREAM - REQUEST, Ordering::AcqRel);
     }
 }
 
 impl Drop for RequestInProgress {
     fn drop(&mut self) {
-        // The request first: `requests < streams` reads as streaming, never
-        // as a busy connection that nothing would ever finish.
-        self.connection.requests.fetch_sub(1, Ordering::AcqRel);
-        if self.stream {
-            self.connection.streams.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.connection
+            .in_progress
+            .fetch_sub(self.counted, Ordering::AcqRel);
     }
 }
 
@@ -357,29 +366,45 @@ impl ConsoleServer {
     }
 
     /// Step 1: ask clients to stop reusing connections, and wait for what was
-    /// open when this was called. Everything new is still answered.
+    /// open when this was called. Everything new is still answered. Takes no
+    /// longer than [`ExitBounds::settling`].
     pub(crate) async fn settle(&self, bounds: &ExitBounds) {
         self.shared.enter(Phase::Draining);
-        let mut open = self.shared.connections().clone();
+        // Each with the moment it was first seen idle. A response that began
+        // before this call did not ask its client to let the connection go, so
+        // the client keeps it for reuse from when that response ended.
+        let mut open: Vec<(Weak<Connection>, Option<Instant>)> = self
+            .shared
+            .connections()
+            .iter()
+            .map(|connection| (connection.clone(), None))
+            .collect();
         let started = Instant::now();
         loop {
-            let (mut busy, mut idle) = (Vec::new(), 0usize);
-            open.retain(|connection| {
+            let (mut busy, mut idle_done) = (Vec::new(), true);
+            open.retain_mut(|(connection, idle_since)| {
                 let Some(connection) = connection.upgrade() else {
                     return false;
                 };
                 match connection.activity() {
-                    Activity::Busy => busy.push(connection),
+                    Activity::Busy => {
+                        *idle_since = None;
+                        busy.push(connection);
+                    }
+                    Activity::Streaming => *idle_since = None,
                     // An HTTP/2 client was told to go away and does not have
                     // to close anything.
-                    Activity::Idle if !connection.http2.load(Ordering::Acquire) => idle += 1,
-                    Activity::Idle | Activity::Streaming => {}
+                    Activity::Idle if connection.http2.load(Ordering::Acquire) => {}
+                    Activity::Idle => {
+                        let since = idle_since.get_or_insert_with(Instant::now);
+                        idle_done &= since.elapsed() >= bounds.idle;
+                    }
                 }
                 true
             });
             let waited = started.elapsed();
             let requests_done = busy.is_empty() || waited >= bounds.requests;
-            let idle_done = idle == 0 || waited >= bounds.idle;
+            let idle_done = idle_done || waited >= bounds.settling();
             if requests_done && idle_done {
                 if !busy.is_empty() {
                     info!(

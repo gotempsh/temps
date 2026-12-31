@@ -41,6 +41,7 @@ use init::initialize_plugins;
 use nodes::start_node_control;
 use plugins::{register_plugins, PluginInputs};
 use router::{build_router, ConsoleRouters, RouterInputs};
+pub(in crate::commands::serve) use serve::LISTENERS_RELEASED_WITHIN;
 use serve::{serve, ServeInputs};
 use traefik_adapters::{AlarmServiceDriftSink, TraefikTlsProvisioner};
 use validate::validate_deps;

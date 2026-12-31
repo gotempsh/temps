@@ -60,20 +60,23 @@ impl std::fmt::Display for ExitCause {
 /// Shared by everything in the process that serves. Clones share one state.
 #[derive(Debug, Clone)]
 pub(crate) struct ExitSignal {
-    update: Arc<watch::Sender<Option<ExitCause>>>,
+    /// The first thing that asked for the exit. It stays, so whoever starts
+    /// to wait later learns it as well: a signal reaches only those who wait
+    /// when it arrives.
+    cause: Arc<watch::Sender<Option<ExitCause>>>,
+    /// The exit status an update asked for, also when a signal came first.
+    update_code: Arc<OnceLock<i32>>,
     /// Held by the console while it serves, so the proxy in the same process
     /// can go on serving applications until the console is done.
     console: ReleaseSignal,
-    /// What [`ExitSignal::requested`] first resolved with.
-    cause: Arc<OnceLock<ExitCause>>,
 }
 
 impl ExitSignal {
     pub(crate) fn new() -> Self {
         Self {
-            update: Arc::new(watch::channel(None).0),
+            cause: Arc::new(watch::channel(None).0),
+            update_code: Arc::new(OnceLock::new()),
             console: ReleaseSignal::pending(),
-            cause: Arc::new(OnceLock::new()),
         }
     }
 
@@ -83,24 +86,40 @@ impl ExitSignal {
     /// process that is not serving yet has nothing to finish, and SIGTERM
     /// ends it at once as it always did.
     pub(crate) async fn requested(&self) -> ExitCause {
-        let mut update = self.update.subscribe();
-        let update = async {
+        let mut published = self.cause.subscribe();
+        let published = async {
             loop {
-                if let Some(cause) = *update.borrow_and_update() {
+                if let Some(cause) = *published.borrow_and_update() {
                     return cause;
                 }
-                if update.changed().await.is_err() {
+                if published.changed().await.is_err() {
                     // Unreachable while `self` holds the sender.
                     std::future::pending::<()>().await;
                 }
             }
         };
-        let cause = tokio::select! {
-            cause = update => cause,
-            () = interrupted() => ExitCause::Interrupt,
-            () = terminated() => ExitCause::Terminate,
-        };
-        *self.cause.get_or_init(|| cause)
+        tokio::select! {
+            cause = published => cause,
+            () = interrupted() => self.publish(ExitCause::Interrupt),
+            () = terminated() => self.publish(ExitCause::Terminate),
+        }
+    }
+
+    /// Tell everyone who waits, now or later, to leave because of `cause`,
+    /// unless something asked before. Returns the cause that stands.
+    fn publish(&self, cause: ExitCause) -> ExitCause {
+        let mut stands = cause;
+        self.cause.send_if_modified(|published| match published {
+            Some(earlier) => {
+                stands = *earlier;
+                false
+            }
+            None => {
+                *published = Some(cause);
+                true
+            }
+        });
+        stands
     }
 
     /// Leave for the supervisor to start the replaced binary: ask everything
@@ -109,7 +128,8 @@ impl ExitSignal {
     /// Returns only if the graceful exit did not end the process in time; the
     /// caller must then end it.
     pub(crate) async fn exit_for_update(&self, code: i32) {
-        self.update.send_replace(Some(ExitCause::Update { code }));
+        self.update_code.get_or_init(|| code);
+        self.publish(ExitCause::Update { code });
         tokio::time::sleep(UPDATE_EXIT_DEADLINE).await;
         warn!(
             timeout_secs = UPDATE_EXIT_DEADLINE.as_secs(),
@@ -119,10 +139,7 @@ impl ExitSignal {
 
     /// The exit status an update asked for, if one did.
     fn update_exit_code(&self) -> Option<i32> {
-        match *self.update.borrow() {
-            Some(ExitCause::Update { code }) => Some(code),
-            _ => None,
-        }
+        self.update_code.get().copied()
     }
 
     /// The last thing `temps serve` does: end `runtime` and return `result`,
@@ -145,11 +162,8 @@ impl ExitSignal {
             );
             std::process::exit(code);
         }
-        if self
-            .cause
-            .get()
-            .is_some_and(|cause| cause.expects_successor())
-        {
+        let cause = *self.cause.borrow();
+        if cause.is_some_and(ExitCause::expects_successor) {
             runtime.shutdown_background();
         } else {
             runtime.shutdown_timeout(BLOCKING_WORK_TIMEOUT);
@@ -227,6 +241,31 @@ mod tests {
             .await
             .expect("the deadline must end the wait")
             .unwrap();
+    }
+
+    /// The signal itself is gone by the time a listener that starts late asks.
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_reaches_whoever_starts_to_wait_after_it() {
+        for cause in [ExitCause::Terminate, ExitCause::Interrupt] {
+            let exit = ExitSignal::new();
+            assert_eq!(exit.publish(cause), cause);
+
+            let late = tokio::time::timeout(Duration::from_secs(1), exit.clone().requested())
+                .await
+                .expect("the exit was asked for already");
+            assert_eq!(late, cause);
+            assert_eq!(exit.update_exit_code(), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_after_a_signal_still_sets_the_exit_status() {
+        let exit = ExitSignal::new();
+        exit.publish(ExitCause::Terminate);
+        exit.exit_for_update(75).await;
+
+        assert_eq!(exit.requested().await, ExitCause::Terminate);
+        assert_eq!(exit.update_exit_code(), Some(75));
     }
 
     #[tokio::test]

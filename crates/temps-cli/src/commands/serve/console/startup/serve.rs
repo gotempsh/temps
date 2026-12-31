@@ -28,6 +28,32 @@ pub(super) struct ServeInputs {
 /// then they send after the restart.
 const SERVICES_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long sealing the log heads may take. What is not sealed by then stays
+/// in the WAL.
+const LOG_SEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The most [`Leaving::run`] takes in a handoff, from the release of the
+/// listeners to the end of the background services: its steps that run side by
+/// side, then the two that follow one another.
+pub(in crate::commands::serve) const LISTENERS_RELEASED_WITHIN: std::time::Duration = longest([
+    ExitBounds::RESTART.settling(),
+    LOG_SEAL_TIMEOUT,
+    CLOUD_ENROLLMENT_SHUTDOWN_GRACE,
+])
+.saturating_add(ExitBounds::RESTART.late_requests)
+.saturating_add(SERVICES_STOP_TIMEOUT);
+
+const fn longest(durations: [std::time::Duration; 3]) -> std::time::Duration {
+    let [mut longest, second, third] = durations;
+    if second.as_nanos() > longest.as_nanos() {
+        longest = second;
+    }
+    if third.as_nanos() > longest.as_nanos() {
+        longest = third;
+    }
+    longest
+}
+
 /// Start the platform-console listener when configured, hand the console
 /// router to the console-proxy dispatcher and the API to external plugins,
 /// then bind the public-only, public and admin listeners, flip `/readyz` and
@@ -320,11 +346,12 @@ impl Leaving {
                 (ExitBounds::RESTART, false)
             }
         };
-        // Everything slow happens while the console still answers: from `close`
-        // on, new requests wait for the next process.
+        // Everything slow happens while the console still answers, and side by
+        // side: from `close` on, new requests wait for the next process, and a
+        // handoff gives all of this one deadline ([`LISTENERS_RELEASED_WITHIN`]).
         tokio::join!(
+            self.server.settle(&bounds),
             async {
-                self.server.settle(&bounds).await;
                 if let Some(writer) = self.log_writer {
                     seal_log_heads(&writer).await;
                 }
@@ -362,9 +389,12 @@ impl Leaving {
 }
 
 async fn seal_log_heads(writer: &Arc<temps_log_aggregator::ChunkWriterService>) {
-    match tokio::time::timeout(std::time::Duration::from_secs(20), writer.flush_all()).await {
+    match tokio::time::timeout(LOG_SEAL_TIMEOUT, writer.flush_all()).await {
         Ok(()) => info!("Log heads sealed"),
-        Err(_) => warn!("Sealing log heads exceeded 20s; unsealed lines stay in the WAL"),
+        Err(_) => warn!(
+            timeout_secs = LOG_SEAL_TIMEOUT.as_secs(),
+            "Sealing log heads took too long; unsealed lines stay in the WAL"
+        ),
     }
 }
 

@@ -224,7 +224,7 @@ use security_headers::{mark_served_by_proxy, strip_proxy_owned_response_headers}
 use temps_core::probe_auth::ResponseSource;
 pub use timeouts::CONSOLE_POOL_IDLE_TIMEOUT;
 use timeouts::{
-    control_plane_address, resolve_customer_io_timeout, upstream_idle_timeout, upstream_io_timeout,
+    resolve_customer_io_timeout, upstream_idle_timeout, upstream_io_timeout, ControlPlaneAddresses,
     TimeoutTrafficKind,
 };
 use visitor::{get_session_cookie_name, get_visitor_cookie_name};
@@ -688,6 +688,8 @@ impl ProxyContext {
 /// Main load balancer proxy implementation using traits
 pub struct LoadBalancer {
     upstream_resolver: Arc<dyn UpstreamResolver>,
+    /// Which peers are this instance's console.
+    control_plane: ControlPlaneAddresses,
     proxy_log_handle: ProxyLogBatchHandle,
     tracking_handle: TrackingBatchHandle,
     project_context_resolver: Arc<dyn ProjectContextResolver>,
@@ -1044,6 +1046,10 @@ impl LoadBalancer {
         disable_https_redirect: bool,
     ) -> Self {
         Self {
+            control_plane: ControlPlaneAddresses::resolve(
+                upstream_resolver.console_address(),
+                upstream_resolver.console_ingress_address(),
+            ),
             upstream_resolver,
             proxy_log_handle,
             tracking_handle,
@@ -1356,8 +1362,7 @@ impl LoadBalancer {
         let Some(upstream) = ctx.upstream_host.as_deref() else {
             return ResponseSource::Platform;
         };
-        let console = upstream == self.upstream_resolver.console_address()
-            || self.upstream_resolver.console_ingress_address() == Some(upstream)
+        let console = self.control_plane.contains(upstream)
             || (ctx.project.is_none() && crate::services::is_internal_dns_sync_path(&ctx.path));
         if !console && ctx.preview_route.is_none() {
             return ResponseSource::Application;
@@ -4826,15 +4831,10 @@ impl ProxyHttp for LoadBalancer {
         // Console APIs (including flag snapshots) depend on conditional reads.
         // Exempt only their resolved listener, never a client-selected path:
         // an app's /api routes still need the privacy refresh.
-        let console_bound = ctx.upstream_host.as_deref().is_some_and(|peer| {
-            !peer.is_empty()
-                && peer
-                    == control_plane_address(
-                        peer,
-                        self.upstream_resolver.console_address(),
-                        self.upstream_resolver.console_ingress_address(),
-                    )
-        });
+        let console_bound = ctx
+            .upstream_host
+            .as_deref()
+            .is_some_and(|peer| self.control_plane.contains(peer));
         if !self.expose_platform_identity()
             && !console_bound
             && matches!(
@@ -5112,17 +5112,8 @@ impl ProxyHttp for LoadBalancer {
         // server-side — the import completes, but the browser sees a 503
         // and the user has no way to know it worked.
         let peer_address = peer.address().to_string();
-        let control_plane = control_plane_address(
-            &peer_address,
-            self.upstream_resolver.console_address(),
-            self.upstream_resolver.console_ingress_address(),
-        );
-        let io_timeout = upstream_io_timeout(
-            &peer_address,
-            control_plane,
-            is_websocket,
-            customer_io_timeout,
-        );
+        let to_control_plane = self.control_plane.contains(&peer_address);
+        let io_timeout = upstream_io_timeout(to_control_plane, is_websocket, customer_io_timeout);
 
         // Configure upstream connection options. `io_timeout` is the
         // project/environment-configured (or global-default) value for this
@@ -5137,7 +5128,7 @@ impl ProxyHttp for LoadBalancer {
         peer.options.write_timeout = io_timeout;
         // Close idle pooled connections after the same window to avoid stale
         // keep-alive reuse, and those to the console sooner than it does.
-        peer.options.idle_timeout = upstream_idle_timeout(&peer_address, control_plane, io_timeout);
+        peer.options.idle_timeout = upstream_idle_timeout(to_control_plane, io_timeout);
         // A replica's node that dies sends no reset: without this a pooled
         // connection to it, and a request written on one, waits until the
         // node is marked offline. Keep-alive and the user timeout find the

@@ -35,34 +35,61 @@ pub(super) const CONSOLE_IO_TIMEOUT_SECS: u64 = 3600;
 /// would fail.
 pub const CONSOLE_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// How long an idle connection to `peer_addr` stays in the pool: a short time
-/// for the console, whose process restarts on its own
-/// ([`CONSOLE_POOL_IDLE_TIMEOUT`]), and the I/O timeout for everything else.
+/// How long an idle connection stays in the pool: a short time for one to the
+/// console, whose process restarts on its own ([`CONSOLE_POOL_IDLE_TIMEOUT`]),
+/// and the I/O timeout for everything else.
 pub(super) fn upstream_idle_timeout(
-    peer_addr: &str,
-    control_plane_addr: &str,
+    to_control_plane: bool,
     io_timeout: Option<std::time::Duration>,
 ) -> Option<std::time::Duration> {
-    if !control_plane_addr.is_empty() && peer_addr == control_plane_addr {
+    if to_control_plane {
         Some(CONSOLE_POOL_IDLE_TIMEOUT)
     } else {
         io_timeout
     }
 }
 
-/// The control-plane listener `peer_addr` belongs to, for timeout purposes.
+/// The addresses of this instance's console, as a request's peer is written.
 ///
-/// The public-only listener (ADR-051) is the same console process as
-/// `console_addr`, so a request routed there gets the console's fixed
-/// timeout rather than whatever customer traffic is configured to use.
-pub(super) fn control_plane_address<'a>(
-    peer_addr: &str,
-    console_addr: &'a str,
-    ingress_addr: Option<&'a str>,
-) -> &'a str {
-    match ingress_addr {
-        Some(ingress) if !ingress.is_empty() && peer_addr == ingress => ingress,
-        _ => console_addr,
+/// The public-only listener (ADR-051) is the same console process as the
+/// console address, so both are in here.
+///
+/// A peer has the address its connection is made to, while an operator may
+/// have configured a name (`localhost:8081`) or another spelling of an IPv6
+/// address. Names are looked up once, when the proxy starts: a request only
+/// compares strings.
+#[derive(Debug, Default)]
+pub(super) struct ControlPlaneAddresses(Vec<String>);
+
+impl ControlPlaneAddresses {
+    pub(super) fn resolve(console_addr: &str, ingress_addr: Option<&str>) -> Self {
+        let mut known = Vec::new();
+        // Resolvers without a console have an empty address, which no peer
+        // may match.
+        let configured = [Some(console_addr), ingress_addr]
+            .into_iter()
+            .flatten()
+            .filter(|address| !address.is_empty());
+        for address in configured {
+            known.push(address.to_string());
+            match std::net::ToSocketAddrs::to_socket_addrs(address) {
+                Ok(resolved) => known.extend(resolved.map(|address| address.to_string())),
+                Err(error) => tracing::warn!(
+                    %address,
+                    %error,
+                    "Could not look up the console's address when the proxy started. Until the \
+                     proxy restarts, requests to it get the timeouts of application traffic"
+                ),
+            }
+        }
+        known.sort_unstable();
+        known.dedup();
+        Self(known)
+    }
+
+    /// Whether `peer_addr`, from `HttpPeer::address`, is the console.
+    pub(super) fn contains(&self, peer_addr: &str) -> bool {
+        self.0.iter().any(|known| known == peer_addr)
     }
 }
 
@@ -70,13 +97,11 @@ pub(super) fn control_plane_address<'a>(
 /// what customer app traffic is configured to use — a `None` (no timeout)
 /// resolved for customer traffic must never leak into the console path.
 pub(super) fn upstream_io_timeout(
-    peer_addr: &str,
-    console_addr: &str,
+    to_control_plane: bool,
     is_websocket: bool,
     default_timeout: Option<std::time::Duration>,
 ) -> Option<std::time::Duration> {
-    let is_console = !console_addr.is_empty() && peer_addr == console_addr;
-    if is_console && !is_websocket {
+    if to_control_plane && !is_websocket {
         Some(std::time::Duration::from_secs(CONSOLE_IO_TIMEOUT_SECS))
     } else {
         default_timeout
@@ -318,35 +343,81 @@ mod upstream_io_timeout_tests {
     use super::*;
     use std::time::Duration;
 
-    /// Regression test: POST /api/imports/execute (and any other
-    /// long-running console/control-plane call) used to be RST'd at the
-    /// 60s hot-path default before the handler finished — the import would
-    /// complete successfully server-side while the browser saw a 503 with
-    /// no way to tell the user it actually worked.
+    fn upstream_io_timeout(
+        peer: &str,
+        console: &str,
+        is_websocket: bool,
+        default_timeout: Option<Duration>,
+    ) -> Option<Duration> {
+        let to_control_plane = ControlPlaneAddresses::resolve(console, None).contains(peer);
+        super::upstream_io_timeout(to_control_plane, is_websocket, default_timeout)
+    }
+
+    /// The address a request to `configured` connects to, as the proxy sees it.
+    fn peer(configured: &str) -> String {
+        use pingora_core::upstreams::peer::{HttpPeer, Peer};
+        HttpPeer::new(configured, false, String::new())
+            .address()
+            .to_string()
+    }
+
+    /// A peer never has the name or the spelling an operator configured.
+    #[test]
+    fn the_console_is_recognised_however_its_address_is_written() {
+        for configured in [
+            "127.0.0.1:8081",
+            "localhost:8081",
+            "[0:0:0:0:0:0:0:1]:8081",
+            "[::1]:8081",
+        ] {
+            let console = ControlPlaneAddresses::resolve(configured, None);
+            assert!(console.contains(&peer(configured)), "{configured}");
+            let ingress = ControlPlaneAddresses::resolve("192.0.2.1:8081", Some(configured));
+            assert!(ingress.contains(&peer(configured)), "{configured}");
+            assert!(ingress.contains("192.0.2.1:8081"));
+            assert!(!console.contains("127.0.0.1:8082"), "{configured}");
+            assert!(!console.contains("192.0.2.7:8081"), "{configured}");
+        }
+    }
+
+    #[test]
+    fn no_console_address_matches_no_peer() {
+        for none in [
+            ControlPlaneAddresses::resolve("", None),
+            ControlPlaneAddresses::resolve("", Some("")),
+        ] {
+            assert!(!none.contains(""));
+            assert!(!none.contains("127.0.0.1:8081"));
+        }
+    }
+
     #[test]
     fn an_idle_connection_to_the_console_is_let_go_before_a_restart_closes_it() {
         let (console, ingress) = ("127.0.0.1:8081", "127.0.0.1:8082");
+        let control_plane = ControlPlaneAddresses::resolve(console, Some(ingress));
+        let idle_timeout =
+            |peer, io_timeout| upstream_idle_timeout(control_plane.contains(peer), io_timeout);
         let io_timeout = Some(Duration::from_secs(CONSOLE_IO_TIMEOUT_SECS));
         for peer in [console, ingress] {
             assert_eq!(
-                upstream_idle_timeout(
-                    peer,
-                    control_plane_address(peer, console, Some(ingress)),
-                    io_timeout
-                ),
+                idle_timeout(peer, io_timeout),
                 Some(CONSOLE_POOL_IDLE_TIMEOUT),
                 "{peer}"
             );
         }
         // An application's connections keep what is configured for it.
         assert_eq!(
-            upstream_idle_timeout("10.0.0.9:3000", console, Some(Duration::from_secs(60))),
+            idle_timeout("10.0.0.9:3000", Some(Duration::from_secs(60))),
             Some(Duration::from_secs(60))
         );
-        assert_eq!(upstream_idle_timeout("10.0.0.9:3000", console, None), None);
-        assert_eq!(upstream_idle_timeout("", "", None), None);
+        assert_eq!(idle_timeout("10.0.0.9:3000", None), None);
     }
 
+    /// Regression test: POST /api/imports/execute (and any other
+    /// long-running console/control-plane call) used to be RST'd at the
+    /// 60s hot-path default before the handler finished — the import would
+    /// complete successfully server-side while the browser saw a 503 with
+    /// no way to tell the user it actually worked.
     #[test]
     fn console_traffic_gets_the_extended_timeout() {
         let console = "10.0.0.5:8081";
