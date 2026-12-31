@@ -288,6 +288,7 @@ pub mod visitor_identity_source;
 pub mod error_alert_fires;
 pub mod error_alert_rules;
 pub mod error_events;
+pub mod error_group_environments;
 pub mod error_groups;
 pub mod error_inbound_filters;
 pub mod error_releases;

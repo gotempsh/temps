@@ -17547,3 +17547,129 @@ async fn test_email_domain_trust_starts_unconfirmed_and_changes_no_status() -> a
     }
     Ok(())
 }
+
+/// The environments of the groups stored before the upgrade are found from
+/// their events, compressed chunks included, and marked as backfilled.
+#[tokio::test]
+async fn test_error_group_environments_are_backfilled_and_reverse() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            // Only a missing Docker skips the test; any other startup failure
+            // is a broken setup and must stay visible.
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping error group environments migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261231_000001_create_error_group_environments";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    // Group 1 started in internal and reached production in a chunk that is
+    // compressed below; group 2's events are gone; group 3 has no
+    // environment. The last three events are orphans, as real installs hold
+    // them: of a missing group, a missing environment and another project's.
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, \
+           preset, created_at, updated_at) \
+         SELECT n, 'Project ' || n, 'project-' || n, 'repo', 'owner', '/', 'main', 'nextjs', \
+           NOW(), NOW() FROM generate_series(9001, 9002) n; \
+         INSERT INTO environments (id, name, slug, subdomain, host, upstreams, project_id, \
+           is_preview, created_at, updated_at) \
+         SELECT e.id, e.name, e.name, e.name || e.id, e.name || e.id, '[]'::json, e.project, \
+           FALSE, NOW(), NOW() \
+         FROM (VALUES (9101, 'internal', 9001), (9102, 'production', 9001), \
+                      (9103, 'production', 9002)) e(id, name, project); \
+         INSERT INTO error_groups (id, title, error_type, first_seen, last_seen, total_count, \
+           status, project_id, environment_id, created_at, updated_at) \
+         SELECT g.id, 'TypeError', 'TypeError', '2026-11-01T00:00:00Z', NOW(), 1, 'unresolved', \
+           9001, g.environment, NOW(), NOW() \
+         FROM (VALUES (9201, 9101), (9202, 9102), (9203, NULL)) g(id, environment); \
+         SET session_replication_role = replica; \
+         INSERT INTO error_events (error_group_id, project_id, environment_id, fingerprint_hash, \
+           timestamp, exception_type, source, created_at) \
+         SELECT e.grp, e.project, e.environment, 'fp', e.at::timestamptz, 'TypeError', 'test', \
+           NOW() \
+         FROM (VALUES (9201, 9001, 9101, '2026-11-01T00:00:00Z'), \
+                      (9201, 9001, 9102, '2026-11-02T00:00:00Z'), \
+                      (9201, 9001, 9102, '2026-12-28T00:00:00Z'), \
+                      (9203, 9001, NULL, '2026-12-28T00:00:00Z'), \
+                      (9299, 9001, 9102, '2026-12-28T00:00:00Z'), \
+                      (9201, 9001, 9199, '2026-12-28T00:00:00Z'), \
+                      (9201, 9002, 9103, '2026-12-28T00:00:00Z')) e(grp, project, environment, at); \
+         SET session_replication_role = DEFAULT; \
+         SELECT compress_chunk(c) FROM show_chunks('error_events', older_than => \
+           '2026-12-01T00:00:00Z'::timestamptz) c",
+    )
+    .await?;
+
+    let pairs = || async {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT error_group_id, environment_id, to_char(first_seen AT TIME ZONE 'UTC', \
+               'YYYY-MM-DD') AS first_seen, backfilled \
+             FROM error_group_environments ORDER BY 1, 2"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "error_group_id")?,
+                row.try_get::<i32>("", "environment_id")?,
+                row.try_get::<String>("", "first_seen")?,
+                row.try_get::<bool>("", "backfilled")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, sea_orm::DbErr>>()
+    };
+    let expected = [
+        (9201, 9101, "2026-11-01".to_string(), true),
+        (9201, 9102, "2026-11-02".to_string(), true),
+        (9202, 9102, "2026-11-01".to_string(), true),
+    ];
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(pairs().await?, expected);
+
+    Migrator::down(&db, Some(1)).await?;
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(
+        pairs().await?,
+        expected,
+        "running it again rebuilds the rows"
+    );
+
+    // The rows go with their environment and with their group.
+    db.execute_unprepared(
+        "DELETE FROM environments WHERE id = 9101; DELETE FROM error_groups WHERE id = 9202",
+    )
+    .await?;
+    assert_eq!(pairs().await?, expected[1..2]);
+    Ok(())
+}

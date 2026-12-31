@@ -642,7 +642,7 @@ impl ErrorTrackingService {
             .finish_event(
                 &facts,
                 outcome,
-                crate::services::error_alert_service::LaterInBatch::default(),
+                ingest::Later::default(),
                 &mut ingest::FinishMemo::default(),
             )
             .await)

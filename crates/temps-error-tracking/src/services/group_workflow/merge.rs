@@ -9,12 +9,14 @@
 //! because the surviving group adds the merged group's `total_count` and the
 //! merged group keeps it, which is precisely what unmerge reverses. Neither
 //! operation touches a group's status, so merging can never reopen an issue
-//! or fire a regression alert.
+//! or fire a regression alert. The environments a group was seen in follow
+//! the same rule: see [`super::super::group_environments`].
 
 use chrono::Utc;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
+use super::super::group_environments;
 use super::super::types::ErrorTrackingError;
 use super::GroupWorkflowService;
 
@@ -395,6 +397,7 @@ impl GroupWorkflowService {
                 )
             })?
             .try_get("", "id")?;
+        group_environments::copy_to_split(&tx, group_id, new_group_id).await?;
 
         let moved_fingerprints = tx
             .execute(Statement::from_sql_and_values(
