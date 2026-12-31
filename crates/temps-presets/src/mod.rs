@@ -1656,6 +1656,33 @@ fn detect_package_json_preset(content: &str) -> Option<(PresetType, &'static str
     ))
 }
 
+/// Whether `path` is a native Go route compiled by `next build`.
+fn is_next_go_route_file(path: &str) -> bool {
+    let name = file_name(path);
+    if name != "route.go" && name != "proxy.go" {
+        return false;
+    }
+    path == name || path.starts_with("app/") || path.starts_with("src/")
+}
+
+/// Whether the Next.js app rooted at `dir` has native Go routes: a `go.mod`
+/// in the app root and a `route.go` / `proxy.go` in the app tree.
+fn next_app_has_go_routes(dir: &str, files: &[String]) -> bool {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let go_mod = format!("{prefix}go.mod");
+    if !files.iter().any(|path| path == &go_mod) {
+        return false;
+    }
+    files
+        .iter()
+        .filter_map(|path| path.strip_prefix(&prefix))
+        .any(is_next_go_route_file)
+}
+
 /// Detect all presets in a file tree
 ///
 /// This function analyzes a complete file tree and identifies presets in different directories.
@@ -1734,6 +1761,14 @@ pub fn detect_presets_from_file_tree(files: &[String]) -> Vec<DetectedPreset> {
         }
 
         let mut detected = detect_all_presets_from_files(dir_files);
+        // A Next.js app's `go.mod` is build tooling for its Go routes, not a
+        // separate Go service to offer.
+        if detected.iter().any(|preset| preset.slug() == "nextjs")
+            && detected.iter().any(|preset| preset.slug() == "go")
+            && next_app_has_go_routes(dir, files)
+        {
+            detected.retain(|preset| preset.slug() != "go");
+        }
         // A static deployment of this directory would publish the PHP source
         // in its tree as text; build it with PHP instead.
         if php_source_dirs.contains(dir.as_str())
@@ -2419,6 +2454,57 @@ mod file_tree_detection_tests {
                 "deploy/bin/app.ts",
             ]),
             vec![pair("server", "go")]
+        );
+    }
+
+    /// A Next.js app with native Go routes is one Next app, not a Next app
+    /// plus a Go service.
+    #[test]
+    fn next_app_with_go_routes_is_only_a_next_app() {
+        for route in [
+            "route.go",
+            "app/route.go",
+            "app/api/hello/route.go",
+            "src/route.go",
+            "src/routes/health/proxy.go",
+        ] {
+            assert_eq!(
+                detect(&[
+                    "package.json",
+                    "next.config.ts",
+                    "go.mod",
+                    "go.sum",
+                    route,
+                ]),
+                vec![pair("./", "nextjs")],
+                "{route}"
+            );
+        }
+
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/go.mod",
+                "web/app/api/route.go",
+            ]),
+            vec![pair("web", "nextjs")]
+        );
+    }
+
+    /// A separate Go service is still its own app beside a Next app with Go routes.
+    #[test]
+    fn separate_go_service_beside_next_go_routes_is_still_offered() {
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/go.mod",
+                "web/app/api/route.go",
+                "server/go.mod",
+                "server/main.go",
+            ]),
+            vec![pair("server", "go"), pair("web", "nextjs")]
         );
     }
 
