@@ -337,10 +337,10 @@ export function PluginAiTools({
                       </Button>
                     ) : (
                       // A link, so it can be opened elsewhere or copied.
+                      // Following it here leaves the page and this dialog
+                      // with it; opened in another tab, the dialog stays.
                       <Button asChild variant="outline" size="sm">
-                        <Link to={connectUrl} onClick={() => setOpen(null)}>
-                          Connect agent
-                        </Link>
+                        <Link to={connectUrl}>Connect agent</Link>
                       </Button>
                     ))}
                 </div>

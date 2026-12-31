@@ -18,5 +18,8 @@ export function pluginServesMcpOptions(name: string) {
     // While the page is open, only a retry the reader presses asks again.
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
+    // Sent whatever the browser reports of its connection, which says
+    // little of an instance on the same machine or network.
+    networkMode: 'always',
   })
 }

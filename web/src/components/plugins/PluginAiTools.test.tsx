@@ -316,8 +316,10 @@ test('says coding agents use the tools too, and leads to connecting one', async 
   // A link: it can be opened in another tab, or its address copied.
   const connect = await view.findByRole('link', { name: 'Connect agent' })
   expect(connect.getAttribute('href')).toBe('/connect/reports')
-  fireEvent.click(connect)
-  await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())
+  // Opened in another tab, this page and its dialog stay as they are.
+  fireEvent.click(connect, { metaKey: true })
+  fireEvent.click(connect, { ctrlKey: true })
+  expect(view.getByRole('dialog')).toBeTruthy()
 })
 
 test('a choice that is not saved yet is not left behind for connecting an agent', async () => {

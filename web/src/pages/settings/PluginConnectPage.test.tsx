@@ -498,6 +498,26 @@ test('a browser that reports no connection does not keep the page waiting', asyn
   }
 })
 
+test('a read the plugin page left held back does not hold this page', async () => {
+  onlineManager.setOnline(false)
+  try {
+    const client = queries()
+    client.setQueryData(
+      pluginAiToolsOptions('reports').queryKey,
+      AI_TOOLS as never
+    )
+    const api = page({}, { client })
+    // What the plugin's header does when it shows: read its tools again.
+    void client.refetchQueries(pluginAiToolsOptions('reports'))
+    expect(
+      await screen.findByRole('radio', { name: 'Act on its own' })
+    ).toBeTruthy()
+    expect(api.called('GET', '/x/plugins/reports/ai-tools')).toBe(true)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
 test('with no connection the reads fail, and are said with a retry', async () => {
   onlineManager.setOnline(false)
   try {

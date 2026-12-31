@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { QueryClient } from '@tanstack/react-query'
+import { onlineManager, QueryClient } from '@tanstack/react-query'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import { pluginAiToolsOptions } from './usePluginAiTools'
 
@@ -28,6 +28,23 @@ test('reads the tools of the plugin named', async () => {
   expect(api.calls).toEqual([
     { method: 'GET', path: '/x/plugins/reports/ai-tools' },
   ])
+})
+
+test('the read is sent when the browser reports no connection', async () => {
+  const api = mockApi({
+    'GET /x/plugins/reports/ai-tools': () => jsonResponse(TOOLS),
+  })
+  onlineManager.setOnline(false)
+  try {
+    const client = queries()
+    const read = client.fetchQuery(pluginAiToolsOptions('reports'))
+    // Held back, it would never be sent and never end.
+    const held = new Promise((resolve) => setTimeout(resolve, 200, 'held'))
+    expect(await Promise.race([read, held])).toMatchObject({ enabled: true })
+    expect(api.calls).toHaveLength(1)
+  } finally {
+    onlineManager.setOnline(true)
+  }
 })
 
 test('a read that gets no answer in time fails, and the request is left', async () => {

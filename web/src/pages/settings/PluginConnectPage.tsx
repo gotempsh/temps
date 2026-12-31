@@ -28,14 +28,6 @@ import { useEffect } from 'react'
 import { Link, useParams } from 'react-router'
 
 /**
- * A browser that reports no connection holds a read back until it reports
- * one, and the page would wait with it. The instance is often on the same
- * machine or network and answers regardless, so the reads are sent: one
- * that cannot arrive fails, and is said with a retry like any other.
- */
-const READ_WHATEVER_THE_BROWSER_SAYS = 'always'
-
-/**
  * Give a coding agent one plugin's tools: what the agent may do, what is
  * missing on this instance for that, and the prompt that connects it.
  */
@@ -94,15 +86,10 @@ function PluginConnect({ name }: { name: string }) {
     refetchOnMount: 'always',
     // While the page is open, only a retry the reader presses reads again.
     refetchOnReconnect: false,
-    networkMode: READ_WHATEVER_THE_BROWSER_SAYS,
   })
   // Only a plugin that serves MCP itself gives an agent its tools directly.
   const named = connectsDirectly(name)
-  const serves = useQuery({
-    ...pluginServesMcpOptions(name),
-    enabled: named,
-    networkMode: READ_WHATEVER_THE_BROWSER_SAYS,
-  })
+  const serves = useQuery({ ...pluginServesMcpOptions(name), enabled: named })
   // The choice starts from what the plugin has, so it is not offered before
   // both answered for this visit: the header of the plugin's page shares the
   // tools read, and what it left, a failure or an older list, is not that.

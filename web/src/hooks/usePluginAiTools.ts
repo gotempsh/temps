@@ -27,5 +27,10 @@ export function pluginAiToolsOptions(
         })
       ).data,
     retry: false,
+    // A browser that reports no connection would hold the read back until
+    // it reports one, and whoever waits for it with it. The instance is
+    // often on the same machine or network and answers regardless, so the
+    // read is sent: one that cannot arrive fails like any other.
+    networkMode: 'always',
   })
 }
