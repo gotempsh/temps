@@ -127,7 +127,9 @@ export class EngagementTracker {
 
     const now = Date.now();
 
-    if (!this.isActive) {
+    // Engagement is paused before the first activity, after the inactivity
+    // timeout and after a switch to another window or tab.
+    if (this.lastEngagementStart === null) {
       this.isActive = true;
       this.lastEngagementStart = now;
       this.startHeartbeat();
@@ -151,10 +153,12 @@ export class EngagementTracker {
     }, this.inactivityTimeout);
   }
 
+  /** Add the time since the last call, so that no moment is counted twice. */
   private updateEngagementTime(): void {
     if (this.lastEngagementStart !== null) {
-      const currentEngagement = Date.now() - this.lastEngagementStart;
-      this.engagementTime += currentEngagement;
+      const now = Date.now();
+      this.engagementTime += now - this.lastEngagementStart;
+      this.lastEngagementStart = now;
     }
   }
 
@@ -206,10 +210,6 @@ export class EngagementTracker {
       this.basePath,
       this.ingestKey
     );
-
-    if (this.isActive && this.isVisible) {
-      this.lastEngagementStart = Date.now();
-    }
   }
 
   private handlePageLeave = (): void => {
