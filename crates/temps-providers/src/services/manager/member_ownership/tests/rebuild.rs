@@ -4,6 +4,7 @@
 //! What a cluster that is built, or built again, may put its members on: a name
 //! that nothing on the member's machine has, neither a container nor a volume.
 
+use super::super::super::cluster_lifecycle::ClusterRetryClaim;
 use super::super::super::cluster_restore::restore_seed_index;
 use super::super::super::cluster_superuser::SuperuserGate;
 use super::*;
@@ -819,6 +820,273 @@ async fn a_name_in_use_on_one_machine_is_free_on_another() {
 
     assert_eq!(ordinals, [0, 2, 1]);
     assert_eq!(taken, HashSet::from([(SHARED.to_string(), Some(3))]));
+}
+
+const VOLUME_ABSENT: (&str, &str) = (
+    "200 OK",
+    r#"{"success":true,"data":{"container_name":"x","container_id":null,"running":false,"health":null,"data_volume":"absent"},"error":null}"#,
+);
+
+/// Worker 3 may run on this very server, and its agent is too old to say whether a
+/// volume is left. The one this server has under number 1 keeps the number from
+/// both, whichever member is listed first. It does not once the agent says that
+/// the worker has none, nor where this server has a container of the name, which
+/// the worker would then have reported.
+#[tokio::test]
+async fn a_volume_here_may_be_the_one_of_a_worker_that_does_not_say() {
+    let here_first = [
+        placed("monitor", None),
+        placed("replica", None),
+        placed("primary", Some(3)),
+    ];
+    let worker_first = [
+        placed("monitor", None),
+        placed("primary", Some(3)),
+        placed("replica", None),
+    ];
+    for (members, agent_says, container_here, expected) in [
+        (&here_first, NOT_FOUND, false, [0, 2, 3]),
+        (&worker_first, NOT_FOUND, false, [0, 2, 3]),
+        (&here_first, VOLUME_ABSENT, false, [0, 2, 1]),
+        (&here_first, NOT_FOUND, true, [0, 2, 1]),
+    ] {
+        let Some(host) = Installation::new("a volume a worker may share").await else {
+            return;
+        };
+        if container_here {
+            host.container(SHARED, "operators-id", "something-else");
+        } else {
+            host.volume(SHARED);
+        }
+        let _worker = host.worker(move |_| agent_says).await;
+        let cluster = host.service("orders", "cluster", "creating").await;
+
+        let (ordinals, _) = host
+            .manager
+            .free_cluster_ordinals(cluster.id, "orders", members, &[])
+            .await
+            .expect("there are free names");
+
+        assert_eq!(
+            ordinals, expected,
+            "{members:?}, {agent_says:?}, a container here: {container_here}"
+        );
+    }
+}
+
+/// The same for a replica that is added, and for a monitor, which has no other
+/// name: the refusal says what would settle it.
+#[tokio::test]
+async fn a_worker_that_may_be_this_server_gets_no_member_on_a_volume_here() {
+    let Some(host) = Installation::new("adding beside a volume a worker may share").await else {
+        return;
+    };
+    host.volume(SHARED);
+    host.volume("postgres-orders-monitor");
+    let _worker = host.worker(|_| NOT_FOUND).await;
+    let mut request = creation("orders", "cluster");
+    request.members = ["monitor", "primary"]
+        .map(|role| placed(role, Some(3)))
+        .to_vec();
+
+    let refused = host
+        .manager
+        .create_service(request)
+        .await
+        .map(|service| service.status)
+        .expect_err("the monitor may start on old data");
+    let refused = refused.to_string();
+    for part in ["postgres-orders-monitor_data", "update that agent"] {
+        assert!(refused.contains(part), "{refused}");
+    }
+
+    let cluster = host.service("orders", "cluster", "running").await;
+    let ordinal = host
+        .manager
+        .next_member_ordinal(cluster.id, "orders", Some(3), &[])
+        .await
+        .expect("an ordinal");
+    assert_eq!(ordinal, 2);
+}
+
+/// Docker on this server does not answer about the volume, and the worker's agent
+/// cannot say: the name is not taken for free.
+#[tokio::test]
+async fn a_volume_neither_the_worker_nor_this_server_can_tell_stops_a_new_member() {
+    let Some(host) = Installation::new("a volume nobody can tell").await else {
+        return;
+    };
+    host.docker.respond(
+        Method::GET,
+        "/volumes/postgres-orders-1_data",
+        500,
+        json!({ "message": "the daemon is busy" }),
+    );
+    let _worker = host.worker(|_| NOT_FOUND).await;
+    let cluster = host.service("orders", "cluster", "running").await;
+
+    let refused = host
+        .manager
+        .next_member_ordinal(cluster.id, "orders", Some(3), &[])
+        .await
+        .expect_err("a volume may be left")
+        .to_string();
+
+    assert!(refused.contains("the daemon is busy"), "{refused}");
+    assert!(refused.contains("update that agent"), "{refused}");
+}
+
+/// A Retry moves the cluster from this server to such a worker. What its failed
+/// attempt left here goes first, so it does not keep the names from it.
+#[tokio::test]
+async fn a_retry_that_moves_to_a_worker_clears_its_own_volumes_here() {
+    let Some(host) = Installation::new("a Retry that moves to a worker").await else {
+        return;
+    };
+    for name in ["postgres-orders-monitor", SHARED] {
+        host.volume(name);
+        host.docker.respond(
+            Method::DELETE,
+            &format!("/volumes/{name}_data"),
+            204,
+            serde_json::Value::Null,
+        );
+    }
+    let _worker = host.worker(agent_without_containers).await;
+    let cluster = host.failed_cluster(1).await;
+
+    let moved = ["monitor", "primary"].map(|role| placed(role, Some(3)));
+    host.manager
+        .retry_cluster(cluster.id, &moved)
+        .await
+        .expect("the names are its own");
+    host.settled(cluster.id).await;
+
+    assert_eq!(
+        host.built(cluster.id).await,
+        ["postgres-orders-monitor", SHARED].map(|name| (name.to_string(), Some(3)))
+    );
+}
+
+/// Lets a worker's answer go on when it is dropped, also by a test that fails: the
+/// runtime waits for the thread the answer blocks.
+struct GoOn(Arc<AtomicBool>);
+
+impl Drop for GoOn {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// While a cluster is created, a Retry is refused, and what the creation was asked
+/// for stays: the creation would clear the list of the Retry with its own. Once it
+/// has failed, the Retry gets the cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_waits_for_the_creation_to_end() {
+    let Some(host) = Installation::new("a Retry during the creation").await else {
+        return;
+    };
+    let building = Arc::new(AtomicBool::new(false));
+    let go_on = GoOn(Arc::new(AtomicBool::new(false)));
+    let (is_building, may_go_on) = (building.clone(), go_on.0.clone());
+    let _worker = host
+        .worker(move |path| {
+            if path.ends_with("/postgres-orders-1/status") {
+                is_building.store(true, Ordering::SeqCst);
+                tokio::task::block_in_place(|| {
+                    while !may_go_on.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+            }
+            agent_without_containers(path)
+        })
+        .await;
+    let requested = ["monitor", "primary"].map(|role| placed(role, Some(3)));
+    let mut request = creation("orders", "cluster");
+    request.members = requested.to_vec();
+    let cluster = host.manager.create_service(request).await;
+    let cluster = cluster.expect("it is built in the background");
+    let wait_for = |done: Box<dyn Fn() -> bool>| async move {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the creation did not get there");
+    };
+    wait_for(Box::new(move || building.load(Ordering::SeqCst))).await;
+
+    let elsewhere = ["monitor", "primary"].map(|role| placed(role, None));
+    let retried = host.manager.retry_cluster(cluster.id, &elsewhere).await;
+    let kept = host.requested(cluster.id).await;
+    drop(go_on);
+    let refused = retried
+        .map(|service| service.status)
+        .expect_err("the creation still runs")
+        .to_string();
+    assert!(refused.contains("still being created"), "{refused}");
+    assert_eq!(kept, asked_for(&requested));
+
+    host.settled(cluster.id).await;
+    let on = |node_id| ["postgres-orders-monitor", SHARED].map(|name| (name.to_string(), node_id));
+    assert_eq!(host.built(cluster.id).await, on(Some(3)));
+    // It is `failed` a moment before the creation has ended.
+    let work = host.manager.cluster_work.clone();
+    wait_for(Box::new(move || work.build_of(cluster.id).is_none())).await;
+    host.manager
+        .retry_cluster(cluster.id, &elsewhere)
+        .await
+        .expect("nothing builds it any more");
+    host.settled(cluster.id).await;
+    assert_eq!(host.built(cluster.id).await, on(None));
+}
+
+/// The server stopped in the middle of a creation. The next process finds the
+/// cluster `creating`, and nothing there builds it: it can be retried, with the
+/// members it was asked for.
+#[tokio::test]
+async fn a_creation_that_a_restart_cut_off_can_be_retried() {
+    let Some(host) = Installation::new("a creation cut off by a restart").await else {
+        return;
+    };
+    let cluster = host.service("orders", "cluster", "creating").await;
+    let requested = [
+        placed("monitor", None),
+        placed("replica", None),
+        placed("primary", None),
+        placed("replica", None),
+    ];
+    host.ask_for(&cluster, &requested).await;
+    let _creation = ClusterRetryClaim::for_creation(&host.manager.cluster_work, cluster.id)
+        .expect("nothing else builds it");
+    let refused = host.manager.retry_cluster(cluster.id, &[]).await;
+    refused
+        .map(|service| service.status)
+        .expect_err("the creation still runs");
+
+    let restarted = ExternalServiceManager::new_with_handle(
+        host.manager.db.clone(),
+        host.manager.encryption_service.clone(),
+        host.manager.docker.clone(),
+        true,
+        host.manager.dns_registry.clone(),
+    );
+    restarted
+        .fail_interrupted_creations()
+        .await
+        .expect("the start-up sweep");
+    restarted
+        .retry_cluster(cluster.id, &[])
+        .await
+        .expect("no creation runs in this process");
+    host.settled(cluster.id).await;
+
+    assert_eq!(
+        host.built(cluster.id).await,
+        ["monitor", "1", "2", "3"].map(|member| (format!("postgres-orders-{member}"), None))
+    );
 }
 
 /// No member is the primary, and the monitor is listed second. It is created

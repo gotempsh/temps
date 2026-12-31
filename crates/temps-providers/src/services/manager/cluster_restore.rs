@@ -711,13 +711,11 @@ impl ExternalServiceManager {
             .ok_or_else(|| format!("service {} no longer exists", service.id))?;
         // A Retry records itself before it releases this lock, and keeps the
         // record until its rebuild ends: a restore admitted while it runs
-        // must not replace the members it is recreating. Dropping `txn`
-        // rolls it back.
-        if self.cluster_work.is_retrying(service.id) {
+        // must not replace the members it is recreating. The same goes for the
+        // cluster's creation. Dropping `txn` rolls it back.
+        if let Some(building) = self.cluster_work.build_of(service.id) {
             return Err(format!(
-                "a Retry is rebuilding cluster '{}'; nothing was removed. Run the restore again \
-                 once the Retry has finished",
-                service.name
+                "{building}; nothing was removed. Run the restore again once that has ended"
             ));
         }
         let current = service_members::Entity::find()
@@ -1648,7 +1646,7 @@ mod tests {
         assert!(reason.contains("nothing was removed"), "{reason}");
 
         drop(retry);
-        assert!(!manager.cluster_work.is_retrying(cluster_service().id));
+        assert_eq!(manager.cluster_work.build_of(cluster_service().id), None);
         manager
             .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
             .await

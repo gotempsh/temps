@@ -748,9 +748,11 @@ pub struct ClusterMemberRequest {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct RetryClusterRequest {
     /// Cluster member specifications (same format as create).
-    /// If omitted, the original member configuration is reconstructed from
-    /// the preserved service_members records, or, when none were recorded,
-    /// the default monitor + primary + replica layout is used.
+    /// If omitted, the cluster gets the members recorded for its failed
+    /// attempt. When it failed before any were recorded, it gets the members
+    /// that its creation or last retry asked for. Only when neither is known
+    /// is the default monitor + primary + replica layout used, on the control
+    /// plane.
     #[serde(default)]
     pub members: Vec<ClusterMemberRequest>,
 }

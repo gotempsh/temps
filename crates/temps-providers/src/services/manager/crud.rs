@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::cluster_lifecycle::{ClusterRetryClaim, ClusterWorkConflict};
 use super::deleted_members::LeftContainers;
 use super::member_ownership::MembersToDelete;
 use super::persistence::PublishedHostPorts;
@@ -247,10 +248,11 @@ impl ExternalServiceManager {
 
         let encryption = self.encryption_service.clone();
         let members = request.members.clone();
+        let cluster_work = self.cluster_work.clone();
         // Start transaction
-        let service = self
+        let (service, creation_claim) = self
             .db
-            .transaction::<_, external_services::Model, ExternalServiceError>(|txn| {
+            .transaction::<_, _, ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     reserve_names_of_new(txn, &encryption, &request).await?;
                     // Create service record with encrypted config
@@ -285,7 +287,14 @@ impl ExternalServiceManager {
                     super::server_tls::record_initial_tls_mode(txn, service.id, default_tls_mode)
                         .await?;
 
-                    Ok(service)
+                    // Before anybody can see the cluster, so that no Retry
+                    // starts beside its creation.
+                    let creation_claim = (service.topology == "cluster")
+                        .then(|| ClusterRetryClaim::for_creation(&cluster_work, service.id))
+                        .transpose()
+                        .map_err(ClusterWorkConflict::refusing_retry)?;
+
+                    Ok((service, creation_claim))
                 })
             })
             .await
@@ -309,6 +318,8 @@ impl ExternalServiceManager {
             let service_id = service.id;
 
             tokio::spawn(async move {
+                // Held until the creation ended and its result is stored.
+                let _creation_claim = creation_claim;
                 let result = manager.initialize_cluster(service_id, &members).await;
 
                 match result {
