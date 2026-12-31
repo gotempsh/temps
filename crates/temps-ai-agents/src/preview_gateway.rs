@@ -51,7 +51,8 @@ pub use temps_sandbox_providers::preview_gateway::{GatewayName, PREVIEW_GATEWAY_
 use tracing::{debug, info, warn};
 
 use temps_sandbox_providers::docker_network_isolation::{
-    create_host_isolated_network, has_host_isolation, with_host_isolation,
+    create_host_isolated_network, has_host_isolation, missing_host_isolation_reason,
+    with_host_isolation,
 };
 #[cfg(test)]
 use temps_sandbox_providers::docker_network_isolation::{
@@ -1100,8 +1101,11 @@ async fn ensure_network(docker: &Docker, name: &str) -> Result<()> {
     };
     if !preview_gateway_network_matches_policy(&network) {
         let state = if created { "newly created" } else { "existing" };
+        let cause = missing_host_isolation_reason(network.options.as_ref())
+            .map(|cause| format!(": {cause}"))
+            .unwrap_or_default();
         return Err(anyhow!(
-            "{state} preview network {name} does not match the managed internal control policy"
+            "{state} preview network {name} does not match the managed internal control policy{cause}"
         ));
     }
     Ok(())

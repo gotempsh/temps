@@ -44,6 +44,21 @@ pub fn has_host_isolation(options: Option<&HashMap<String, String>>) -> bool {
     })
 }
 
+/// Why a network failed [`has_host_isolation`], for the operator: an engine
+/// that accepts the network but drops the option (Podman does) cannot keep
+/// sandboxes away from the host, whatever is retried.
+pub fn missing_host_isolation_reason(options: Option<&HashMap<String, String>>) -> Option<String> {
+    (!has_host_isolation(options)).then(|| {
+        format!(
+            "the container engine ignored the network options that keep sandboxes off the host \
+             ({BRIDGE_GATEWAY_MODE_IPV4_OPTION}={ISOLATED_GATEWAY_MODE} and \
+             {BRIDGE_INHIBIT_IPV4_OPTION}), as Podman does. Temps does not start sandboxes \
+             without them: run Temps with Docker Engine or another engine that applies them, by \
+             pointing DOCKER_HOST at its socket"
+        )
+    })
+}
+
 fn rejects_isolated_gateway_mode(error: &Error) -> bool {
     let Error::DockerResponseServerError {
         status_code: 400,
@@ -206,5 +221,24 @@ mod tests {
         ] {
             assert!(!has_host_isolation(Some(&options)));
         }
+    }
+
+    #[test]
+    fn a_dropped_isolation_option_names_the_engine_and_the_way_out() {
+        // What Podman reports for a network created with the option.
+        let reason = missing_host_isolation_reason(Some(&HashMap::new())).unwrap();
+        for part in [
+            BRIDGE_GATEWAY_MODE_IPV4_OPTION,
+            "Podman",
+            "Docker Engine",
+            "DOCKER_HOST",
+        ] {
+            assert!(reason.contains(part), "{part}: {reason}");
+        }
+        let isolated = with_host_isolation(request_with_existing_option());
+        assert_eq!(
+            missing_host_isolation_reason(isolated.options.as_ref()),
+            None
+        );
     }
 }
