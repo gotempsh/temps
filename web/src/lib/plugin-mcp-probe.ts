@@ -10,10 +10,10 @@ import { client } from '@/api/client/client.gen'
  * does before it creates a key (`apps/temps-cli/src/commands/mcp/plugin.ts`).
  *
  * The endpoint is the plugin's, not part of Temps's API, so no generated
- * function exists for it. The request goes to the generated client's
- * address with the generated client's `fetch`, and not through its request
- * method: that one follows redirects and reads the whole body of every
- * refusal, and what a plugin answers is read here to a limit.
+ * function exists for it. The request is the generated client's own, with
+ * its headers and interceptors, and two things of this question: a redirect
+ * is seen and not followed, and the body of a refusal is dropped before the
+ * client reads all of it. What a plugin answers is read here to a limit.
  */
 
 /** Most bytes read of the answer. */
@@ -108,6 +108,23 @@ function notAsked(status: number): Error {
 }
 
 /**
+ * The console's transport, without the body of a refusal: the client reads
+ * all of one to explain it, and here only its status is used.
+ */
+function withoutRefusalBody(send: typeof fetch): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await send(input, init)
+    if (response.ok || !response.body) return response
+    await response.body.cancel().catch(() => undefined)
+    return new Response(null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    })
+  }) as typeof fetch
+}
+
+/**
  * Asks the plugin. `false` is an answer: there is no such endpoint, it does
  * not answer MCP with tools, or it sits behind a redirect, which the CLI
  * refuses to follow with a key. A plugin that could not be asked throws, so
@@ -125,33 +142,34 @@ export async function pluginServesMcp(
   if (signal?.aborted) stop()
   signal?.addEventListener('abort', stop)
   try {
-    const send = client.getConfig().fetch ?? globalThis.fetch
-    const response = await send(
-      client.buildUrl({ url: '/x/{name}/mcp', path: { name } }),
-      {
-        method: 'POST',
-        // Seen, not followed.
-        redirect: 'manual',
-        signal: limit.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
+    const { response, error } = await client.post({
+      url: '/x/{name}/mcp',
+      path: { name },
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'temps-console', version: '1' },
         },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'temps-console', version: '1' },
-          },
-        }),
-      }
-    )
+      },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      // Seen, not followed.
+      redirect: 'manual',
+      signal: limit.signal,
+      // The answer is read below, to its limit.
+      parseAs: 'stream',
+      fetch: withoutRefusalBody(client.getConfig().fetch ?? globalThis.fetch),
+      throwOnError: false,
+    })
+    // Nothing answered: the plugin could not be reached, or was left.
+    if (!response) throw error
     if (response.ok) return await answersInitialize(response)
-    // Nothing of a refusal is read.
-    await response.body?.cancel().catch(() => undefined)
     const redirected =
       response.type === 'opaqueredirect' ||
       (response.status >= 300 && response.status < 400)

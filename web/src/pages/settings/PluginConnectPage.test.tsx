@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import {
   cleanup,
   fireEvent,
@@ -277,6 +281,9 @@ test('AI access that could not be read is said, and read again from here', async
   })
   // Not known is not allowed, and is no reason to withhold the prompt.
   expect(await prompt()).toContain('--plugin reports')
+  // Said whatever is chosen: where the page starts depends on that read.
+  expect(chosen('Act on its own')).toBe('true')
+  expect(screen.getByText("This plugin's AI access unavailable")).toBeTruthy()
   fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
   const retry = await screen.findByRole('button', { name: /retry/i })
   broken = false
@@ -410,6 +417,85 @@ test('a list the console still holds as fresh is read again, and the page does n
   expect(await prompt()).not.toContain('--write')
   expect(chosen('Look only')).toBe('true')
   expect(screen.getByText(/Every tool of this plugin only reads/)).toBeTruthy()
+})
+
+test('a list kept from before a read that failed is not shown as what the plugin has', async () => {
+  const client = queries()
+  // What the plugin's header read, before an update reset its access.
+  client.setQueryData(
+    pluginAiToolsOptions('reports').queryKey,
+    AI_TOOLS as never
+  )
+  let down = true
+  page(
+    {
+      'GET /x/plugins/reports/ai-tools': () =>
+        down
+          ? jsonResponse({ title: 'Unavailable' }, 503)
+          : jsonResponse({ ...AI_TOOLS, enabled: false }),
+    },
+    { client }
+  )
+  await prompt()
+  // The failure is said, with a way to read again, whatever is chosen.
+  expect(screen.getByText("This plugin's AI access unavailable")).toBeTruthy()
+  fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
+  expect(screen.getByText("This plugin's AI access unavailable")).toBeTruthy()
+  // Nothing is said of tools that were not read for this visit.
+  expect(screen.queryByText(/of its 3 tools/)).toBeNull()
+  down = false
+  fireEvent.click(screen.getByRole('button', { name: /retry/i }))
+  expect(
+    await screen.findByText('AI access is off for this plugin')
+  ).toBeTruthy()
+  expect(screen.getByText(/1 of its 3 tools/)).toBeTruthy()
+  expect(screen.queryByText("This plugin's AI access unavailable")).toBeNull()
+})
+
+test('a read that got no answer does not keep the page waiting', async () => {
+  page({
+    // As a read that ran out of time ends.
+    'GET /x/plugins/reports/ai-tools': () => {
+      throw new DOMException('The operation timed out', 'TimeoutError')
+    },
+  })
+  // The plugin answered for itself, so its own tools are offered.
+  expect(await prompt()).toContain('--plugin reports')
+  expect(screen.getByText("This plugin's AI access unavailable")).toBeTruthy()
+  expect(screen.getByRole('button', { name: /retry/i })).toBeTruthy()
+})
+
+test('nothing is read again behind the reader while the page is open', async () => {
+  let read = 0
+  const api = page({
+    'GET /x/plugins/reports/ai-tools': () => {
+      read++
+      // After the first read the plugin gained a tool that changes something.
+      return jsonResponse(
+        read === 1
+          ? {
+              ...AI_TOOLS,
+              tools: AI_TOOLS.tools.filter((tool) => tool.access === 'read'),
+            }
+          : AI_TOOLS
+      )
+    },
+  })
+  expect(await prompt()).not.toContain('--write')
+  expect(chosen('Look only')).toBe('true')
+  try {
+    onlineManager.setOnline(false)
+    onlineManager.setOnline(true)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  } finally {
+    onlineManager.setOnline(true)
+  }
+  expect(read).toBe(1)
+  expect(
+    api.calls.filter((call) => call.path === '/x/reports/mcp')
+  ).toHaveLength(1)
+  expect(chosen('Look only')).toBe('true')
+  expect(await prompt()).not.toContain('--write')
 })
 
 test('what an administrator read before is not shown to who signed in after', async () => {

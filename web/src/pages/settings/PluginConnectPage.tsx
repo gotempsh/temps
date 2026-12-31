@@ -84,6 +84,8 @@ function PluginConnect({ name }: { name: string }) {
     // Read for this visit even when the plugin's header read it a moment
     // ago: the page waits for a read of its own before it offers a choice.
     refetchOnMount: 'always',
+    // While the page is open, only a retry the reader presses reads again.
+    refetchOnReconnect: false,
   })
   // Only a plugin that serves MCP itself gives an agent its tools directly.
   const named = connectsDirectly(name)
@@ -91,7 +93,6 @@ function PluginConnect({ name }: { name: string }) {
   // The choice starts from what the plugin has, so it is not offered before
   // both answered for this visit: the header of the plugin's page shares the
   // tools read, and what it left, a failure or an older list, is not that.
-  // Asking again later leaves the page as it is.
   if (
     (isAdmin && !tools.isFetchedAfterMount) ||
     (named && !serves.isFetchedAfterMount)
@@ -102,8 +103,11 @@ function PluginConnect({ name }: { name: string }) {
       </div>
     )
   // An administrator's answer, kept from before the reader signed in, is
-  // not the reader's to see.
-  const known = isAdmin ? tools.data : undefined
+  // not the reader's to see. Nor is a list kept from before a read that
+  // failed: it may be another build's, so the tools are not known, and the
+  // failure is said whatever is chosen, since the start depends on them.
+  const unread = isAdmin && tools.isError
+  const known = isAdmin && !tools.isError ? tools.data : undefined
   const off = known !== undefined && !known.enabled
   return (
     <>
@@ -115,21 +119,19 @@ function PluginConnect({ name }: { name: string }) {
           retrying={serves.isFetching}
         />
       )}
+      {unread && (
+        <ReadFailure
+          resource="This plugin's AI access"
+          error={tools.error}
+          onRetry={() => void tools.refetch()}
+          retrying={tools.isFetching}
+        />
+      )}
       <ConnectAgentPanel
         plugin={name}
         servesMcp={serves.data === true}
         whole
         tools={toolCounts(known?.tools)}
-        aiAccessUnread={
-          isAdmin && tools.isError && tools.data === undefined ? (
-            <ReadFailure
-              resource="the plugin's AI access"
-              error={tools.error}
-              onRetry={() => void tools.refetch()}
-              retrying={tools.isFetching}
-            />
-          ) : undefined
-        }
         aiAccessOff={
           off ? (
             <>

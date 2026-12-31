@@ -30,7 +30,6 @@ type Props = {
   tools?: PluginToolCounts
   whole?: boolean
   aiAccessOff?: ReactNode
-  aiAccessUnread?: ReactNode
 }
 
 function mount(props: Props = {}, { enabled = true, role = 'admin' } = {}) {
@@ -176,6 +175,30 @@ test('a choice the reader made stays, whatever is read or answered later', async
   expect(await text()).toContain('wait for my yes before you call')
 })
 
+test('pressing the choice that is selected already is choosing it', async () => {
+  const read = { plugin: 'reports', servesMcp: true }
+  const panel = mount({ ...read, tools: { read: 3, write: 0 } })
+  await text()
+  expect(chosen('Look only')).toBe('true')
+  // The list reports nothing for it: the selection does not change.
+  fireEvent.click(choice('Look only'))
+  // The plugin gained a tool that changes something, read while the page is open.
+  panel.shown({ ...read, tools: { read: 3, write: 1 } })
+  expect(chosen('Look only')).toBe('true')
+  expect(await text()).not.toContain('--write')
+  expect(await text()).not.toContain('--plugin reports')
+})
+
+test('pressing another choice selects that one, not the one it replaced', async () => {
+  const read = { plugin: 'reports', servesMcp: true }
+  const panel = mount({ ...read, tools: { read: 3, write: 0 } })
+  await text()
+  fireEvent.click(choice('Ask before each change'))
+  expect(chosen('Ask before each change')).toBe('true')
+  panel.shown({ ...read, tools: { read: 3, write: 1 } })
+  expect(chosen('Ask before each change')).toBe('true')
+})
+
 test('its own tools are offered with a key that only reads, too', async () => {
   mount({ plugin: 'reports', servesMcp: true }, { enabled: false })
   await text()
@@ -212,14 +235,6 @@ test('AI access that is off is said for the choices that need it', async () => {
   }
   fireEvent.click(choice('Act on its own'))
   expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
-})
-
-test('AI access that could not be read is said for the choices that need it', async () => {
-  mount({ plugin: 'reports', servesMcp: true, aiAccessUnread: 'not read' })
-  await text()
-  expect(screen.queryByText('not read')).toBeNull()
-  fireEvent.click(choice('Look only'))
-  expect(screen.getByText('not read')).toBeTruthy()
 })
 
 test('someone who cannot read settings gets a prompt all the same', async () => {

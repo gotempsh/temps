@@ -124,7 +124,6 @@ export function ConnectAgentPanel({
   tools,
   whole = false,
   aiAccessOff,
-  aiAccessUnread,
 }: {
   plugin?: string
   /**
@@ -138,8 +137,6 @@ export function ConnectAgentPanel({
   whole?: boolean
   /** Shown when the plugin's tools are not allowed yet: how to allow them. */
   aiAccessOff?: ReactNode
-  /** Shown when that could not be read: not known is not allowed. */
-  aiAccessUnread?: ReactNode
 }) {
   const promptId = useId()
   const isAdmin = useIsInstanceAdmin()
@@ -186,12 +183,17 @@ export function ConnectAgentPanel({
     <div className="min-w-0 space-y-4">
       <div className="space-y-2">
         <p className="text-sm font-medium">What the agent may do</p>
-        <ChoiceList
-          label="What the agent may do"
-          value={way}
-          onValueChange={setChosen}
-          choices={offered}
-        />
+        {/* Pressing the row that is selected already is choosing it too, and
+            the list tells of a change only: without this, what is read later
+            could move a reader off the row they pressed. */}
+        <div onClickCapture={() => setChosen(way)}>
+          <ChoiceList
+            label="What the agent may do"
+            value={way}
+            onValueChange={setChosen}
+            choices={offered}
+          />
+        </div>
         {plugin !== undefined && !named && (
           <p className="text-sm text-muted-foreground">
             A plugin named {plugin} has no connection of its own: apps use that
@@ -246,7 +248,6 @@ export function ConnectAgentPanel({
           </AlertDescription>
         </Alert>
       )}
-      {route === 'temps' && aiAccessUnread}
       {route === 'temps' && aiAccessOff && (
         <Alert>
           <Info className="size-4" />

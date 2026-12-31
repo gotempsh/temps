@@ -4,12 +4,28 @@
 import { getPluginAiTools } from '@/api/client/sdk.gen'
 import { queryOptions } from '@tanstack/react-query'
 
-/** A plugin's AI tools and whether they are allowed. Administrators only. */
-export function pluginAiToolsOptions(name: string) {
+/** How long the read may take. A page waits for it before it offers a choice. */
+const READ_TIMEOUT_MS = 10_000
+
+/**
+ * A plugin's AI tools and whether they are allowed. Administrators only.
+ * A read that gets no answer in time fails like any other, so whoever
+ * waits for it is told and can ask again.
+ */
+export function pluginAiToolsOptions(
+  name: string,
+  timeoutMs = READ_TIMEOUT_MS
+) {
   return queryOptions({
     queryKey: ['plugin-ai-tools', name],
-    queryFn: async () =>
-      (await getPluginAiTools({ path: { name }, throwOnError: true })).data,
+    queryFn: async ({ signal }) =>
+      (
+        await getPluginAiTools({
+          path: { name },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+          throwOnError: true,
+        })
+      ).data,
     retry: false,
   })
 }

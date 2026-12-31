@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
+import { client } from '@/api/client/client.gen'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import { answersInitialize, pluginServesMcp } from './plugin-mcp-probe'
 
@@ -44,6 +45,27 @@ test('asks the plugin the way an app does first, at its own endpoint', async () 
     id: 1,
     method: 'initialize',
   })
+})
+
+test('the question is a request of the console like any other', async () => {
+  const seen: { mark: string | null } = { mark: null }
+  // As the console marks a request nobody asked for.
+  const mark = client.interceptors.request.use((request) => {
+    request.headers.set('X-Temps-Background', '1')
+    return request
+  })
+  try {
+    mockApi({
+      'POST /x/reports/mcp': (request) => {
+        seen.mark = request.headers.get('X-Temps-Background')
+        return jsonResponse(INITIALIZED)
+      },
+    })
+    expect(await pluginServesMcp('reports')).toBe(true)
+    expect(seen.mark).toBe('1')
+  } finally {
+    client.interceptors.request.eject(mark)
+  }
 })
 
 test('a plugin that is there and has no such endpoint does not serve MCP', async () => {
