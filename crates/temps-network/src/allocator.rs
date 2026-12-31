@@ -221,6 +221,9 @@ pub struct ClusterNetworkConfig {
 /// Outcome of [`PostgresAllocator::configure_pool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolChange {
+    /// The pool this replaced, read under the lock that made the change;
+    /// equal to `config` when nothing changed.
+    pub previous: ClusterNetworkConfig,
     pub config: ClusterNetworkConfig,
     /// Unapplied allocations moved into the new pool, lowest node id first.
     pub reassigned: Vec<Reassignment>,
@@ -324,6 +327,7 @@ impl PostgresAllocator {
         if current == requested {
             txn.commit().await?;
             return Ok(PoolChange {
+                previous: current,
                 config: current,
                 reassigned: Vec::new(),
             });
@@ -464,6 +468,7 @@ impl PostgresAllocator {
             "cluster compute pool changed"
         );
         Ok(PoolChange {
+            previous: current,
             config: requested,
             reassigned,
         })
