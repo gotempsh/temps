@@ -174,6 +174,39 @@ fn two_attempts_never_share_a_directory() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+/// The successor could neither adopt sockets it was not told about nor bind
+/// their addresses, so it must not be started.
+#[test]
+fn a_handoff_stops_when_the_inherited_console_sockets_cannot_be_named() {
+    let dir = scratch("inherited-unwritable");
+    let paths = HandoffPaths::for_attempt(&dir, chrono::Utc::now());
+    paths.create().unwrap();
+    // Something the file cannot replace.
+    std::fs::create_dir(paths.inherited_listeners()).unwrap();
+
+    let with_sockets = InheritedListeners {
+        tunnel_origin: None,
+        console_sockets: vec![3, 4],
+    };
+    let reason = with_sockets.announce(&paths).unwrap_err();
+    assert!(reason.contains("console sockets"), "{reason}");
+    // The port of the tunnel origin alone is worth no aborted update.
+    let without = InheritedListeners {
+        console_sockets: Vec::new(),
+        ..with_sockets
+    };
+    assert_eq!(without.announce(&paths), Ok(()));
+
+    std::fs::remove_dir(paths.inherited_listeners()).unwrap();
+    let with_sockets = InheritedListeners {
+        console_sockets: vec![3, 4],
+        ..without
+    };
+    assert_eq!(with_sockets.announce(&paths), Ok(()));
+    assert_eq!(InheritedListeners::read(&paths).console_sockets, [3, 4]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn removing_a_directory_that_is_already_gone_is_not_an_error() {
     let data_dir = scratch("remove-twice");
