@@ -35,8 +35,10 @@ bun.lockb
 # Docs and examples
 docs/
 README.md
-CHANGELOG.md
 *.md
+# The web build bundles CHANGELOG.md as the console's "What's new" page
+# (web/rsbuild.config.ts); without it an image built from source ships none.
+!CHANGELOG.md
 
 # NOTE: LICENSE is intentionally NOT excluded -- Dockerfile's runtime stage
 # COPYs LICENSE, LICENSE-MIT and NOTICE into the image for attribution.

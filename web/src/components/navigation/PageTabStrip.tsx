@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, Plus } from 'lucide-react'
 import {
   Fragment,
   useEffect,
@@ -56,6 +56,19 @@ const TAB =
   'inline-flex min-h-10 shrink-0 items-center gap-2 whitespace-nowrap border-b-2 border-transparent py-3 text-sm font-medium hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[state=open]:text-foreground'
 const TAB_ACTIVE = 'border-foreground text-foreground'
 
+/**
+ * The strip's trailing "Add": opens what else the page can list (a view
+ * not set up yet, an area switched off).
+ */
+export function AddTabTrigger() {
+  return (
+    <DropdownMenuTrigger className={cn(TAB, 'gap-1.5')}>
+      <Plus className="size-4" aria-hidden="true" />
+      Add
+    </DropdownMenuTrigger>
+  )
+}
+
 interface Measured {
   /** The tabs these widths were read for. */
   signature: string
@@ -105,7 +118,9 @@ function PageLinks({ pages }: { pages: PageTabPage[] }) {
  * always one row. A tab that holds several pages opens a menu of
  * them, where another design would stack a second strip. The tabs that do
  * not fit are listed under "More", so the strip neither scrolls sideways nor
- * wraps; the tab shown is never one of them.
+ * wraps; the tab shown is never one of them. When even that one tab is wider
+ * than the strip, it is the tab that is cut short, never "More" or the
+ * control after the tabs.
  */
 export function PageTabStrip({
   label,
@@ -183,6 +198,13 @@ export function PageTabStrip({
         })
       : all
   const rest = all.filter((index) => !shown.includes(index))
+  // The one tab left beside "More" may be wider than the room it has (a
+  // phone, a long title). It gives way and is cut short, so "More" and what
+  // follows the tabs stay inside the strip and can be pressed.
+  const lone = shown.length === 1 && rest.length > 0
+  const tabClass = lone ? cn(TAB, 'min-w-0 shrink') : TAB
+  const title = (text: string) =>
+    lone ? <span className="min-w-0 truncate">{text}</span> : text
 
   return (
     <nav
@@ -209,10 +231,10 @@ export function PageTabStrip({
               data-tab=""
               data-tour={tab.tour}
               aria-current={tab.active ? 'page' : undefined}
-              className={cn(TAB, tab.active && TAB_ACTIVE)}
+              className={cn(tabClass, tab.active && TAB_ACTIVE)}
             >
               {icon}
-              {tab.title}
+              {title(tab.title)}
               {badge}
             </Link>
           )
@@ -223,12 +245,17 @@ export function PageTabStrip({
               data-tab=""
               data-tour={tab.tour}
               aria-current={tab.active ? 'true' : undefined}
-              className={cn(TAB, 'gap-1.5', tab.active && TAB_ACTIVE)}
+              className={cn(tabClass, 'gap-1.5', tab.active && TAB_ACTIVE)}
             >
               {icon}
-              {tab.title}
+              {title(tab.title)}
               {page && (
-                <span className="font-normal text-muted-foreground">
+                <span
+                  className={cn(
+                    'font-normal text-muted-foreground',
+                    lone && 'min-w-0 truncate'
+                  )}
+                >
                   {page.title}
                 </span>
               )}

@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::cluster_lifecycle::{ClusterRetryClaim, ClusterWorkConflict};
 use super::deleted_members::LeftContainers;
 use super::member_ownership::MembersToDelete;
 use super::persistence::PublishedHostPorts;
@@ -19,7 +20,7 @@ use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
 };
 use temps_entities::{
     backup_schedule_services, backup_schedules, external_service_backups, external_services,
@@ -117,14 +118,34 @@ impl ExternalServiceManager {
         &self,
         slug_param: &str,
     ) -> Result<external_services::Model, ExternalServiceError> {
-        let service = external_services::Entity::find()
+        self.service_with_slug(external_services::Entity::find(), slug_param)
+            .await
+    }
+
+    /// [`Self::get_service_by_slug`] among the services that
+    /// [`Self::list_project_accessible_services_paginated`] lists.
+    pub async fn get_project_accessible_service_by_slug(
+        &self,
+        slug_param: &str,
+        hidden_project_ids: &[i32],
+        creator_user_id: i32,
+    ) -> Result<external_services::Model, ExternalServiceError> {
+        let services = project_accessible_services(hidden_project_ids, creator_user_id);
+        self.service_with_slug(services, slug_param).await
+    }
+
+    async fn service_with_slug(
+        &self,
+        services: Select<external_services::Entity>,
+        slug_param: &str,
+    ) -> Result<external_services::Model, ExternalServiceError> {
+        services
             .filter(external_services::Column::Slug.eq(slug_param))
             .one(self.db.as_ref())
-            .await?;
-
-        service.ok_or(ExternalServiceError::ServiceNotFoundBySlug {
-            slug: slug_param.to_string(),
-        })
+            .await?
+            .ok_or_else(|| ExternalServiceError::ServiceNotFoundBySlug {
+                slug: slug_param.to_string(),
+            })
     }
 
     pub async fn create_service(
@@ -227,10 +248,11 @@ impl ExternalServiceManager {
 
         let encryption = self.encryption_service.clone();
         let members = request.members.clone();
+        let cluster_work = self.cluster_work.clone();
         // Start transaction
-        let service = self
+        let (service, creation_claim) = self
             .db
-            .transaction::<_, external_services::Model, ExternalServiceError>(|txn| {
+            .transaction::<_, _, ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     reserve_names_of_new(txn, &encryption, &request).await?;
                     // Create service record with encrypted config
@@ -265,7 +287,14 @@ impl ExternalServiceManager {
                     super::server_tls::record_initial_tls_mode(txn, service.id, default_tls_mode)
                         .await?;
 
-                    Ok(service)
+                    // Before anybody can see the cluster, so that no Retry
+                    // starts beside its creation.
+                    let creation_claim = (service.topology == "cluster")
+                        .then(|| ClusterRetryClaim::for_creation(&cluster_work, service.id))
+                        .transpose()
+                        .map_err(ClusterWorkConflict::refusing_retry)?;
+
+                    Ok((service, creation_claim))
                 })
             })
             .await
@@ -289,6 +318,8 @@ impl ExternalServiceManager {
             let service_id = service.id;
 
             tokio::spawn(async move {
+                // Held until the creation ended and its result is stored.
+                let _creation_claim = creation_claim;
                 let result = manager.initialize_cluster(service_id, &members).await;
 
                 match result {
@@ -858,24 +889,7 @@ impl ExternalServiceManager {
         hidden_project_ids: &[i32],
         creator_user_id: i32,
     ) -> Result<Vec<ExternalServiceInfo>, ExternalServiceError> {
-        let linked_to_visible_project = if hidden_project_ids.is_empty() {
-            Condition::all().add(project_services::Column::ServiceId.is_not_null())
-        } else {
-            Condition::all().add(
-                project_services::Column::ProjectId.is_not_in(hidden_project_ids.iter().copied()),
-            )
-        };
-        let creator_owned_and_unlinked = Condition::all()
-            .add(external_services::Column::CreatedByUserId.eq(creator_user_id))
-            .add(project_services::Column::ServiceId.is_null());
-        let query = external_services::Entity::find()
-            .left_join(project_services::Entity)
-            .filter(
-                Condition::any()
-                    .add(linked_to_visible_project)
-                    .add(creator_owned_and_unlinked),
-            )
-            .distinct()
+        let query = project_accessible_services(hidden_project_ids, creator_user_id)
             .order_by_desc(external_services::Column::CreatedAt);
 
         let services = query
@@ -983,6 +997,7 @@ impl ExternalServiceManager {
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
         refuse_cluster_major_change(&service, &new_docker_image)?;
+        self.refuse_during_replay(&service).await?;
         self.check_service_image(
             &Self::update_strategy_key(&service.service_type, &old_parameters),
             &new_docker_image,
@@ -1199,6 +1214,7 @@ impl ExternalServiceManager {
             if let Some(image) = existing_params.get("docker_image").and_then(|v| v.as_str()) {
                 refuse_cluster_major_change(&service, image)?;
             }
+            self.refuse_during_replay(&service).await?;
             self.check_image_parameter(&strategy_key, &existing_params)
                 .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
@@ -1511,7 +1527,7 @@ impl ExternalServiceManager {
         if service.node_id.is_none() && imported_container.is_none() {
             for name in legacy_managed_instance_names(&service.name, service_type_enum) {
                 if !self
-                    .local_instance_is_anothers(service_type_enum, &name, service_id)
+                    .local_instance_is_another(service_type_enum, &name, service_id)
                     .await?
                 {
                     legacy_names.push(name);
@@ -1858,7 +1874,7 @@ impl ExternalServiceManager {
             // The answer from before the deletion may be old by now: a service
             // made since then can have the name.
             match self
-                .local_instance_is_anothers(service_type_enum, &legacy_name, service_id)
+                .local_instance_is_another(service_type_enum, &legacy_name, service_id)
                 .await
             {
                 Ok(false) => {}
@@ -2049,6 +2065,31 @@ impl ExternalServiceManager {
             sensitive_parameters,
         })
     }
+}
+
+/// The services a caller's own list shows: those linked to at least one project
+/// visible to them, and those they created and have not linked yet.
+pub(super) fn project_accessible_services(
+    hidden_project_ids: &[i32],
+    creator_user_id: i32,
+) -> Select<external_services::Entity> {
+    let linked_to_visible_project = if hidden_project_ids.is_empty() {
+        Condition::all().add(project_services::Column::ServiceId.is_not_null())
+    } else {
+        Condition::all()
+            .add(project_services::Column::ProjectId.is_not_in(hidden_project_ids.iter().copied()))
+    };
+    let creator_owned_and_unlinked = Condition::all()
+        .add(external_services::Column::CreatedByUserId.eq(creator_user_id))
+        .add(project_services::Column::ServiceId.is_null());
+    external_services::Entity::find()
+        .left_join(project_services::Entity)
+        .filter(
+            Condition::any()
+                .add(linked_to_visible_project)
+                .add(creator_owned_and_unlinked),
+        )
+        .distinct()
 }
 
 /// Remove from `updates` every parameter an update may not change whose

@@ -8446,7 +8446,8 @@ export const getDomainByNameOptions = (options: Options<GetDomainByNameData>) =>
  * Use this endpoint when the domain identity was created directly in the email
  * provider's console or API. Temps will fetch its current verification state
  * rather than registering a new identity, preventing duplicate or conflicting
- * provider-side entries.
+ * provider-side entries. A domain on an SMTP provider, which cannot check who
+ * controls it, is imported only for an instance administrator.
  */
 export const importEmailDomainMutation = (options?: Partial<Options<ImportEmailDomainData>>): UseMutationOptions<ImportEmailDomainResponse, DefaultError, Options<ImportEmailDomainData>> => {
     const mutationOptions: UseMutationOptions<ImportEmailDomainResponse, DefaultError, Options<ImportEmailDomainData>> = {
@@ -8568,6 +8569,9 @@ export const authorizeEmailDomainProjectMutation = (options?: Partial<Options<Au
 
 /**
  * Setup DNS records for an email domain using a configured DNS provider
+ *
+ * Writes to the DNS zone with the DNS provider's stored credentials, so it
+ * needs `dns_providers:write` as well as `email_domains:write`.
  */
 export const setupDnsMutation = (options?: Partial<Options<SetupDnsData>>): UseMutationOptions<SetupDnsResponse2, DefaultError, Options<SetupDnsData>> => {
     const mutationOptions: UseMutationOptions<SetupDnsResponse2, DefaultError, Options<SetupDnsData>> = {
@@ -8585,6 +8589,9 @@ export const setupDnsMutation = (options?: Partial<Options<SetupDnsData>>): UseM
 
 /**
  * Verify an email domain's DNS configuration
+ *
+ * A domain on an SMTP provider, which cannot check who controls it, is
+ * verified only for an instance administrator.
  */
 export const verifyDomainMutation = (options?: Partial<Options<VerifyDomainData>>): UseMutationOptions<VerifyDomainResponse, DefaultError, Options<VerifyDomainData>> => {
     const mutationOptions: UseMutationOptions<VerifyDomainResponse, DefaultError, Options<VerifyDomainData>> = {
@@ -8733,13 +8740,12 @@ export const listInboundDomainsOptions = (options?: Options<ListInboundDomainsDa
  * Set up receiving for a domain
  *
  * Makes the changes the plan lists. Refused (400) while the plan has
- * blockers. Running it again on a domain that already has a receiving
- * record, including one a failed first attempt left, edits that record, so
- * it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
- * the failing step (502, with `step` and `access_denied`) and can be
- * retried. When the account's active rule set belongs to the user, the
- * domain stays `awaiting_rule` and `manual_rule` holds the rule to add;
- * run `recheck` after adding it.
+ * blockers. Only for instance administrators; API keys with their own
+ * permission list are refused. Each step is persisted before the next, so a
+ * failed run shows the failing step (502, with `step` and `access_denied`)
+ * and can be retried. When the account's active rule set belongs to the
+ * user, the domain stays `awaiting_rule` and `manual_rule` holds the rule to
+ * add; run `recheck` after adding it.
  */
 export const applyInboundSetupMutation = (options?: Partial<Options<ApplyInboundSetupData>>): UseMutationOptions<ApplyInboundSetupResponse, DefaultError, Options<ApplyInboundSetupData>> => {
     const mutationOptions: UseMutationOptions<ApplyInboundSetupResponse, DefaultError, Options<ApplyInboundSetupData>> = {
@@ -8799,6 +8805,7 @@ export const getInboundDomainOptions = (options: Options<GetInboundDomainData>) 
  * Change how long received mail is kept
  *
  * Updates the S3 bucket's expiration rule first, then the stored setting.
+ * Only for instance administrators.
  */
 export const updateInboundDomainMutation = (options?: Partial<Options<UpdateInboundDomainData>>): UseMutationOptions<UpdateInboundDomainResponse, DefaultError, Options<UpdateInboundDomainData>> => {
     const mutationOptions: UseMutationOptions<UpdateInboundDomainResponse, DefaultError, Options<UpdateInboundDomainData>> = {
@@ -8818,7 +8825,9 @@ export const updateInboundDomainMutation = (options?: Partial<Options<UpdateInbo
  * Create a receiving address
  *
  * Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for
- * the project and announced to its webhooks as `email.received`.
+ * the project and announced to its webhooks as `email.received`. Unless the
+ * caller is an instance administrator, an administrator must have linked the
+ * domain to the project (`POST /email-domains/{id}/projects/{project_id}`).
  */
 export const createInboundAddressMutation = (options?: Partial<Options<CreateInboundAddressData>>): UseMutationOptions<CreateInboundAddressResponse, DefaultError, Options<CreateInboundAddressData>> => {
     const mutationOptions: UseMutationOptions<CreateInboundAddressResponse, DefaultError, Options<CreateInboundAddressData>> = {
@@ -8862,7 +8871,7 @@ export const getInboundHealthOptions = (options: Options<GetInboundHealthData>) 
  *
  * Idempotent: re-creates anything missing, resubscribes the current public
  * URL and, for a domain awaiting the user's rule, completes once the rule
- * is found in the active rule set.
+ * is found in the active rule set. Only for instance administrators.
  */
 export const recheckInboundDomainMutation = (options?: Partial<Options<RecheckInboundDomainData>>): UseMutationOptions<RecheckInboundDomainResponse, DefaultError, Options<RecheckInboundDomainData>> => {
     const mutationOptions: UseMutationOptions<RecheckInboundDomainResponse, DefaultError, Options<RecheckInboundDomainData>> = {
@@ -8884,7 +8893,7 @@ export const recheckInboundDomainMutation = (options?: Partial<Options<RecheckIn
  * Sends a probe from the domain's SES provider to a throwaway address on
  * the domain. Poll the returned test until it is `received` (with the
  * latency) or `timed_out` (with where it stopped). Probes are never stored
- * as mail, logged or announced.
+ * as mail, logged or announced. Only for instance administrators.
  */
 export const startRoundTripMutation = (options?: Partial<Options<StartRoundTripData>>): UseMutationOptions<StartRoundTripResponse, DefaultError, Options<StartRoundTripData>> => {
     const mutationOptions: UseMutationOptions<StartRoundTripResponse, DefaultError, Options<StartRoundTripData>> = {
@@ -9069,6 +9078,8 @@ export const downloadInboundAttachmentOptions = (options: Options<DownloadInboun
  * receipt rule set and rule) and the MX record to add, plus anything that
  * blocks setup with its fix. Temps never modifies a rule set it did not
  * create; when the account already has an active one, the plan says so.
+ * Only for instance administrators; API keys with their own permission list
+ * are refused.
  */
 export const planInboundSetupMutation = (options?: Partial<Options<PlanInboundSetupData>>): UseMutationOptions<PlanInboundSetupResponse, DefaultError, Options<PlanInboundSetupData>> => {
     const mutationOptions: UseMutationOptions<PlanInboundSetupResponse, DefaultError, Options<PlanInboundSetupData>> = {
@@ -9185,6 +9196,8 @@ export const getEmailProviderOptions = (options: Options<GetEmailProviderData>) 
  * omitting the credential block (`ses_credentials`/`scaleway_credentials`/`smtp_credentials`)
  * preserves the stored secret, so operators can rename a provider without re-typing
  * passwords. `provider_type` is immutable; to switch providers, delete and recreate.
+ * Changing how an SMTP provider connects (`smtp_credentials`) is only for
+ * instance administrators.
  */
 export const updateEmailProviderMutation = (options?: Partial<Options<UpdateEmailProviderData>>): UseMutationOptions<UpdateEmailProviderResponse, DefaultError, Options<UpdateEmailProviderData>> => {
     const mutationOptions: UseMutationOptions<UpdateEmailProviderResponse, DefaultError, Options<UpdateEmailProviderData>> = {
@@ -9230,6 +9243,8 @@ export const listDiscoverableDomainsOptions = (options: Options<ListDiscoverable
 
 /**
  * Test an email provider by sending a test email to the logged-in user
+ *
+ * Only for instance administrators.
  */
 export const testProviderMutation = (options?: Partial<Options<TestProviderData>>): UseMutationOptions<TestProviderResponse2, DefaultError, Options<TestProviderData>> => {
     const mutationOptions: UseMutationOptions<TestProviderResponse2, DefaultError, Options<TestProviderData>> = {
@@ -9248,7 +9263,7 @@ export const testProviderMutation = (options?: Partial<Options<TestProviderData>
 /**
  * One-click AWS-side setup of SES event tracking (SNS topic + webhook
  * subscription + SESv2 event destination), using the provider's stored
- * credentials.
+ * credentials. Only for instance administrators.
  */
 export const setupEmailTrackingMutation = (options?: Partial<Options<SetupEmailTrackingData>>): UseMutationOptions<SetupEmailTrackingResponse, DefaultError, Options<SetupEmailTrackingData>> => {
     const mutationOptions: UseMutationOptions<SetupEmailTrackingResponse, DefaultError, Options<SetupEmailTrackingData>> = {

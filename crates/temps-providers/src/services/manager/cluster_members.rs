@@ -2657,18 +2657,44 @@ pub(super) fn refuse_reserved_monitor(
             .iter()
             .any(|(node, container)| *node == node_id && *container == monitor)
         {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "the monitor cannot go to node {node_id}: container '{monitor}' of an earlier \
-                     cluster, or its data, is still to be removed there. That happens by itself \
-                     within minutes of the node being back with an up-to-date agent; until then \
-                     place the monitor on another node"
-                ),
-            });
+            return Err(monitor_still_reserved(service_id, &monitor, node_id));
         }
     }
     Ok(())
+}
+
+/// The error for a `monitor` of cluster `service_id` on `node_id`, where what an
+/// earlier cluster left under its name is still to be removed.
+pub(super) fn monitor_still_reserved(
+    service_id: i32,
+    monitor: &str,
+    node_id: i32,
+) -> ExternalServiceError {
+    ExternalServiceError::ParameterValidationFailed {
+        service_id,
+        reason: format!(
+            "the monitor cannot go to node {node_id}: container '{monitor}' of an earlier \
+             cluster, or its data, is still to be removed there. That happens by itself \
+             within minutes of the node being back with an up-to-date agent; until then \
+             place the monitor on another node"
+        ),
+    }
+}
+
+/// Whether container `name`, of a cluster that is gone, is still to be removed
+/// from `node_id`.
+pub(super) async fn left_by_a_gone_cluster<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    node_id: i32,
+    name: &str,
+) -> Result<bool, ExternalServiceError> {
+    let left = orphaned_service_containers::Entity::find()
+        .filter(orphaned_service_containers::Column::ServiceId.is_null())
+        .filter(orphaned_service_containers::Column::NodeId.eq(node_id))
+        .filter(orphaned_service_containers::Column::ContainerName.eq(name))
+        .one(conn)
+        .await?;
+    Ok(left.is_some())
 }
 
 /// For an error: which names `taken` by something else are left out, if any.

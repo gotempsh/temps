@@ -20,23 +20,45 @@ use tracing::{debug, error, info, warn};
 /// a stop or a drop would otherwise delete the new member of that name, or drop
 /// it from the new monitor.
 ///
+/// A cluster's creation builds it as a Retry does, and is recorded like one. A
+/// Retry beside it would have its saved request (`requested_members`) cleared
+/// when the creation writes its rows, and would then delete those rows.
+///
 /// An in-place restore's teardown claim refuses a cluster a Retry is
 /// rebuilding under the same row lock (`claim_cluster_for_teardown`), and a
 /// Retry refuses a cluster an active in-place restore run holds. A restore can
 /// run in another process (the CLI), so it and a removal exclude each other by
 /// what the rows say instead (`removal_may_still_run`).
 ///
-/// Kept in memory: only the server process runs Retry and removals, and a
-/// restart, which ends all of them, releases them.
+/// Kept in memory: only the server process runs creations, Retry and removals,
+/// and a restart, which ends all of them, releases them. A cluster whose creation
+/// ended that way is still `creating`, and can be retried.
 #[derive(Debug, Default)]
 pub(crate) struct ClusterWork(std::sync::Mutex<RunningWork>);
 
 #[derive(Debug, Default)]
 struct RunningWork {
-    /// Clusters a Retry is rebuilding.
-    retries: std::collections::HashSet<i32>,
+    /// Clusters that are being built, by the service's ID.
+    builds: std::collections::HashMap<i32, BuildOf>,
     /// What is being removed, with its cluster's service.
     removals: std::collections::HashSet<(i32, RemovalOf)>,
+}
+
+/// What builds a cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildOf {
+    Creation,
+    Retry,
+}
+
+impl BuildOf {
+    /// Why nothing else may start on `service_id` while this builds it.
+    fn conflict(self, service_id: i32) -> ClusterWorkConflict {
+        match self {
+            Self::Creation => ClusterWorkConflict::BeingCreated { service_id },
+            Self::Retry => ClusterWorkConflict::RetryRunning { service_id },
+        }
+    }
 }
 
 /// What a removal removes from a cluster.
@@ -61,6 +83,8 @@ impl std::fmt::Display for RemovalOf {
 /// Why a Retry or a removal cannot start on a cluster now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ClusterWorkConflict {
+    #[error("cluster service {service_id} is still being created")]
+    BeingCreated { service_id: i32 },
     #[error("a Retry is rebuilding cluster service {service_id}")]
     RetryRunning { service_id: i32 },
     #[error("{what} of cluster service {service_id} is being removed")]
@@ -69,17 +93,30 @@ pub(crate) enum ClusterWorkConflict {
 
 impl ClusterWorkConflict {
     /// The answer to a Retry this stops.
-    fn refusing_retry(self) -> ExternalServiceError {
-        let (Self::RetryRunning { service_id } | Self::RemovalRunning { service_id, .. }) = self;
+    pub(super) fn refusing_retry(self) -> ExternalServiceError {
+        let (service_id, then) = match self {
+            Self::BeingCreated { service_id } => {
+                (service_id, "nothing was changed. Run Retry if that fails")
+            }
+            Self::RetryRunning { service_id } | Self::RemovalRunning { service_id, .. } => {
+                (service_id, "run Retry again once that has ended")
+            }
+        };
         ExternalServiceError::ParameterValidationFailed {
             service_id,
-            reason: format!("{self}; run Retry again once that has ended"),
+            reason: format!("{self}; {then}"),
         }
     }
 
     /// The answer to a removal of `member` this stops.
     pub(super) fn refusing_removal(self, member: &service_members::Model) -> ExternalServiceError {
         match self {
+            Self::BeingCreated { service_id } => ExternalServiceError::ClusterNotSettled {
+                service_id,
+                action: "remove a member from",
+                status: "creating".to_string(),
+                remedy: "It is still being created. Wait until that has ended, then retry",
+            },
             Self::RetryRunning { service_id } => ExternalServiceError::ClusterNotSettled {
                 service_id,
                 action: "remove a member from",
@@ -106,14 +143,17 @@ impl ClusterWork {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether a Retry of `service_id` is running in this process.
-    pub(super) fn is_retrying(&self, service_id: i32) -> bool {
-        self.running().retries.contains(&service_id)
+    /// The creation or Retry of `service_id` that is running in this process.
+    pub(super) fn build_of(&self, service_id: i32) -> Option<ClusterWorkConflict> {
+        let running = self.running();
+        let build = running.builds.get(&service_id)?;
+        Some(build.conflict(service_id))
     }
 }
 
-/// One Retry's entry in [`ClusterWork`], removed when it is dropped: when
-/// the claim's transaction fails to commit, or the rebuild ends or panics.
+/// The entry of one Retry, or creation, in [`ClusterWork`], removed when it is
+/// dropped: when the claim's transaction fails to commit, or the build ends or
+/// panics.
 #[derive(Debug)]
 pub(super) struct ClusterRetryClaim {
     work: std::sync::Arc<ClusterWork>,
@@ -122,21 +162,39 @@ pub(super) struct ClusterRetryClaim {
 
 impl ClusterRetryClaim {
     /// Record a Retry of `service_id`. `Err` says what already runs: another
-    /// Retry, which keeps its record, since only its own claim removes it, or
-    /// the removal of a member. Taken while the Retry holds the service's row
-    /// lock.
+    /// Retry or the cluster's creation, which keeps its record, since only its
+    /// own claim removes it, or the removal of a member. Taken while the Retry
+    /// holds the service's row lock.
     pub(super) fn try_new(
         work: &std::sync::Arc<ClusterWork>,
         service_id: i32,
+    ) -> Result<Self, ClusterWorkConflict> {
+        Self::claim(work, service_id, BuildOf::Retry)
+    }
+
+    /// Record the creation of `service_id`, in the transaction that inserts it:
+    /// nobody sees the service before.
+    pub(super) fn for_creation(
+        work: &std::sync::Arc<ClusterWork>,
+        service_id: i32,
+    ) -> Result<Self, ClusterWorkConflict> {
+        Self::claim(work, service_id, BuildOf::Creation)
+    }
+
+    fn claim(
+        work: &std::sync::Arc<ClusterWork>,
+        service_id: i32,
+        build: BuildOf,
     ) -> Result<Self, ClusterWorkConflict> {
         let mut running = work.running();
         if let Some((_, what)) = running.removals.iter().find(|(id, _)| *id == service_id) {
             let what = *what;
             return Err(ClusterWorkConflict::RemovalRunning { service_id, what });
         }
-        if !running.retries.insert(service_id) {
-            return Err(ClusterWorkConflict::RetryRunning { service_id });
+        if let Some(other) = running.builds.get(&service_id) {
+            return Err(other.conflict(service_id));
         }
+        running.builds.insert(service_id, build);
         Ok(Self {
             work: work.clone(),
             service_id,
@@ -146,7 +204,7 @@ impl ClusterRetryClaim {
 
 impl Drop for ClusterRetryClaim {
     fn drop(&mut self) {
-        self.work.running().retries.remove(&self.service_id);
+        self.work.running().builds.remove(&self.service_id);
     }
 }
 
@@ -161,7 +219,7 @@ pub(super) struct MemberRemovalClaim {
 
 impl MemberRemovalClaim {
     /// Record the removal of `what` from `service_id`. `Err` says what already
-    /// runs: another removal of the same, or a Retry of the cluster. Other
+    /// runs: another removal of the same, or what builds the cluster. Other
     /// removals from the cluster may run beside it.
     pub(super) fn try_new(
         work: &std::sync::Arc<ClusterWork>,
@@ -169,8 +227,8 @@ impl MemberRemovalClaim {
         what: RemovalOf,
     ) -> Result<Self, ClusterWorkConflict> {
         let mut running = work.running();
-        if running.retries.contains(&service_id) {
-            return Err(ClusterWorkConflict::RetryRunning { service_id });
+        if let Some(build) = running.builds.get(&service_id) {
+            return Err(build.conflict(service_id));
         }
         if !running.removals.insert((service_id, what)) {
             return Err(ClusterWorkConflict::RemovalRunning { service_id, what });
@@ -644,9 +702,9 @@ impl ExternalServiceManager {
         // Recorded before the row lock is released, so an in-place
         // restore's teardown claim, which takes the same lock, sees it.
         // Held until the rebuild below ends. `creating` passes the status
-        // check, so a second Retry of the same cluster gets here too: it is
-        // refused, its claim rolled back, and the running one keeps its
-        // record.
+        // check, so a second Retry of the same cluster, or one while it is
+        // still being created, gets here too: it is refused, its claim rolled
+        // back, and what runs keeps its record.
         let retry_claim = match ClusterRetryClaim::try_new(&self.cluster_work, service_id) {
             Ok(claim) => claim,
             Err(conflict) => {
@@ -1662,14 +1720,14 @@ mod tests {
             "a second Retry of the same cluster is refused"
         );
         assert!(
-            manager.cluster_work.is_retrying(42),
+            manager.cluster_work.build_of(42).is_some(),
             "the refused Retry left the first one's record in place"
         );
         let other = ClusterRetryClaim::try_new(&manager.cluster_work, 43)
             .expect("another cluster is independent");
         drop(first);
-        assert!(!manager.cluster_work.is_retrying(42));
-        assert!(manager.cluster_work.is_retrying(43));
+        assert_eq!(manager.cluster_work.build_of(42), None);
+        assert!(manager.cluster_work.build_of(43).is_some());
         drop(other);
         assert!(ClusterRetryClaim::try_new(&manager.cluster_work, 42).is_ok());
     }
@@ -1695,7 +1753,7 @@ mod tests {
             ClusterRetryClaim::try_new(work, 42).expect_err("a removal runs"),
             removing(member)
         );
-        assert!(!work.is_retrying(42), "the refused Retry left no record");
+        assert_eq!(work.build_of(42), None, "the refused Retry left no record");
         assert_eq!(
             MemberRemovalClaim::try_new(work, 42, member).expect_err("the same member"),
             removing(member)
@@ -1720,6 +1778,28 @@ mod tests {
         }
         drop(retry);
         MemberRemovalClaim::try_new(work, 42, member).expect("the Retry ended");
+    }
+
+    /// A cluster that is still being created is neither retried nor loses a member,
+    /// and whoever asks is told so rather than about a Retry.
+    #[test]
+    fn a_creation_holds_the_cluster_as_a_retry_does() {
+        let manager = mock_service_manager(vec![]);
+        let work = &manager.cluster_work;
+        let created = ClusterWorkConflict::BeingCreated { service_id: 42 };
+
+        let creation = ClusterRetryClaim::for_creation(work, 42).expect("nothing runs yet");
+        let retry = ClusterRetryClaim::try_new(work, 42).expect_err("it is being created");
+        let removal = MemberRemovalClaim::try_new(work, 42, RemovalOf::Member(8))
+            .expect_err("it is being created");
+        assert_eq!((retry, removal), (created, created));
+        assert_eq!(work.build_of(42), Some(created));
+        let refused = retry.refusing_retry().to_string();
+        assert!(refused.contains("still being created"), "{refused}");
+        assert!(!refused.contains("Retry is rebuilding"), "{refused}");
+
+        drop(creation);
+        ClusterRetryClaim::try_new(work, 42).expect("the creation ended");
     }
 
     /// Regression for the `ExternalServiceManager::Clone` fix: background

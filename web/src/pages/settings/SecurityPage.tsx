@@ -28,6 +28,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { AdminGateCard } from '@/components/settings/AdminGateCard'
+import { AdvancedSettings } from '@/components/settings/AdvancedSettings'
 import { SecondFactorSettings } from '@/components/settings/SecondFactorSettings'
 import {
   SecuritySettings,
@@ -137,6 +138,18 @@ export function SecurityPage() {
     control,
     name: 'trust_loopback_forwarded_ip',
   })
+  // The settings folded under "Advanced" that this install has set.
+  const advancedText = useWatch({
+    control,
+    name: [
+      'trusted_proxy_cidrs_text',
+      'loopback_ja4_header',
+      'trusted_private_networks_text',
+    ],
+  })
+  const advancedSet =
+    (trustLoopbackForwardedIp ? 1 : 0) +
+    advancedText.filter((value) => String(value ?? '').trim() !== '').length
 
   const sessionLifetimeHours = useWatch({
     control,
@@ -529,152 +542,165 @@ export function SecurityPage() {
             </p>
           </div>
         </SettingsSection>
-        <SettingsSection
-          title="Proxy client IP"
-          description="Choose when Temps trusts forwarding headers from a local reverse proxy"
-          icon={LockKeyhole}
+        {/* What sits in front of the proxy and which private addresses
+            Temps may call: set on few installs, so folded until one is. */}
+        <AdvancedSettings
+          summary="Proxy client IP, trusted private networks"
+          set={advancedSet}
+          open={Boolean(
+            errors.trusted_proxy_cidrs_text ||
+            errors.loopback_ja4_header ||
+            errors.trusted_private_networks_text
+          )}
         >
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="trust-loopback-forwarded-ip">
-                Trust forwarded client IP from loopback
+          <SettingsSection
+            title="Proxy client IP"
+            description="Choose when Temps trusts forwarding headers from a local reverse proxy"
+            icon={LockKeyhole}
+          >
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor="trust-loopback-forwarded-ip">
+                  Trust forwarded client IP from loopback
+                </Label>
+                <Switch
+                  id="trust-loopback-forwarded-ip"
+                  checked={trustLoopbackForwardedIp}
+                  onCheckedChange={(checked) =>
+                    setValue('trust_loopback_forwarded_ip', checked, {
+                      shouldDirty: true,
+                    })
+                  }
+                />
+              </div>
+              <p className="text-sm text-muted-foreground">
+                Enable only when your reverse proxy connects to Temps over
+                loopback and overwrites X-Real-IP and either overwrites
+                X-Forwarded-For with the actual client address or appends it as
+                the final entry. Otherwise, clients may spoof their IP in
+                analytics and IP-based controls. Changes reach proxy processes
+                within a few seconds.
+              </p>
+              <div
+                id="setting-trusted-proxy-cidrs"
+                className="space-y-3 scroll-mt-24"
+              >
+                <Label htmlFor="trusted-proxy-cidrs">
+                  Trusted proxy addresses and CIDRs
+                </Label>
+                <Textarea
+                  id="trusted-proxy-cidrs"
+                  placeholder={'10.20.0.0/16\n2001:db8:1::/48'}
+                  className="font-mono text-sm"
+                  aria-invalid={
+                    errors.trusted_proxy_cidrs_text ? true : undefined
+                  }
+                  aria-describedby={
+                    errors.trusted_proxy_cidrs_text
+                      ? 'trusted-proxy-error'
+                      : undefined
+                  }
+                  {...register('trusted_proxy_cidrs_text', {
+                    validate: validateProxyRanges,
+                  })}
+                />
+                {errors.trusted_proxy_cidrs_text && (
+                  <p
+                    id="trusted-proxy-error"
+                    className="text-xs text-destructive"
+                  >
+                    {errors.trusted_proxy_cidrs_text.message}
+                  </p>
+                )}
+                <p className="text-sm text-muted-foreground">
+                  One address or range per line, up to 64. Leave empty when
+                  clients connect directly. Only list proxies you operate and
+                  configure to append or overwrite X-Forwarded-For. Temps walks
+                  trusted hops from right to left and ignores addresses before
+                  the first untrusted hop. Changes are audited and reach every
+                  process within a few seconds.
+                </p>
+              </div>
+              <Label htmlFor="loopback-ja4-header">
+                JA4 fingerprint header (optional)
               </Label>
-              <Switch
-                id="trust-loopback-forwarded-ip"
-                checked={trustLoopbackForwardedIp}
-                onCheckedChange={(checked) =>
-                  setValue('trust_loopback_forwarded_ip', checked, {
-                    shouldDirty: true,
-                  })
-                }
-              />
-            </div>
-            <p className="text-sm text-muted-foreground">
-              Enable only when your reverse proxy connects to Temps over
-              loopback and overwrites X-Real-IP and either overwrites
-              X-Forwarded-For with the actual client address or appends it as
-              the final entry. Otherwise, clients may spoof their IP in
-              analytics and IP-based controls. Changes reach proxy processes
-              within a few seconds.
-            </p>
-            <div
-              id="setting-trusted-proxy-cidrs"
-              className="space-y-3 scroll-mt-24"
-            >
-              <Label htmlFor="trusted-proxy-cidrs">
-                Trusted proxy addresses and CIDRs
-              </Label>
-              <Textarea
-                id="trusted-proxy-cidrs"
-                placeholder={'10.20.0.0/16\n2001:db8:1::/48'}
+              <Input
+                id="loopback-ja4-header"
                 className="font-mono text-sm"
-                aria-invalid={
-                  errors.trusted_proxy_cidrs_text ? true : undefined
-                }
-                aria-describedby={
-                  errors.trusted_proxy_cidrs_text
-                    ? 'trusted-proxy-error'
-                    : undefined
-                }
-                {...register('trusted_proxy_cidrs_text', {
-                  validate: validateProxyRanges,
+                placeholder="x-ja4"
+                aria-invalid={errors.loopback_ja4_header ? true : undefined}
+                {...register('loopback_ja4_header', {
+                  validate: validateLoopbackJa4Header,
                 })}
               />
-              {errors.trusted_proxy_cidrs_text && (
-                <p
-                  id="trusted-proxy-error"
-                  className="text-xs text-destructive"
-                >
-                  {errors.trusted_proxy_cidrs_text.message}
+              {errors.loopback_ja4_header && (
+                <p className="text-xs text-destructive">
+                  {errors.loopback_ja4_header.message}
                 </p>
               )}
               <p className="text-sm text-muted-foreground">
-                One address or range per line, up to 64. Leave empty when
-                clients connect directly. Only list proxies you operate and
-                configure to append or overwrite X-Forwarded-For. Temps walks
-                trusted hops from right to left and ignores addresses before the
-                first untrusted hop. Changes are audited and reach every process
-                within a few seconds.
+                Your reverse proxy ends TLS, so Temps cannot fingerprint the
+                visitor itself. If the proxy computes the visitor&apos;s JA4 and
+                overwrites a header with it, name that header here; the name
+                must contain &quot;ja4&quot;. Temps reads it only from the
+                trusted loopback proxy and removes it before requests reach your
+                apps.
               </p>
             </div>
-            <Label htmlFor="loopback-ja4-header">
-              JA4 fingerprint header (optional)
-            </Label>
-            <Input
-              id="loopback-ja4-header"
-              className="font-mono text-sm"
-              placeholder="x-ja4"
-              aria-invalid={errors.loopback_ja4_header ? true : undefined}
-              {...register('loopback_ja4_header', {
-                validate: validateLoopbackJa4Header,
-              })}
-            />
-            {errors.loopback_ja4_header && (
-              <p className="text-xs text-destructive">
-                {errors.loopback_ja4_header.message}
+          </SettingsSection>
+          <SettingsSection
+            id="trusted-private-network-settings"
+            title="Trusted private networks"
+            description="Let webhooks, notifications, uptime checks, AI providers, self-hosted git, OIDC and importers reach services on your private network"
+            icon={Network}
+          >
+            <div className="space-y-3">
+              <Label htmlFor="trusted-private-networks">
+                Networks (one CIDR or IP address per line)
+              </Label>
+              <Textarea
+                id="trusted-private-networks"
+                rows={4}
+                className="font-mono text-sm"
+                placeholder={'192.168.1.20\n10.0.0.5/32\nfd12::5/128'}
+                {...register('trusted_private_networks_text')}
+              />
+              <p className="text-sm text-muted-foreground">
+                By default Temps refuses to send requests to private, loopback
+                and CGNAT addresses so a project member cannot use a webhook URL
+                to probe your internal network. List the networks that host
+                services you want to reach, such as an internal webhook
+                receiver, a model server or a Git server. Only private ranges
+                are accepted (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+                127.0.0.0/8, 100.64.0.0/10, fc00::/7, ::1). Cloud metadata
+                endpoints stay blocked.
               </p>
-            )}
-            <p className="text-sm text-muted-foreground">
-              Your reverse proxy ends TLS, so Temps cannot fingerprint the
-              visitor itself. If the proxy computes the visitor&apos;s JA4 and
-              overwrites a header with it, name that header here; the name must
-              contain &quot;ja4&quot;. Temps reads it only from the trusted
-              loopback proxy and removes it before requests reach your apps.
-            </p>
-          </div>
-        </SettingsSection>
-        <SettingsSection
-          id="trusted-private-network-settings"
-          title="Trusted private networks"
-          description="Let webhooks, notifications, uptime checks, AI providers, self-hosted git, OIDC and importers reach services on your private network"
-          icon={Network}
-        >
-          <div className="space-y-3">
-            <Label htmlFor="trusted-private-networks">
-              Networks (one CIDR or IP address per line)
-            </Label>
-            <Textarea
-              id="trusted-private-networks"
-              rows={4}
-              className="font-mono text-sm"
-              placeholder={'192.168.1.20\n10.0.0.5/32\nfd12::5/128'}
-              {...register('trusted_private_networks_text')}
-            />
-            <p className="text-sm text-muted-foreground">
-              By default Temps refuses to send requests to private, loopback and
-              CGNAT addresses so a project member cannot use a webhook URL to
-              probe your internal network. List the networks that host services
-              you want to reach, such as an internal webhook receiver, a model
-              server or a Git server. Only private ranges are accepted
-              (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8,
-              100.64.0.0/10, fc00::/7, ::1). Cloud metadata endpoints stay
-              blocked.
-            </p>
-            <p className="text-sm text-muted-foreground">
-              This list applies to every outbound feature at once. Prefer
-              single-address entries (a bare IP, <code>/32</code> or{' '}
-              <code>/128</code>) over whole subnets. To reach just one
-              self-hosted AI model server, trust its address on its AI provider
-              key instead (AI Gateway → Self-hosted provider → “Trust this
-              private address for this key only”); that does not widen this
-              list.
-            </p>
-            <Alert>
-              <AlertCircle className="h-4 w-4" />
-              <AlertTitle>
-                Everyone who can configure a URL gains access
-              </AlertTitle>
-              <AlertDescription>
-                Any project member who can create a webhook, uptime check or AI
-                provider can make Temps send requests into these networks. Keep
-                them narrow, and avoid trusting the network your Temps database
-                or Docker API listens on. Loopback (127.0.0.0/8) reaches the
-                Temps host itself. Changes are audit-logged and reach every
-                Temps process within a few seconds.
-              </AlertDescription>
-            </Alert>
-          </div>
-        </SettingsSection>
+              <p className="text-sm text-muted-foreground">
+                This list applies to every outbound feature at once. Prefer
+                single-address entries (a bare IP, <code>/32</code> or{' '}
+                <code>/128</code>) over whole subnets. To reach just one
+                self-hosted AI model server, trust its address on its AI
+                provider key instead (AI Gateway → Self-hosted provider → “Trust
+                this private address for this key only”); that does not widen
+                this list.
+              </p>
+              <Alert>
+                <AlertCircle className="h-4 w-4" />
+                <AlertTitle>
+                  Everyone who can configure a URL gains access
+                </AlertTitle>
+                <AlertDescription>
+                  Any project member who can create a webhook, uptime check or
+                  AI provider can make Temps send requests into these networks.
+                  Keep them narrow, and avoid trusting the network your Temps
+                  database or Docker API listens on. Loopback (127.0.0.0/8)
+                  reaches the Temps host itself. Changes are audit-logged and
+                  reach every Temps process within a few seconds.
+                </AlertDescription>
+              </Alert>
+            </div>
+          </SettingsSection>
+        </AdvancedSettings>
         <SecuritySettings
           control={control}
           register={register}

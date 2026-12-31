@@ -16,6 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { formatDistanceToNow } from 'date-fns'
 import {
@@ -33,6 +34,7 @@ import { z } from 'zod'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -57,8 +59,11 @@ const BADGE_VARIANT = {
 interface InboundDomainCardProps {
   domain: InboundDomainResponse
   onOpenHealth: () => void
-  /** Prefill "Add address" with an address someone already mails. */
-  onCreateAddress: (inboundDomainId: number, localPart: string) => void
+  /**
+   * Prefill "Add address" with an address someone already mails. Undefined
+   * when the viewer may not add addresses on this domain.
+   */
+  onCreateAddress?: (inboundDomainId: number, localPart: string) => void
 }
 
 function ruleProblemTitle(status: string): string {
@@ -74,6 +79,7 @@ export function InboundDomainCard({
   onCreateAddress,
 }: InboundDomainCardProps) {
   const queryClient = useQueryClient()
+  const isAdmin = useIsInstanceAdmin()
   const menuRef = useRef<HTMLButtonElement>(null)
   const [confirmStop, setConfirmStop] = useState(false)
   const tone = domainStatusTone(domain.status)
@@ -150,9 +156,11 @@ export function InboundDomainCard({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => recheck.mutate()}>
-                Run setup again
-              </DropdownMenuItem>
+              {isAdmin && (
+                <DropdownMenuItem onSelect={() => recheck.mutate()}>
+                  Run setup again
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem
                 className="text-destructive"
                 onSelect={() => setConfirmStop(true)}
@@ -208,7 +216,9 @@ export function InboundDomainCard({
       {domain.status === 'active' && (
         <UnroutedLog
           domain={domain}
-          onCreateAddress={(local) => onCreateAddress(domain.id, local)}
+          onCreateAddress={
+            onCreateAddress && ((local) => onCreateAddress(domain.id, local))
+          }
         />
       )}
 
@@ -237,6 +247,7 @@ function ManualRuleStep({
   checking: boolean
   onCheck: () => void
 }) {
+  const isAdmin = useIsInstanceAdmin()
   return (
     <Alert>
       <AlertCircle className="h-4 w-4" />
@@ -260,14 +271,18 @@ function ManualRuleStep({
           </pre>
           <CopyButton value={rule.cli_command} label="Copy AWS CLI command" />
         </div>
-        <Button size="sm" onClick={onCheck} disabled={checking}>
-          {checking ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <RefreshCw className="h-4 w-4" />
-          )}
-          Check again
-        </Button>
+        {isAdmin ? (
+          <Button size="sm" onClick={onCheck} disabled={checking}>
+            {checking ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <RefreshCw className="h-4 w-4" />
+            )}
+            Check again
+          </Button>
+        ) : (
+          <p>An instance administrator can check again once it is added.</p>
+        )}
       </AlertDescription>
     </Alert>
   )
@@ -284,6 +299,7 @@ type RetentionForm = z.infer<typeof retentionSchema>
 
 function RetentionField({ domain }: { domain: InboundDomainResponse }) {
   const queryClient = useQueryClient()
+  const isAdmin = useIsInstanceAdmin()
   const form = useForm<z.input<typeof retentionSchema>, unknown, RetentionForm>(
     {
       resolver: zodResolver(retentionSchema),
@@ -320,24 +336,32 @@ function RetentionField({ domain }: { domain: InboundDomainResponse }) {
                   min={1}
                   max={365}
                   className="w-full sm:w-[120px]"
+                  disabled={!isAdmin}
                   {...field}
                   value={String(field.value ?? '')}
                 />
               </FormControl>
+              {!isAdmin && (
+                <FormDescription>
+                  An instance administrator can change this.
+                </FormDescription>
+              )}
               <FormMessage />
             </FormItem>
           )}
         />
-        <Button
-          type="submit"
-          variant="outline"
-          size="sm"
-          className="sm:mt-8"
-          disabled={!form.formState.isDirty || save.isPending}
-        >
-          {save.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
-          Save
-        </Button>
+        {isAdmin && (
+          <Button
+            type="submit"
+            variant="outline"
+            size="sm"
+            className="sm:mt-8"
+            disabled={!form.formState.isDirty || save.isPending}
+          >
+            {save.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
+            Save
+          </Button>
+        )}
       </form>
     </Form>
   )
@@ -348,7 +372,7 @@ function UnroutedLog({
   onCreateAddress,
 }: {
   domain: InboundDomainResponse
-  onCreateAddress: (localPart: string) => void
+  onCreateAddress?: (localPart: string) => void
 }) {
   const [page, setPage] = useState(1)
   const unrouted = useQuery({
@@ -371,8 +395,9 @@ function UnroutedLog({
           <UnroutedRow
             key={entry.id}
             entry={entry}
-            onCreate={() =>
-              onCreateAddress(entry.recipient.split('@')[0] ?? '')
+            onCreate={
+              onCreateAddress &&
+              (() => onCreateAddress(entry.recipient.split('@')[0] ?? ''))
             }
           />
         ))}
@@ -396,7 +421,7 @@ function UnroutedRow({
   onCreate,
 }: {
   entry: UnroutedMailResponse
-  onCreate: () => void
+  onCreate?: () => void
 }) {
   return (
     <li className="flex items-center justify-between gap-3 py-2">
@@ -412,14 +437,16 @@ function UnroutedRow({
           })}
         </div>
       </div>
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={onCreate}
-        title={`Create ${entry.recipient} so its mail is kept`}
-      >
-        Create address
-      </Button>
+      {onCreate && (
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={onCreate}
+          title={`Create ${entry.recipient} so its mail is kept`}
+        >
+          Create address
+        </Button>
+      )}
     </li>
   )
 }

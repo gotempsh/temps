@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use crate::externalsvc::LoginRulesNotRecorded;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -63,6 +64,9 @@ async fn serve_object(State(store): State<SharedStore>, headers: HeaderMap) -> R
         let from = range.strip_prefix("bytes=").expect("a byte range");
         from.trim_end_matches('-').parse().expect("an open range")
     });
+    if range.is_some() && from >= size {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    }
     let rest = store.object.slice(from..);
     let length = rest.len();
     let broken = store.breaks.pop_front();
@@ -142,6 +146,10 @@ fn requests(store: &SharedStore) -> Vec<(Option<String>, Option<String>)> {
 struct Gate {
     cancelled: AtomicBool,
     entered: AtomicUsize,
+    /// What was recorded of the project login rules.
+    login_rules: Mutex<Vec<LoginRules>>,
+    /// Refuse to record anything.
+    records_nothing: bool,
 }
 
 #[async_trait::async_trait]
@@ -154,7 +162,23 @@ impl RestoreGate for Gate {
         self.entered.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    async fn record_login_rules(
+        &self,
+        state: LoginRules,
+    ) -> std::result::Result<(), LoginRulesNotRecorded> {
+        if self.records_nothing {
+            return Err(LoginRulesNotRecorded {
+                target: "orders".to_string(),
+                reason: "the database is away".to_string(),
+            });
+        }
+        self.login_rules.lock().expect("rules").push(state);
+        Ok(())
+    }
 }
+
+const UNKNOWN: KnownSize = KnownSize::Recorded(None);
 
 fn gzip(text: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -172,7 +196,7 @@ fn large_gzip() -> Vec<u8> {
 
 /// Read all of a backup, as a restore does.
 async fn read_all(client: &aws_sdk_s3::Client) -> Result<Vec<u8>, DumpReadError> {
-    let (mut object, head) = open_dump(client, "backups", "db.sql.gz", None, None).await?;
+    let (mut object, head) = open_dump(client, "backups", "db.sql.gz", UNKNOWN, None).await?;
     let mut read = head.chunks.concat();
     while let Some(chunk) = object.next().await? {
         read.extend_from_slice(&chunk);
@@ -244,8 +268,8 @@ async fn a_backup_is_read_whole_from_a_store_that_leaves_headers_out() {
     })
     .await;
 
-    let recorded = i64::try_from(object.len()).ok();
-    let (mut backup, head) = open_dump(&client, "backups", "db.sql.gz", recorded, None)
+    let checked = KnownSize::Checked(object.len() as u64);
+    let (mut backup, head) = open_dump(&client, "backups", "db.sql.gz", checked, None)
         .await
         .expect("open");
     let mut read = head.chunks.concat();
@@ -299,14 +323,13 @@ async fn a_checked_backup_is_continued_although_its_etag_is_not_repeated() {
 }
 
 #[tokio::test]
-async fn more_bytes_than_were_recorded_are_not_ignored() {
-    // The rest comes in a chunk of its own, after all that was recorded.
+async fn more_bytes_than_were_checked_are_not_ignored() {
+    // The rest comes in a chunk of its own, after all that was checked.
     let object = large_gzip();
-    let recorded = object.len() / STORE_CHUNK * STORE_CHUNK;
-    let recorded = i64::try_from(recorded).ok();
+    let checked = KnownSize::Checked((object.len() / STORE_CHUNK * STORE_CHUNK) as u64);
     let (client, _store) = store_with(&object, |store| store.terse = true).await;
 
-    let (mut backup, _head) = open_dump(&client, "backups", "db.sql.gz", recorded, None)
+    let (mut backup, _head) = open_dump(&client, "backups", "db.sql.gz", checked, None)
         .await
         .expect("open");
     let error = loop {
@@ -319,21 +342,73 @@ async fn more_bytes_than_were_recorded_are_not_ignored() {
     assert!(error.to_string().contains("more than"), "{error}");
 }
 
+/// Some backups of 4 GiB or more were recorded with another size, and a proxy may
+/// leave out the real one. Nothing but the archive then says where it ends.
+#[tokio::test]
+async fn a_wrongly_recorded_size_is_only_a_hint_without_a_content_length() {
+    let whole = large_gzip();
+    let cut = &whole[..whole.len() - 100_000];
+    let half = i64::try_from(whole.len() / 2).ok();
+    let double = i64::try_from(whole.len() * 2).ok();
+    let exact = i64::try_from(whole.len()).ok();
+    for recorded in [half, double, exact] {
+        for in_place in [true, false] {
+            let gate = Gate::default();
+            let terse = |store: &mut Store| store.terse = true;
+            let (error, _) = refused(&whole, recorded, in_place, &gate, terse).await;
+            assert_eq!(
+                gate.entered.load(Ordering::SeqCst),
+                1,
+                "{recorded:?}: {error}"
+            );
+        }
+
+        // One that was cut is still found before anything is changed.
+        let gate = Gate::default();
+        let (error, _) = refused(cut, recorded, true, &gate, |store| store.terse = true).await;
+        let message = error.to_string();
+        assert!(message.contains("not a complete gzip file"), "{message}");
+        assert!(message.contains("No data was changed"), "{message}");
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 0);
+    }
+
+    // The size a store does send must still be the recorded one.
+    let gate = Gate::default();
+    let (error, _) = refused(&whole, half, true, &gate, |_| {}).await;
+    assert!(error.to_string().contains("was recorded with"), "{error}");
+}
+
 /// The connection breaks where the backup should end, so nothing says that it
 /// does.
 #[tokio::test]
-async fn an_error_after_the_recorded_size_is_not_the_end() {
+async fn an_error_after_the_known_size_is_not_the_end() {
     let object = large_gzip();
     let (client, store) = store_with(&object, |store| {
         store.terse = true;
         store.breaks = VecDeque::from([object.len()]);
     })
     .await;
+    let size = KnownSize::Checked(object.len() as u64);
+    let (mut backup, _head) = open_dump(&client, "backups", "db.sql.gz", size, None)
+        .await
+        .expect("open");
+    let error = loop {
+        match backup.next().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("it was taken for the end"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, DumpReadError::Read { .. }), "{error}");
+    assert_eq!(requests(&store).len(), 1);
+
+    // A size that was only recorded does not say either: the store is asked.
+    store.lock().expect("store").breaks = VecDeque::from([object.len()]);
     let recorded = i64::try_from(object.len()).ok();
     let checked = check_dump(&client, "backups", "db.sql.gz", recorded).await;
     let error = checked.expect_err("no end");
-    assert!(matches!(error, DumpReadError::Read { .. }), "{error}");
-    assert_eq!(requests(&store).len(), 1);
+    assert!(matches!(error, DumpReadError::Request { .. }), "{error}");
+    assert_eq!(requests(&store).len(), 3);
 }
 
 #[test]
@@ -378,7 +453,10 @@ async fn an_unknown_end_of_the_replay_is_not_waited_for_forever() {
         .expect("a client");
     let service = PostgresService::new("orders".to_string(), Arc::new(docker));
     let started = tokio::time::Instant::now();
-    assert_eq!(service.replay_exit_code("exec").await, None);
+    let end = service
+        .replay_exit_code("exec", REPLAY_UNKNOWN_TIMEOUT)
+        .await;
+    assert_eq!(end, None);
     assert!(started.elapsed() > REPLAY_UNKNOWN_TIMEOUT);
 }
 
@@ -401,6 +479,7 @@ async fn refused(
         username: "postgres",
         password: "test-password",
         in_place,
+        unknown_timeout: REPLAY_UNKNOWN_TIMEOUT,
     };
     let error = PostgresService::new("orders".to_string(), Arc::new(docker))
         .restore_dump(
@@ -566,7 +645,7 @@ async fn the_start_of_a_dump_tells_its_kind_and_its_project_logins() {
         ("CREATE TABLE t (n int);\n".to_string(), false, false),
     ] {
         let (client, _) = store_with(&gzip(text.as_bytes()), |_| {}).await;
-        let (_, head) = open_dump(&client, "backups", "db.sql.gz", None, None)
+        let (_, head) = open_dump(&client, "backups", "db.sql.gz", UNKNOWN, None)
             .await
             .expect("a dump");
         assert_eq!(
@@ -594,7 +673,7 @@ async fn the_start_of_a_dump_tells_its_kind_and_its_project_logins() {
         endless.extend(format!("-- {:?}\n", rand::random::<[u128; 8]>()).as_bytes());
     }
     let (client, _) = store_with(&gzip(&endless), |_| {}).await;
-    let (object, head) = open_dump(&client, "backups", "db.sql.gz", None, None)
+    let (object, head) = open_dump(&client, "backups", "db.sql.gz", UNKNOWN, None)
         .await
         .expect("a dump");
     assert!(object.size.is_some_and(|size| object.read < size));

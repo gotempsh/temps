@@ -4015,6 +4015,8 @@ mod failed_create_cleanup_tests {
         existing_volumes: std::collections::HashSet<String>,
         /// How many more inspections of a volume fail.
         failing_volumes: std::sync::atomic::AtomicUsize,
+        /// With what they fail.
+        volume_failure: axum::http::StatusCode,
         /// Fail inspecting containers, with this message.
         fail_containers: Option<&'static str>,
         events: std::sync::Mutex<Vec<String>>,
@@ -4035,6 +4037,7 @@ mod failed_create_cleanup_tests {
                 fail_start: false,
                 existing_volumes: Default::default(),
                 failing_volumes: Default::default(),
+                volume_failure: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 fail_containers: None,
                 events: Default::default(),
                 container_labels: Default::default(),
@@ -4056,6 +4059,11 @@ mod failed_create_cleanup_tests {
             self.failing_volumes
                 .store(times, std::sync::atomic::Ordering::SeqCst);
             self
+        }
+
+        fn failing_volumes_with(mut self, status: u16, times: usize) -> Self {
+            self.volume_failure = axum::http::StatusCode::from_u16(status).expect("a status");
+            self.failing_volumes(times)
         }
 
         fn failing_containers(mut self, message: &'static str) -> Self {
@@ -4150,8 +4158,7 @@ mod failed_create_cleanup_tests {
                     .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
                     .is_ok();
                 if fails {
-                    let failed = StatusCode::INTERNAL_SERVER_ERROR;
-                    (failed, message("cannot read volumes")).into_response()
+                    (daemon.volume_failure, message("cannot read volumes")).into_response()
                 } else if daemon.existing_volumes.contains(name) {
                     axum::Json(serde_json::json!({
                         "Name": name, "Driver": "local", "Mountpoint": "/stub",
@@ -4353,25 +4360,22 @@ mod failed_create_cleanup_tests {
             StubDaemon::new(Pull::Hang, ContainerCreate::Created, false)
                 .with_existing_volume(volume)
         };
-        for (daemon, container, data_volume) in [
-            (docker_with("orders_data"), false, Some("present")),
-            (docker_with("other_data"), false, Some("absent")),
-            (
-                docker_with("orders_data").failing_volumes(2),
-                false,
-                Some("unknown"),
-            ),
-            // One error is not an answer yet.
-            (
-                docker_with("orders_data").failing_volumes(1),
-                false,
-                Some("present"),
-            ),
-            (docker_with("orders_data"), true, None),
+        let failing =
+            |status, times| docker_with("orders_data").failing_volumes_with(status, times);
+        for (daemon, container, data_volume, look_ups) in [
+            (docker_with("orders_data"), false, Some("present"), 1),
+            (docker_with("other_data"), false, Some("absent"), 1),
+            (failing(500, 2), false, Some("unknown"), 2),
+            // One error is not an answer yet, if it may pass.
+            (failing(500, 1), false, Some("present"), 2),
+            (failing(503, 1), false, Some("present"), 2),
+            (failing(429, 1), false, Some("present"), 2),
+            // Docker refused the question, and would again.
+            (failing(400, 1), false, Some("unknown"), 1),
+            (failing(401, 1), false, Some("unknown"), 1),
+            (failing(403, 1), false, Some("unknown"), 1),
+            (docker_with("orders_data"), true, None, 0),
         ] {
-            let failing = daemon
-                .failing_volumes
-                .load(std::sync::atomic::Ordering::SeqCst);
             let daemon = std::sync::Arc::new(daemon);
             if container {
                 *daemon.container_labels.lock().expect("labels") = Some(serde_json::json!({}));
@@ -4396,7 +4400,7 @@ mod failed_create_cleanup_tests {
             );
             assert_eq!(
                 daemon.count("inspect volume"),
-                usize::from(!container) + failing.min(1),
+                look_ups,
                 "{:?}",
                 daemon.events()
             );

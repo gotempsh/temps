@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Explicit authorization for a project to send through a verified email domain.
+//! Explicit authorization for a project to use an email domain: its deployments
+//! may send through it, and people who are not administrators may add addresses
+//! for the project where the domain receives mail.
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};

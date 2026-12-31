@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_authz::{deny_deployment_token, permission_guard, RequireAuth};
 use temps_core::{
-    error_builder::{bad_request, forbidden, internal_server_error},
+    error_builder::{bad_request, internal_server_error},
     problemdetails::Problem,
     RequestMetadata,
 };
@@ -23,6 +23,7 @@ use tracing::{error, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::access::require_instance_admin;
 use super::emails::visible_email;
 use super::types::AppState;
 
@@ -217,17 +218,10 @@ fn require_instance_admin_for_global_tracking(
     auth: &temps_authz::AuthContext,
     operation: &str,
 ) -> Result<(), Problem> {
-    if auth.is_instance_admin() {
-        return Ok(());
-    }
-    Err(forbidden()
-        .title("Insufficient Permissions")
-        .detail(format!(
-            "Only an instance administrator may read instance-wide email tracking ({})",
-            operation
-        ))
-        .value("user_role", auth.effective_role.to_string())
-        .build())
+    require_instance_admin(
+        auth,
+        &format!("read instance-wide email tracking ({operation})"),
+    )
 }
 
 /// GET /emails/events/stats

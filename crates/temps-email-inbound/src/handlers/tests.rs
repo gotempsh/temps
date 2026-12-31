@@ -57,8 +57,12 @@ fn user() -> temps_entities::users::Model {
     }
 }
 
+fn session(role: Role) -> AuthContext {
+    AuthContext::new_session(user(), role)
+}
+
 fn admin() -> AuthContext {
-    AuthContext::new_session(user(), Role::Admin)
+    session(Role::Admin)
 }
 
 fn api_key(permissions: Vec<Permission>) -> AuthContext {
@@ -494,6 +498,13 @@ fn every_error_maps_to_its_status() {
             StatusCode::FORBIDDEN,
         ),
         (
+            InboundError::DomainNotLinked {
+                inbound_domain_id: 3,
+                project_id: 5,
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (
             InboundError::Database(sea_orm::DbErr::Custom("connection reset".into())),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
@@ -592,6 +603,19 @@ impl Live {
         body
     }
 
+    /// Link a sender domain to a project, as an administrator does.
+    async fn link(&self, email_domain_id: i32, project_id: i32) {
+        self.sql(&format!(
+            "INSERT INTO email_domain_projects (domain_id, project_id) \
+             VALUES ({email_domain_id}, {project_id})"
+        ))
+        .await;
+    }
+
+    async fn sql(&self, statement: &str) {
+        self._db.db.execute_unprepared(statement).await.unwrap();
+    }
+
     /// Deliver one message to `to` through ingest, as SNS would.
     async fn deliver(&self, domain: &Value, to: &str) {
         let bucket = domain["bucket"].as_str().unwrap();
@@ -609,57 +633,140 @@ impl Live {
     }
 }
 
+/// The routes that act in the provider's AWS account, for one domain.
+fn administrator_routes(
+    email_domain_id: i32,
+    id: &Value,
+) -> [(&'static str, String, Option<Value>); 5] {
+    [
+        (
+            "POST",
+            "/email-inbound/setup/plan".to_string(),
+            Some(json!({"email_domain_id": email_domain_id})),
+        ),
+        (
+            "POST",
+            "/email-inbound/domains".to_string(),
+            Some(json!({"email_domain_id": email_domain_id, "retention_days": 1})),
+        ),
+        ("POST", format!("/email-inbound/domains/{id}/recheck"), None),
+        (
+            "PATCH",
+            format!("/email-inbound/domains/{id}"),
+            Some(json!({"retention_days": 1})),
+        ),
+        (
+            "POST",
+            format!("/email-inbound/domains/{id}/round-trip"),
+            None,
+        ),
+    ]
+}
+
+/// Everyone who is not an instance administrator, whatever permissions they
+/// hold.
+fn not_administrators() -> Vec<(&'static str, AuthContext)> {
+    vec![
+        ("a user session", session(Role::User)),
+        (
+            "a user's key with every email domain permission",
+            api_key([inbound_permissions(), vec![Permission::EmailDomainsCreate]].concat()),
+        ),
+        (
+            "an administrator's key with every permission",
+            AuthContext::new_api_key(user(), None, Some(Permission::all()), "all".into(), 8),
+        ),
+        ("a deployment token", deployment_token(1)),
+    ]
+}
+
 #[tokio::test]
-async fn setting_up_a_domain_again_needs_write_permission() {
+async fn only_an_administrator_sets_up_receiving_for_a_new_domain() {
     let Some(live) = Live::new().await else {
         return;
     };
-    let creator = api_key(vec![
-        Permission::EmailDomainsRead,
-        Permission::EmailDomainsCreate,
-    ]);
-    let setup =
-        |days: i32| json!({"email_domain_id": live.fx.email_domain.id, "retention_days": days});
+    let body = json!({"email_domain_id": live.fx.email_domain.id});
+    for uri in ["/email-inbound/setup/plan", "/email-inbound/domains"] {
+        for (who, auth) in not_administrators() {
+            let (status, _, problem) = live.send("POST", uri, Some(body.clone()), auth).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} by {who}: {problem}");
+        }
+    }
 
-    // Creating receiving for a new domain needs only create.
-    let (status, _, domain) = live
-        .send(
-            "POST",
-            "/email-inbound/domains",
-            Some(setup(30)),
-            creator.clone(),
-        )
+    // Nothing reached AWS and nothing was stored or recorded.
+    assert!(live.aws.calls().is_empty(), "{:?}", live.aws.calls());
+    assert!(live.aws.state.lock().unwrap().regions.is_empty());
+    assert!(live.audit_is_empty());
+    let (_, _, domains) = live
+        .send("GET", "/email-inbound/domains", None, admin())
         .await;
-    assert_eq!(status, StatusCode::OK, "{domain}");
-    assert_eq!(domain["retention_days"], 30);
+    assert_eq!(domains["data"], json!([]));
+}
 
-    // Running it again would shorten what is already stored: refused.
-    let (status, _, body) = live
-        .send("POST", "/email-inbound/domains", Some(setup(1)), creator)
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.to_string().contains("email_domains:write"), "{body}");
-    let id = domain["id"].as_i64().unwrap();
-    let (_, _, after) = live
-        .send(
-            "GET",
-            &format!("/email-inbound/domains/{id}"),
-            None,
-            admin(),
-        )
-        .await;
-    assert_eq!(after["retention_days"], 30, "{after}");
+#[tokio::test]
+async fn only_an_administrator_changes_or_tests_receiving() {
+    let Some(live) = Live::new().await else {
+        return;
+    };
+    let domain = live.set_up().await;
+    let uri = format!("/email-inbound/domains/{}", domain["id"]);
+    let (_, _, before) = live.send("GET", &uri, None, admin()).await;
+    let calls = live.aws.calls();
+    let clients = live.aws.state.lock().unwrap().regions.len();
+    let audits = live.app.audit.operations();
 
-    // With write permission it goes through.
-    let editor = api_key(vec![
-        Permission::EmailDomainsCreate,
-        Permission::EmailDomainsWrite,
-    ]);
-    let (status, _, body) = live
-        .send("POST", "/email-inbound/domains", Some(setup(7)), editor)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["retention_days"], 7);
+    for (method, route, body) in administrator_routes(live.fx.email_domain.id, &domain["id"]) {
+        for (who, auth) in not_administrators() {
+            let deployment_token = auth.is_deployment_token();
+            let (status, _, problem) = live.send(method, &route, body.clone(), auth).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{method} {route} by {who}: {problem}"
+            );
+            if !deployment_token {
+                let detail = problem["detail"].as_str().unwrap();
+                assert!(
+                    detail.starts_with("Only an instance administrator may "),
+                    "{method} {route} by {who}: {detail}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(live.aws.calls(), calls);
+    assert_eq!(live.aws.state.lock().unwrap().regions.len(), clients);
+    assert_eq!(live.app.audit.operations(), audits);
+    let (_, _, after) = live.send("GET", &uri, None, admin()).await;
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn administrators_set_up_change_and_test_receiving() {
+    for role in [Role::Admin, Role::PlatformAdmin] {
+        let Some(live) = Live::new().await else {
+            return;
+        };
+        let domain = live.set_up().await;
+        for (method, route, body) in administrator_routes(live.fx.email_domain.id, &domain["id"]) {
+            let (status, _, answer) = live.send(method, &route, body, session(role.clone())).await;
+            let expected = if route.ends_with("/round-trip") {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, expected, "{method} {route} by {role}: {answer}");
+        }
+        let (_, _, after) = live
+            .send(
+                "GET",
+                &format!("/email-inbound/domains/{}", domain["id"]),
+                None,
+                session(role),
+            )
+            .await;
+        assert_eq!(after["retention_days"], 1, "{after}");
+    }
 }
 
 #[tokio::test]
@@ -762,6 +869,7 @@ async fn addresses_are_created_listed_updated_and_deleted() {
     let domain = live.set_up().await;
     let create_uri = format!("/email-inbound/domains/{}/addresses", domain["id"]);
     let project_id = live.fx.project_id;
+    live.link(live.fx.email_domain.id, project_id).await;
 
     let (status, _, address) = live
         .send(
@@ -870,6 +978,178 @@ async fn addresses_are_created_listed_updated_and_deleted() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// Everyone who may add addresses without administering the instance.
+fn address_managers() -> Vec<(&'static str, AuthContext)> {
+    vec![
+        ("a user session", session(Role::User)),
+        ("a user's key", member()),
+        (
+            "an administrator's key with every permission",
+            AuthContext::new_api_key(user(), None, Some(Permission::all()), "all".into(), 8),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn an_address_needs_a_domain_linked_to_the_project() {
+    let Some(live) = Live::new().await else {
+        return;
+    };
+    let domain = live.set_up().await;
+    let project_id = live.fx.project_id;
+    let uri = format!("/email-inbound/domains/{}/addresses", domain["id"]);
+    let audits = live.app.audit.operations();
+
+    // Neither the domain's link to another project nor the project's link to
+    // another domain counts.
+    live.link(live.fx.email_domain.id, live.other).await;
+    live.sql(&format!(
+        "INSERT INTO email_domains (provider_id, domain, status) \
+         VALUES ({}, 'elsewhere.example.com', 'verified')",
+        live.fx.email_domain.provider_id
+    ))
+    .await;
+    live.sql(&format!(
+        "INSERT INTO email_domain_projects (domain_id, project_id) \
+         SELECT id, {project_id} FROM email_domains WHERE domain = 'elsewhere.example.com'"
+    ))
+    .await;
+
+    // Credentials confined to a project do not reach this API at all.
+    for (who, auth) in [
+        ("a project's key", project_key(project_id)),
+        ("a deployment token", deployment_token(project_id)),
+    ] {
+        let body = json!({"project_id": project_id, "local_part": "support"});
+        let (status, _, refused) = live.send("POST", &uri, Some(body), auth).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {refused}");
+    }
+    for (who, auth) in address_managers() {
+        let body = json!({"project_id": project_id, "local_part": "support"});
+        let (status, _, refused) = live
+            .send("POST", &uri, Some(body.clone()), auth.clone())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {refused}");
+        assert_eq!(
+            refused["type"], "https://temps.sh/probs/receiving-domain-not-linked",
+            "{who}: {refused}"
+        );
+        let detail = refused["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("an administrator must link the domain to the project first"),
+            "{who}: {detail}"
+        );
+        assert!(!refused.to_string().contains("example.com"), "{refused}");
+
+        // A domain that does not exist gets the same answer.
+        let (status, _, unknown) = live
+            .send(
+                "POST",
+                "/email-inbound/domains/987654/addresses",
+                Some(body),
+                auth,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {unknown}");
+        assert_eq!(unknown["type"], refused["type"]);
+        assert_eq!(unknown["title"], refused["title"]);
+        assert_eq!(
+            unknown["detail"].as_str().unwrap().replace("987654", "ID"),
+            detail.replace(&format!("domain {}", domain["id"]), "domain ID")
+        );
+    }
+
+    let (_, _, list) = live
+        .send("GET", "/email-inbound/addresses", None, admin())
+        .await;
+    assert_eq!(list["total"], 0, "{list}");
+    assert_eq!(live.app.audit.operations(), audits);
+
+    // Once an administrator links the domain, the same callers may.
+    live.link(live.fx.email_domain.id, project_id).await;
+    for (i, (who, auth)) in address_managers().into_iter().enumerate() {
+        let body = json!({"project_id": project_id, "local_part": format!("box{i}")});
+        let (status, _, address) = live.send("POST", &uri, Some(body), auth).await;
+        assert_eq!(status, StatusCode::CREATED, "{who}: {address}");
+        assert_eq!(address["address"], format!("box{i}@in.example.com"));
+    }
+}
+
+#[tokio::test]
+async fn administrators_add_addresses_on_any_receiving_domain() {
+    let Some(live) = Live::new().await else {
+        return;
+    };
+    let domain = live.set_up().await;
+    let uri = format!("/email-inbound/domains/{}/addresses", domain["id"]);
+    for (local, role) in [("one", Role::Admin), ("two", Role::PlatformAdmin)] {
+        let body = json!({"project_id": live.fx.project_id, "local_part": local});
+        let (status, _, address) = live
+            .send("POST", &uri, Some(body.clone()), session(role.clone()))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{role:?}: {address}");
+        let (status, _, unknown) = live
+            .send(
+                "POST",
+                "/email-inbound/domains/987654/addresses",
+                Some(body),
+                session(role),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    }
+}
+
+/// An address from before the link was needed, or whose link was removed,
+/// keeps receiving for its project and cannot be moved.
+#[tokio::test]
+async fn an_existing_address_keeps_receiving_without_a_link() {
+    let Some(live) = Live::new().await else {
+        return;
+    };
+    let domain = live.set_up().await;
+    let project_id = live.fx.project_id;
+    live.sql(&format!(
+        "INSERT INTO email_inbound_addresses \
+         (inbound_domain_id, project_id, local_part, deliver_suspicious, created_at, updated_at) \
+         VALUES ({}, {project_id}, 'support', false, now(), now())",
+        domain["id"]
+    ))
+    .await;
+    let (_, _, list) = live
+        .send("GET", "/email-inbound/addresses", None, member())
+        .await;
+    let address = list["data"][0].clone();
+    assert_eq!(address["address"], "support@in.example.com", "{list}");
+
+    // A member may still rename it, but the domain and project stay.
+    let (status, _, updated) = live
+        .send(
+            "PATCH",
+            &format!("/email-inbound/addresses/{}", address["id"]),
+            Some(json!({
+                "name": "Help",
+                "project_id": live.other,
+                "inbound_domain_id": 987654,
+                "local_part": "billing"
+            })),
+            member(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    for field in ["project_id", "inbound_domain_id", "local_part"] {
+        assert_eq!(updated[field], address[field], "{field}");
+    }
+
+    live.deliver(&domain, "support@in.example.com").await;
+    let (_, _, mail) = live
+        .send("GET", "/email-inbound/messages", None, member())
+        .await;
+    assert_eq!(mail["total"], 1, "{mail}");
+    assert_eq!(mail["data"][0]["project_id"], project_id);
+    assert_eq!(live.jobs.received().len(), 1, "announced to the project");
 }
 
 #[tokio::test]

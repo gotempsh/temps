@@ -249,6 +249,9 @@ impl SubscriberMailer for TempsEmailMailer {
                 html: Some(mail.html),
                 text: Some(mail.text),
                 headers: None,
+                in_reply_to: None,
+                references: None,
+                attachments: Vec::new(),
                 tags: Some(vec!["status-page".to_string()]),
                 // The mail carries capability links (confirm, unsubscribe);
                 // they are never rewritten through a tracker.

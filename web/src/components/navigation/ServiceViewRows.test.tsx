@@ -10,6 +10,8 @@ import { setProjectTourActive } from '@/lib/project-tour'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { CompactServiceViews, ServiceViewRows } from './ServiceViewRows'
+import { SIMPLE, isAreaOn } from '@/lib/console-areas/areas'
+import { readConsoleAreas, writeConsoleAreas } from '@/lib/console-areas/store'
 
 installBrowserWindow()
 afterEach(() => {
@@ -319,4 +321,54 @@ test('folded to icons, the sidebar still lists the views, named by label', async
   expect(logs.getAttribute('aria-current')).toBe('page')
   expect(view.getByRole('link', { name: 'Settings' })).toBeTruthy()
   expect(api.calls.length).toBeGreaterThan(0)
+})
+
+test('a view of an area switched off is under Add, whatever it holds', async () => {
+  writeConsoleAreas(SIMPLE)
+  try {
+    // The service does receive page views: Analytics would be a row.
+    mockUse({ analytics: true })
+    const { view, list } = renderRows('deployments')
+    await waitFor(() =>
+      expect(titles(list)).toEqual([
+        'Overview',
+        'Deployments',
+        'Logs',
+        'Variables',
+        'Settings',
+        'Domains',
+      ])
+    )
+    fireEvent.pointerDown(view.getByRole('button', { name: 'Add a view' }), {
+      button: 0,
+      ctrlKey: false,
+    })
+    const menu = await view.findByRole('menu')
+    expect(menu.textContent).toContain('Switched off')
+    expect(menu.textContent).not.toContain('Not set up yet')
+    expect(
+      [...menu.querySelectorAll('[data-area-off]')].map((item) =>
+        item.getAttribute('data-area-off')
+      )
+    ).toEqual(['errors', 'analytics'])
+    // Choosing one lists the area again, for every service.
+    fireEvent.click(menu.querySelector('[data-area-off="errors"]') as Element)
+    await waitFor(() => expect(titles(list)).toContain('Errors'))
+    expect(isAreaOn(readConsoleAreas(), 'errors')).toBe(true)
+    expect(titles(list)).not.toContain('Analytics')
+  } finally {
+    localStorage.clear()
+  }
+})
+
+test('the view shown keeps its row while its area is switched off', async () => {
+  writeConsoleAreas(SIMPLE)
+  try {
+    mockUse({})
+    const { list } = renderRows('errors')
+    await waitFor(() => expect(titles(list)).toContain('Errors'))
+    expect(isAreaOn(readConsoleAreas(), 'errors')).toBe(false)
+  } finally {
+    localStorage.clear()
+  }
 })

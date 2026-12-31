@@ -17229,6 +17229,47 @@ export type EligibleGitRepositoryResponse = {
 };
 
 /**
+ * A file to attach to an email.
+ */
+export type EmailAttachmentBody = {
+    /**
+     * The file itself, as standard base64 with padding
+     */
+    content: string;
+    /**
+     * Set it to show the file inside the HTML body, as
+     * `<img src="cid:logo">` for the content id `logo`. Not supported by
+     * Scaleway.
+     */
+    content_id?: string | null;
+    /**
+     * Media type of the file
+     */
+    content_type: string;
+    /**
+     * File name shown to the recipient. No path, quotes or control
+     * characters, at most 255 bytes.
+     */
+    filename: string;
+};
+
+/**
+ * A file that was attached to an email. Its content cannot be downloaded.
+ */
+export type EmailAttachmentResponse = {
+    /**
+     * Set on a file shown inside the HTML body
+     */
+    content_id?: string | null;
+    content_type: string;
+    filename: string;
+    /**
+     * Size of the file in bytes, before base64
+     */
+    size_bytes: number;
+};
+
+/**
  * Request-side SMTP config. Not `Serialize` for the same reason as
  * [`SlackConfig`]; use [`EmailConfig::into_stored_value`].
  */
@@ -17250,6 +17291,12 @@ export type EmailDomainResponse = {
     domain: string;
     id: number;
     last_verified_at?: string | null;
+    /**
+     * The domain sends through a provider that cannot check who controls it
+     * (SMTP), and no administrator has confirmed it yet. It keeps sending;
+     * an administrator confirms it by verifying it.
+     */
+    needs_review: boolean;
     provider_id: number;
     status: string;
     updated_at: string;
@@ -17286,6 +17333,10 @@ export type EmailRequest = {
 };
 
 export type EmailResponse = {
+    /**
+     * Files attached to the email
+     */
+    attachments: Array<EmailAttachmentResponse>;
     bcc_addresses?: Array<string> | null;
     cc_addresses?: Array<string> | null;
     /**
@@ -17311,11 +17362,19 @@ export type EmailResponse = {
     html_body?: string | null;
     id: string;
     /**
+     * Message id this email answers (its `In-Reply-To` header)
+     */
+    in_reply_to?: string | null;
+    /**
      * Number of times the email was opened
      */
     open_count: number;
     project_id?: number | null;
     provider_message_id?: string | null;
+    /**
+     * Message ids of the conversation, oldest first
+     */
+    references?: Array<string> | null;
     reply_to?: string | null;
     sent_at?: string | null;
     status: string;
@@ -39194,9 +39253,11 @@ export type RetentionSplitKind = 'flag_variant' | 'error_in_first_session';
 export type RetryClusterRequest = {
     /**
      * Cluster member specifications (same format as create).
-     * If omitted, the original member configuration is reconstructed from
-     * the preserved service_members records, or, when none were recorded,
-     * the default monitor + primary + replica layout is used.
+     * If omitted, the cluster gets the members recorded for its failed
+     * attempt. When it failed before any were recorded, it gets the members
+     * that its creation or last retry asked for. Only when neither is known
+     * is the default monitor + primary + replica layout used, on the control
+     * plane.
      */
     members?: Array<ClusterMemberRequest>;
 };
@@ -41686,6 +41747,13 @@ export type SelfUpdateStatus = 'pending' | 'succeeded' | 'installed_pending_rest
 
 export type SendEmailRequestBody = {
     /**
+     * Files to attach, at most 20. The whole request, with the files as
+     * base64, may be at most 10 MiB (about 7.5 MB of files); a larger one is
+     * answered with 413. Email providers have limits of their own:
+     * Scaleway accepts 2 MB of files per email.
+     */
+    attachments?: Array<EmailAttachmentBody> | null;
+    /**
      * BCC recipients
      */
     bcc?: Array<string> | null;
@@ -41702,7 +41770,7 @@ export type SendEmailRequestBody = {
      */
     from_name?: string | null;
     /**
-     * Custom headers
+     * Custom headers. Only `X-Temps-*` names are accepted.
      */
     headers?: {
         [key: string]: string;
@@ -41711,6 +41779,18 @@ export type SendEmailRequestBody = {
      * HTML body content
      */
     html?: string | null;
+    /**
+     * Message id of the email this one answers, sent as `In-Reply-To` so
+     * mail programs show both in one conversation. For received mail, pass
+     * its `message_id_header`. The angle brackets may be left out.
+     */
+    in_reply_to?: string | null;
+    /**
+     * Message ids of the conversation, oldest first, ending with the one in
+     * `in_reply_to`; sent as `References`. When they do not fit in one
+     * header, the first id and the most recent ones are sent.
+     */
+    references?: Array<string> | null;
     /**
      * Reply-to address
      */
@@ -69669,7 +69749,7 @@ export type ImportEmailDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -69922,7 +70002,7 @@ export type AuthorizeEmailDomainProjectData = {
          */
         id: number;
         /**
-         * Project allowed to send from this domain
+         * Project allowed to send from this domain, and to receive at addresses added on it
          */
         project_id: number;
     };
@@ -69980,7 +70060,7 @@ export type SetupDnsErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions: needs `email_domains:write` and `dns_providers:write`
      */
     403: unknown;
     /**
@@ -70020,7 +70100,7 @@ export type VerifyDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70223,7 +70303,7 @@ export type ApplyInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70343,7 +70423,7 @@ export type UpdateInboundDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70387,7 +70467,7 @@ export type CreateInboundAddressErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or no access to the project
+     * Insufficient permissions, no access to the project, or the domain is not linked to it and the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70472,7 +70552,7 @@ export type RecheckInboundDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70516,7 +70596,7 @@ export type StartRoundTripErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70759,7 +70839,7 @@ export type PlanInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70996,7 +71076,7 @@ export type UpdateEmailProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or `smtp_credentials` was sent by someone who is not an instance administrator
      */
     403: unknown;
     /**
@@ -71092,7 +71172,7 @@ export type TestProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -71136,7 +71216,7 @@ export type SetupEmailTrackingErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -71259,13 +71339,25 @@ export type SendEmailErrors = {
      */
     403: unknown;
     /**
+     * The body did not arrive in time
+     */
+    408: unknown;
+    /**
      * Idempotency key was already used with a different payload
      */
     409: unknown;
     /**
+     * The request is larger than 10 MiB, counting its attachments as base64
+     */
+    413: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many large emails are being sent at once; repeat the request after the `Retry-After` delay
+     */
+    503: unknown;
 };
 
 export type SendEmailResponses = {
@@ -71534,13 +71626,17 @@ export type ResendEmailErrors = {
      */
     404: unknown;
     /**
-     * The email cannot be resent in its current state (already sent, delivery outcome unknown, still sending, or suppressed recipients)
+     * The email cannot be resent in its current state (already sent, delivery outcome unknown, still sending, suppressed recipients, or attached files that are no longer kept: they are deleted 7 days after the email was captured)
      */
     409: unknown;
     /**
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many large emails are being sent at once; repeat the request after the `Retry-After` delay
+     */
+    503: unknown;
 };
 
 export type ResendEmailResponses = {
@@ -74377,7 +74473,7 @@ export type RetryClusterData = {
 
 export type RetryClusterErrors = {
     /**
-     * Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
+     * Service is not a failed cluster; it is still being created; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
      */
     400: unknown;
     /**

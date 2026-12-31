@@ -8,12 +8,12 @@ use std::sync::Arc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, DbErr,
     EntityTrait, FromQueryResult, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    QuerySelect, TransactionTrait,
 };
-use temps_email::ProviderService;
+use temps_email::{services::DomainAuthority, ProviderService};
 use temps_entities::{
-    email_inbound_addresses, email_inbound_attachments, email_inbound_domains,
-    email_inbound_messages, email_inbound_unrouted, projects,
+    email_domain_projects, email_inbound_addresses, email_inbound_attachments,
+    email_inbound_domains, email_inbound_messages, email_inbound_unrouted, projects,
 };
 use uuid::Uuid;
 
@@ -151,15 +151,51 @@ impl MailboxService {
             .ok_or(InboundError::DomainNotFound { id })
     }
 
+    /// Route `local_part` on a receiving domain to a project.
+    ///
+    /// An instance administrator may use any receiving domain. Anyone else
+    /// may use one only for a project linked to its email domain
+    /// (`email_domain_projects`): mail to the whole domain belongs to the
+    /// instance, and being able to work on a project says nothing about it.
+    /// This is the only place addresses are created, and an address never
+    /// changes its domain or project afterwards. Addresses that already exist
+    /// are not affected by the link.
     pub async fn create_address(
         &self,
         input: AddressInput,
+        authority: DomainAuthority,
     ) -> Result<email_inbound_addresses::Model, InboundError> {
         let local_part = normalize_local_part(&input.local_part)?;
-        let domain = self.domain(input.inbound_domain_id).await?;
+        let txn = self.db.begin().await?;
+        let domain = email_inbound_domains::Entity::find_by_id(input.inbound_domain_id)
+            .one(&txn)
+            .await?;
+        if authority == DomainAuthority::Member {
+            // Locked until the address is stored, so a link being removed at
+            // the same time either stops this request or comes after it.
+            let linked = match &domain {
+                Some(domain) => {
+                    email_domain_projects::Entity::find_by_id((domain.domain_id, input.project_id))
+                        .lock_shared()
+                        .one(&txn)
+                        .await?
+                        .is_some()
+                }
+                None => false,
+            };
+            if !linked {
+                return Err(InboundError::DomainNotLinked {
+                    inbound_domain_id: input.inbound_domain_id,
+                    project_id: input.project_id,
+                });
+            }
+        }
+        let domain = domain.ok_or(InboundError::DomainNotFound {
+            id: input.inbound_domain_id,
+        })?;
         let project_exists = projects::Entity::find_by_id(input.project_id)
             .filter(projects::Column::IsDeleted.eq(false))
-            .one(self.db.as_ref())
+            .one(&txn)
             .await?
             .is_some();
         if !project_exists {
@@ -171,7 +207,7 @@ impl MailboxService {
             .name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty());
-        email_inbound_addresses::ActiveModel {
+        let row = email_inbound_addresses::ActiveModel {
             inbound_domain_id: Set(domain.id),
             project_id: Set(input.project_id),
             local_part: Set(local_part.clone()),
@@ -179,7 +215,7 @@ impl MailboxService {
             deliver_suspicious: Set(input.deliver_suspicious),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await
         .map_err(|error| match &error {
             DbErr::Query(_) | DbErr::Exec(_) if is_unique_violation(&error) => {
@@ -189,7 +225,9 @@ impl MailboxService {
                 }
             }
             _ => InboundError::Database(error),
-        })
+        })?;
+        txn.commit().await?;
+        Ok(row)
     }
 
     pub async fn get_address(

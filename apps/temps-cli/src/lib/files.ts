@@ -37,13 +37,21 @@ export async function readStdinText(): Promise<string> {
 
 /**
  * A file to send, or `undefined` when there is no such file. A regular file is
- * read while it is sent, so it does not have to fit in memory.
+ * read while it is sent, so it does not have to fit in memory. Anything else is
+ * read now: up to `limit` bytes, plus one that tells the caller there are more.
  */
-export async function openFile(path: string): Promise<Blob | undefined> {
+export async function openFile(path: string, limit = Infinity): Promise<Blob | undefined> {
   try {
-    // Of a pipe, such as `<(command)`, the size is only known at the end.
     if ((await stat(path)).isFile() && fs.openAsBlob) return await fs.openAsBlob(path)
-    return new Blob([await readFile(path)])
+    // Of a pipe, such as `<(command)`, the size is only known at the end.
+    const chunks: Buffer<ArrayBuffer>[] = []
+    let size = 0
+    for await (const chunk of fs.createReadStream(path)) {
+      chunks.push(Buffer.from(chunk).subarray(0, limit + 1 - size))
+      size += chunk.length
+      if (size > limit) break
+    }
+    return new Blob(chunks)
   } catch (error) {
     if (isMissing(error)) return undefined
     throw error

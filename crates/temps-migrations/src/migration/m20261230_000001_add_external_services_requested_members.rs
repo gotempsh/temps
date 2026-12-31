@@ -15,9 +15,9 @@
 //! rows. NULL, which every existing service gets, means that the rows say what
 //! was asked for. No backfill is needed.
 //!
-//! An older binary ignores the column. `down` drops it: a cluster that failed
-//! before it had members then needs a list of members for its next Retry, as
-//! before.
+//! An older binary ignores the column. `down` refuses while a cluster without
+//! member rows has a request: that is the only copy, and its next Retry would build
+//! the default layout instead. With rows, they say it, and nothing is lost.
 
 use sea_orm_migration::prelude::*;
 
@@ -38,12 +38,30 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(
-                "ALTER TABLE external_services DROP COLUMN IF EXISTS requested_members",
-            )
-            .await?;
+        manager.get_connection().execute_unprepared(DOWN).await?;
         Ok(())
     }
 }
+
+const DOWN: &str = r#"
+DO $$
+DECLARE
+    clusters text;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'external_services' AND column_name = 'requested_members'
+    ) THEN
+        LOCK TABLE external_services IN ACCESS EXCLUSIVE MODE;
+        SELECT string_agg(s.id::text, ', ' ORDER BY s.id) INTO clusters
+        FROM external_services s
+        WHERE s.requested_members IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM service_members m WHERE m.service_id = s.id);
+        IF clusters IS NOT NULL THEN
+            RAISE EXCEPTION 'Cannot drop external_services.requested_members while clusters that have no members yet keep the ones they were asked for there (service IDs: %): they would be lost, and a retry would build the default layout. Retry those clusters until they have members, or delete them, before downgrading', clusters;
+        END IF;
+        ALTER TABLE external_services DROP COLUMN IF EXISTS requested_members;
+    END IF;
+END $$;
+"#;

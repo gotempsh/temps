@@ -102,6 +102,79 @@ pub(super) fn validated_snapshot_prefix(
     Ok(build_s3_key(configured_root, &relative_prefix))
 }
 
+/// The error of a deletion whose service still exists but whose container could
+/// not run WAL-G. With `deleted_objects` the backup itself was gone by then, so
+/// it is a partial deletion; without, the caller only has to retry.
+fn busy_service_error(
+    backup_id: &str,
+    service_name: String,
+    container: String,
+    reason: String,
+    deleted_objects: u64,
+) -> BackupError {
+    if deleted_objects == 0 {
+        return BackupError::ServiceContainerUnavailable {
+            service_name,
+            container,
+            reason,
+            deleted_objects,
+        };
+    }
+    error!(
+        backup_id = %backup_id,
+        service = %service_name,
+        container = %container,
+        reason = %reason,
+        "the service's container failed after the backup was deleted"
+    );
+    BackupError::PartialDeletion {
+        backup_id: backup_id.to_string(),
+        deleted_objects,
+        reason: format!(
+            "the backup itself is gone, but the container of service '{service_name}' failed \
+             before the rest was cleaned up. Delete the backup again to finish; the server log \
+             has the details"
+        ),
+    }
+}
+
+/// The error of what followed the removal of the backup itself. Errors such as
+/// `BackupCleanupUnavailable` say that the backup was kept; with
+/// `deleted_objects` that is no longer true, so they become a partial deletion.
+/// Their text is logged and never sent to clients.
+fn after_removal(backup_id: &str, deleted_objects: u64, error: BackupError) -> BackupError {
+    if deleted_objects == 0 {
+        return error;
+    }
+    match error {
+        BackupError::PartialDeletion {
+            backup_id,
+            deleted_objects: later,
+            reason,
+        } => BackupError::PartialDeletion {
+            backup_id,
+            deleted_objects: deleted_objects.max(later),
+            reason,
+        },
+        error => {
+            error!(
+                backup_id = %backup_id,
+                deleted_objects,
+                reason = %error,
+                "cleaning up after a deleted backup failed"
+            );
+            BackupError::PartialDeletion {
+                backup_id: backup_id.to_string(),
+                deleted_objects,
+                reason: "the backup itself is gone, but the clean-up after it could not be \
+                         finished. Delete the backup again to finish; the server log has the \
+                         details"
+                    .to_string(),
+            }
+        }
+    }
+}
+
 /// Whether a WAL-G deletion whose service container could not run the
 /// command can continue through the container-less orphan helper instead.
 ///
@@ -134,6 +207,28 @@ fn backup_never_ran(
         && matches!(backup.state.as_str(), "failed" | "deleting")
         && backup.s3_location.is_empty()
         && children.iter().all(|child| child.s3_location.is_empty())
+}
+
+/// Whether the containers of `service` are on a worker node, where the control
+/// plane's Docker cannot run WAL-G. A cluster counts as soon as one of its data
+/// members is on a worker: any of them may be the primary.
+async fn runs_on_worker<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    service: &temps_entities::external_services::Model,
+) -> Result<bool, BackupError> {
+    use temps_entities::service_members;
+
+    if service.topology != "cluster" {
+        return Ok(crate::engines::workload_job::worker_node(service).is_some());
+    }
+    let members = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service.id))
+        .filter(service_members::Column::Role.ne("monitor"))
+        .all(db)
+        .await?;
+    Ok(members
+        .iter()
+        .any(|member| crate::engines::workload_job::worker_node_id(member.node_id).is_some()))
 }
 
 impl BackupService {
@@ -249,10 +344,16 @@ impl BackupService {
                 &service_name,
             )?;
             let container = if let Some(service) = service.as_ref() {
-                Some(if deletion_engine == WalgDeletionEngine::PostgresCluster {
-                    // The monitor knows the primary; `service_members.role`
-                    // is `replica` for every data node.
-                    self.external_service_manager
+                if runs_on_worker(&transaction, service).await? {
+                    // This host's Docker does not have the container, and
+                    // workers get no permission to delete (ADR-102): the
+                    // helper on the control plane needs only the storage.
+                    None
+                } else {
+                    Some(if deletion_engine == WalgDeletionEngine::PostgresCluster {
+                        // The monitor knows the primary; `service_members.role`
+                        // is `replica` for every data node.
+                        self.external_service_manager
                         .get_cluster_primary_member(service_id)
                         .await
                         .map_err(|e| {
@@ -268,9 +369,10 @@ impl BackupService {
                             ))
                         })?
                         .container_name
-                } else {
-                    crate::engines::dispatch::service_container_name(service)
-                })
+                    } else {
+                        crate::engines::dispatch::service_container_name(service)
+                    })
+                }
             } else {
                 if !matches!(
                     deletion_engine,
@@ -366,18 +468,22 @@ impl BackupService {
                     service_name: busy_service,
                     container: busy_container,
                     reason,
+                    deleted_objects: gone,
                 }) => {
                     let service_exists =
                         temps_entities::external_services::Entity::find_by_id(service_id)
                             .one(self.db.as_ref())
-                            .await?
+                            .await
+                            .map_err(|error| after_removal(&backup.backup_id, gone, error.into()))?
                             .is_some();
                     if !orphan_cleanup_replaces_missing_container(service_exists, deletion_engine) {
-                        return Err(BackupError::ServiceContainerUnavailable {
-                            service_name: busy_service,
-                            container: busy_container,
+                        return Err(busy_service_error(
+                            &backup.backup_id,
+                            busy_service,
+                            busy_container,
                             reason,
-                        });
+                            gone,
+                        ));
                     }
                     warn!(
                         backup_id = %backup.backup_id,
@@ -397,7 +503,8 @@ impl BackupService {
                         ),
                     )
                     .await
-                    .map_err(|_| walg_timeout())??;
+                    .unwrap_or_else(|_| Err(walg_timeout()))
+                    .map_err(|error| after_removal(&backup.backup_id, gone, error))?;
                 }
                 Err(error) => return Err(error),
             }
@@ -615,6 +722,64 @@ mod tests {
     use temps_core::EncryptionService;
     use temps_entities::s3_sources;
 
+    fn database(topology: &str, node_id: Option<i32>) -> temps_entities::external_services::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 101, "name": "orders", "service_type": "postgres", "version": null,
+            "status": "running", "created_at": Utc::now(), "updated_at": Utc::now(),
+            "slug": null, "config": null, "node_id": node_id, "topology": topology,
+            "error_message": null, "health_status": null, "last_health_check_at": null,
+            "last_health_error": null, "consecutive_health_failures": 0,
+            "health_metadata": null, "metrics_enabled": false,
+            "default_backup_provisioned": true, "container_name": null,
+            "created_by_user_id": null, "continuous_archive_s3_source_id": null,
+            "continuous_archive_pinned_at": null, "log_ingest_lines_per_sec": null,
+            "log_ingest_kib_per_sec": null, "healthcheck_interval_secs": null,
+            "healthcheck_start_interval_secs": null, "healthcheck_start_period_secs": null,
+            "healthcheck_timeout_secs": null, "healthcheck_retries": null,
+            "claim_token": null, "claim_heartbeat_at": null,
+        }))
+        .expect("service row")
+    }
+
+    fn member(ordinal: i32, node_id: Option<i32>) -> temps_entities::service_members::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": ordinal, "service_id": 101, "node_id": node_id, "role": "replica",
+            "container_id": null, "container_name": format!("orders-{ordinal}"),
+            "hostname": null, "port": null, "compute_ip": null, "status": "running",
+            "ordinal": ordinal, "config": null, "provisioning_step": null,
+            "provisioning_error": null, "monitor_dropped_at": null,
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("member row")
+    }
+
+    /// A database on a worker has no container here, so its backups are deleted
+    /// by the control plane's helper; one on the control plane keeps using its
+    /// own container.
+    #[tokio::test]
+    async fn only_a_database_with_a_container_on_a_worker_needs_the_helper() {
+        let no_query = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        for (node_id, expected) in [(None, false), (Some(0), false), (Some(3), true)] {
+            let service = database("standalone", node_id);
+            let on_worker = runs_on_worker(&no_query, &service).await.expect("no query");
+            assert_eq!(on_worker, expected, "{node_id:?}");
+        }
+        for (nodes, expected) in [
+            ([None, Some(0)], false),
+            ([None, Some(3)], true),
+            ([Some(3), Some(4)], true),
+        ] {
+            let members: Vec<_> = (1..).zip(nodes).map(|(i, n)| member(i, n)).collect();
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![members])
+                .into_connection();
+            let on_worker = runs_on_worker(&db, &database("cluster", None))
+                .await
+                .expect("members");
+            assert_eq!(on_worker, expected, "{nodes:?}");
+        }
+    }
+
     /// A WAL-G delete whose service was deleted mid-request continues through
     /// the orphan helper, exactly as the retry that used to succeed did; a
     /// service that still exists is busy and the caller retries.
@@ -635,6 +800,70 @@ mod tests {
             assert!(!orphan_cleanup_replaces_missing_container(false, engine));
             assert!(!orphan_cleanup_replaces_missing_container(true, engine));
         }
+    }
+
+    /// A service that stays and fails after its backup was deleted leaves a
+    /// partial deletion, not a backup that is still there.
+    #[test]
+    fn a_busy_service_reports_what_was_already_deleted() {
+        let failed = |deleted| {
+            busy_service_error(
+                "backup-7",
+                "orders-db".to_string(),
+                "internal-container".to_string(),
+                "connect /internal/docker.sock".to_string(),
+                deleted,
+            )
+        };
+        assert!(matches!(
+            failed(0),
+            BackupError::ServiceContainerUnavailable { .. }
+        ));
+        let partial = failed(1);
+        let message = partial.to_string();
+        assert!(
+            matches!(
+                partial,
+                BackupError::PartialDeletion {
+                    deleted_objects: 1,
+                    ..
+                }
+            ),
+            "{message}"
+        );
+        assert!(message.contains("orders-db"), "{message}");
+        assert!(!message.contains("internal"), "{message}");
+    }
+
+    /// The helper that takes over from a deleted service can fail too. Its
+    /// errors say that the backup is kept, which is wrong once it is gone.
+    #[test]
+    fn a_failed_clean_up_after_the_removal_is_a_partial_deletion() {
+        let unavailable = || BackupError::BackupCleanupUnavailable {
+            backup_id: "backup-7".to_string(),
+            problem: "Docker on the control plane did not answer".to_string(),
+            reason: "connect /internal/docker.sock".to_string(),
+        };
+        assert!(matches!(
+            after_removal("backup-7", 0, unavailable()),
+            BackupError::BackupCleanupUnavailable { .. }
+        ));
+
+        let message = after_removal("backup-7", 1, unavailable()).to_string();
+        assert!(message.contains("1 object(s)"), "{message}");
+        assert!(message.contains("Delete the backup again"), "{message}");
+        for wrong in ["is kept", "was not deleted", "internal"] {
+            assert!(!message.contains(wrong), "{message}");
+        }
+
+        let timed_out = BackupError::PartialDeletion {
+            backup_id: "backup-7".to_string(),
+            deleted_objects: 0,
+            reason: "Timed out".to_string(),
+        };
+        let message = after_removal("backup-7", 1, timed_out).to_string();
+        assert!(message.contains("1 object(s)"), "{message}");
+        assert!(message.contains("Timed out"), "{message}");
     }
 
     #[test]

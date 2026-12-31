@@ -12,6 +12,13 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { Welcome } from './Welcome'
 
+import { EVERYTHING, SIMPLE } from '@/lib/console-areas/areas'
+import {
+  CONSOLE_AREAS_KEY,
+  readStoredConsoleAreas,
+  writeConsoleAreas,
+} from '@/lib/console-areas/store'
+
 installBrowserWindow()
 afterEach(cleanup)
 
@@ -183,9 +190,9 @@ test('a fresh install opens on deploying something, with the one-click sample ch
   }
 })
 
-test('the machine check is the last step: passing it finishes setup', async () => {
-  const patches: unknown[] = []
-  const api = mockApi({
+/** An install whose only step left is the machine check. */
+function lastStepApi(patches: unknown[]) {
+  return mockApi({
     'GET /settings/onboarding': () =>
       jsonResponse({
         done: ['app', 'agents', 'reach'],
@@ -217,12 +224,91 @@ test('the machine check is the last step: passing it finishes setup', async () =
       })
     },
   })
+}
+
+test('passing the machine check finishes setup, then asks once how much the menus list', async () => {
+  localStorage.removeItem(CONSOLE_AREAS_KEY)
+  const patches: unknown[] = []
+  const api = lastStepApi(patches)
+  try {
+    const view = renderAdmin('/welcome')
+    fireEvent.click(await view.findByRole('button', { name: 'Finish setup' }))
+    await view.findByText('How much do you want to see?')
+    // The server's flow is finished before the browser's question.
+    expect(patches).toEqual([{ done: ['host'], completed: true }])
+    // The short console is selected, and nothing is stored until Continue.
+    expect(
+      view
+        .getByRole('radio', { name: /Start simple/ })
+        .getAttribute('aria-checked')
+    ).toBe('true')
+    expect(readStoredConsoleAreas()).toBeNull()
+    expect(view.getByText(/change this later in Settings/)).toBeTruthy()
+    fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+    await view.findByText('All projects page')
+    expect(readStoredConsoleAreas()).toEqual(SIMPLE)
+  } finally {
+    api.restore()
+    localStorage.removeItem(CONSOLE_AREAS_KEY)
+  }
+})
+
+test('"Show everything" on the last question keeps every area in the menus', async () => {
+  localStorage.removeItem(CONSOLE_AREAS_KEY)
+  const api = lastStepApi([])
+  try {
+    const view = renderAdmin('/welcome?step=view')
+    fireEvent.click(await view.findByRole('radio', { name: /Show everything/ }))
+    fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+    await view.findByText('All projects page')
+    expect(readStoredConsoleAreas()).toEqual(EVERYTHING)
+  } finally {
+    api.restore()
+    localStorage.removeItem(CONSOLE_AREAS_KEY)
+  }
+})
+
+test('a browser that already chose its menus is not asked again', async () => {
+  writeConsoleAreas({ base: 'everything', except: ['email'] })
+  const api = lastStepApi([])
   try {
     const view = renderAdmin('/welcome')
     fireEvent.click(await view.findByRole('button', { name: 'Finish setup' }))
     await view.findByText('All projects page')
-    expect(patches).toEqual([{ done: ['host'], completed: true }])
+    expect(readStoredConsoleAreas()).toEqual({
+      base: 'everything',
+      except: ['email'],
+    })
   } finally {
     api.restore()
+    localStorage.removeItem(CONSOLE_AREAS_KEY)
+  }
+})
+
+test('skipping setup starts a browser that never chose on the short console', async () => {
+  localStorage.removeItem(CONSOLE_AREAS_KEY)
+  const api = lastStepApi([])
+  try {
+    const view = renderAdmin('/welcome')
+    fireEvent.click(await view.findByRole('button', { name: 'Skip setup' }))
+    await view.findByText('All projects page')
+    expect(readStoredConsoleAreas()).toEqual(SIMPLE)
+  } finally {
+    api.restore()
+    localStorage.removeItem(CONSOLE_AREAS_KEY)
+  }
+})
+
+test('skipping setup leaves a choice already made as it is', async () => {
+  writeConsoleAreas(EVERYTHING)
+  const api = lastStepApi([])
+  try {
+    const view = renderAdmin('/welcome')
+    fireEvent.click(await view.findByRole('button', { name: 'Skip setup' }))
+    await view.findByText('All projects page')
+    expect(readStoredConsoleAreas()).toEqual(EVERYTHING)
+  } finally {
+    api.restore()
+    localStorage.removeItem(CONSOLE_AREAS_KEY)
   }
 })

@@ -16,6 +16,7 @@ import { Badge } from '@/components/ui/badge'
 import { RecordLink, RecordListItem } from '@temps-sdk/ds'
 import { isAdvisoryDnsRecord } from '@/lib/email-dns-records'
 import { isSmtpProvider, smtpVerifyToast } from '@/lib/email-smtp-domains'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -58,6 +59,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { problemMessage } from './sharedUtils'
+import { SmtpDomainReviewNotice } from './SmtpDomainReviewNotice'
 
 // Types
 type DnsRecordStatus = 'unknown' | 'verified' | 'pending' | 'failed'
@@ -482,6 +484,7 @@ export function EmailDomainsManagement() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const [domainToDelete, setDomainToDelete] = useState<EmailDomain | null>(null)
+  const isAdmin = useIsInstanceAdmin()
 
   const domainsQuery = useQuery({
     queryKey: ['email-domains'],
@@ -645,6 +648,7 @@ export function EmailDomainsManagement() {
         </p>
       ) : (
         <>
+          <SmtpDomainReviewNotice domains={domains} />
           <div className="overflow-hidden rounded-lg border">
             <ul role="list" className="divide-y">
               {domains.map((domain) => {
@@ -652,9 +656,11 @@ export function EmailDomainsManagement() {
                 // Temps checks no DNS for SMTP domains (they are verified at
                 // the upstream provider), so they get no DNS verify action —
                 // only "Enable sending" while the stored status still gates
-                // sends (after creation or a credentials change).
+                // sends (after creation or a credentials change), and only
+                // for an administrator.
                 const isSmtp = isSmtpProvider(provider)
-                const canEnableSending = isSmtp && domain.status !== 'verified'
+                const canEnableSending =
+                  isAdmin && isSmtp && domain.status !== 'verified'
                 return (
                   <RecordListItem
                     key={domain.id}

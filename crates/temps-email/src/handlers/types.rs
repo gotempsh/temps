@@ -4,6 +4,7 @@
 //! Handler types for the email service
 
 use crate::providers::{EmailProviderType, SmtpEncryption};
+use crate::services::attachment_store::{self, StoredAttachment};
 use crate::services::{
     DnsSetup, DomainService, EmailService, ListProviderDomainsResult, ProviderService, RecordSetup,
     SetupOutcome, TrackingService, TrackingSetupService, ValidationService,
@@ -438,16 +439,57 @@ pub struct EmailDomainResponse {
     pub status: String,
     pub last_verified_at: Option<String>,
     pub verification_error: Option<String>,
+    /// The domain sends through a provider that cannot check who controls it
+    /// (SMTP), and no administrator has confirmed it yet. It keeps sending;
+    /// an administrator confirms it by verifying it.
+    pub needs_review: bool,
     #[schema(example = "2025-12-03T10:30:00Z")]
     pub created_at: String,
     #[schema(example = "2025-12-03T10:30:00Z")]
     pub updated_at: String,
 }
 
+impl EmailDomainResponse {
+    pub fn new(domain: temps_entities::email_domains::Model, needs_review: bool) -> Self {
+        Self {
+            id: domain.id,
+            provider_id: domain.provider_id,
+            domain: domain.domain,
+            status: domain.status,
+            last_verified_at: domain.last_verified_at.map(|dt| dt.to_rfc3339()),
+            verification_error: domain.verification_error,
+            needs_review,
+            created_at: domain.created_at.to_rfc3339(),
+            updated_at: domain.updated_at.to_rfc3339(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct EmailDomainWithDnsResponse {
     pub domain: EmailDomainResponse,
     pub dns_records: Vec<DnsRecordResponse>,
+}
+
+impl From<crate::providers::DnsRecord> for DnsRecordResponse {
+    fn from(record: crate::providers::DnsRecord) -> Self {
+        Self {
+            record_type: record.record_type,
+            name: record.name,
+            value: record.value,
+            priority: record.priority,
+            status: record.status.into(),
+        }
+    }
+}
+
+impl From<crate::services::DomainWithDnsRecords> for EmailDomainWithDnsResponse {
+    fn from(result: crate::services::DomainWithDnsRecords) -> Self {
+        Self {
+            domain: EmailDomainResponse::new(result.domain, result.needs_review),
+            dns_records: result.dns_records.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 /// A project authorized to send email through a sender domain.
@@ -559,7 +601,7 @@ impl From<RecordSetup> for DnsRecordSetupResult {
 // Email Types
 // ========================================
 
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct SendEmailRequestBody {
     /// Sender email address (domain will be auto-extracted for lookup)
     #[schema(example = "hello@updates.example.com")]
@@ -585,8 +627,24 @@ pub struct SendEmailRequestBody {
     /// Plain text body content
     #[schema(example = "Hello World")]
     pub text: Option<String>,
-    /// Custom headers
+    /// Custom headers. Only `X-Temps-*` names are accepted.
     pub headers: Option<HashMap<String, String>>,
+    /// Message id of the email this one answers, sent as `In-Reply-To` so
+    /// mail programs show both in one conversation. For received mail, pass
+    /// its `message_id_header`. The angle brackets may be left out.
+    #[schema(example = "<b7c1a2@mail.example.com>", max_length = 512)]
+    pub in_reply_to: Option<String>,
+    /// Message ids of the conversation, oldest first, ending with the one in
+    /// `in_reply_to`; sent as `References`. When they do not fit in one
+    /// header, the first id and the most recent ones are sent.
+    #[schema(example = json!(["<5e0f91@mail.example.com>", "<b7c1a2@mail.example.com>"]), max_items = 100)]
+    pub references: Option<Vec<String>>,
+    /// Files to attach, at most 20. The whole request, with the files as
+    /// base64, may be at most 10 MiB (about 7.5 MB of files); a larger one is
+    /// answered with 413. Email providers have limits of their own:
+    /// Scaleway accepts 2 MB of files per email.
+    #[schema(max_items = 20)]
+    pub attachments: Option<Vec<EmailAttachmentBody>>,
     /// Tags for categorization
     #[schema(example = json!(["welcome", "onboarding"]))]
     pub tags: Option<Vec<String>>,
@@ -596,6 +654,37 @@ pub struct SendEmailRequestBody {
     /// Enable click tracking (link rewriting). Defaults to false.
     #[serde(default)]
     pub track_clicks: Option<bool>,
+}
+
+/// A file to attach to an email.
+#[derive(Deserialize, ToSchema)]
+pub struct EmailAttachmentBody {
+    /// File name shown to the recipient. No path, quotes or control
+    /// characters, at most 255 bytes.
+    #[schema(example = "invoice.pdf", max_length = 255)]
+    pub filename: String,
+    /// Media type of the file
+    #[schema(example = "application/pdf", max_length = 78)]
+    pub content_type: String,
+    /// The file itself, as standard base64 with padding
+    #[schema(example = "SGVsbG8sIHdvcmxkIQ==")]
+    pub content: String,
+    /// Set it to show the file inside the HTML body, as
+    /// `<img src="cid:logo">` for the content id `logo`. Not supported by
+    /// Scaleway.
+    #[schema(example = "logo", max_length = 78)]
+    pub content_id: Option<String>,
+}
+
+// The content is private; never print it.
+impl std::fmt::Debug for EmailAttachmentBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailAttachmentBody")
+            .field("filename", &self.filename)
+            .field("content_type", &self.content_type)
+            .field("content_id", &self.content_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -608,6 +697,31 @@ pub struct SendEmailResponseBody {
     pub status: String,
     /// Provider message ID
     pub provider_message_id: Option<String>,
+}
+
+/// A file that was attached to an email. Its content cannot be downloaded.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EmailAttachmentResponse {
+    #[schema(example = "invoice.pdf")]
+    pub filename: String,
+    #[schema(example = "application/pdf")]
+    pub content_type: String,
+    /// Set on a file shown inside the HTML body
+    pub content_id: Option<String>,
+    /// Size of the file in bytes, before base64
+    #[schema(example = 48213)]
+    pub size_bytes: u64,
+}
+
+impl From<StoredAttachment> for EmailAttachmentResponse {
+    fn from(file: StoredAttachment) -> Self {
+        Self {
+            filename: file.filename,
+            content_type: file.content_type,
+            content_id: file.content_id,
+            size_bytes: file.size_bytes,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -629,6 +743,12 @@ pub struct EmailResponse {
     pub tracked_html_body: Option<String>,
     pub text_body: Option<String>,
     pub headers: Option<HashMap<String, String>>,
+    /// Message id this email answers (its `In-Reply-To` header)
+    pub in_reply_to: Option<String>,
+    /// Message ids of the conversation, oldest first
+    pub references: Option<Vec<String>>,
+    /// Files attached to the email
+    pub attachments: Vec<EmailAttachmentResponse>,
     pub tags: Option<Vec<String>>,
     #[schema(example = "sent")]
     pub status: String,
@@ -649,6 +769,75 @@ pub struct EmailResponse {
     pub first_opened_at: Option<String>,
     /// When a link was first clicked
     pub first_clicked_at: Option<String>,
+}
+
+impl From<temps_entities::emails::Model> for EmailResponse {
+    fn from(email: temps_entities::emails::Model) -> Self {
+        let attachments = attachment_store::described(&email).unwrap_or_else(|error| {
+            tracing::warn!(email_id = %email.id, %error, "Unreadable attachment list of an email");
+            Vec::new()
+        });
+        Self {
+            id: email.id.to_string(),
+            domain_id: email.domain_id,
+            project_id: email.project_id,
+            from_address: email.from_address,
+            from_name: email.from_name,
+            to_addresses: parse_json_array(email.to_addresses),
+            cc_addresses: email.cc_addresses.map(parse_json_array),
+            bcc_addresses: email.bcc_addresses.map(parse_json_array),
+            reply_to: email.reply_to,
+            subject: email.subject,
+            html_body: email.html_body,
+            tracked_html_body: email.tracked_html_body,
+            text_body: email.text_body,
+            headers: email.headers.and_then(parse_json_map),
+            in_reply_to: email.in_reply_to,
+            references: email.reference_ids.map(parse_json_array),
+            attachments: attachments.into_iter().map(Into::into).collect(),
+            tags: email.tags.map(parse_json_array),
+            status: email.status,
+            provider_message_id: email.provider_message_id,
+            error_message: email.error_message,
+            sent_at: email.sent_at.map(|dt| dt.to_rfc3339()),
+            created_at: email.created_at.to_rfc3339(),
+            track_opens: email.track_opens,
+            track_clicks: email.track_clicks,
+            open_count: email.open_count,
+            click_count: email.click_count,
+            first_opened_at: email.first_opened_at.map(|dt| dt.to_rfc3339()),
+            first_clicked_at: email.first_clicked_at.map(|dt| dt.to_rfc3339()),
+        }
+    }
+}
+
+/// Parse a serde_json::Value array to Vec<String>
+fn parse_json_array(value: serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse a serde_json::Value object to HashMap<String, String>
+fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<String, String>> {
+    match value {
+        serde_json::Value::Object(obj) => {
+            let map: std::collections::HashMap<String, String> = obj
+                .into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                .collect();
+            if map.is_empty() {
+                None
+            } else {
+                Some(map)
+            }
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
