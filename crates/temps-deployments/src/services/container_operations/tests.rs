@@ -156,6 +156,55 @@ async fn an_exit_waits_until_the_shells_of_its_terminals_have_ended() {
     }
 }
 
+/// A worker's shell ends with this server's connection to it. An exit closes
+/// that itself, and says why, instead of leaving it to the end of the process.
+#[tokio::test]
+async fn an_exit_closes_the_terminals_on_workers() {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    type Signal = fn(&HandoffGates) -> &temps_core::ReleaseSignal;
+    let exits: [(&str, Signal); 2] = [
+        ("shutdown", |gates| &gates.drain),
+        ("handoff", |gates| &gates.stop),
+    ];
+    for (exit, signal) in exits {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Its shell shows a prompt and runs until the connection closes.
+        let worker = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut shell = tokio_tungstenite::accept_async(socket).await.unwrap();
+            shell
+                .send(WsMessage::Binary(b"$ ".to_vec().into()))
+                .await
+                .unwrap();
+            while let Some(Ok(_)) = shell.next().await {}
+        });
+        let gates = HandoffGates::standalone();
+        let operations = remote_operations(address).with_exit(gates.clone());
+        let terminal = operations
+            .open_terminal("replica-1".to_string())
+            .await
+            .unwrap_or_else(|error| panic!("{exit}: {error}"));
+        let mut browser = open_in_browser(terminal, std::future::pending()).await;
+
+        let release = signal(&gates).release(std::time::Duration::from_secs(20));
+        let (outstanding, told) = tokio::join!(release, last_text(&mut browser));
+
+        assert!(outstanding.is_empty(), "{exit}: {outstanding:?}");
+        assert!(told.contains("server is stopping"), "{exit}: {told}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .unwrap_or_else(|_| panic!("{exit}: the worker's side must be closed"))
+            .unwrap();
+
+        let Err(error) = operations.open_terminal("replica-1".to_string()).await else {
+            panic!("{exit}: a terminal was opened during the exit");
+        };
+        assert!(error.to_string().contains("stopping"), "{error}");
+    }
+}
+
 /// The last text a terminal sent before its connection was closed.
 async fn last_text(
     browser: &mut tokio_tungstenite::WebSocketStream<

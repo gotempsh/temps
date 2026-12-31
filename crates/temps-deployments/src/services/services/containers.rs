@@ -412,13 +412,16 @@ impl DeploymentService {
             None
         };
 
-        Ok(Arc::new(RemoteContainerOperations::new(
-            node_id,
-            node.name,
-            Arc::new(remote),
-            client,
-            terminal_connector,
-        )))
+        Ok(Arc::new(
+            RemoteContainerOperations::new(
+                node_id,
+                node.name,
+                Arc::new(remote),
+                client,
+                terminal_connector,
+            )
+            .with_exit(self.exit.clone()),
+        ))
     }
 
     /// List all containers for a specific environment.

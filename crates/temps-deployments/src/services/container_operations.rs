@@ -67,7 +67,7 @@ enum TerminalBackend {
     /// The shell is running in the container.
     Local(Box<LocalTerminal>),
     /// The worker accepted the terminal: its own host policy allows it.
-    Remote(Box<AgentTerminalStream>),
+    Remote(Box<RemoteTerminal>),
 }
 
 /// A shell started in a container of this server's Docker, attached.
@@ -81,6 +81,15 @@ struct LocalTerminal {
         >,
     >,
     input: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+}
+
+/// A shell on a worker, which hangs it up once this connection closes.
+struct RemoteTerminal {
+    agent: AgentTerminalStream,
+    /// Ends the terminal when this process is about to exit.
+    exit: HandoffGates,
+    /// Keeps this process from exiting before the browser is told why.
+    _holds: [ReleaseHold; 2],
 }
 
 /// A shell in a container. It is hung up when this is dropped or when this
@@ -100,6 +109,9 @@ struct LocalShell {
 /// What an exit that waits for a terminal says it is waiting for.
 const TERMINAL_HOLD: &str = "container terminal";
 
+/// Why no terminal is opened once this process has begun to exit.
+const SERVER_STOPPING: &str = "the server is stopping; try again once it is back";
+
 /// Resolves when this process stops or hands over to its successor.
 async fn exiting(exit: &HandoffGates) {
     tokio::select! {
@@ -108,7 +120,7 @@ async fn exiting(exit: &HandoffGates) {
     }
 }
 
-/// Keeps this process from exiting before a shell it starts is hung up, or
+/// Keeps this process from exiting before a terminal it opens is closed, or
 /// `None` once it has begun to: an exit that found nothing to wait for may be
 /// over at any moment.
 fn hold_exit(exit: &HandoffGates) -> Option<[ReleaseHold; 2]> {
@@ -162,15 +174,28 @@ type AgentTerminalStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl TerminalSession {
-    /// Relay between `socket` and the container until either side ends, or
-    /// until `access_ended` resolves with why the caller may not go on.
+    /// Relay between `socket` and the container until either side ends, this
+    /// process is about to exit, or `access_ended` resolves with why the
+    /// caller may not go on.
     pub async fn serve(self, socket: WebSocket, access_ended: impl Future<Output = String>) {
+        let exit = match &self.0 {
+            TerminalBackend::Local(terminal) => terminal.shell.exit.clone(),
+            TerminalBackend::Remote(terminal) => terminal.exit.clone(),
+        };
+        let must_close = async {
+            tokio::select! {
+                reason = access_ended => reason,
+                () = exiting(&exit) => {
+                    "The server is stopping. Open a new terminal once it is back.".to_string()
+                }
+            }
+        };
         match self.0 {
             TerminalBackend::Local(terminal) => {
-                serve_local_terminal(socket, *terminal, access_ended).await;
+                serve_local_terminal(socket, *terminal, must_close).await;
             }
-            TerminalBackend::Remote(agent) => {
-                relay_remote_terminal(socket, *agent, access_ended).await;
+            TerminalBackend::Remote(terminal) => {
+                relay_remote_terminal(socket, *terminal, must_close).await;
             }
         }
     }
@@ -344,11 +369,7 @@ impl ContainerOperations for LocalContainerOperations {
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
         let holds = hold_exit(&self.exit).ok_or_else(|| {
-            Self::operation_error(
-                &container_id,
-                "terminal creation",
-                "the server is stopping; try again once it is back",
-            )
+            Self::operation_error(&container_id, "terminal creation", SERVER_STOPPING)
         })?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let exec = self
@@ -409,6 +430,8 @@ pub struct RemoteContainerOperations {
     terminal_connector: Option<tokio_tungstenite::Connector>,
     /// Always [`AGENT_TERMINAL_CONNECT_TIMEOUT`] outside tests, which shorten it.
     terminal_connect_timeout: std::time::Duration,
+    /// Tells the terminals opened here that this process is about to exit.
+    exit: HandoffGates,
 }
 
 impl RemoteContainerOperations {
@@ -426,7 +449,15 @@ impl RemoteContainerOperations {
             http_client,
             terminal_connector,
             terminal_connect_timeout: AGENT_TERMINAL_CONNECT_TIMEOUT,
+            exit: HandoffGates::standalone(),
         }
+    }
+
+    /// End the terminals opened here when `exit` says this process stops, and
+    /// have that exit wait until they are closed.
+    pub fn with_exit(mut self, exit: HandoffGates) -> Self {
+        self.exit = exit;
+        self
     }
 
     fn location(&self) -> String {
@@ -635,6 +666,9 @@ impl ContainerOperations for RemoteContainerOperations {
         &self,
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
+        let holds = hold_exit(&self.exit).ok_or_else(|| {
+            self.operation_error(&container_id, "terminal creation", SERVER_STOPPING)
+        })?;
         let url = self.terminal_url(&container_id)?;
         let connecting =
             connect_agent_terminal(&url, self.deployer.token(), self.terminal_connector.clone());
@@ -649,7 +683,13 @@ impl ContainerOperations for RemoteContainerOperations {
                 }
             })?;
         match connected {
-            Ok(agent) => Ok(TerminalSession(TerminalBackend::Remote(Box::new(agent)))),
+            Ok(agent) => Ok(TerminalSession(TerminalBackend::Remote(Box::new(
+                RemoteTerminal {
+                    agent,
+                    exit: self.exit.clone(),
+                    _holds: holds,
+                },
+            )))),
             Err(error) => {
                 // The address stays in the log: the caller's answer names the
                 // worker and what went wrong, never where it was dialled.
@@ -767,12 +807,13 @@ async fn told_reason(told: tokio::sync::oneshot::Receiver<String>) -> String {
 
 async fn relay_remote_terminal(
     browser_socket: WebSocket,
-    agent_stream: AgentTerminalStream,
-    access_ended: impl Future<Output = String>,
+    terminal: RemoteTerminal,
+    must_close: impl Future<Output = String>,
 ) {
     use tokio_tungstenite::tungstenite::protocol::Message as AgentMessage;
 
-    let (mut agent_tx, mut agent_rx) = agent_stream.split();
+    let RemoteTerminal { agent, _holds, .. } = terminal;
+    let (mut agent_tx, mut agent_rx) = agent.split();
     let (mut browser_tx, mut browser_rx) = browser_socket.split();
     let (tell, told) = tokio::sync::oneshot::channel();
     let mut to_browser = tokio::spawn(async move {
@@ -818,7 +859,7 @@ async fn relay_remote_terminal(
     tokio::select! {
         () = to_agent => {}
         _ = &mut to_browser => {}
-        reason = access_ended => {
+        reason = must_close => {
             let _ = tell.send(reason);
         }
     }
@@ -840,7 +881,7 @@ async fn relay_remote_terminal(
 async fn serve_local_terminal(
     socket: WebSocket,
     terminal: LocalTerminal,
-    access_ended: impl Future<Output = String>,
+    must_close: impl Future<Output = String>,
 ) {
     let LocalTerminal {
         shell,
@@ -851,7 +892,6 @@ async fn serve_local_terminal(
         docker,
         container_id,
         exec_id,
-        exit,
         ..
     } = &shell;
     debug!(container_id = %container_id, "Terminal session started");
@@ -951,10 +991,7 @@ async fn serve_local_terminal(
     };
     let closed_because = tokio::select! {
         () = relay_input => None,
-        reason = access_ended => Some(reason),
-        () = exiting(exit) => {
-            Some("The server is stopping. Open a new terminal once it is back.".to_string())
-        }
+        reason = must_close => Some(reason),
     };
     info!(container_id = %container_id, reason = ?closed_because, "Terminal session ended");
     if let Some(reason) = closed_because {
