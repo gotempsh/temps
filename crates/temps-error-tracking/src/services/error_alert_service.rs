@@ -803,8 +803,8 @@ impl ErrorAlertService {
             let should_fire = match &trigger_type {
                 // `matches_event` already checked the count.
                 AlertTriggerType::NewIssue if rule.min_event_count.is_some() => {
-                    !self.has_fired_for_group(rule.id, group.id).await
-                        && !self.arrival_predates_recording(rule, group).await
+                    !self.has_fired_for_group(rule, group).await
+                        && !self.is_known_arrival(rule, group).await
                 }
                 AlertTriggerType::NewIssue => {
                     rule.environment_filter.is_some() && event.reached_environment
@@ -1650,23 +1650,25 @@ impl ErrorAlertService {
         }
     }
 
-    /// Whether the group reached the rule's environment before Temps
-    /// recorded environments. The rule was never evaluated for it there, and
-    /// its next event must not announce it as new. A failed read counts as
-    /// yes, so a database error never sends an alert.
-    async fn arrival_predates_recording(
+    /// Whether the group's arrival in the rule's environment is no news
+    /// ([`group_environments::known_before_recording`]), so that its next
+    /// event must not announce it as new. A failed read counts as yes, so a
+    /// database error never sends an alert.
+    async fn is_known_arrival(
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
     ) -> bool {
-        let Some(environment_id) = rule
-            .environment_filter
-            .filter(|environment_id| group.environment_id != Some(*environment_id))
-        else {
+        let Some(environment_id) = rule.environment_filter else {
             return false;
         };
-        match group_environments::known_before_recording(self.db.as_ref(), group.id, environment_id)
-            .await
+        match group_environments::known_before_recording(
+            self.db.as_ref(),
+            group.id,
+            environment_id,
+            group.environment_id == Some(environment_id),
+        )
+        .await
         {
             Ok(known) => known,
             Err(e) => {
@@ -1712,12 +1714,20 @@ impl ErrorAlertService {
         true
     }
 
-    /// Whether the rule ever fired for the group. A failed read counts as
-    /// fired, so a database error never repeats an alert.
-    async fn has_fired_for_group(&self, rule_id: i32, group_id: i32) -> bool {
+    /// Whether the rule ever fired for the group, or for one of the
+    /// [`Self::rule_groups`] merged into it. A failed read counts as fired, so
+    /// a database error never repeats an alert.
+    async fn has_fired_for_group(
+        &self,
+        rule: &error_alert_rules::Model,
+        group: &error_groups::Model,
+    ) -> bool {
+        let Some(group_ids) = self.rule_groups(rule, group).await else {
+            return true;
+        };
         match error_alert_fires::Entity::find()
-            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
-            .filter(error_alert_fires::Column::ErrorGroupId.eq(group_id))
+            .filter(error_alert_fires::Column::RuleId.eq(rule.id))
+            .filter(error_alert_fires::Column::ErrorGroupId.is_in(group_ids))
             .one(self.db.as_ref())
             .await
         {
@@ -1725,7 +1735,7 @@ impl ErrorAlertService {
             Err(e) => {
                 error!(
                     "Failed to read alert fires of rule {} for error group {}: {}",
-                    rule_id, group_id, e
+                    rule.id, group.id, e
                 );
                 true
             }
@@ -1926,7 +1936,10 @@ impl ErrorAlertService {
             return false;
         };
 
-        let count = rule_events(rule, self.rule_groups(rule, group).await)
+        let Some(group_ids) = self.rule_groups(rule, group).await else {
+            return false;
+        };
+        let count = rule_events(rule, group_ids)
             .filter(error_events::Column::CreatedAt.gte(window_start))
             .count(self.db.as_ref())
             .await
@@ -1969,6 +1982,9 @@ impl ErrorAlertService {
         environment_id: i32,
         later: &LaterInBatch,
     ) -> bool {
+        let Some(group_ids) = self.rule_groups(rule, group).await else {
+            return false;
+        };
         // The newest two are enough to tell, and leave the payloads of the
         // others unread.
         let named = self
@@ -1982,7 +1998,7 @@ impl ErrorAlertService {
                         OR data #>> '{user,email}' IS NOT NULL) \
                  ORDER BY timestamp DESC LIMIT 2",
                 [
-                    self.rule_groups(rule, group).await.into(),
+                    group_ids.into(),
                     environment_id.into(),
                     later.user_event_ids.clone().into(),
                 ],
@@ -2003,15 +2019,16 @@ impl ErrorAlertService {
     /// The groups whose events a rule counts for `group`. For a rule limited
     /// to an environment these include the ones merged into it, as they do
     /// for the environments it was seen in. A rule for every environment
-    /// counts only the group's own, as it always did.
+    /// counts only the group's own, as it always did. `None` (logged) after a
+    /// failed read: a rule judged on some of the groups could alert wrongly.
     async fn rule_groups(
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
-    ) -> Vec<i32> {
+    ) -> Option<Vec<i32>> {
         let mut ids = vec![group.id];
         if rule.environment_filter.is_none() {
-            return ids;
+            return Some(ids);
         }
         match error_groups::Entity::find()
             .select_only()
@@ -2021,13 +2038,18 @@ impl ErrorAlertService {
             .all(self.db.as_ref())
             .await
         {
-            Ok(merged) => ids.extend(merged),
-            Err(e) => error!(
-                "Failed to read the groups merged into error group {} for rule {}: {}",
-                group.id, rule.id, e
-            ),
+            Ok(merged) => {
+                ids.extend(merged);
+                Some(ids)
+            }
+            Err(e) => {
+                error!(
+                    "Failed to read the groups merged into error group {} for rule {}: {}",
+                    group.id, rule.id, e
+                );
+                None
+            }
         }
-        ids
     }
 
     /// The group's distinct users, as of the evaluated event, reach the
@@ -2044,6 +2066,10 @@ impl ErrorAlertService {
             Err(_) => return false,
         };
 
+        let Some(group_ids) = self.rule_groups(rule, group).await else {
+            return false;
+        };
+
         #[derive(Debug, FromQueryResult)]
         struct CountResult {
             count: i64,
@@ -2057,7 +2083,7 @@ impl ErrorAlertService {
                    AND id <> ALL($2::bigint[]) \
                    AND ($3::int IS NULL OR environment_id = $3)",
                 vec![
-                    self.rule_groups(rule, group).await.into(),
+                    group_ids.into(),
                     later.visitor_event_ids.clone().into(),
                     rule.environment_filter.into(),
                 ],
@@ -2519,6 +2545,61 @@ mod tests {
 
     /// A rule fires only for a group with enough events and an event at
     /// its level, and says whether it opens an issue.
+    /// Without the merged groups an earlier user would be missing, and the
+    /// current one look like the first.
+    #[tokio::test]
+    async fn a_rule_is_not_judged_when_the_merged_groups_cannot_be_read() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase, Value};
+        let now = "2026-12-31T00:00:00Z";
+        let rule: error_alert_rules::Model = serde_json::from_value(serde_json::json!({
+            "id": 1, "project_id": 1, "name": "first user", "trigger_type": "new_user",
+            "trigger_config": {}, "environment_filter": 2, "notification_priority": "High",
+            "cooldown_minutes": 0, "enabled": true, "open_issue": false,
+            "created_at": now, "updated_at": now,
+        }))
+        .expect("rule");
+        let service = |merged: Result<Vec<i32>, DbErr>| {
+            let ids = |ids: Vec<Value>| {
+                ids.into_iter()
+                    .map(|id| std::collections::BTreeMap::from([("id", id)]))
+                    .collect::<Vec<_>>()
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres);
+            let db = match merged {
+                Ok(merged) => {
+                    db.append_query_results([ids(merged.into_iter().map(Value::from).collect())])
+                }
+                Err(error) => db.append_query_errors([error]),
+            };
+            // One event names a user.
+            let db = db.append_query_results([ids(vec![7_i64.into()])]);
+            ErrorAlertService::new(Arc::new(db.into_connection()))
+        };
+        let group = group_with_id(3);
+        let later = LaterInBatch::default();
+        assert!(
+            service(Ok(vec![4]))
+                .check_new_user_trigger(&rule, &group, &later)
+                .await
+        );
+        assert!(
+            !service(Err(DbErr::Custom("connection reset".into())))
+                .check_new_user_trigger(&rule, &group, &later)
+                .await
+        );
+    }
+
+    fn group_with_id(id: i32) -> error_groups::Model {
+        let now = "2026-12-31T00:00:00Z";
+        serde_json::from_value(serde_json::json!({
+            "id": id, "project_id": 1, "title": "TypeError", "error_type": "TypeError",
+            "first_seen": now, "last_seen": now, "total_count": 2, "status": "unresolved",
+            "ignore_user_count": 0, "ignore_forever": false, "resolved_in_next_release": false,
+            "issue_type": "error", "environment_id": 1, "created_at": now, "updated_at": now,
+        }))
+        .expect("group")
+    }
+
     #[tokio::test]
     async fn a_rule_filters_on_event_count_and_level_and_carries_open_issue() {
         use crate::services::group_workflow::tests::create_project;

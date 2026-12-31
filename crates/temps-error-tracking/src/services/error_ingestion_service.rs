@@ -115,7 +115,7 @@ pub(crate) fn has_sdk_event_id(data: &CreateErrorEventData) -> bool {
 /// How far back a spooled event's receive time is honoured. The dedup window
 /// and the chunk lookups cover a week; an older time (a clock that jumped, a
 /// spool restored from an old disk) is stored as the oldest allowed instead.
-const MAX_RECEIVE_AGE_DAYS: i64 = 7;
+pub(crate) const MAX_RECEIVE_AGE_DAYS: i64 = 7;
 
 /// The time an event is stored and counted at: when the server accepted it,
 /// never in the future and never older than [`MAX_RECEIVE_AGE_DAYS`].

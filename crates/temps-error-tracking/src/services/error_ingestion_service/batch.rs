@@ -110,6 +110,37 @@ enum Placed {
     Alone,
 }
 
+/// Let the first event, in the batch's order, of a group in an environment be
+/// the one that reached it. An event with a new fingerprint is stored ahead of
+/// the others and can join a group they are in; one at a time, the earlier
+/// event would have come first. The event that created its group stays.
+fn reach_in_order(
+    events: &[PreparedEvent],
+    results: &mut [Option<Result<IngestedError, ErrorTrackingError>>],
+) {
+    let mut first: HashMap<(i32, i32), usize> = HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        let (Some(environment_id), Some(Some(Ok(outcome)))) =
+            (event.data.environment_id, results.get_mut(index))
+        else {
+            continue;
+        };
+        if !outcome.inserted {
+            continue;
+        }
+        let earliest = *first
+            .entry((outcome.group_id, environment_id))
+            .or_insert(index);
+        if earliest == index || outcome.created || !outcome.reached_environment {
+            continue;
+        }
+        outcome.reached_environment = false;
+        if let Some(Some(Ok(outcome))) = results.get_mut(earliest) {
+            outcome.reached_environment = true;
+        }
+    }
+}
+
 struct BatchOutcome {
     placed: Vec<(usize, Placed)>,
     refresh: Option<DateTime<Utc>>,
@@ -136,7 +167,9 @@ impl ErrorIngestionService {
     ) -> Result<BatchResults, Box<BatchFailure>> {
         let mut results: Vec<Option<Result<IngestedError, ErrorTrackingError>>> =
             (0..events.len()).map(|_| None).collect();
-        match self.process_batch_into(&events, &mut results).await {
+        let stored = self.process_batch_into(&events, &mut results).await;
+        reach_in_order(&events, &mut results);
+        match stored {
             Ok(()) => Ok(results
                 .into_iter()
                 .map(|result| result.unwrap_or(Err(ErrorTrackingError::GroupNotFound)))

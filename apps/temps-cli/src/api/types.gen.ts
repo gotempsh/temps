@@ -6216,8 +6216,9 @@ export type BulkErrorGroupFilter = {
      */
     end_date?: string | null;
     /**
-     * Only groups with at least one event in this environment, or split
-     * from a group that has one.
+     * Only groups seen in this environment, themselves or through a group
+     * merged into them. A group split from another one inherits the
+     * environments of that one.
      */
     environment_id?: number | null;
     /**

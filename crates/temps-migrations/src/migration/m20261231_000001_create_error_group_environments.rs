@@ -12,7 +12,8 @@
 //! The backfill takes the pairs of the stored events, and each group's first
 //! environment, whose events may be gone. It marks them `backfilled`: an
 //! alert rule that announces new issues treats them as already known, so the
-//! upgrade announces nothing. `error_events` is a hypertable compressed by
+//! upgrade announces nothing. `announced` marks a group split from one that
+//! such a rule had announced there. `error_events` is a hypertable compressed by
 //! project, group and environment, so the pass reads those columns and the
 //! time, never the event payloads of compressed chunks.
 //!
@@ -36,6 +37,7 @@ impl MigrationTrait for Migration {
                  environment_id INTEGER NOT NULL, \
                  first_seen TIMESTAMPTZ NOT NULL, \
                  backfilled BOOLEAN NOT NULL DEFAULT FALSE, \
+                 announced BOOLEAN NOT NULL DEFAULT FALSE, \
                  PRIMARY KEY (error_group_id, environment_id))",
         )
         .await?;

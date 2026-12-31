@@ -12867,7 +12867,7 @@
             ]
           },
           "environment_id": {
-            "description": "Only groups with at least one event in this environment, or split\nfrom a group that has one.",
+            "description": "Only groups seen in this environment, themselves or through a group\nmerged into them. A group split from another one inherits the\nenvironments of that one.",
             "format": "int32",
             "type": [
               "integer",

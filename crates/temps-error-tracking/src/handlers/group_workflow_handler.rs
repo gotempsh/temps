@@ -112,8 +112,9 @@ impl From<BulkErrorGroupAction> for BulkGroupAction {
 pub struct BulkErrorGroupFilter {
     /// Only groups currently in this status.
     pub status: Option<String>,
-    /// Only groups with at least one event in this environment, or split
-    /// from a group that has one.
+    /// Only groups seen in this environment, themselves or through a group
+    /// merged into them. A group split from another one inherits the
+    /// environments of that one.
     pub environment_id: Option<i32>,
     /// With `end_date`: only groups with at least one event in the window.
     pub start_date: Option<DateTime>,

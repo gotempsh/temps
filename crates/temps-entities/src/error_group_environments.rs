@@ -16,9 +16,11 @@ pub struct Model {
     pub environment_id: i32,
     pub first_seen: DBDateTime,
     /// The pair was seen before Temps recorded them, so its first event was
-    /// never announced and a `new_issue` rule must not announce it now. Also
-    /// set for a group split from one that was announced there.
+    /// never announced and a `new_issue` rule must not announce it now.
     pub backfilled: bool,
+    /// The group was split from one a `new_issue` rule limited to this
+    /// environment had announced, so none announces it again.
+    pub announced: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

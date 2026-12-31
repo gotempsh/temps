@@ -258,8 +258,9 @@ is a new dependency to justify against the 2 GB target.
   events; stored events stay where they are. A fingerprint that arrived
   through a merge belongs to that merge and cannot be split out.
 - A merge does not rewrite the environments either: a survivor counts as
-  seen wherever it or a group merged into it was. A split copies them, so
-  the new group is not announced again where the error already happened.
+  seen wherever it or a group merged into it was. A split copies
+  them, those of the merged groups included, so the new group is not
+  announced again where the error already happened.
   Events count the same way: in a time range, and for an alert rule limited
   to an environment, the survivor's include those of the groups merged into
   it.

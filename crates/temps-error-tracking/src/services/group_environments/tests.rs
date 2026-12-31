@@ -224,6 +224,46 @@ impl Fixture {
         std::mem::take(&mut *self.sent.lock().expect("alert log"))
     }
 
+    /// Split a new error of `kind` out of `group`: the group a rule sees next.
+    async fn split_off(&self, group: i32, kind: &str) -> i32 {
+        let workflow = GroupWorkflowService::new(self.db.clone());
+        let other = self.ingest(self.internal, kind).await;
+        let moved = workflow
+            .list_group_fingerprints(self.project, other)
+            .await
+            .expect("fingerprints")
+            .remove(0)
+            .fingerprint_hash;
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE error_group_fingerprints SET error_group_id = $1 \
+                 WHERE project_id = $2 AND fingerprint_hash = $3",
+                [group.into(), self.project.into(), moved.clone().into()],
+            ))
+            .await
+            .expect("share the group");
+        workflow
+            .split_group(self.project, group, vec![moved], None)
+            .await
+            .expect("split")
+            .new_group_id
+    }
+
+    async fn minimum_rule(&self, name: &str, environment: i32, events: i32) -> i32 {
+        self.rule(
+            name,
+            "new_issue",
+            serde_json::json!({}),
+            environment,
+            RuleActions {
+                min_event_count: Some(events),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     async fn visitor(&self, name: &str) -> i32 {
         self.db
             .query_one(Statement::from_sql_and_values(
@@ -956,38 +996,12 @@ async fn a_split_group_is_not_announced_where_the_original_was_known() {
         two_events,
     )
     .await;
-    let workflow = GroupWorkflowService::new(f.db.clone());
-    let split_off = |group: i32, kind: &'static str| {
-        let (f, workflow) = (&f, &workflow);
-        async move {
-            let other = f.ingest(f.internal, kind).await;
-            let moved = workflow
-                .list_group_fingerprints(f.project, other)
-                .await
-                .expect("fingerprints")
-                .remove(0)
-                .fingerprint_hash;
-            f.db.execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE error_group_fingerprints SET error_group_id = $1 \
-                 WHERE project_id = $2 AND fingerprint_hash = $3",
-                [group.into(), f.project.into(), moved.clone().into()],
-            ))
-            .await
-            .expect("share the group");
-            workflow
-                .split_group(f.project, group, vec![moved], None)
-                .await
-                .expect("split")
-                .new_group_id
-        }
-    };
 
     // Announced in staging.
     let group = f.ingest(f.internal, "TypeError").await;
     f.ingest(f.staging, "TypeError").await;
     assert_eq!(f.alerts(), [alert("two, in staging", f.staging)]);
-    let split = split_off(group, "RangeError").await;
+    let split = f.split_off(group, "RangeError").await;
     for _ in 0..3 {
         assert_eq!(f.ingest(f.staging, "RangeError").await, split);
     }
@@ -1008,7 +1022,7 @@ async fn a_split_group_is_not_announced_where_the_original_was_known() {
     f.db.execute_unprepared("UPDATE error_group_environments SET backfilled = TRUE")
         .await
         .expect("as the migration leaves it");
-    let split = split_off(group, "ReferenceError").await;
+    let split = f.split_off(group, "ReferenceError").await;
     for _ in 0..3 {
         assert_eq!(f.ingest(f.production, "ReferenceError").await, split);
     }
@@ -1078,4 +1092,169 @@ async fn an_event_stored_during_the_upgrade_counts_as_known_before_it() {
     let fresh = f.ingest(f.internal, "SyntaxError").await;
     assert_eq!(f.ingest(f.production, "SyntaxError").await, fresh);
     assert_eq!(f.alerts(), [alert("in production", f.production)]);
+}
+
+/// The environment a group was first seen in is no exception.
+#[tokio::test]
+async fn a_split_group_is_announced_in_its_first_environment_only_if_the_original_was_not() {
+    let Some(f) = fixture("minimum count in the first environment").await else {
+        return;
+    };
+    f.minimum_rule("three, in internal", f.internal, 3).await;
+
+    // Still waiting, also after an upgrade: the split group may reach it.
+    let waiting = f.ingest(f.internal, "TypeError").await;
+    f.db.execute_unprepared("UPDATE error_group_environments SET backfilled = TRUE")
+        .await
+        .expect("as the migration leaves it");
+    let split = f.split_off(waiting, "RangeError").await;
+    for _ in 0..2 {
+        assert_eq!(f.ingest(f.internal, "RangeError").await, split);
+    }
+    assert!(f.alerts().is_empty());
+    f.ingest(f.internal, "RangeError").await;
+    assert_eq!(f.alerts(), [alert("three, in internal", f.internal)]);
+
+    // Announced, so neither the split group nor one split from that is.
+    for _ in 0..2 {
+        f.ingest(f.internal, "TypeError").await;
+    }
+    assert_eq!(f.alerts(), [alert("three, in internal", f.internal)]);
+    let split = f.split_off(waiting, "SyntaxError").await;
+    for _ in 0..4 {
+        assert_eq!(f.ingest(f.internal, "SyntaxError").await, split);
+    }
+    let again = f.split_off(split, "ReferenceError").await;
+    for _ in 0..4 {
+        assert_eq!(f.ingest(f.internal, "ReferenceError").await, again);
+    }
+    assert!(f.alerts().is_empty());
+}
+
+#[tokio::test]
+async fn a_merged_group_keeps_its_announcements_and_hands_its_environments_to_a_split() {
+    let Some(f) = fixture("announcements of merged groups").await else {
+        return;
+    };
+    f.minimum_rule("two, in production", f.production, 2).await;
+    let workflow = GroupWorkflowService::new(f.db.clone());
+    let target = f.ingest(f.internal, "TypeError").await;
+    let source = f.ingest(f.production, "RangeError").await;
+    f.ingest(f.production, "RangeError").await;
+    assert_eq!(f.alerts(), [alert("two, in production", f.production)]);
+
+    workflow
+        .merge_groups(f.project, target, vec![source])
+        .await
+        .expect("merge");
+    for _ in 0..3 {
+        assert_eq!(f.ingest(f.production, "TypeError").await, target);
+    }
+    assert!(f.alerts().is_empty());
+
+    // Of the merged group alone: the target has no staging event of its own.
+    let target = f.ingest(f.internal, "SyntaxError").await;
+    let source = f.ingest(f.staging, "URIError").await;
+    workflow
+        .merge_groups(f.project, target, vec![source])
+        .await
+        .expect("merge");
+    let split = f.split_off(target, "EvalError").await;
+    assert_eq!(f.listed(f.staging, None).await, [target, split]);
+}
+
+/// An event with a new fingerprint is stored ahead of the batch and can join
+/// a group by similarity; the earlier event still counts as the first one.
+#[tokio::test]
+async fn the_first_event_of_a_batch_reaches_an_environment() {
+    let Some(f) = fixture("order within a batch").await else {
+        return;
+    };
+    f.rule(
+        "errors, in staging",
+        "new_issue",
+        serde_json::json!({}),
+        f.staging,
+        RuleActions {
+            min_level: Some("error".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let at = |environment: i32, file: &str, level: &str| CreateErrorEventData {
+        // Sentry events are never grouped by similarity.
+        source: Some("otel".into()),
+        stack_trace: Some(serde_json::json!([
+            {"filename": file, "function": "handler", "lineno": 7}
+        ])),
+        raw_sentry_event: Some(serde_json::json!({ "level": level })),
+        ..event(f.project, environment, "TypeError")
+    };
+    let group = f
+        .tracking
+        .process_error_event(at(f.internal, "/app/a.js", "error"))
+        .await
+        .expect("ingest");
+    let stored = f
+        .tracking
+        .process_error_events_batch(vec![
+            at(f.staging, "/app/a.js", "error"),
+            at(f.staging, "/app/b.js", "info"),
+        ])
+        .await
+        .expect("batch");
+    for receipt in stored {
+        assert_eq!(receipt.expect("stored").group_id, group);
+    }
+    assert_eq!(f.alerts(), [alert("errors, in staging", f.staging)]);
+}
+
+/// The earlier server can store an event it received days ago, and its group
+/// can be merged into another one before the pass that records it.
+#[tokio::test]
+async fn an_old_or_merged_event_stored_during_the_upgrade_counts_as_known() {
+    let Some(f) = fixture("late events of the earlier server").await else {
+        return;
+    };
+    let received_days_ago = |kind: &str| CreateErrorEventData {
+        received_at: Some(Utc::now() - Duration::days(6)),
+        ..event(f.project, f.production, kind)
+    };
+    let returning = f.ingest(f.internal, "TypeError").await;
+    let silent = f.ingest(f.internal, "RangeError").await;
+    for kind in ["TypeError", "RangeError", "SyntaxError"] {
+        f.tracking
+            .process_error_event(received_days_ago(kind))
+            .await
+            .expect("ingest");
+    }
+    let source = f.listed(f.production, None).await;
+    let source = *source
+        .iter()
+        .find(|group| ![returning, silent].contains(group))
+        .expect("the third group");
+    f.db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM error_group_environments WHERE environment_id = $1",
+        [f.production.into()],
+    ))
+    .await
+    .expect("as the earlier server leaves it");
+    f.new_issue_rule("in production", f.production).await;
+
+    f.ingest(f.production, "TypeError").await;
+    assert!(f.alerts().is_empty());
+
+    let workflow = GroupWorkflowService::new(f.db.clone());
+    let target = f.ingest(f.internal, "ReferenceError").await;
+    workflow
+        .merge_groups(f.project, target, vec![source])
+        .await
+        .expect("merge");
+    f.ingest(f.production, "ReferenceError").await;
+    assert!(f.alerts().is_empty());
+
+    // `silent` and the merged group.
+    assert_eq!(workflow.reconcile_environments().await.unwrap(), Some(2));
+    assert!(f.listed(f.production, None).await.contains(&silent));
 }
