@@ -422,6 +422,23 @@ async function showGeoStatus(options: { json?: boolean }): Promise<void> {
   }
 }
 
+/** What `settings show` prints about Let's Encrypt. */
+export function letsEncryptRows(letsencrypt: {
+  email?: string | null
+  environment?: string
+  key_algorithm?: string
+}): Array<[label: string, value: string]> {
+  return [
+    ['Email', letsencrypt.email || colors.muted('Not set')],
+    ['Environment', letsencrypt.environment || 'staging'],
+    [
+      'Certificate key',
+      // A server from before the setting does not send it, and uses P-256.
+      letsencrypt.key_algorithm === 'ecdsa-p384' ? 'ECDSA P-384' : 'ECDSA P-256',
+    ],
+  ]
+}
+
 async function showSettings(options: { json?: boolean }): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -463,8 +480,9 @@ async function showSettings(options: { json?: boolean }): Promise<void> {
   newline()
   header('Let\'s Encrypt')
   if (appSettings.letsencrypt) {
-    keyValue('Email', appSettings.letsencrypt.email || colors.muted('Not set'))
-    keyValue('Environment', appSettings.letsencrypt.environment || 'staging')
+    for (const [label, value] of letsEncryptRows(appSettings.letsencrypt)) {
+      keyValue(label, value)
+    }
   } else {
     info('Not configured')
   }
