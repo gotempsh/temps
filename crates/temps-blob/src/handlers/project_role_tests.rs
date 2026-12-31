@@ -139,30 +139,51 @@ struct Call {
     method: &'static str,
     path: &'static str,
     body: &'static str,
+    /// The permissions it takes, no more and no less.
+    needs: &'static [Permission],
 }
 
-const fn call(method: &'static str, path: &'static str, body: &'static str) -> Call {
-    Call { method, path, body }
+const fn call(
+    method: &'static str,
+    path: &'static str,
+    body: &'static str,
+    needs: &'static [Permission],
+) -> Call {
+    Call {
+        method,
+        path,
+        body,
+        needs,
+    }
 }
 
-const PUT: Call = call("POST", "/blob?pathname=a.txt$Q", "content");
+const READ: &[Permission] = &[Permission::BlobRead];
+
+const PUT: Call = call(
+    "POST",
+    "/blob?pathname=a.txt$Q",
+    "content",
+    &[Permission::BlobWrite],
+);
 const COPY: Call = call(
     "POST",
     "/blob/copy",
     r#"{"fromUrl":"a.txt","toPathname":"b.txt","projectId":$P}"#,
+    &[Permission::BlobRead, Permission::BlobWrite],
 );
 const DELETE: Call = call(
     "DELETE",
     "/blob",
     r#"{"pathnames":["a.txt"],"projectId":$P}"#,
+    &[Permission::BlobDelete],
 );
 
 const WRITES: &[Call] = &[PUT, COPY];
 const CHANGES: &[Call] = &[PUT, COPY, DELETE];
 const READS: &[Call] = &[
-    call("GET", "/blob?limit=5$Q", ""),
-    call("HEAD", "/blob/$P/a.txt", ""),
-    call("GET", "/blob/$P/a.txt", ""),
+    call("GET", "/blob?limit=5$Q", "", READ),
+    call("HEAD", "/blob/$P/a.txt", "", READ),
+    call("GET", "/blob/$P/a.txt", "", READ),
 ];
 
 fn user() -> temps_entities::users::Model {
@@ -192,12 +213,15 @@ fn user() -> temps_entities::users::Model {
 /// An API key that may do everything there is to do with the store, so that
 /// only the project role can refuse it.
 fn key() -> AuthContext {
-    let all = vec![
+    key_with(vec![
         Permission::BlobRead,
         Permission::BlobWrite,
         Permission::BlobDelete,
-    ];
-    AuthContext::new_api_key(user(), None, Some(all), "store".to_string(), 5)
+    ])
+}
+
+fn key_with(permissions: Vec<Permission>) -> AuthContext {
+    AuthContext::new_api_key(user(), None, Some(permissions), "store".to_string(), 5)
 }
 
 fn deployment_token(permissions: Vec<DeploymentTokenPermission>) -> AuthContext {
@@ -213,7 +237,13 @@ enum Answer {
     Other(String),
 }
 
-async fn ask(checker: Checker, auth: AuthContext, call: &Call, project: Option<i32>) -> Answer {
+/// The status, the content type and the body of the answer.
+async fn send(
+    router: Router,
+    auth: Option<AuthContext>,
+    call: &Call,
+    project: Option<i32>,
+) -> (StatusCode, String, String) {
     let query = project.map_or(String::new(), |id| format!("&project_id={id}"));
     let project = project.map_or("null".to_string(), |id| id.to_string());
     let mut request = Request::builder()
@@ -222,13 +252,22 @@ async fn ask(checker: Checker, auth: AuthContext, call: &Call, project: Option<i
         .header("content-type", "application/json")
         .body(Body::from(call.body.replace("$P", &project)))
         .expect("a request");
-    request.extensions_mut().insert(auth);
-    let response = router(checker).oneshot(request).await.expect("a response");
+    if let Some(auth) = auth {
+        request.extensions_mut().insert(auth);
+    }
+    let response = router.oneshot(request).await.expect("a response");
     let status = response.status();
+    let content_type = response.headers().get("content-type");
+    let content_type = content_type.map(|value| String::from_utf8_lossy(value.as_bytes()).into());
     let body = axum::body::to_bytes(response.into_body(), 1 << 16)
         .await
         .expect("a body");
-    let body = String::from_utf8_lossy(&body);
+    let body = String::from_utf8_lossy(&body).to_string();
+    (status, content_type.unwrap_or_default(), body)
+}
+
+async fn ask(checker: Checker, auth: AuthContext, call: &Call, project: Option<i32>) -> Answer {
+    let (status, _, body) = send(router(checker), Some(auth), call, project).await;
     if status == StatusCode::FORBIDDEN {
         Answer::Refused
     } else if status == StatusCode::SERVICE_UNAVAILABLE
@@ -389,6 +428,77 @@ async fn a_key_confined_to_a_project_is_refused_before_the_handlers() {
     }
 }
 
+/// Each request takes its own permissions: with any other combination, a key
+/// or a deployment token is refused.
+#[tokio::test]
+async fn each_request_takes_exactly_its_own_permissions() {
+    let all = [
+        (Permission::BlobRead, DeploymentTokenPermission::BlobRead),
+        (Permission::BlobWrite, DeploymentTokenPermission::BlobWrite),
+        (
+            Permission::BlobDelete,
+            DeploymentTokenPermission::BlobDelete,
+        ),
+    ];
+    for combination in 0..1 << all.len() {
+        let held = all.iter().enumerate();
+        let held = held.filter(|(bit, _)| combination & (1 << bit) != 0);
+        let (key, token): (Vec<_>, Vec<_>) = held.map(|(_, held)| held.clone()).unzip();
+        for call in CHANGES.iter().chain(READS) {
+            let enough = call.needs.iter().all(|needed| key.contains(needed));
+            for auth in [key_with(key.clone()), deployment_token(token.clone())] {
+                let checker = in_project(Some(TeamRole::Admin));
+                let answer = ask(checker, auth, call, Some(PROJECT)).await;
+                let expected = match enough {
+                    true => Answer::ReachedStore,
+                    false => Answer::Refused,
+                };
+                assert_eq!(
+                    answer, expected,
+                    "{} {} with {key:?}",
+                    call.method, call.path
+                );
+            }
+        }
+    }
+}
+
+/// Send `call` for [`PROJECT`] and read the answer as a problem document.
+async fn problem(checker: Checker, auth: Option<AuthContext>, call: &Call) -> (StatusCode, String) {
+    let (status, content_type, body) = send(router(checker), auth, call, Some(PROJECT)).await;
+    assert_eq!(content_type, "application/problem+json", "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).expect("a problem document");
+    let text = |field: &str| body[field].as_str().unwrap_or_default().to_string();
+    (status, format!("{}: {}", text("title"), text("detail")))
+}
+
+#[tokio::test]
+async fn a_refusal_explains_itself() {
+    for call in CHANGES {
+        let (status, why) = problem(in_project(None), None, call).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{} {}",
+            call.method,
+            call.path
+        );
+        assert!(why.starts_with("Authentication Required: "), "{why}");
+
+        let viewer = in_project(Some(TeamRole::Viewer));
+        let (status, why) = problem(viewer, Some(key()), call).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{} {}",
+            call.method,
+            call.path
+        );
+        let needed = call.needs.last().expect("a permission").to_string();
+        assert!(why.contains(&needed), "{why}");
+    }
+}
+
 /// When the role cannot be looked up, nothing is changed.
 #[tokio::test]
 async fn a_failed_role_lookup_does_not_reach_the_store() {
@@ -398,5 +508,27 @@ async fn a_failed_role_lookup_does_not_reach_the_store() {
             Answer::Other(answer) => assert!(answer.starts_with("500"), "{answer}"),
             answer => panic!("{} {}: {answer:?}", call.method, call.path),
         }
+    }
+}
+
+/// The one change that needs no store to succeed.
+#[tokio::test]
+async fn deleting_nothing_succeeds_for_a_role_that_may_delete() {
+    let nothing = Call {
+        body: r#"{"pathnames":[],"projectId":$P}"#,
+        ..DELETE
+    };
+    for (role, expected) in [
+        (TeamRole::Admin, StatusCode::OK),
+        (TeamRole::Viewer, StatusCode::FORBIDDEN),
+    ] {
+        let router = router(in_project(Some(role)));
+        let (status, _, body) = send(router, Some(key()), &nothing, Some(PROJECT)).await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(
+            body == r#"{"deleted":0}"#,
+            status == StatusCode::OK,
+            "{body}"
+        );
     }
 }

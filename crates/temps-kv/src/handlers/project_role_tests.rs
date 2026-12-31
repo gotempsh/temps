@@ -4,7 +4,8 @@
 //! Changing what a project stores follows the caller's role in that project.
 
 use super::{configure_routes, KvAppState};
-use crate::services::KvService;
+use crate::error::KvError;
+use crate::services::{KvConnectionSource, KvService};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -91,6 +92,11 @@ impl temps_core::AuditLogger for NoAudit {
 }
 
 fn router(checker: Checker) -> Router {
+    router_on(None, checker)
+}
+
+/// The routes, on the store at `connections` instead of one that is not there.
+fn router_on(connections: Option<Arc<dyn KvConnectionSource>>, checker: Checker) -> Router {
     let db =
         Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
@@ -112,7 +118,9 @@ fn router(checker: Checker) -> Router {
         Arc::new(docker),
     ));
     configure_routes().with_state(Arc::new(KvAppState {
-        kv_service: Arc::new(KvService::new(redis.clone())),
+        kv_service: Arc::new(KvService::with_connection_source(
+            connections.unwrap_or_else(|| redis.clone()),
+        )),
         redis_service: redis,
         external_service_manager: Arc::new(ExternalServiceManager::new_with_handle(
             db.clone(),
@@ -138,28 +146,43 @@ struct Call {
     method: &'static str,
     path: &'static str,
     body: &'static str,
+    /// The permissions it takes, no more and no less.
+    needs: &'static [Permission],
 }
 
-const fn post(path: &'static str, body: &'static str) -> Call {
+const fn post(path: &'static str, body: &'static str, needs: &'static [Permission]) -> Call {
     Call {
         method: "POST",
         path,
         body,
+        needs,
     }
 }
 
-const SET: Call = post("/kv/set", r#"{"key":"k","value":1,"project_id":$P}"#);
-const INCR: Call = post("/kv/incr", r#"{"key":"k","project_id":$P}"#);
-const INCR_BY: Call = post("/kv/incr", r#"{"key":"k","amount":5,"project_id":$P}"#);
-const EXPIRE: Call = post("/kv/expire", r#"{"key":"k","seconds":60,"project_id":$P}"#);
-const DEL: Call = post("/kv/del", r#"{"keys":["k"],"project_id":$P}"#);
+const READ: &[Permission] = &[Permission::KvRead];
+const WRITE: &[Permission] = &[Permission::KvWrite];
+const DELETE: &[Permission] = &[Permission::KvDelete];
+
+const SET: Call = post("/kv/set", r#"{"key":"k","value":1,"project_id":$P}"#, WRITE);
+const INCR: Call = post("/kv/incr", r#"{"key":"k","project_id":$P}"#, WRITE);
+const INCR_BY: Call = post(
+    "/kv/incr",
+    r#"{"key":"k","amount":5,"project_id":$P}"#,
+    WRITE,
+);
+const EXPIRE: Call = post(
+    "/kv/expire",
+    r#"{"key":"k","seconds":60,"project_id":$P}"#,
+    WRITE,
+);
+const DEL: Call = post("/kv/del", r#"{"keys":["k"],"project_id":$P}"#, DELETE);
 
 const WRITES: &[Call] = &[SET, INCR, INCR_BY, EXPIRE];
 const CHANGES: &[Call] = &[SET, INCR, INCR_BY, EXPIRE, DEL];
 const READS: &[Call] = &[
-    post("/kv/get", r#"{"key":"k","project_id":$P}"#),
-    post("/kv/ttl", r#"{"key":"k","project_id":$P}"#),
-    post("/kv/keys", r#"{"pattern":"*","project_id":$P}"#),
+    post("/kv/get", r#"{"key":"k","project_id":$P}"#, READ),
+    post("/kv/ttl", r#"{"key":"k","project_id":$P}"#, READ),
+    post("/kv/keys", r#"{"pattern":"*","project_id":$P}"#, READ),
 ];
 
 fn user() -> temps_entities::users::Model {
@@ -189,12 +212,15 @@ fn user() -> temps_entities::users::Model {
 /// An API key that may do everything there is to do with the store, so that
 /// only the project role can refuse it.
 fn key() -> AuthContext {
-    let all = vec![
+    key_with(vec![
         Permission::KvRead,
         Permission::KvWrite,
         Permission::KvDelete,
-    ];
-    AuthContext::new_api_key(user(), None, Some(all), "store".to_string(), 5)
+    ])
+}
+
+fn key_with(permissions: Vec<Permission>) -> AuthContext {
+    AuthContext::new_api_key(user(), None, Some(permissions), "store".to_string(), 5)
 }
 
 fn deployment_token(permissions: Vec<DeploymentTokenPermission>) -> AuthContext {
@@ -210,7 +236,13 @@ enum Answer {
     Other(String),
 }
 
-async fn ask(checker: Checker, auth: AuthContext, call: &Call, project: Option<i32>) -> Answer {
+/// The status, the content type and the body of the answer.
+async fn send(
+    router: Router,
+    auth: Option<AuthContext>,
+    call: &Call,
+    project: Option<i32>,
+) -> (StatusCode, String, String) {
     let project = project.map_or("null".to_string(), |id| id.to_string());
     let mut request = Request::builder()
         .method(call.method)
@@ -218,13 +250,22 @@ async fn ask(checker: Checker, auth: AuthContext, call: &Call, project: Option<i
         .header("content-type", "application/json")
         .body(Body::from(call.body.replace("$P", &project)))
         .expect("a request");
-    request.extensions_mut().insert(auth);
-    let response = router(checker).oneshot(request).await.expect("a response");
+    if let Some(auth) = auth {
+        request.extensions_mut().insert(auth);
+    }
+    let response = router.oneshot(request).await.expect("a response");
     let status = response.status();
+    let content_type = response.headers().get("content-type");
+    let content_type = content_type.map(|value| String::from_utf8_lossy(value.as_bytes()).into());
     let body = axum::body::to_bytes(response.into_body(), 1 << 16)
         .await
         .expect("a body");
-    let body = String::from_utf8_lossy(&body);
+    let body = String::from_utf8_lossy(&body).to_string();
+    (status, content_type.unwrap_or_default(), body)
+}
+
+async fn ask(checker: Checker, auth: AuthContext, call: &Call, project: Option<i32>) -> Answer {
+    let (status, _, body) = send(router(checker), Some(auth), call, project).await;
     if status == StatusCode::FORBIDDEN {
         Answer::Refused
     } else if status == StatusCode::SERVICE_UNAVAILABLE && body.contains("Connection Failed") {
@@ -379,6 +420,74 @@ async fn a_key_confined_to_a_project_is_refused_before_the_handlers() {
     }
 }
 
+/// Each request takes its own permissions: with any other combination, a key
+/// or a deployment token is refused.
+#[tokio::test]
+async fn each_request_takes_exactly_its_own_permissions() {
+    let all = [
+        (Permission::KvRead, DeploymentTokenPermission::KvRead),
+        (Permission::KvWrite, DeploymentTokenPermission::KvWrite),
+        (Permission::KvDelete, DeploymentTokenPermission::KvDelete),
+    ];
+    for combination in 0..1 << all.len() {
+        let held = all.iter().enumerate();
+        let held = held.filter(|(bit, _)| combination & (1 << bit) != 0);
+        let (key, token): (Vec<_>, Vec<_>) = held.map(|(_, held)| held.clone()).unzip();
+        for call in CHANGES.iter().chain(READS) {
+            let enough = call.needs.iter().all(|needed| key.contains(needed));
+            for auth in [key_with(key.clone()), deployment_token(token.clone())] {
+                let checker = in_project(Some(TeamRole::Admin));
+                let answer = ask(checker, auth, call, Some(PROJECT)).await;
+                let expected = match enough {
+                    true => Answer::ReachedStore,
+                    false => Answer::Refused,
+                };
+                assert_eq!(
+                    answer, expected,
+                    "{} {} with {key:?}",
+                    call.method, call.path
+                );
+            }
+        }
+    }
+}
+
+/// Send `call` for [`PROJECT`] and read the answer as a problem document.
+async fn problem(checker: Checker, auth: Option<AuthContext>, call: &Call) -> (StatusCode, String) {
+    let (status, content_type, body) = send(router(checker), auth, call, Some(PROJECT)).await;
+    assert_eq!(content_type, "application/problem+json", "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).expect("a problem document");
+    let text = |field: &str| body[field].as_str().unwrap_or_default().to_string();
+    (status, format!("{}: {}", text("title"), text("detail")))
+}
+
+#[tokio::test]
+async fn a_refusal_explains_itself() {
+    for call in CHANGES {
+        let (status, why) = problem(in_project(None), None, call).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{} {}",
+            call.method,
+            call.path
+        );
+        assert!(why.starts_with("Authentication Required: "), "{why}");
+
+        let viewer = in_project(Some(TeamRole::Viewer));
+        let (status, why) = problem(viewer, Some(key()), call).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{} {}",
+            call.method,
+            call.path
+        );
+        let needed = call.needs.last().expect("a permission").to_string();
+        assert!(why.contains(&needed), "{why}");
+    }
+}
+
 /// When the role cannot be looked up, nothing is changed.
 #[tokio::test]
 async fn a_failed_role_lookup_does_not_reach_the_store() {
@@ -388,5 +497,97 @@ async fn a_failed_role_lookup_does_not_reach_the_store() {
             Answer::Other(answer) => assert!(answer.starts_with("500"), "{answer}"),
             answer => panic!("{} {}: {answer:?}", call.method, call.path),
         }
+    }
+}
+
+/// Stands in for Redis: notes each command it is sent and answers it as if
+/// the key was there.
+struct FakeRedis {
+    address: std::net::SocketAddr,
+    commands: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeRedis {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = commands.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer_commands(stream, noted.clone()));
+            }
+        });
+        Self { address, commands }
+    }
+
+    /// The commands so far, without the client introducing itself.
+    fn commands(&self) -> Vec<String> {
+        let commands = self.commands.lock().expect("the commands");
+        let commands = commands.iter().filter(|sent| !sent.starts_with("CLIENT"));
+        commands.cloned().collect()
+    }
+}
+
+async fn answer_commands(
+    stream: tokio::net::TcpStream,
+    noted: Arc<std::sync::Mutex<Vec<String>>>,
+) -> Option<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    // `*<n>`, then for each of the `n` arguments a line with its length and
+    // one with the argument.
+    while let Some(count) = lines.next_line().await.ok()? {
+        let mut arguments = Vec::new();
+        for _ in 0..count.strip_prefix('*')?.parse::<usize>().ok()? {
+            lines.next_line().await.ok()?;
+            arguments.push(lines.next_line().await.ok()??);
+        }
+        let answer = match arguments.first()?.as_str() {
+            "SET" | "CLIENT" => "+OK\r\n",
+            _ => ":1\r\n",
+        };
+        noted.lock().ok()?.push(arguments.join(" "));
+        write.write_all(answer.as_bytes()).await.ok()?;
+    }
+    Some(())
+}
+
+#[async_trait::async_trait]
+impl KvConnectionSource for FakeRedis {
+    async fn connection(&self) -> Result<redis::aio::ConnectionManager, KvError> {
+        let client = redis::Client::open(format!("redis://{}", self.address))?;
+        Ok(redis::aio::ConnectionManager::new(client).await?)
+    }
+}
+
+#[tokio::test]
+async fn an_allowed_change_is_made_and_a_refused_one_is_not() {
+    for (call, answer, command) in [
+        (SET, r#"{"result":"OK"}"#, "SET kv:p7:k 1"),
+        (INCR, r#"{"value":1}"#, "INCRBY kv:p7:k 1"),
+        (INCR_BY, r#"{"value":1}"#, "INCRBY kv:p7:k 5"),
+        (EXPIRE, r#"{"success":true}"#, "EXPIRE kv:p7:k 60"),
+        (DEL, r#"{"deleted":1}"#, "DEL kv:p7:k"),
+    ] {
+        let store = Arc::new(FakeRedis::start().await);
+        let router = |role| router_on(Some(store.clone()), in_project(Some(role)));
+
+        let refused = send(router(TeamRole::Viewer), Some(key()), &call, Some(PROJECT)).await;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);
+        assert_eq!(store.commands(), [""; 0], "{}", call.path);
+
+        let (status, _, body) =
+            send(router(TeamRole::Admin), Some(key()), &call, Some(PROJECT)).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, answer),
+            "{}",
+            call.path
+        );
+        assert_eq!(store.commands(), [command], "{}", call.path);
     }
 }
