@@ -529,7 +529,7 @@ The log has one line per address taken from systemd, and the request made during
 
 - **An address is still bound by Temps itself.** The address in the socket unit has to equal the one in the service: `ListenStream=8081` listens on `[::]:8081`, which is not `127.0.0.1:8081`. The log names every socket that no configured address uses. A mismatch never stops the console from starting.
 - **Stopping the console.** While the socket unit is active, the next request starts the console again. To keep it stopped, for example to roll back or restore the database, stop both: `sudo systemctl stop temps-console.socket temps-console`.
-- **What a restart still interrupts.** Requests in progress get up to 10 seconds to finish. Live streams (log tails, the assistant, terminals) are closed, and the dashboard connects again. Requests that wait are answered once the new process has started, including any database migrations it has to run.
+- **What a restart still interrupts.** Requests in progress get up to 10 seconds to finish. Live streams (log tails, the assistant, terminals) are closed, and the dashboard connects again. Requests that wait are answered once the new process has started, including any database migrations it has to run. A status page on its own domain is the exception: the proxy waits 30 seconds for its answer and then reports an error.
 - **Restarting the proxy** still interrupts ports 80 and 443 for a moment.
 - **Going back to 0.1.0-beta.70 or earlier.** Those releases do not take ports from systemd. With the socket unit in place they fail to start, because the ports are in use. [Remove it first](#socket-unit-after-a-rollback).
 
@@ -640,7 +640,11 @@ Before you start the older binary:
    sudo systemctl disable temps-console.socket
    ```
 
-2. In `/etc/systemd/system/temps-console.service`, delete the `Requires=temps-console.socket` line and remove `temps-console.socket` from `After=`.
+2. In `/etc/systemd/system/temps-console.service`, delete the `Requires=temps-console.socket` line and remove `temps-console.socket` from `After=`. The units above also use settings that older releases do not have. Change them if you go back to:
+
+   - **0.1.0-beta.70 or earlier**, with `temps-proxy.service`: add `TEMPS_DATA_DIR=/var/lib/temps` to `/etc/temps/temps.env`. That proxy does not look for the encryption key in its `--data-dir`.
+   - **0.1.0-beta.68 or earlier:** replace `Type=notify` with `Type=simple` and delete `NotifyAccess=main` in `temps-console.service`. Otherwise systemd waits for a message that never comes, and stops the console.
+   - **0.1.0-beta.56 or earlier:** delete `--console-ingress-address` from both services, and `--proxy-address` and `--proxy-tls-address` from `temps-console.service`. Otherwise they do not start.
 
 3. Load the change:
 

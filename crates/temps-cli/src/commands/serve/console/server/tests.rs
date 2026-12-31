@@ -413,6 +413,49 @@ async fn a_request_that_began_during_the_exit_is_not_cut_with_the_earlier_ones()
     serving.await.unwrap();
 }
 
+/// HTTP/2 takes a whole response at once and queues what the client is not
+/// ready for. It is in progress until the client has read it.
+#[tokio::test]
+async fn a_response_an_http2_client_reads_slowly_is_not_cut() {
+    const SIZE: usize = 1 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = ConsoleServer::new();
+    let app = Router::new().route("/file", get(|| async { vec![7u8; SIZE] }));
+    let serving = tokio::spawn(server.serve(listener.into(), app));
+
+    let (mut client, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(1 << 16)
+        .handshake(TokioIo::new(TcpStream::connect(address).await.unwrap()))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let file = Request::get(format!("http://{address}/file"))
+        .body(Body::empty())
+        .unwrap();
+    let response = client.send_request(file).await.unwrap();
+
+    let bounds = ExitBounds {
+        idle: Duration::from_millis(100),
+        ..ExitBounds::RESTART
+    };
+    let exiting = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server.settle(&bounds).await;
+            server.close(&bounds).await;
+        }
+    });
+    // Longer than an idle connection gets.
+    tokio::time::sleep(bounds.idle + bounds.first_request + Duration::from_millis(500)).await;
+    let body = axum::body::to_bytes(Body::new(response.into_body()), SIZE)
+        .await
+        .expect("cut while the client was still reading");
+    assert_eq!(body.len(), SIZE);
+    exiting.await.unwrap();
+    serving.await.unwrap();
+}
+
 /// HTTP/2 carries several requests on one connection: an overdue one does not
 /// take a late one with it, and counts for nothing once that has ended.
 #[test]
@@ -432,6 +475,25 @@ fn a_connection_tells_requests_from_before_the_exit_from_later_ones() {
     assert_eq!(connection.activity(), Activity::Streaming);
     drop(stream);
     assert_eq!(connection.activity(), Activity::Idle);
+}
+
+#[test]
+fn a_link_local_address_is_reached_only_through_its_interface() {
+    let on = |scope| {
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            8081,
+            0,
+            scope,
+        ))
+    };
+    assert!(reaches(&[on(2)], on(2)));
+    assert!(!reaches(&[on(2)], on(3)));
+    assert!(reaches(&[on(0)], on(3)), "asked for without an interface");
+    let any: SocketAddr = "[::]:8081".parse().unwrap();
+    assert!(reaches(&[any], on(3)));
+    let mapped: SocketAddr = "[::ffff:127.0.0.1]:8081".parse().unwrap();
+    assert!(reaches(&["127.0.0.1:8081".parse().unwrap()], mapped));
 }
 
 #[tokio::test]

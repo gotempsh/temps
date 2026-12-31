@@ -33,10 +33,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderValue, Request, Response, StatusCode, Version};
 use axum::Router;
+use bytes::Buf;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -198,18 +199,48 @@ impl Drop for RequestInProgress {
 /// A response body that keeps its request counted until it has been sent.
 struct CountedBody {
     body: Body,
-    _request: RequestInProgress,
+    request: Arc<RequestInProgress>,
+}
+
+/// A part of a [`CountedBody`]. HTTP/2 queues it while the client does not
+/// read, when the body itself has ended and is gone: the request is in
+/// progress until it has been sent.
+struct CountedData {
+    data: Bytes,
+    _request: Arc<RequestInProgress>,
+}
+
+impl Buf for CountedData {
+    fn remaining(&self) -> usize {
+        self.data.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.data.chunk()
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.data.advance(count);
+    }
 }
 
 impl HttpBody for CountedBody {
-    type Data = <Body as HttpBody>::Data;
+    type Data = CountedData;
     type Error = <Body as HttpBody>::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(context)
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(context));
+        Poll::Ready(frame.map(|frame| {
+            frame.map(|frame| {
+                frame.map_data(|data| CountedData {
+                    data,
+                    _request: self.request.clone(),
+                })
+            })
+        }))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -229,7 +260,7 @@ pub(crate) struct ConsoleListener {
     /// (`[::]:8081` for `127.0.0.1:8081`): only connections made to one of
     /// these addresses are served, so a wider socket never exposes the
     /// console further than its flag says.
-    only: Option<Vec<IpAddr>>,
+    only: Option<Vec<SocketAddr>>,
 }
 
 impl From<TcpListener> for ConsoleListener {
@@ -245,7 +276,7 @@ impl ConsoleListener {
     pub(crate) fn overlapping(listener: TcpListener, asked: &[SocketAddr]) -> Self {
         Self {
             listener,
-            only: Some(asked.iter().map(SocketAddr::ip).collect()),
+            only: Some(asked.to_vec()),
         }
     }
 
@@ -260,9 +291,7 @@ impl ConsoleListener {
                 Ok((stream, peer)) => match &self.only {
                     None => return (stream, peer),
                     Some(only) => {
-                        let asked_for = stream
-                            .local_addr()
-                            .is_ok_and(|local| reaches(only, local.ip()));
+                        let asked_for = stream.local_addr().is_ok_and(|local| reaches(only, local));
                         if asked_for {
                             // A dual-stack socket reports IPv4 peers as mapped
                             // addresses, which the admin allowlist would not
@@ -283,13 +312,19 @@ impl ConsoleListener {
     }
 }
 
-/// Whether a connection made to `local` is one to an address in `asked`.
-fn reaches(asked: &[IpAddr], local: IpAddr) -> bool {
-    let local = local.to_canonical();
-    asked.iter().any(|asked| match asked.to_canonical() {
-        IpAddr::V4(asked) if asked.is_unspecified() => local.is_ipv4(),
+/// Whether a connection made to `local` is one to an address in `asked`. The
+/// same link-local address can exist on several interfaces: one asked for with
+/// its interface (`fe80::1%2`) is not reached through another.
+fn reaches(asked: &[SocketAddr], local: SocketAddr) -> bool {
+    let scope = |address: &SocketAddr| match address {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(address) => address.scope_id(),
+    };
+    let ip = local.ip().to_canonical();
+    asked.iter().any(|asked| match asked.ip().to_canonical() {
+        IpAddr::V4(asked) if asked.is_unspecified() => ip.is_ipv4(),
         IpAddr::V6(asked) if asked.is_unspecified() => true,
-        asked => asked == local,
+        address => address == ip && (scope(asked) == 0 || scope(asked) == scope(&local)),
     })
 }
 
@@ -592,7 +627,7 @@ async fn answer(
     }
     Ok(response.map(|body| CountedBody {
         body,
-        _request: in_progress,
+        request: Arc::new(in_progress),
     }))
 }
 
