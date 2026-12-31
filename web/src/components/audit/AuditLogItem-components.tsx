@@ -529,6 +529,8 @@ function describe(
       return `Added email domain${domain ? ` "${domain}"` : ''}`
     case 'EMAIL_DOMAIN_VERIFIED':
       return `Verified email domain${domain ? ` "${domain}"` : ''}`
+    case 'EMAIL_DOMAIN_DNS_SETUP':
+      return `Set up DNS records for email domain${domain ? ` "${domain}"` : ''}`
     case 'EMAIL_DOMAIN_DELETED':
       return `Removed email domain${domain ? ` "${domain}"` : ''}`
     case 'EMAIL_PROVIDER_CREATED':

@@ -24,11 +24,7 @@ use super::audit::{
     EmailDomainCreatedAudit, EmailDomainProjectAuthorizedAudit, EmailDomainVerifiedAudit,
 };
 use super::domains::require_same_origin_session;
-use super::types::{
-    AppState, CreateProjectEmailDomainRequest, DnsRecordResponse, EmailDomainResponse,
-    EmailDomainWithDnsResponse,
-};
-use crate::services::DomainWithDnsRecords;
+use super::types::{AppState, CreateProjectEmailDomainRequest, EmailDomainWithDnsResponse};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -40,32 +36,6 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/projects/{project_id}/email-domains/{domain_id}/verify",
             post(verify_project_email_domain),
         )
-}
-
-fn domain_with_dns_response(result: DomainWithDnsRecords) -> EmailDomainWithDnsResponse {
-    EmailDomainWithDnsResponse {
-        domain: EmailDomainResponse {
-            id: result.domain.id,
-            provider_id: result.domain.provider_id,
-            domain: result.domain.domain,
-            status: result.domain.status,
-            last_verified_at: result.domain.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: result.domain.verification_error,
-            created_at: result.domain.created_at.to_rfc3339(),
-            updated_at: result.domain.updated_at.to_rfc3339(),
-        },
-        dns_records: result
-            .dns_records
-            .into_iter()
-            .map(|r| DnsRecordResponse {
-                record_type: r.record_type,
-                name: r.name,
-                value: r.value,
-                priority: r.priority,
-                status: r.status.into(),
-            })
-            .collect(),
-    }
 }
 
 /// Register a new sender domain for this project
@@ -153,7 +123,10 @@ pub async fn create_project_email_domain(
         );
     }
 
-    Ok((StatusCode::CREATED, Json(domain_with_dns_response(result))))
+    Ok((
+        StatusCode::CREATED,
+        Json(EmailDomainWithDnsResponse::from(result)),
+    ))
 }
 
 /// Verify a sender domain granted to this project
@@ -223,7 +196,7 @@ pub async fn verify_project_email_domain(
         );
     }
 
-    Ok(Json(domain_with_dns_response(result)))
+    Ok(Json(EmailDomainWithDnsResponse::from(result)))
 }
 
 #[cfg(test)]

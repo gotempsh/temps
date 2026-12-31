@@ -4198,7 +4198,8 @@ export const getDomainByName = <ThrowOnError extends boolean = false>(options: O
  * Use this endpoint when the domain identity was created directly in the email
  * provider's console or API. Temps will fetch its current verification state
  * rather than registering a new identity, preventing duplicate or conflicting
- * provider-side entries.
+ * provider-side entries. A domain on an SMTP provider, which cannot check who
+ * controls it, is imported only for an instance administrator.
  */
 export const importEmailDomain = <ThrowOnError extends boolean = false>(options: Options<ImportEmailDomainData, ThrowOnError>): RequestResult<ImportEmailDomainResponses, ImportEmailDomainErrors, ThrowOnError> => (options.client ?? client).post<ImportEmailDomainResponses, ImportEmailDomainErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4265,6 +4266,9 @@ export const authorizeEmailDomainProject = <ThrowOnError extends boolean = false
 
 /**
  * Setup DNS records for an email domain using a configured DNS provider
+ *
+ * Writes to the DNS zone with the DNS provider's stored credentials, so it
+ * needs `dns_providers:write` as well as `email_domains:write`.
  */
 export const setupDns = <ThrowOnError extends boolean = false>(options: Options<SetupDnsData, ThrowOnError>): RequestResult<SetupDnsResponses, SetupDnsErrors, ThrowOnError> => (options.client ?? client).post<SetupDnsResponses, SetupDnsErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4278,6 +4282,9 @@ export const setupDns = <ThrowOnError extends boolean = false>(options: Options<
 
 /**
  * Verify an email domain's DNS configuration
+ *
+ * A domain on an SMTP provider, which cannot check who controls it, is
+ * verified only for an instance administrator.
  */
 export const verifyDomain = <ThrowOnError extends boolean = false>(options: Options<VerifyDomainData, ThrowOnError>): RequestResult<VerifyDomainResponses, VerifyDomainErrors, ThrowOnError> => (options.client ?? client).post<VerifyDomainResponses, VerifyDomainErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4347,13 +4354,12 @@ export const listInboundDomains = <ThrowOnError extends boolean = false>(options
  * Set up receiving for a domain
  *
  * Makes the changes the plan lists. Refused (400) while the plan has
- * blockers. Running it again on a domain that already has a receiving
- * record, including one a failed first attempt left, edits that record, so
- * it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
- * the failing step (502, with `step` and `access_denied`) and can be
- * retried. When the account's active rule set belongs to the user, the
- * domain stays `awaiting_rule` and `manual_rule` holds the rule to add;
- * run `recheck` after adding it.
+ * blockers. Only for instance administrators; API keys with their own
+ * permission list are refused. Each step is persisted before the next, so a
+ * failed run shows the failing step (502, with `step` and `access_denied`)
+ * and can be retried. When the account's active rule set belongs to the
+ * user, the domain stays `awaiting_rule` and `manual_rule` holds the rule to
+ * add; run `recheck` after adding it.
  */
 export const applyInboundSetup = <ThrowOnError extends boolean = false>(options: Options<ApplyInboundSetupData, ThrowOnError>): RequestResult<ApplyInboundSetupResponses, ApplyInboundSetupErrors, ThrowOnError> => (options.client ?? client).post<ApplyInboundSetupResponses, ApplyInboundSetupErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4392,6 +4398,7 @@ export const getInboundDomain = <ThrowOnError extends boolean = false>(options: 
  * Change how long received mail is kept
  *
  * Updates the S3 bucket's expiration rule first, then the stored setting.
+ * Only for instance administrators.
  */
 export const updateInboundDomain = <ThrowOnError extends boolean = false>(options: Options<UpdateInboundDomainData, ThrowOnError>): RequestResult<UpdateInboundDomainResponses, UpdateInboundDomainErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboundDomainResponses, UpdateInboundDomainErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4407,7 +4414,9 @@ export const updateInboundDomain = <ThrowOnError extends boolean = false>(option
  * Create a receiving address
  *
  * Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for
- * the project and announced to its webhooks as `email.received`.
+ * the project and announced to its webhooks as `email.received`. Unless the
+ * caller is an instance administrator, an administrator must have linked the
+ * domain to the project (`POST /email-domains/{id}/projects/{project_id}`).
  */
 export const createInboundAddress = <ThrowOnError extends boolean = false>(options: Options<CreateInboundAddressData, ThrowOnError>): RequestResult<CreateInboundAddressResponses, CreateInboundAddressErrors, ThrowOnError> => (options.client ?? client).post<CreateInboundAddressResponses, CreateInboundAddressErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4438,7 +4447,7 @@ export const getInboundHealth = <ThrowOnError extends boolean = false>(options: 
  *
  * Idempotent: re-creates anything missing, resubscribes the current public
  * URL and, for a domain awaiting the user's rule, completes once the rule
- * is found in the active rule set.
+ * is found in the active rule set. Only for instance administrators.
  */
 export const recheckInboundDomain = <ThrowOnError extends boolean = false>(options: Options<RecheckInboundDomainData, ThrowOnError>): RequestResult<RecheckInboundDomainResponses, RecheckInboundDomainErrors, ThrowOnError> => (options.client ?? client).post<RecheckInboundDomainResponses, RecheckInboundDomainErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4452,7 +4461,7 @@ export const recheckInboundDomain = <ThrowOnError extends boolean = false>(optio
  * Sends a probe from the domain's SES provider to a throwaway address on
  * the domain. Poll the returned test until it is `received` (with the
  * latency) or `timed_out` (with where it stopped). Probes are never stored
- * as mail, logged or announced.
+ * as mail, logged or announced. Only for instance administrators.
  */
 export const startRoundTrip = <ThrowOnError extends boolean = false>(options: Options<StartRoundTripData, ThrowOnError>): RequestResult<StartRoundTripResponses, StartRoundTripErrors, ThrowOnError> => (options.client ?? client).post<StartRoundTripResponses, StartRoundTripErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4521,6 +4530,8 @@ export const downloadInboundAttachment = <ThrowOnError extends boolean = false>(
  * receipt rule set and rule) and the MX record to add, plus anything that
  * blocks setup with its fix. Temps never modifies a rule set it did not
  * create; when the account already has an active one, the plan says so.
+ * Only for instance administrators; API keys with their own permission list
+ * are refused.
  */
 export const planInboundSetup = <ThrowOnError extends boolean = false>(options: Options<PlanInboundSetupData, ThrowOnError>): RequestResult<PlanInboundSetupResponses, PlanInboundSetupErrors, ThrowOnError> => (options.client ?? client).post<PlanInboundSetupResponses, PlanInboundSetupErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4594,6 +4605,8 @@ export const getEmailProvider = <ThrowOnError extends boolean = false>(options: 
  * omitting the credential block (`ses_credentials`/`scaleway_credentials`/`smtp_credentials`)
  * preserves the stored secret, so operators can rename a provider without re-typing
  * passwords. `provider_type` is immutable; to switch providers, delete and recreate.
+ * Changing how an SMTP provider connects (`smtp_credentials`) is only for
+ * instance administrators.
  */
 export const updateEmailProvider = <ThrowOnError extends boolean = false>(options: Options<UpdateEmailProviderData, ThrowOnError>): RequestResult<UpdateEmailProviderResponses, UpdateEmailProviderErrors, ThrowOnError> => (options.client ?? client).patch<UpdateEmailProviderResponses, UpdateEmailProviderErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4626,6 +4639,8 @@ export const listDiscoverableDomains = <ThrowOnError extends boolean = false>(op
 
 /**
  * Test an email provider by sending a test email to the logged-in user
+ *
+ * Only for instance administrators.
  */
 export const testProvider = <ThrowOnError extends boolean = false>(options: Options<TestProviderData, ThrowOnError>): RequestResult<TestProviderResponses, TestProviderErrors, ThrowOnError> => (options.client ?? client).post<TestProviderResponses, TestProviderErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -4640,7 +4655,7 @@ export const testProvider = <ThrowOnError extends boolean = false>(options: Opti
 /**
  * One-click AWS-side setup of SES event tracking (SNS topic + webhook
  * subscription + SESv2 event destination), using the provider's stored
- * credentials.
+ * credentials. Only for instance administrators.
  */
 export const setupEmailTracking = <ThrowOnError extends boolean = false>(options: Options<SetupEmailTrackingData, ThrowOnError>): RequestResult<SetupEmailTrackingResponses, SetupEmailTrackingErrors, ThrowOnError> => (options.client ?? client).post<SetupEmailTrackingResponses, SetupEmailTrackingErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

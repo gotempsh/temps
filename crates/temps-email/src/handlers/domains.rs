@@ -20,10 +20,12 @@ use temps_core::{
 };
 use tracing::{error, info, warn};
 
+use super::access::domain_authority;
 use super::audit::{
-    EmailDomainCreatedAudit, EmailDomainDeletedAudit, EmailDomainImportedAudit,
-    EmailDomainProjectAuthorizedAudit, EmailDomainProjectChangeRequestedAudit,
-    EmailDomainProjectRevokedAudit, EmailDomainVerifiedAudit,
+    EmailDomainCreatedAudit, EmailDomainDeletedAudit, EmailDomainDnsSetupAudit,
+    EmailDomainImportedAudit, EmailDomainProjectAuthorizedAudit,
+    EmailDomainProjectChangeRequestedAudit, EmailDomainProjectRevokedAudit,
+    EmailDomainVerifiedAudit,
 };
 use super::types::{
     AppState, AuthorizedEmailDomainProjectResponse, CreateEmailDomainRequest, DeleteDomainQuery,
@@ -31,7 +33,7 @@ use super::types::{
     ListDomainsQuery, SetupDnsRequest, SetupDnsResponse,
 };
 use crate::errors::EmailError;
-use crate::services::{set_up_dns_records, CreateDomainRequest, ImportDomainRequest};
+use crate::services::{set_up_dns_records, CreateDomainRequest, ImportDomainRequest, SetupOutcome};
 
 /// Turn a domain-service failure into its Problem Details, logging a caller
 /// mistake (a missing provider or domain, rejected credentials) as a warning
@@ -79,7 +81,8 @@ impl From<EmailError> for Problem {
                 .with_title("Sender Domain Not Authorized")
                 .with_detail(error.to_string()),
 
-            EmailError::DomainControlUnprovable { .. } => {
+            EmailError::DomainControlUnprovable { .. }
+            | EmailError::DomainTrustNeedsAdministrator { .. } => {
                 problemdetails::new(StatusCode::FORBIDDEN)
                     .with_title("Sender Domain Needs An Administrator")
                     .with_detail(error.to_string())
@@ -272,7 +275,7 @@ pub async fn list_email_domain_projects(
     path = "/email-domains/{id}/projects/{project_id}",
     params(
         ("id" = i32, Path, description = "Email domain ID"),
-        ("project_id" = i32, Path, description = "Project allowed to send from this domain")
+        ("project_id" = i32, Path, description = "Project allowed to send from this domain, and to receive at addresses added on it")
     ),
     responses(
         (status = 204, description = "Project authorized"),
@@ -486,7 +489,8 @@ fn request_is_same_origin(metadata: &RequestMetadata) -> bool {
 /// Use this endpoint when the domain identity was created directly in the email
 /// provider's console or API. Temps will fetch its current verification state
 /// rather than registering a new identity, preventing duplicate or conflicting
-/// provider-side entries.
+/// provider-side entries. A domain on an SMTP provider, which cannot check who
+/// controls it, is imported only for an instance administrator.
 #[utoipa::path(
     tag = "Email Domains",
     post,
@@ -496,7 +500,7 @@ fn request_is_same_origin(metadata: &RequestMetadata) -> bool {
         (status = 201, description = "Domain imported successfully", body = EmailDomainWithDnsResponse),
         (status = 400, description = "Invalid request or provider lookup failed"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "Domain already registered for this provider"),
         (status = 500, description = "Internal server error")
@@ -519,12 +523,9 @@ pub async fn import_email_domain(
 
     let result = state
         .domain_service
-        .import(import_request)
+        .import(import_request, domain_authority(&auth))
         .await
-        .map_err(|e| {
-            error!("Failed to import email domain: {}", e);
-            Problem::from(e)
-        })?;
+        .map_err(|e| domain_operation_problem("import email domain", e))?;
 
     // Audit log
     let audit = EmailDomainImportedAudit {
@@ -542,29 +543,7 @@ pub async fn import_email_domain(
         error!("Failed to create audit log for domain import: {}", e);
     }
 
-    let response = EmailDomainWithDnsResponse {
-        domain: EmailDomainResponse {
-            id: result.domain.id,
-            provider_id: result.domain.provider_id,
-            domain: result.domain.domain,
-            status: result.domain.status,
-            last_verified_at: result.domain.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: result.domain.verification_error,
-            created_at: result.domain.created_at.to_rfc3339(),
-            updated_at: result.domain.updated_at.to_rfc3339(),
-        },
-        dns_records: result
-            .dns_records
-            .into_iter()
-            .map(|r| DnsRecordResponse {
-                record_type: r.record_type,
-                name: r.name,
-                value: r.value,
-                priority: r.priority,
-                status: r.status.into(),
-            })
-            .collect(),
-    };
+    let response = EmailDomainWithDnsResponse::from(result);
 
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -624,29 +603,7 @@ pub async fn create_email_domain(
         error!("Failed to create audit log: {}", e);
     }
 
-    let response = EmailDomainWithDnsResponse {
-        domain: EmailDomainResponse {
-            id: result.domain.id,
-            provider_id: result.domain.provider_id,
-            domain: result.domain.domain,
-            status: result.domain.status,
-            last_verified_at: result.domain.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: result.domain.verification_error,
-            created_at: result.domain.created_at.to_rfc3339(),
-            updated_at: result.domain.updated_at.to_rfc3339(),
-        },
-        dns_records: result
-            .dns_records
-            .into_iter()
-            .map(|r| DnsRecordResponse {
-                record_type: r.record_type,
-                name: r.name,
-                value: r.value,
-                priority: r.priority,
-                status: r.status.into(),
-            })
-            .collect(),
-    };
+    let response = EmailDomainWithDnsResponse::from(result);
 
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -683,17 +640,22 @@ pub async fn list_email_domains(
             .build()
     })?;
 
+    let needing_review = state
+        .domain_service
+        .needing_review(&domains)
+        .await
+        .map_err(|e| {
+            error!("Failed to check which email domains need review: {}", e);
+            internal_server_error()
+                .detail("Failed to list domains")
+                .build()
+        })?;
+
     let responses: Vec<EmailDomainResponse> = domains
         .into_iter()
-        .map(|d| EmailDomainResponse {
-            id: d.id,
-            provider_id: d.provider_id,
-            domain: d.domain,
-            status: d.status,
-            last_verified_at: d.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: d.verification_error,
-            created_at: d.created_at.to_rfc3339(),
-            updated_at: d.updated_at.to_rfc3339(),
+        .map(|domain| {
+            let needs_review = needing_review.contains(&domain.id);
+            EmailDomainResponse::new(domain, needs_review)
         })
         .collect();
 
@@ -726,29 +688,7 @@ pub async fn get_domain(
 
     let result = state.domain_service.get_with_dns_records(id).await?;
 
-    let response = EmailDomainWithDnsResponse {
-        domain: EmailDomainResponse {
-            id: result.domain.id,
-            provider_id: result.domain.provider_id,
-            domain: result.domain.domain,
-            status: result.domain.status,
-            last_verified_at: result.domain.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: result.domain.verification_error,
-            created_at: result.domain.created_at.to_rfc3339(),
-            updated_at: result.domain.updated_at.to_rfc3339(),
-        },
-        dns_records: result
-            .dns_records
-            .into_iter()
-            .map(|r| DnsRecordResponse {
-                record_type: r.record_type,
-                name: r.name,
-                value: r.value,
-                priority: r.priority,
-                status: r.status.into(),
-            })
-            .collect(),
-    };
+    let response = EmailDomainWithDnsResponse::from(result);
 
     Ok(Json(response))
 }
@@ -800,29 +740,7 @@ pub async fn get_domain_by_name(
                 .build()
         })?;
 
-    let response = EmailDomainWithDnsResponse {
-        domain: EmailDomainResponse {
-            id: result.domain.id,
-            provider_id: result.domain.provider_id,
-            domain: result.domain.domain,
-            status: result.domain.status,
-            last_verified_at: result.domain.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: result.domain.verification_error,
-            created_at: result.domain.created_at.to_rfc3339(),
-            updated_at: result.domain.updated_at.to_rfc3339(),
-        },
-        dns_records: result
-            .dns_records
-            .into_iter()
-            .map(|r| DnsRecordResponse {
-                record_type: r.record_type,
-                name: r.name,
-                value: r.value,
-                priority: r.priority,
-                status: r.status.into(),
-            })
-            .collect(),
-    };
+    let response = EmailDomainWithDnsResponse::from(result);
 
     Ok(Json(response))
 }
@@ -863,19 +781,16 @@ pub async fn get_domain_dns_records(
     let dns_records: Vec<DnsRecordResponse> = result
         .dns_records
         .into_iter()
-        .map(|r| DnsRecordResponse {
-            record_type: r.record_type,
-            name: r.name,
-            value: r.value,
-            priority: r.priority,
-            status: r.status.into(),
-        })
+        .map(DnsRecordResponse::from)
         .collect();
 
     Ok(Json(dns_records))
 }
 
 /// Verify an email domain's DNS configuration
+///
+/// A domain on an SMTP provider, which cannot check who controls it, is
+/// verified only for an instance administrator.
 #[utoipa::path(
     tag = "Email Domains",
     post,
@@ -883,7 +798,7 @@ pub async fn get_domain_dns_records(
     responses(
         (status = 200, description = "Domain verification result with DNS records", body = EmailDomainWithDnsResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator"),
         (status = 404, description = "Domain not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -902,7 +817,7 @@ pub async fn verify_domain(
 
     let result = state
         .domain_service
-        .verify(id)
+        .verify(id, domain_authority(&auth))
         .await
         .map_err(|e| domain_operation_problem(&format!("verify email domain {id}"), e))?;
 
@@ -922,29 +837,7 @@ pub async fn verify_domain(
         error!("Failed to create audit log: {}", e);
     }
 
-    let response = EmailDomainWithDnsResponse {
-        domain: EmailDomainResponse {
-            id: result.domain.id,
-            provider_id: result.domain.provider_id,
-            domain: result.domain.domain,
-            status: result.domain.status,
-            last_verified_at: result.domain.last_verified_at.map(|dt| dt.to_rfc3339()),
-            verification_error: result.domain.verification_error,
-            created_at: result.domain.created_at.to_rfc3339(),
-            updated_at: result.domain.updated_at.to_rfc3339(),
-        },
-        dns_records: result
-            .dns_records
-            .into_iter()
-            .map(|r| DnsRecordResponse {
-                record_type: r.record_type,
-                name: r.name,
-                value: r.value,
-                priority: r.priority,
-                status: r.status.into(),
-            })
-            .collect(),
-    };
+    let response = EmailDomainWithDnsResponse::from(result);
 
     Ok(Json(response))
 }
@@ -1034,6 +927,9 @@ fn local_record_deleted(error: &EmailError) -> bool {
 }
 
 /// Setup DNS records for an email domain using a configured DNS provider
+///
+/// Writes to the DNS zone with the DNS provider's stored credentials, so it
+/// needs `dns_providers:write` as well as `email_domains:write`.
 #[utoipa::path(
     tag = "Email Domains",
     post,
@@ -1043,7 +939,7 @@ fn local_record_deleted(error: &EmailError) -> bool {
         (status = 200, description = "DNS records setup result", body = SetupDnsResponse),
         (status = 400, description = "Invalid request or DNS provider not configured"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions: needs `email_domains:write` and `dns_providers:write`"),
         (status = 404, description = "Domain not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1055,10 +951,13 @@ fn local_record_deleted(error: &EmailError) -> bool {
 pub async fn setup_dns(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
     Path(id): Path<i32>,
     Json(request): Json<SetupDnsRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
+    // The records are written with the DNS provider's stored credentials.
+    permission_guard!(auth, DnsProvidersWrite);
 
     // Check if DNS provider service is available
     let dns_provider_service = state.dns_provider_service.as_ref().ok_or_else(|| {
@@ -1150,6 +1049,26 @@ pub async fn setup_dns(
         &domain_with_dns.dns_records,
     )
     .await;
+
+    // Audited whatever the outcome: a partial setup changed the zone too.
+    let audit = EmailDomainDnsSetupAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        domain_id: id,
+        domain: email_domain.clone(),
+        dns_provider_id: dns_provider.id,
+        zone: base_domain,
+        records_created: setup.count(SetupOutcome::Created),
+        records_already_present: setup.count(SetupOutcome::AlreadyPresent),
+        records_unconfirmed: setup.count(SetupOutcome::Unconfirmed),
+        records_not_created: setup.count(SetupOutcome::NotCreated),
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log for the DNS setup of email domain {id}: {e}");
+    }
 
     Ok(Json(SetupDnsResponse::from(setup)))
 }

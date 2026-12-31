@@ -19,6 +19,7 @@ import {
 } from '@/components/ui/collapsible'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { formatDistanceToNow } from 'date-fns'
 import {
@@ -98,6 +99,7 @@ const SETUP_IAM_POLICY = `{
 
 export function EmailTrackingSetup({ providerId }: { providerId: number }) {
   const queryClient = useQueryClient()
+  const isAdmin = useIsInstanceAdmin()
 
   const {
     data: status,
@@ -236,7 +238,7 @@ export function EmailTrackingSetup({ providerId }: { providerId: number }) {
           type="button"
           size="sm"
           onClick={() => setupMutation.mutate()}
-          disabled={setupMutation.isPending || nonPublic}
+          disabled={!isAdmin || setupMutation.isPending || nonPublic}
         >
           {setupMutation.isPending ? (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -246,8 +248,9 @@ export function EmailTrackingSetup({ providerId }: { providerId: number }) {
           {hasTopic ? 'Re-run setup' : 'Set up automatically'}
         </Button>
         <p className="text-xs text-muted-foreground">
-          Creates the SNS topic, webhook subscription, and SES event destination
-          using this provider&apos;s credentials.
+          {isAdmin
+            ? "Creates the SNS topic, webhook subscription, and SES event destination using this provider's credentials."
+            : 'An instance administrator can set this up.'}
         </p>
       </div>
 

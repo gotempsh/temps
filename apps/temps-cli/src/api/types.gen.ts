@@ -17291,6 +17291,12 @@ export type EmailDomainResponse = {
     domain: string;
     id: number;
     last_verified_at?: string | null;
+    /**
+     * The domain sends through a provider that cannot check who controls it
+     * (SMTP), and no administrator has confirmed it yet. It keeps sending;
+     * an administrator confirms it by verifying it.
+     */
+    needs_review: boolean;
     provider_id: number;
     status: string;
     updated_at: string;
@@ -69741,7 +69747,7 @@ export type ImportEmailDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -69994,7 +70000,7 @@ export type AuthorizeEmailDomainProjectData = {
          */
         id: number;
         /**
-         * Project allowed to send from this domain
+         * Project allowed to send from this domain, and to receive at addresses added on it
          */
         project_id: number;
     };
@@ -70052,7 +70058,7 @@ export type SetupDnsErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions: needs `email_domains:write` and `dns_providers:write`
      */
     403: unknown;
     /**
@@ -70092,7 +70098,7 @@ export type VerifyDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70295,7 +70301,7 @@ export type ApplyInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70415,7 +70421,7 @@ export type UpdateInboundDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70459,7 +70465,7 @@ export type CreateInboundAddressErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or no access to the project
+     * Insufficient permissions, no access to the project, or the domain is not linked to it and the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70544,7 +70550,7 @@ export type RecheckInboundDomainErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70588,7 +70594,7 @@ export type StartRoundTripErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -70831,7 +70837,7 @@ export type PlanInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -71068,7 +71074,7 @@ export type UpdateEmailProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or `smtp_credentials` was sent by someone who is not an instance administrator
      */
     403: unknown;
     /**
@@ -71164,7 +71170,7 @@ export type TestProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**
@@ -71208,7 +71214,7 @@ export type SetupEmailTrackingErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the caller is not an instance administrator
      */
     403: unknown;
     /**

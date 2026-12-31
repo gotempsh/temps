@@ -439,16 +439,57 @@ pub struct EmailDomainResponse {
     pub status: String,
     pub last_verified_at: Option<String>,
     pub verification_error: Option<String>,
+    /// The domain sends through a provider that cannot check who controls it
+    /// (SMTP), and no administrator has confirmed it yet. It keeps sending;
+    /// an administrator confirms it by verifying it.
+    pub needs_review: bool,
     #[schema(example = "2025-12-03T10:30:00Z")]
     pub created_at: String,
     #[schema(example = "2025-12-03T10:30:00Z")]
     pub updated_at: String,
 }
 
+impl EmailDomainResponse {
+    pub fn new(domain: temps_entities::email_domains::Model, needs_review: bool) -> Self {
+        Self {
+            id: domain.id,
+            provider_id: domain.provider_id,
+            domain: domain.domain,
+            status: domain.status,
+            last_verified_at: domain.last_verified_at.map(|dt| dt.to_rfc3339()),
+            verification_error: domain.verification_error,
+            needs_review,
+            created_at: domain.created_at.to_rfc3339(),
+            updated_at: domain.updated_at.to_rfc3339(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct EmailDomainWithDnsResponse {
     pub domain: EmailDomainResponse,
     pub dns_records: Vec<DnsRecordResponse>,
+}
+
+impl From<crate::providers::DnsRecord> for DnsRecordResponse {
+    fn from(record: crate::providers::DnsRecord) -> Self {
+        Self {
+            record_type: record.record_type,
+            name: record.name,
+            value: record.value,
+            priority: record.priority,
+            status: record.status.into(),
+        }
+    }
+}
+
+impl From<crate::services::DomainWithDnsRecords> for EmailDomainWithDnsResponse {
+    fn from(result: crate::services::DomainWithDnsRecords) -> Self {
+        Self {
+            domain: EmailDomainResponse::new(result.domain, result.needs_review),
+            dns_records: result.dns_records.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 /// A project authorized to send email through a sender domain.

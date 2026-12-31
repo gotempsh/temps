@@ -44,13 +44,25 @@ Configure providers under **Email → Providers**. Each provider stores its regi
 
 Use **Test provider** after saving — it sends a test email to your own account address through the provider so failures surface immediately instead of on your first real send.
 
+Testing a provider, setting up its delivery event tracking, and changing how an existing SMTP provider connects (host, port, encryption, username or password) are for instance administrators.
+
 Click a provider to open its detail page: the domains assigned to it, its configuration, and — for SES — the delivery event tracking setup below.
 
 ## Domains & DNS {{ id: 'domains' }}
 
 Add a sending domain under **Email → Domains** and Temps shows the DNS records the provider requires. If the domain's DNS zone is managed by a DNS provider configured in Temps, **Setup DNS** creates the records for you; otherwise create them manually and hit **Verify**.
 
+**Setup DNS** needs the DNS provider permission (`dns_providers:write`) as well as `email_domains:write`.
+
 Emails can only be sent from verified domains.
+
+An SMTP server cannot tell Temps who controls a domain, so a domain on an SMTP provider is verified or imported by an instance administrator. A domain that already sends through SMTP keeps sending; if no administrator has confirmed it yet, it is listed as needing review on the **Email** page, where an administrator can confirm it.
+
+A domain that receives mail serves the whole instance. An administrator can add addresses on any receiving domain; everyone else can add them only for a service the administrator authorized on that domain's page, under **Authorized services**. Addresses that already exist keep receiving.
+
+<Note>
+  **Using API keys?** These administrator actions, and receiving setup, need an administrator's session or an API key with the administrator role. A key with its own list of permissions cannot do them, whoever created it.
+</Note>
 
 ## Sending {{ id: 'sending' }}
 

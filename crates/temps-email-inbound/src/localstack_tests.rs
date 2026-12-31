@@ -465,13 +465,16 @@ async fn setup_then_ingest_round_trips_through_localstack() {
     );
     let mailbox = MailboxService::new(db.clone(), fx.provider_service.clone(), factory);
     mailbox
-        .create_address(AddressInput {
-            inbound_domain_id: domain.id,
-            project_id: fx.project_id,
-            local_part: "support".into(),
-            name: None,
-            deliver_suspicious: false,
-        })
+        .create_address(
+            AddressInput {
+                inbound_domain_id: domain.id,
+                project_id: fx.project_id,
+                local_part: "support".into(),
+                name: None,
+                deliver_suspicious: false,
+            },
+            temps_email::services::DomainAuthority::InstanceAdmin,
+        )
         .await
         .unwrap();
 

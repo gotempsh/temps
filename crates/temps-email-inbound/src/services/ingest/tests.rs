@@ -80,13 +80,16 @@ impl Harness {
         deliver_suspicious: bool,
     ) -> email_inbound_addresses::Model {
         self.mailbox
-            .create_address(AddressInput {
-                inbound_domain_id: self.domain.id,
-                project_id: self.fx.project_id,
-                local_part: local.into(),
-                name: None,
-                deliver_suspicious,
-            })
+            .create_address(
+                AddressInput {
+                    inbound_domain_id: self.domain.id,
+                    project_id: self.fx.project_id,
+                    local_part: local.into(),
+                    name: None,
+                    deliver_suspicious,
+                },
+                temps_email::services::DomainAuthority::InstanceAdmin,
+            )
             .await
             .unwrap()
     }
@@ -630,13 +633,16 @@ async fn a_delayed_receipt_never_reaches_an_address_recreated_for_another_projec
         .unwrap();
     let recreated = h
         .mailbox
-        .create_address(AddressInput {
-            inbound_domain_id: h.domain.id,
-            project_id: other_project,
-            local_part: "support".into(),
-            name: None,
-            deliver_suspicious: false,
-        })
+        .create_address(
+            AddressInput {
+                inbound_domain_id: h.domain.id,
+                project_id: other_project,
+                local_part: "support".into(),
+                name: None,
+                deliver_suspicious: false,
+            },
+            temps_email::services::DomainAuthority::InstanceAdmin,
+        )
         .await
         .unwrap();
 

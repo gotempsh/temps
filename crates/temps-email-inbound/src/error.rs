@@ -24,6 +24,18 @@ pub enum InboundError {
         domain: String,
     },
 
+    /// The caller does not administer the instance and no link lets the
+    /// project use the domain. An ID that does not exist is reported the same
+    /// way, so the answer says nothing about which domains there are.
+    #[error(
+        "Project {project_id} may not add addresses on receiving domain {inbound_domain_id}: an \
+         administrator must link the domain to the project first"
+    )]
+    DomainNotLinked {
+        inbound_domain_id: i32,
+        project_id: i32,
+    },
+
     #[error("Email domain {domain_id} not found")]
     EmailDomainNotFound { domain_id: i32 },
 

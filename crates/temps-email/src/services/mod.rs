@@ -19,7 +19,7 @@ mod validation;
 
 pub use dns_setup::{set_up_dns_records, DnsSetup, RecordSetup, SetupOutcome};
 pub use domain_service::{
-    CreateDomainRequest, DomainService, DomainWithDnsRecords, ImportDomainRequest,
+    CreateDomainRequest, DomainAuthority, DomainService, DomainWithDnsRecords, ImportDomainRequest,
 };
 pub(crate) use email_service::validate_email_recipients;
 pub(crate) use email_service::SMALL_SEND_BYTES;

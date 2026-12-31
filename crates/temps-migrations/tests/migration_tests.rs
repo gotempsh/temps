@@ -17314,3 +17314,209 @@ async fn test_email_replies_and_attachments_are_additive() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// The upgrade keeps every sender domain as it is, a verified one included,
+/// and confirms none. One step back from there removes this change and nothing
+/// that was released before it, and upgrading again starts unconfirmed. While
+/// it is in place, a confirmation goes when its domain stops being verified.
+#[tokio::test]
+async fn test_email_domain_trust_starts_unconfirmed_and_changes_no_status() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            // Only a missing Docker skips the test; any other startup failure
+            // is a broken setup and must stay visible.
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping email domain trust migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261230_000011_email_domain_trust_confirmed_at";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    // Everything released before this migration sorts before it, so that one
+    // step back takes away this change and nothing else.
+    for (table, column) in [
+        ("environment_image_sources", "pause_reason"),
+        ("reachability_transitions", "extent"),
+    ] {
+        assert!(
+            column_exists(&db, table, column).await?,
+            "{table}.{column} must exist before {name} runs"
+        );
+    }
+    for statement in [
+        "INSERT INTO email_providers (id, name, provider_type, region, credentials, created_at, updated_at) \
+         VALUES (9201, 'relay', 'smtp', '', 'x', now(), now()), \
+                (9202, 'ses', 'ses', 'us-east-1', 'x', now(), now())",
+        "INSERT INTO email_domains (id, provider_id, domain, status, last_verified_at, created_at, updated_at) \
+         VALUES (9301, 9201, 'relay.example.test', 'verified', now(), now(), now()), \
+                (9302, 9201, 'waiting.example.test', 'pending', NULL, now(), now()), \
+                (9303, 9202, 'ses.example.test', 'verified', now(), now(), now())",
+        "INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, preset, slug, created_at, updated_at) \
+         VALUES (9401, 'Paused', 'app', 'org', '/', 'main', 'nodejs', 'paused', now(), now())",
+        "INSERT INTO environments (id, name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         VALUES (9411, 'production', 'production', 'paused-production', '', '[]', now(), now(), 9401)",
+        "INSERT INTO environment_image_sources \
+         (project_id, environment_id, registry_host, repository, policy, tag, paused, pause_reason) \
+         VALUES (9401, 9411, 'registry.example.test', 'org/app', 'tag', 'latest', true, 'rollback')",
+    ] {
+        db.execute_unprepared(statement).await?;
+    }
+
+    // The public schema as text: its columns, triggers and functions, and the
+    // migrations recorded as applied.
+    let schema = || {
+        let db = &db;
+        async move {
+            db.query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT format('column %s.%s %s %s %s', table_name, column_name, data_type, \
+                               is_nullable, column_default) AS item \
+                 FROM information_schema.columns WHERE table_schema = 'public' \
+                 UNION ALL \
+                 SELECT 'trigger ' || pg_get_triggerdef(t.oid) FROM pg_trigger t \
+                 JOIN pg_class c ON c.oid = t.tgrelid \
+                 WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace \
+                 UNION ALL \
+                 SELECT 'function ' || oid::regprocedure::text FROM pg_proc \
+                 WHERE pronamespace = 'public'::regnamespace \
+                 UNION ALL \
+                 SELECT 'applied ' || version FROM seaql_migrations"
+                    .to_string(),
+            ))
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String>("", "item"))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        }
+    };
+    let image_source = || {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT to_jsonb(s)::text AS row FROM environment_image_sources s \
+                 WHERE environment_id = 9411"
+                    .to_string(),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the image source of environment 9411 is gone"))?
+            .try_get::<String>("", "row")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    let released_schema = schema().await?;
+    let paused = image_source().await?;
+    assert!(paused.contains("rollback"), "{paused}");
+
+    // Everything but the new column, to compare before and after.
+    let rows = || {
+        let db = &db;
+        async move {
+            db.query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT (to_jsonb(d) - 'trust_confirmed_at')::text AS row \
+                 FROM email_domains d ORDER BY id"
+                    .to_string(),
+            ))
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String>("", "row"))
+            .collect::<Result<Vec<_>, _>>()
+        }
+    };
+    let confirmed = || {
+        let db = &db;
+        async move {
+            db.query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id FROM email_domains WHERE trust_confirmed_at IS NOT NULL ORDER BY id"
+                    .to_string(),
+            ))
+            .await?
+            .iter()
+            .map(|row| row.try_get::<i32>("", "id"))
+            .collect::<Result<Vec<_>, _>>()
+        }
+    };
+    let original = rows().await?;
+    assert_eq!(original.len(), 3);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(rows().await?, original, "the upgrade changes no domain");
+    assert!(
+        confirmed().await?.is_empty(),
+        "no existing domain is confirmed"
+    );
+    let upgraded_schema = schema().await?;
+    db.execute_unprepared("UPDATE email_domains SET trust_confirmed_at = now() WHERE id = 9301")
+        .await?;
+    assert_eq!(confirmed().await?, [9301]);
+
+    // One step back takes away this change only: every other column, trigger,
+    // function, applied migration and stored value stays.
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!column_exists(&db, "email_domains", "trust_confirmed_at").await?);
+    assert_eq!(schema().await?, released_schema);
+    assert_eq!(rows().await?, original, "down keeps every domain");
+    assert_eq!(image_source().await?, paused, "down keeps other data");
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(schema().await?, upgraded_schema);
+    assert_eq!(rows().await?, original);
+    assert_eq!(image_source().await?, paused);
+    assert!(confirmed().await?.is_empty(), "upgrading again asks again");
+
+    // The trigger works after coming back too: a confirmation needs a
+    // verified domain, survives being verified again, and goes with the
+    // status even when the statement does not name the column.
+    db.execute_unprepared("UPDATE email_domains SET trust_confirmed_at = now()")
+        .await?;
+    assert_eq!(confirmed().await?, [9301, 9303]);
+    db.execute_unprepared(
+        "UPDATE email_domains SET status = 'verified', last_verified_at = now() WHERE id = 9301",
+    )
+    .await?;
+    assert_eq!(confirmed().await?, [9301, 9303]);
+    for status in ["pending", "failed"] {
+        db.execute_unprepared(&format!(
+            "UPDATE email_domains SET status = '{status}' WHERE id = 9301"
+        ))
+        .await?;
+        db.execute_unprepared("UPDATE email_domains SET status = 'verified' WHERE id = 9301")
+            .await?;
+        assert_eq!(confirmed().await?, [9303], "{status}");
+        db.execute_unprepared(
+            "UPDATE email_domains SET trust_confirmed_at = now() WHERE id = 9301",
+        )
+        .await?;
+    }
+    Ok(())
+}

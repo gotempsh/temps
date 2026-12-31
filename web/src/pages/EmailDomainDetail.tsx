@@ -65,6 +65,7 @@ import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useAuth } from '@/contexts/AuthContext'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { errorWithStatus } from '@/lib/http-error-status'
 import { isVerifiedNotFound } from '@/lib/read-failure'
@@ -102,6 +103,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { problemMessage } from '@/components/email/sharedUtils'
+import { SmtpDomainReviewNotice } from '@/components/email/SmtpDomainReviewNotice'
 
 async function fetchDomain(id: number): Promise<EmailDomainWithDnsResponse> {
   const response = await getDomain({ path: { id } })
@@ -336,6 +338,7 @@ export function EmailDomainDetail() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const { user } = useAuth()
+  const isAdmin = useIsInstanceAdmin()
   const canManageAuthorizations = user?.role === 'admin' || user?.role === 'platform_admin'
 
   const [selectedDnsProviderId, setSelectedDnsProviderId] = useState<number | null>(null)
@@ -535,8 +538,9 @@ export function EmailDomainDetail() {
     onSuccess: () => {
       setProjectToAuthorize(null)
       queryClient.invalidateQueries({ queryKey: ['email-domain-projects', id] })
+      queryClient.invalidateQueries({ queryKey: ['email-domain-linked-projects'] })
       toast.success('Service authorized', {
-        description: 'Deployments in this service can now send from this domain.',
+        description: 'This service can now send from this domain and receive at addresses on it.',
       })
     },
     onError: (error: Error) => toast.error('Failed to authorize service', { description: error.message }),
@@ -552,6 +556,7 @@ export function EmailDomainDetail() {
     onSuccess: () => {
       setProjectToRevoke(null)
       queryClient.invalidateQueries({ queryKey: ['email-domain-projects', id] })
+      queryClient.invalidateQueries({ queryKey: ['email-domain-linked-projects'] })
       toast.success('Service access revoked')
     },
     onError: (error: Error) => toast.error('Failed to revoke service', { description: error.message }),
@@ -595,9 +600,8 @@ export function EmailDomainDetail() {
   }
 
   const hasDnsProviders = dnsProviders && dnsProviders.length > 0
-  const status = isSmtp
-    ? storedDomains?.find((d) => d.id === domain.id)?.status
-    : domain.status
+  const storedDomain = storedDomains?.find((d) => d.id === domain.id)
+  const status = isSmtp ? storedDomain?.status : domain.status
   const isSmtpStatusUnknown = isSmtp && status === undefined
   const isVerified = status === 'verified'
   // What setup left out and can still be missing. The required records of a
@@ -669,22 +673,28 @@ export function EmailDomainDetail() {
               </Callout>
             )}
 
+            {storedDomain && <SmtpDomainReviewNotice domains={[storedDomain]} />}
+
             {isSmtp && !isSmtpStatusUnknown && !isVerified && (
               <Callout tone="warning" title="Sending is paused">
                 <p>
                   Emails from {domain.domain} are captured, not delivered. Temps doesn&apos;t check DNS
-                  for SMTP domains — make sure the domain is verified at your SMTP provider, then
-                  enable sending.
+                  for SMTP domains{' '}
+                  {isAdmin
+                    ? '— make sure the domain is verified at your SMTP provider, then enable sending.'
+                    : 'and cannot tell who owns them, so an instance administrator enables sending.'}
                 </p>
-                <Button
-                  size="sm"
-                  className="mt-2"
-                  onClick={() => verifyMutation.mutate()}
-                  busy={verifyMutation.isPending}
-                  busyLabel="Enabling…"
-                >
-                  Enable sending
-                </Button>
+                {isAdmin && (
+                  <Button
+                    size="sm"
+                    className="mt-2"
+                    onClick={() => verifyMutation.mutate()}
+                    busy={verifyMutation.isPending}
+                    busyLabel="Enabling…"
+                  >
+                    Enable sending
+                  </Button>
+                )}
               </Callout>
             )}
 
@@ -967,7 +977,7 @@ export function EmailDomainDetail() {
                 Authorized services
               </CardTitle>
               <CardDescription>
-                Choose which service deployment tokens may send email from {domain.domain}.
+                Choose which services may send email from {domain.domain} and add receiving addresses on it.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">

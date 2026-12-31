@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { cn } from '@/lib/utils'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -186,6 +187,7 @@ function CheckRow({ check }: { check: HealthCheckResponse }) {
 
 /** Sends a probe from this domain to itself and waits for it to arrive. */
 function RoundTrip({ domainId }: { domainId: number }) {
+  const isAdmin = useIsInstanceAdmin()
   const [probeId, setProbeId] = useState<string | null>(null)
   const start = useMutation({
     mutationFn: () => beginRoundTrip(domainId),
@@ -213,8 +215,12 @@ function RoundTrip({ domainId }: { domainId: number }) {
         <Button
           size="sm"
           onClick={() => start.mutate()}
-          disabled={running}
-          title="Send a test message from this domain to itself"
+          disabled={!isAdmin || running}
+          title={
+            isAdmin
+              ? 'Send a test message from this domain to itself'
+              : 'An instance administrator can send a test'
+          }
         >
           {running ? (
             <Loader2 className="h-4 w-4 animate-spin" />

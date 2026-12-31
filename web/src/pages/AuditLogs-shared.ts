@@ -314,6 +314,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
     operations: [
       { value: 'EMAIL_DOMAIN_CREATED', label: 'Email domain created' },
       { value: 'EMAIL_DOMAIN_VERIFIED', label: 'Email domain verified' },
+      { value: 'EMAIL_DOMAIN_DNS_SETUP', label: 'Email domain DNS set up' },
       { value: 'EMAIL_DOMAIN_DELETED', label: 'Email domain deleted' },
       { value: 'EMAIL_PROVIDER_CREATED', label: 'Email provider created' },
       { value: 'EMAIL_PROVIDER_TESTED', label: 'Email provider tested' },

@@ -21,6 +21,7 @@ use temps_core::{
 };
 use tracing::error;
 
+use super::access::require_instance_admin;
 use super::audit::{
     EmailProviderCreatedAudit, EmailProviderDeletedAudit, EmailProviderTestedAudit,
     EmailProviderTrackingSetupAudit, EmailProviderUpdatedAudit,
@@ -375,6 +376,8 @@ pub async fn list_discoverable_domains(
 /// omitting the credential block (`ses_credentials`/`scaleway_credentials`/`smtp_credentials`)
 /// preserves the stored secret, so operators can rename a provider without re-typing
 /// passwords. `provider_type` is immutable; to switch providers, delete and recreate.
+/// Changing how an SMTP provider connects (`smtp_credentials`) is only for
+/// instance administrators.
 #[utoipa::path(
     tag = "Email Providers",
     patch,
@@ -384,7 +387,7 @@ pub async fn list_discoverable_domains(
         (status = 200, description = "Provider updated", body = EmailProviderResponse),
         (status = 400, description = "Validation error"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `smtp_credentials` was sent by someone who is not an instance administrator"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "Provider type mismatch"),
         (status = 422, description = "New credentials are invalid — the provider API definitively rejected them"),
@@ -420,6 +423,13 @@ pub async fn update_email_provider(
             .detail("Stored provider has an unrecognised provider_type")
             .build()
     })?;
+
+    // New SMTP connection settings put every domain on the provider back to
+    // pending, and only an administrator can verify those again. Where mail
+    // for them goes is an administrator's decision too.
+    if existing_type == EmailProviderType::Smtp && request.smtp_credentials.is_some() {
+        require_instance_admin(&auth, "change how an SMTP provider connects")?;
+    }
 
     // Only one credential block is allowed at a time, and it must match the
     // existing provider's type. Reject extras up-front so the service layer's
@@ -621,6 +631,8 @@ pub async fn delete_email_provider(
 }
 
 /// Test an email provider by sending a test email to the logged-in user
+///
+/// Only for instance administrators.
 #[utoipa::path(
     tag = "Email Providers",
     post,
@@ -630,7 +642,7 @@ pub async fn delete_email_provider(
         (status = 200, description = "Test email result", body = TestEmailResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Provider not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -647,6 +659,7 @@ pub async fn test_provider(
     Json(request): Json<TestEmailRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailProvidersWrite);
+    require_instance_admin(&auth, "send a test email through a provider")?;
 
     // Validate from address
     if request.from.is_empty() {
@@ -794,7 +807,7 @@ pub async fn get_email_tracking_status(
 
 /// One-click AWS-side setup of SES event tracking (SNS topic + webhook
 /// subscription + SESv2 event destination), using the provider's stored
-/// credentials.
+/// credentials. Only for instance administrators.
 #[utoipa::path(
     tag = "Email Providers",
     post,
@@ -804,7 +817,7 @@ pub async fn get_email_tracking_status(
         (status = 200, description = "Setup completed", body = EmailTrackingSetupResponse),
         (status = 400, description = "Provider does not support event tracking"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Provider not found"),
         (status = 502, description = "An AWS call failed — the response detail names the failed step")
     ),
@@ -817,6 +830,7 @@ pub async fn setup_email_tracking(
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailProvidersWrite);
+    require_instance_admin(&auth, "set up delivery event tracking")?;
 
     let provider = state.provider_service.get(id).await.map_err(|e| match e {
         crate::EmailError::ProviderNotFound(_) => not_found().detail("Provider not found").build(),

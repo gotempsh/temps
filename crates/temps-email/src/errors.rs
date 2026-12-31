@@ -52,6 +52,16 @@ pub enum EmailError {
         provider_type: String,
     },
 
+    #[error(
+        "Email domain '{domain}' uses {provider_type} provider {provider_id}, which cannot check \
+         who controls a domain, so only an instance administrator may put it into use"
+    )]
+    DomainTrustNeedsAdministrator {
+        domain: String,
+        provider_id: i32,
+        provider_type: String,
+    },
+
     #[error("Project not found: {0}")]
     ProjectNotFound(i32),
 

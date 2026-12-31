@@ -57,6 +57,9 @@ const PROVIDER = {
 function renderDomain({
   domain = DOMAIN,
   dnsProviders = [] as unknown[],
+  provider = PROVIDER,
+  storedDomain = DOMAIN as Record<string, unknown>,
+  role = 'admin',
   routes = {} as Parameters<typeof mockApi>[0],
 } = {}) {
   mockApi(routes)
@@ -73,8 +76,8 @@ function renderDomain({
     sending: 0,
     delivery_unknown: 0,
   })
-  client.setQueryData(['email-providers'], [PROVIDER])
-  client.setQueryData(['email-domains'], [DOMAIN])
+  client.setQueryData(['email-providers'], [provider])
+  client.setQueryData(['email-domains'], [storedDomain])
   client.setQueryData(['dns-providers'], dnsProviders)
   client.setQueryData(['email-domain-projects', 7], [])
   client.setQueryData(
@@ -86,7 +89,7 @@ function renderDomain({
       per_page: 100,
     } as unknown as GetProjectsResponse
   )
-  const user = { id: 1, role: 'admin' } as unknown as UserResponse
+  const user = { id: 1, role } as unknown as UserResponse
   return render(
     <QueryClientProvider client={client}>
       <AuthContext.Provider
@@ -296,7 +299,8 @@ test('a refused record the operator fixed is not reported once the domain is ver
         ['TXT', 'mail.example.com', false],
         ['TXT', 'sel1._domainkey.mail.example.com', true]
       ),
-      message: 'Created 1 of 2 DNS records for mail.example.com; 1 not created.',
+      message:
+        'Created 1 of 2 DNS records for mail.example.com; 1 not created.',
     },
     'verified'
   )
@@ -313,6 +317,38 @@ test('a refused record the operator fixed is not reported once the domain is ver
 test('the manual steps say to merge an existing SPF record, not to add a second one', async () => {
   const view = renderDomain({ domain: { ...DOMAIN, status: 'pending' } })
   const step = await view.findByText(/If a name already has an SPF record/)
-  expect(step.textContent).toContain('Merge the value above into the existing record')
+  expect(step.textContent).toContain(
+    'Merge the value above into the existing record'
+  )
   expect(view.queryByText(/automatic setup could not add/)).toBeNull()
 })
+
+for (const [role, allowed] of [
+  ['admin', true],
+  ['user', false],
+] as const) {
+  test(`${role}: enabling and confirming an SMTP domain is ${allowed ? 'offered' : 'left to an administrator'}`, async () => {
+    const provider = { ...PROVIDER, provider_type: 'smtp' }
+    const paused = renderDomain({
+      provider,
+      role,
+      storedDomain: { ...DOMAIN, status: 'pending', needs_review: false },
+    })
+    await paused.findByText('Sending is paused')
+    expect(
+      paused.queryByRole('button', { name: 'Enable sending' }) !== null
+    ).toBe(allowed)
+    cleanup()
+
+    const unconfirmed = renderDomain({
+      provider,
+      role,
+      storedDomain: { ...DOMAIN, needs_review: true },
+    })
+    await unconfirmed.findByText('One sender domain needs review')
+    expect(unconfirmed.queryByText('Sending is paused')).toBeNull()
+    expect(
+      unconfirmed.queryByRole('button', { name: 'Confirm' }) !== null
+    ).toBe(allowed)
+  })
+}

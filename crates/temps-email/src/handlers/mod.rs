@@ -3,6 +3,9 @@
 
 //! HTTP handlers for the email service
 
+mod access;
+#[cfg(test)]
+mod access_tests;
 mod audit;
 mod domains;
 mod emails;

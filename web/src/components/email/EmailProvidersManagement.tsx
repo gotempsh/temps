@@ -50,6 +50,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { EllipsisVertical, Loader2, Send, Server } from 'lucide-react'
@@ -253,6 +254,7 @@ function ProviderRow({
   onTestClick: (id: number) => void
   onEditClick: (provider: EmailProvider) => void
 }) {
+  const isAdmin = useIsInstanceAdmin()
   return (
     <RecordListItem className="flex items-center gap-3 px-4 py-3">
       <ProviderIcon type={provider.provider_type} />
@@ -278,10 +280,12 @@ function ProviderRow({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={() => onTestClick(provider.id)}>
-            <Send className="mr-2 h-4 w-4" />
-            Send test email
-          </DropdownMenuItem>
+          {isAdmin && (
+            <DropdownMenuItem onClick={() => onTestClick(provider.id)}>
+              <Send className="mr-2 h-4 w-4" />
+              Send test email
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem onClick={() => onEditClick(provider)}>
             Edit
           </DropdownMenuItem>
@@ -387,6 +391,7 @@ export function EditProviderDialog({
   onSuccess,
 }: EditProviderDialogProps) {
   const queryClient = useQueryClient()
+  const isAdmin = useIsInstanceAdmin()
 
   const form = useForm<EditProviderFormData>({
     resolver: zodResolver(editProviderSchema),
@@ -726,7 +731,13 @@ export function EditProviderDialog({
               )}
 
               {providerType === 'smtp' && (
-                <>
+                <fieldset disabled={!isAdmin} className="space-y-6">
+                  {!isAdmin && (
+                    <p className="text-sm text-muted-foreground">
+                      An instance administrator can change how Temps connects to
+                      this SMTP server.
+                    </p>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px] gap-4">
                     <FormField
                       control={form.control}
@@ -845,7 +856,7 @@ export function EditProviderDialog({
                       </FormItem>
                     )}
                   />
-                </>
+                </fieldset>
               )}
 
               <DialogFooter>

@@ -17,6 +17,7 @@ use axum::routing::{get, patch, post};
 use axum::Router;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, RequestMetadata};
+use temps_email::services::DomainAuthority;
 use tracing::error;
 use utoipa::OpenApi;
 
@@ -68,6 +69,13 @@ impl From<InboundError> for Problem {
                 .with_detail(error.to_string())
                 .with_value("required_permission", "email_domains:write")
                 .with_value("inbound_domain_id", inbound_domain_id),
+            InboundError::DomainNotLinked { project_id, .. } => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_type("https://temps.sh/probs/receiving-domain-not-linked")
+                    .with_title("Receiving Domain Not Linked")
+                    .with_detail(error.to_string())
+                    .with_value("project_id", project_id)
+            }
             InboundError::Validation { field, .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Request")
                 .with_detail(error.to_string())
@@ -133,6 +141,38 @@ pub(crate) fn audit_context(
         user_id: auth.user_id(),
         ip_address: Some(metadata.ip_address.clone()),
         user_agent: metadata.user_agent.clone(),
+    }
+}
+
+/// Refuse `action` to anyone who does not administer the instance.
+///
+/// Receiving setup works in the AWS account behind an email provider, which
+/// belongs to the instance, so the email domain permissions (which the
+/// ordinary user role holds) do not say who may do it. This runs after
+/// `permission_guard!`, never instead of it. An API key with its own
+/// permission list is refused, whoever owns it.
+///
+/// `action` completes "Only an instance administrator may ...".
+pub(crate) fn require_instance_admin(
+    auth: &temps_authz::AuthContext,
+    action: &str,
+) -> Result<(), Problem> {
+    if auth.is_instance_admin() {
+        return Ok(());
+    }
+    Err(temps_core::error_builder::forbidden()
+        .title("Insufficient Permissions")
+        .detail(format!("Only an instance administrator may {action}"))
+        .value("user_role", auth.effective_role.to_string())
+        .build())
+}
+
+/// The caller's say over which project a receiving domain's mail goes to.
+pub(crate) fn domain_authority(auth: &temps_authz::AuthContext) -> DomainAuthority {
+    if auth.is_instance_admin() {
+        DomainAuthority::InstanceAdmin
+    } else {
+        DomainAuthority::Member
     }
 }
 

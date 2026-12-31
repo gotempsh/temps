@@ -35524,6 +35524,10 @@
               "null"
             ]
           },
+          "needs_review": {
+            "description": "The domain sends through a provider that cannot check who controls it\n(SMTP), and no administrator has confirmed it yet. It keeps sending;\nan administrator confirms it by verifying it.",
+            "type": "boolean"
+          },
           "provider_id": {
             "format": "int32",
             "type": "integer"
@@ -35548,6 +35552,7 @@
           "provider_id",
           "domain",
           "status",
+          "needs_review",
           "created_at",
           "updated_at"
         ],
@@ -140813,7 +140818,7 @@
     },
     "/email-domains/import": {
       "post": {
-        "description": "Use this endpoint when the domain identity was created directly in the email\nprovider's console or API. Temps will fetch its current verification state\nrather than registering a new identity, preventing duplicate or conflicting\nprovider-side entries.",
+        "description": "Use this endpoint when the domain identity was created directly in the email\nprovider's console or API. Temps will fetch its current verification state\nrather than registering a new identity, preventing duplicate or conflicting\nprovider-side entries. A domain on an SMTP provider, which cannot check who\ncontrols it, is imported only for an instance administrator.",
         "operationId": "import_email_domain",
         "requestBody": {
           "content": {
@@ -140843,7 +140848,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator"
           },
           "404": {
             "description": "Provider not found"
@@ -141140,7 +141145,7 @@
             }
           },
           {
-            "description": "Project allowed to send from this domain",
+            "description": "Project allowed to send from this domain, and to receive at addresses added on it",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -141179,6 +141184,7 @@
     },
     "/email-domains/{id}/setup-dns": {
       "post": {
+        "description": "Writes to the DNS zone with the DNS provider's stored credentials, so it\nneeds `dns_providers:write` as well as `email_domains:write`.",
         "operationId": "setup_dns",
         "parameters": [
           {
@@ -141220,7 +141226,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions: needs `email_domains:write` and `dns_providers:write`"
           },
           "404": {
             "description": "Domain not found"
@@ -141242,6 +141248,7 @@
     },
     "/email-domains/{id}/verify": {
       "post": {
+        "description": "A domain on an SMTP provider, which cannot check who controls it, is\nverified only for an instance administrator.",
         "operationId": "verify_domain",
         "parameters": [
           {
@@ -141270,7 +141277,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator"
           },
           "404": {
             "description": "Domain not found"
@@ -141538,7 +141545,7 @@
         ]
       },
       "post": {
-        "description": "Makes the changes the plan lists. Refused (400) while the plan has\nblockers. Running it again on a domain that already has a receiving\nrecord, including one a failed first attempt left, edits that record, so\nit also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows\nthe failing step (502, with `step` and `access_denied`) and can be\nretried. When the account's active rule set belongs to the user, the\ndomain stays `awaiting_rule` and `manual_rule` holds the rule to add;\nrun `recheck` after adding it.",
+        "description": "Makes the changes the plan lists. Refused (400) while the plan has\nblockers. Only for instance administrators; API keys with their own\npermission list are refused. Each step is persisted before the next, so a\nfailed run shows the failing step (502, with `step` and `access_denied`)\nand can be retried. When the account's active rule set belongs to the\nuser, the domain stays `awaiting_rule` and `manual_rule` holds the rule to\nadd; run `recheck` after adding it.",
         "operationId": "apply_inbound_setup",
         "requestBody": {
           "content": {
@@ -141568,7 +141575,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Email domain or provider not found"
@@ -141684,7 +141691,7 @@
         ]
       },
       "patch": {
-        "description": "Updates the S3 bucket's expiration rule first, then the stored setting.",
+        "description": "Updates the S3 bucket's expiration rule first, then the stored setting.\nOnly for instance administrators.",
         "operationId": "update_inbound_domain",
         "parameters": [
           {
@@ -141726,7 +141733,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or a deployment token"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Receiving domain not found"
@@ -141748,7 +141755,7 @@
     },
     "/email-inbound/domains/{id}/addresses": {
       "post": {
-        "description": "Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for\nthe project and announced to its webhooks as `email.received`.",
+        "description": "Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for\nthe project and announced to its webhooks as `email.received`. Unless the\ncaller is an instance administrator, an administrator must have linked the\ndomain to the project (`POST /email-domains/{id}/projects/{project_id}`).",
         "operationId": "create_inbound_address",
         "parameters": [
           {
@@ -141790,7 +141797,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or no access to the project"
+            "description": "Insufficient permissions, no access to the project, or the domain is not linked to it and the caller is not an instance administrator"
           },
           "404": {
             "description": "Receiving domain or project not found"
@@ -141869,7 +141876,7 @@
     },
     "/email-inbound/domains/{id}/recheck": {
       "post": {
-        "description": "Idempotent: re-creates anything missing, resubscribes the current public\nURL and, for a domain awaiting the user's rule, completes once the rule\nis found in the active rule set.",
+        "description": "Idempotent: re-creates anything missing, resubscribes the current public\nURL and, for a domain awaiting the user's rule, completes once the rule\nis found in the active rule set. Only for instance administrators.",
         "operationId": "recheck_inbound_domain",
         "parameters": [
           {
@@ -141901,7 +141908,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or a deployment token"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Receiving domain not found"
@@ -141923,7 +141930,7 @@
     },
     "/email-inbound/domains/{id}/round-trip": {
       "post": {
-        "description": "Sends a probe from the domain's SES provider to a throwaway address on\nthe domain. Poll the returned test until it is `received` (with the\nlatency) or `timed_out` (with where it stopped). Probes are never stored\nas mail, logged or announced.",
+        "description": "Sends a probe from the domain's SES provider to a throwaway address on\nthe domain. Poll the returned test until it is `received` (with the\nlatency) or `timed_out` (with where it stopped). Probes are never stored\nas mail, logged or announced. Only for instance administrators.",
         "operationId": "start_round_trip",
         "parameters": [
           {
@@ -141955,7 +141962,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or a deployment token"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Receiving domain not found"
@@ -142349,7 +142356,7 @@
     },
     "/email-inbound/setup/plan": {
       "post": {
-        "description": "Read-only: lists every AWS change setup would make (SNS topic, S3 bucket,\nreceipt rule set and rule) and the MX record to add, plus anything that\nblocks setup with its fix. Temps never modifies a rule set it did not\ncreate; when the account already has an active one, the plan says so.",
+        "description": "Read-only: lists every AWS change setup would make (SNS topic, S3 bucket,\nreceipt rule set and rule) and the MX record to add, plus anything that\nblocks setup with its fix. Temps never modifies a rule set it did not\ncreate; when the account already has an active one, the plan says so.\nOnly for instance administrators; API keys with their own permission list\nare refused.",
         "operationId": "plan_inbound_setup",
         "requestBody": {
           "content": {
@@ -142376,7 +142383,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or a deployment token"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Email domain or provider not found"
@@ -142653,7 +142660,7 @@
         ]
       },
       "patch": {
-        "description": "Partial update — any field left out keeps its current value. Most importantly,\nomitting the credential block (`ses_credentials`/`scaleway_credentials`/`smtp_credentials`)\npreserves the stored secret, so operators can rename a provider without re-typing\npasswords. `provider_type` is immutable; to switch providers, delete and recreate.",
+        "description": "Partial update — any field left out keeps its current value. Most importantly,\nomitting the credential block (`ses_credentials`/`scaleway_credentials`/`smtp_credentials`)\npreserves the stored secret, so operators can rename a provider without re-typing\npasswords. `provider_type` is immutable; to switch providers, delete and recreate.\nChanging how an SMTP provider connects (`smtp_credentials`) is only for\ninstance administrators.",
         "operationId": "update_email_provider",
         "parameters": [
           {
@@ -142695,7 +142702,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or `smtp_credentials` was sent by someone who is not an instance administrator"
           },
           "404": {
             "description": "Provider not found"
@@ -142777,6 +142784,7 @@
     },
     "/email-providers/{id}/test": {
       "post": {
+        "description": "Only for instance administrators.",
         "operationId": "test_provider",
         "parameters": [
           {
@@ -142818,7 +142826,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Provider not found"
@@ -142871,7 +142879,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the caller is not an instance administrator"
           },
           "404": {
             "description": "Provider not found"
@@ -142885,7 +142893,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "One-click AWS-side setup of SES event tracking (SNS topic + webhook\nsubscription + SESv2 event destination), using the provider's stored\ncredentials.",
+        "summary": "One-click AWS-side setup of SES event tracking (SNS topic + webhook\nsubscription + SESv2 event destination), using the provider's stored\ncredentials. Only for instance administrators.",
         "tags": [
           "Email Providers"
         ],
