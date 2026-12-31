@@ -2493,9 +2493,9 @@ async fn trigger_service_health_check(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    // Asks for the current state and changes nothing about the service, so
-    // every project role that can see its health can also refresh it.
-    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesRead)
+    // More than a read: it counts towards the alerts, and on a cluster it can
+    // start the monitor's repairs.
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
         .await?;
 
     let Some(monitor) = app_state.health_monitor.as_ref() else {

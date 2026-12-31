@@ -289,17 +289,22 @@ async fn a_refused_change_leaves_the_service_as_it_was() {
     }
 }
 
-/// Everyone who sees a service's health can ask for it to be checked now.
+/// A check on demand counts towards the alerts and can start repairs, so it
+/// needs the same role as the other changes. Reading the health does not.
 #[tokio::test]
-async fn every_project_role_can_ask_for_a_health_check() {
+async fn a_health_check_on_demand_needs_a_role_that_allows_changes() {
     // Past the access check the answer is that nothing monitors here.
     let unmonitored = StatusCode::SERVICE_UNAVAILABLE;
     let closed: Checker = Some(Arc::new(Closed(PROJECT)));
     for (checker, expected) in [
         (roles(&[(PROJECT, TeamRole::Owner)]), unmonitored),
         (roles(&[(PROJECT, TeamRole::Admin)]), unmonitored),
-        (roles(&[(PROJECT, TeamRole::Deployer)]), unmonitored),
-        (roles(&[(PROJECT, TeamRole::Viewer)]), unmonitored),
+        (
+            roles(&[(PROJECT, TeamRole::Deployer)]),
+            StatusCode::FORBIDDEN,
+        ),
+        (roles(&[(PROJECT, TeamRole::Viewer)]), StatusCode::FORBIDDEN),
+        (roles(&[]), unmonitored),
         (closed, StatusCode::FORBIDDEN),
     ] {
         let db = database(&service(SERVICE, "team-db"), &[PROJECT], 1);
@@ -385,7 +390,9 @@ const READS_ONLY: &[(&str, &str)] = &[
 /// caller's project role. A new one that does not is named here.
 #[test]
 fn every_handler_that_changes_a_service_checks_the_project_role() {
-    let handlers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
+    // Tests run in the directory of their package, wherever that is now; the
+    // path it was compiled at may be gone.
+    let handlers = std::path::Path::new("src/handlers");
     let mut checked = Vec::new();
     let mut wrong = Vec::new();
     for entry in std::fs::read_dir(handlers).expect("the handlers directory") {
