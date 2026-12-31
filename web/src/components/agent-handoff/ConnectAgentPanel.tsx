@@ -18,7 +18,7 @@ import {
 import { canCreateApiKeys, canGrantProjectWrites } from '@/lib/instance-admin'
 import { TEMPS_CLI_VERSION } from '@/lib/ai-onboarding'
 import { cn } from '@/lib/utils'
-import { Eye, Info, Loader2, ShieldCheck, Zap } from 'lucide-react'
+import { Eye, Info, KeyRound, Loader2, ShieldCheck, Zap } from 'lucide-react'
 import { useContext, useId, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -26,15 +26,18 @@ import { resolveHandoffOrigin } from './handoff-origin'
 
 /**
  * What the agent may do, which is the one thing asked. How it connects
- * follows from the answer: only an agent that acts on its own uses the
- * endpoint a plugin serves itself, where nothing asks first.
+ * follows from the answer: the endpoint a plugin serves itself, where
+ * nothing asks first, or Temps, which leaves out what an answer excludes.
  */
-type Way = 'direct' | 'approve' | 'look'
+type Way = 'direct' | 'approve' | 'look' | 'own'
 
 const WAYS: Record<Way, { route: McpRoute; access: McpAccess }> = {
   direct: { route: 'plugin', access: 'write' },
   approve: { route: 'temps', access: 'write' },
   look: { route: 'temps', access: 'read' },
+  // The plugin's tools with a key that cannot change projects: the way to
+  // them for a role that cannot give more, and for tools Temps does not list.
+  own: { route: 'plugin', access: 'read' },
 }
 
 /** How many of a plugin's tools only read, and how many change something. */
@@ -84,6 +87,13 @@ function choices(
     },
     approve,
     look,
+    {
+      value: 'own',
+      label: 'Read with its tools',
+      description:
+        "Gets this plugin's tools by name, with a key that cannot change projects. What that key may do is the plugin's to decide. Not in Codex.",
+      icon: KeyRound,
+    },
   ]
 }
 
@@ -139,9 +149,15 @@ export function ConnectAgentPanel({
   const updateSettings = useUpdateSettings()
   const named = plugin !== undefined && connectsDirectly(plugin)
   const direct = named && servesMcp
-  // Decided once: tools read again later do not move a choice, and with it
-  // the prompt, that the reader did not move.
-  const [way, setWay] = useState<Way>(() => startingWay(direct, role, tools))
+  // What the reader chose stays, whatever is read or asked again later.
+  // Until they choose, the start follows what is known, so the choice shown
+  // and what is said about the plugin never disagree.
+  const [chosen, setChosen] = useState<Way | null>(null)
+  const offered = choices(plugin, direct, tools)
+  const way =
+    chosen !== null && offered.some((choice) => choice.value === chosen)
+      ? chosen
+      : startingWay(direct, role, tools)
   const { route, access } = WAYS[way]
   const allowed =
     canCreate && (access === 'read' || canGrantProjectWrites(role))
@@ -173,8 +189,8 @@ export function ConnectAgentPanel({
         <ChoiceList
           label="What the agent may do"
           value={way}
-          onValueChange={setWay}
-          choices={choices(plugin, direct, tools)}
+          onValueChange={setChosen}
+          choices={offered}
         />
         {plugin !== undefined && !named && (
           <p className="text-sm text-muted-foreground">
@@ -189,8 +205,8 @@ export function ConnectAgentPanel({
           <Info className="size-4" />
           <AlertTitle>Your role cannot change projects</AlertTitle>
           <AlertDescription>
-            A key you create cannot either. Choose Look only, or ask an
-            administrator for the User role.
+            A key you create cannot either. Choose one that only reads, or ask
+            an administrator for the User role.
           </AlertDescription>
         </Alert>
       )}

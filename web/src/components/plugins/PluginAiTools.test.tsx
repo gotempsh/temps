@@ -319,6 +319,26 @@ test('says coding agents use the tools too, and leads to connecting one', async 
   await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())
 })
 
+test('a choice that is not saved yet is not left behind for connecting an agent', async () => {
+  mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
+  let connecting = 0
+  const view = mount(true, 'admin', false, () => connecting++)
+  const connect = (await view.findByRole('button', {
+    name: 'Connect agent',
+  })) as HTMLButtonElement
+  const allow = view.getByRole('checkbox', {
+    name: /Allow AI to use these tools/,
+  })
+  fireEvent.click(allow)
+  expect(connect.disabled).toBe(true)
+  fireEvent.click(connect)
+  expect(connecting).toBe(0)
+  expect(view.getByRole('dialog')).toBeTruthy()
+  // Put back as it was saved, nothing is pending.
+  fireEvent.click(allow)
+  expect(connect.disabled).toBe(false)
+})
+
 test('a plugin without tools offers no agent to connect', async () => {
   mockApi({
     'GET /x/plugins/reports/ai-tools': () =>

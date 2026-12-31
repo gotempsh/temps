@@ -13,7 +13,11 @@ import {
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import type { UserResponse } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
-import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
+import {
+  BreadcrumbProvider,
+  useBreadcrumbs,
+} from '@/contexts/BreadcrumbContext'
+import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { PluginsContext } from '@/contexts/PluginsContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
@@ -61,9 +65,22 @@ function Where() {
   return <output data-testid="where">{`${pathname}${hash}`}</output>
 }
 
+/** The trail the console's header shows, which every page shares. */
+function Trail() {
+  const { breadcrumbs } = useBreadcrumbs()
+  return (
+    <output data-testid="trail">
+      {breadcrumbs.map((crumb) => crumb.label).join(' / ')}
+    </output>
+  )
+}
+
+const queries = () =>
+  new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
 function page(
   routes: Parameters<typeof mockApi>[0] = {},
-  { role = 'admin', at = 'reports', loading = false } = {}
+  { role = 'admin', at = 'reports', loading = false, client = queries() } = {}
 ) {
   const api = mockApi({
     'GET /settings': () =>
@@ -76,12 +93,8 @@ function page(
     'POST /x/reports/mcp': () => jsonResponse(INITIALIZED),
     ...routes,
   })
-  render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+  const view = render(
+    <QueryClientProvider client={client}>
       <AuthContext.Provider
         value={{
           user: { role } as UserResponse,
@@ -108,15 +121,18 @@ function page(
                   path="/settings/plugins/:name/connect"
                   element={<PluginConnectPage />}
                 />
+                {/* Anywhere else in the console. */}
+                <Route path="*" element={null} />
               </Routes>
               <Where />
+              <Trail />
             </MemoryRouter>
           </BreadcrumbProvider>
         </PluginsContext.Provider>
       </AuthContext.Provider>
     </QueryClientProvider>
   )
-  return api
+  return Object.assign(api, { unmount: view.unmount })
 }
 
 const prompt = async () =>
@@ -286,4 +302,144 @@ test('nothing is said about a plugin while the list of plugins loads', async () 
   page({}, { at: 'missing', loading: true })
   expect(screen.getByRole('status', { name: 'Loading plugin' })).toBeTruthy()
   expect(screen.queryByText("Plugin isn't loaded")).toBeNull()
+})
+
+test('a choice made while the plugin could not be asked survives asking again', async () => {
+  let down = true
+  page({
+    'POST /x/reports/mcp': async () => {
+      if (down) return jsonResponse({ title: 'Bad gateway' }, 502)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      return jsonResponse(INITIALIZED)
+    },
+  })
+  await prompt()
+  fireEvent.click(screen.getByRole('radio', { name: 'Ask before each change' }))
+  down = false
+  fireEvent.click(await screen.findByRole('button', { name: /retry/i }))
+  // Its own tools are offered now, and not chosen for the reader.
+  expect(
+    await screen.findByRole('radio', { name: 'Act on its own' })
+  ).toBeTruthy()
+  expect(chosen('Ask before each change')).toBe('true')
+  expect(await prompt()).not.toContain('--plugin reports')
+})
+
+test('a reader the plugin refuses is told, and its tools are not said to be missing', async () => {
+  page({
+    'POST /x/reports/mcp': () => jsonResponse({ title: 'Slow down' }, 429),
+  })
+  await prompt()
+  expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
+  expect(await screen.findByRole('button', { name: /retry/i })).toBeTruthy()
+})
+
+test('what the plugin answered is not kept for the next visit', async () => {
+  const client = queries()
+  let serves = false
+  const routes = {
+    'POST /x/reports/mcp': () =>
+      serves ? jsonResponse(INITIALIZED) : jsonResponse({ title: 'No' }, 404),
+  }
+  const first = page(routes, { client })
+  await prompt()
+  expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
+  first.unmount()
+  restoreAllMockApis()
+  // An update under the same name starts serving MCP.
+  serves = true
+  page(routes, { client })
+  expect(await prompt()).toContain('--plugin reports')
+  expect(chosen('Act on its own')).toBe('true')
+})
+
+test("the tools are read for this visit, whatever the plugin's page left of them", async () => {
+  const client = queries()
+  // The control in the plugin's header reads the same list, and failed.
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ title: 'Broken' }, 500),
+  })
+  await client.prefetchQuery(pluginAiToolsOptions('reports'))
+  restoreAllMockApis()
+  let answer: (response: Response) => void = () => {}
+  page(
+    {
+      'GET /x/plugins/reports/ai-tools': () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+    },
+    { client }
+  )
+  expect(
+    await screen.findByRole('status', { name: "Loading the plugin's tools" })
+  ).toBeTruthy()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  // The plugin answered meanwhile; nothing is offered on half of what it takes.
+  expect(screen.queryByRole('radio')).toBeNull()
+  answer(
+    jsonResponse({
+      ...AI_TOOLS,
+      tools: AI_TOOLS.tools.filter((tool) => tool.access === 'read'),
+    })
+  )
+  expect(await prompt()).not.toContain('--write')
+  expect(chosen('Look only')).toBe('true')
+})
+
+test('a list the console still holds as fresh is read again, and the page does not wait on it forever', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+  })
+  // What the plugin's header read a moment ago, before an update.
+  client.setQueryData(
+    pluginAiToolsOptions('reports').queryKey,
+    AI_TOOLS as never
+  )
+  page(
+    {
+      'GET /x/plugins/reports/ai-tools': () =>
+        jsonResponse({
+          ...AI_TOOLS,
+          tools: AI_TOOLS.tools.filter((tool) => tool.access === 'read'),
+        }),
+    },
+    { client }
+  )
+  expect(await prompt()).not.toContain('--write')
+  expect(chosen('Look only')).toBe('true')
+  expect(screen.getByText(/Every tool of this plugin only reads/)).toBeTruthy()
+})
+
+test('what an administrator read before is not shown to who signed in after', async () => {
+  const client = queries()
+  client.setQueryData(pluginAiToolsOptions('reports').queryKey, {
+    ...AI_TOOLS,
+    enabled: false,
+    tools: AI_TOOLS.tools.filter((tool) => tool.access === 'read'),
+  } as never)
+  page({}, { client, role: 'user' })
+  expect(await prompt()).toContain('--plugin reports')
+  expect(chosen('Act on its own')).toBe('true')
+  expect(screen.queryByText(/only reads/)).toBeNull()
+  fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
+  expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
+})
+
+test('the trail names this page while it is open, and no longer after', async () => {
+  page({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...AI_TOOLS, enabled: false }),
+  })
+  await prompt()
+  expect(screen.getByTestId('trail').textContent).toBe(
+    'Plugins / Reports / Connect agent'
+  )
+  fireEvent.click(screen.getByRole('radio', { name: 'Look only' }))
+  fireEvent.click(screen.getByRole('link', { name: 'AI access' }))
+  expect(screen.getByTestId('where').textContent).toBe(
+    '/plugins/reports#setting-plugin-ai-tools'
+  )
+  expect(screen.getByTestId('trail').textContent).toBe('')
 })

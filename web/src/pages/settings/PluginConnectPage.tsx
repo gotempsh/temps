@@ -45,6 +45,8 @@ export function PluginConnectPage() {
       { label: displayName, href: `/plugins/${encodeURIComponent(name)}` },
       { label: 'Connect agent' },
     ])
+    // The plugin's own page sets none: left here, this trail would name it.
+    return () => setBreadcrumbs([])
   }, [setBreadcrumbs, name, displayName])
   return (
     <div className="w-full min-w-0 space-y-6">
@@ -76,20 +78,33 @@ function PluginConnect({ name }: { name: string }) {
   const isAdmin = useIsInstanceAdmin()
   // Administrators only: nobody else is told what the plugin's tools are,
   // and for them the prompt itself says what an administrator has to allow.
-  const tools = useQuery({ ...pluginAiToolsOptions(name), enabled: isAdmin })
+  const tools = useQuery({
+    ...pluginAiToolsOptions(name),
+    enabled: isAdmin,
+    // Read for this visit even when the plugin's header read it a moment
+    // ago: the page waits for a read of its own before it offers a choice.
+    refetchOnMount: 'always',
+  })
   // Only a plugin that serves MCP itself gives an agent its tools directly.
   const named = connectsDirectly(name)
   const serves = useQuery({ ...pluginServesMcpOptions(name), enabled: named })
-  // The choice starts from what the plugin has, and is decided once, so it
-  // is not offered before both answered for the first time. Asking again
-  // after a failure leaves the choice where the reader put it.
-  if ((isAdmin && !tools.isFetched) || (named && !serves.isFetched))
+  // The choice starts from what the plugin has, so it is not offered before
+  // both answered for this visit: the header of the plugin's page shares the
+  // tools read, and what it left, a failure or an older list, is not that.
+  // Asking again later leaves the page as it is.
+  if (
+    (isAdmin && !tools.isFetchedAfterMount) ||
+    (named && !serves.isFetchedAfterMount)
+  )
     return (
       <div role="status" aria-label="Loading the plugin's tools">
         <Skeleton className="h-64 w-full" />
       </div>
     )
-  const off = tools.data !== undefined && !tools.data.enabled
+  // An administrator's answer, kept from before the reader signed in, is
+  // not the reader's to see.
+  const known = isAdmin ? tools.data : undefined
+  const off = known !== undefined && !known.enabled
   return (
     <>
       {serves.isError && (
@@ -101,14 +116,12 @@ function PluginConnect({ name }: { name: string }) {
         />
       )}
       <ConnectAgentPanel
-        // What is offered changed, so the choice starts again.
-        key={String(serves.data)}
         plugin={name}
         servesMcp={serves.data === true}
         whole
-        tools={toolCounts(tools.data?.tools)}
+        tools={toolCounts(known?.tools)}
         aiAccessUnread={
-          tools.isError && tools.data === undefined ? (
+          isAdmin && tools.isError && tools.data === undefined ? (
             <ReadFailure
               resource="the plugin's AI access"
               error={tools.error}

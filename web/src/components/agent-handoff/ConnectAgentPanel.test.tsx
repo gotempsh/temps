@@ -106,6 +106,9 @@ test('a plugin that does not serve its own tools is not offered them', async () 
   expect(await text()).toContain('plugin.reports --help')
   expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
   expect(chosen('Look only')).toBe('true')
+  expect(
+    screen.queryByRole('radio', { name: 'Read with its tools' })
+  ).toBeNull()
   // Its name is not why, so nothing is said about the name.
   expect(screen.queryByText(/has no connection of its own/)).toBeNull()
 })
@@ -115,6 +118,9 @@ test('Temps as a whole starts on looking, and has no tools to act with directly'
   expect(await text()).not.toContain('--write')
   expect(chosen('Look only')).toBe('true')
   expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
+  expect(
+    screen.queryByRole('radio', { name: 'Read with its tools' })
+  ).toBeNull()
   fireEvent.click(choice('Ask before each change'))
   expect(await text()).toContain('--write')
 })
@@ -139,7 +145,7 @@ test('a plugin with nothing that changes starts on looking', async () => {
   expect(screen.getByText(/Every tool of this plugin only reads/)).toBeTruthy()
 })
 
-test('tools read again do not move the choice, or the prompt', async () => {
+test('until the reader chooses, the start follows what is read of the plugin', async () => {
   const panel = mount({ plugin: 'reports', servesMcp: true })
   expect(await text()).toContain('--plugin reports')
   panel.shown({
@@ -147,9 +153,38 @@ test('tools read again do not move the choice, or the prompt', async () => {
     servesMcp: true,
     tools: { read: 3, write: 0 },
   })
+  // What is selected and what is said of the plugin agree.
   expect(screen.getByText(/Every tool of this plugin only reads/)).toBeTruthy()
-  expect(chosen('Act on its own')).toBe('true')
+  expect(chosen('Look only')).toBe('true')
+  expect(await text()).not.toContain('--write')
+})
+
+test('a choice the reader made stays, whatever is read or answered later', async () => {
+  // The plugin could not be asked yet, so its own tools are not offered.
+  const panel = mount({ plugin: 'reports' })
+  await text()
+  fireEvent.click(choice('Ask before each change'))
+  // It answers, and has tools that change something.
+  panel.shown({
+    plugin: 'reports',
+    servesMcp: true,
+    tools: { read: 1, write: 2 },
+  })
+  expect(choice('Act on its own')).toBeTruthy()
+  expect(chosen('Ask before each change')).toBe('true')
+  expect(await text()).not.toContain('--plugin reports')
+  expect(await text()).toContain('wait for my yes before you call')
+})
+
+test('its own tools are offered with a key that only reads, too', async () => {
+  mount({ plugin: 'reports', servesMcp: true }, { enabled: false })
+  await text()
+  fireEvent.click(choice('Read with its tools'))
   expect(await text()).toContain('--plugin reports')
+  expect(await text()).not.toContain('--write')
+  expect(await text()).toContain('can only read projects')
+  // Nothing of Temps's own server is needed for it.
+  expect(screen.queryByText('The MCP server is off')).toBeNull()
 })
 
 test('a server that is off is turned on from here', async () => {
@@ -225,6 +260,10 @@ test('a platform administrator starts on looking, and is told why not more', asy
     fireEvent.click(choice('Look only'))
     expect(copy().disabled).toBe(false)
   }
+  // The plugin's own tools stay within reach of this role.
+  fireEvent.click(choice('Read with its tools'))
+  expect(copy().disabled).toBe(false)
+  expect(screen.queryByText('Your role cannot change projects')).toBeNull()
 })
 
 test('a plugin named temps offers no endpoint of its own, and says why', async () => {

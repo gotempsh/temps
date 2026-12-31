@@ -47,7 +47,7 @@ test('asks the plugin the way an app does first, at its own endpoint', async () 
 })
 
 test('a plugin that is there and has no such endpoint does not serve MCP', async () => {
-  for (const status of [400, 404, 405]) {
+  for (const status of [404, 405, 501]) {
     mockApi({
       'POST /x/reports/mcp': () => jsonResponse({ title: 'No' }, status),
     })
@@ -56,12 +56,26 @@ test('a plugin that is there and has no such endpoint does not serve MCP', async
   }
 })
 
-test('an answer that is not MCP is a no', async () => {
+test('an answer that is not MCP with tools is a no', async () => {
   for (const body of [
     { ok: true },
     { jsonrpc: '2.0', id: 2, result: INITIALIZED.result },
     { jsonrpc: '2.0', id: 1, error: { code: -32601, message: 'no' } },
-    { jsonrpc: '2.0', id: 1, result: { protocolVersion: 'latest' } },
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      result: { protocolVersion: 'latest', capabilities: { tools: {} } },
+    },
+    // A server of resources only has no tools for an agent to act with.
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { resources: {} },
+      },
+    },
+    { jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } },
   ]) {
     mockApi({ 'POST /x/reports/mcp': () => jsonResponse(body) })
     expect(await pluginServesMcp('reports')).toBe(false)
@@ -76,12 +90,13 @@ test('an answer that is not MCP is a no', async () => {
   expect(await pluginServesMcp('reports')).toBe(false)
 })
 
-test('a plugin that could not be asked is not said to have answered no', async () => {
-  for (const status of [500, 502, 503]) {
+test('a refusal or a failure is not said to be a no', async () => {
+  for (const status of [400, 401, 403, 408, 429, 500, 502, 503]) {
     mockApi({
       'POST /x/reports/mcp': () => jsonResponse({ title: 'Down' }, status),
     })
-    await expect(pluginServesMcp('reports')).rejects.toThrow(String(status))
+    // The status is what the page explains the failure by.
+    await expect(pluginServesMcp('reports')).rejects.toMatchObject({ status })
     restoreAllMockApis()
   }
   mockApi({
@@ -90,6 +105,58 @@ test('a plugin that could not be asked is not said to have answered no', async (
     },
   })
   await expect(pluginServesMcp('reports')).rejects.toThrow()
+})
+
+test('a session that ended is told as the console tells it everywhere', async () => {
+  mockApi({ 'POST /x/reports/mcp': () => jsonResponse({}, 401) })
+  await expect(pluginServesMcp('reports')).rejects.toMatchObject({
+    status: 401,
+    title: 'Authentication Required',
+  })
+})
+
+test('an endpoint behind a redirect is a no, and the redirect is not followed', async () => {
+  let policy: string | undefined
+  const api = mockApi({
+    'POST /x/reports/mcp': (request) => {
+      policy = request.redirect
+      return new Response(null, {
+        status: 307,
+        headers: { Location: '/api/x/reports/mcp/' },
+      })
+    },
+    'POST /x/reports/mcp/': () => jsonResponse(INITIALIZED),
+  })
+  // The CLI refuses a redirect, so the command would fail there.
+  expect(await pluginServesMcp('reports')).toBe(false)
+  expect(policy).toBe('manual')
+  expect(api.calls).toHaveLength(1)
+})
+
+test('nothing of a refusal is read', async () => {
+  for (const status of [404, 503]) {
+    let sent = 0
+    let left = false
+    mockApi({
+      'POST /x/reports/mcp': () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              sent++
+              controller.enqueue(new TextEncoder().encode('x'.repeat(16384)))
+            },
+            cancel() {
+              left = true
+            },
+          }),
+          { status }
+        ),
+    })
+    await pluginServesMcp('reports').catch(() => undefined)
+    expect(left).toBe(true)
+    expect(sent).toBeLessThanOrEqual(2)
+    restoreAllMockApis()
+  }
 })
 
 /** A plugin that never answers, as `fetch` reports one: until it is left. */
@@ -173,6 +240,47 @@ test('a stream that stays open after the answer is left, not waited for', async 
   )
   expect(await answersInitialize(open)).toBe(true)
   expect(cancelled).toBe(true)
+})
+
+test('the limit counts bytes, however the answer is cut into parts', async () => {
+  const padded = (filler: string) =>
+    JSON.stringify({ ...INITIALIZED, padding: filler })
+  // All of it at once: only the first 64 KiB are looked at, which do not
+  // hold a whole answer.
+  expect(
+    await answersInitialize(
+      new Response(padded('x'.repeat(1024 * 1024)), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+  ).toBe(false)
+  // Characters of three bytes: fewer characters than the limit, more bytes.
+  const wide = new TextEncoder().encode(padded('\u20ac'.repeat(30 * 1024)))
+  expect(wide.byteLength).toBeGreaterThan(64 * 1024)
+  const parts: Uint8Array[] = []
+  for (let at = 0; at < wide.byteLength; at += 4096)
+    parts.push(wide.subarray(at, at + 4096))
+  expect(
+    await answersInitialize(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const part of parts) controller.enqueue(part)
+            controller.close()
+          },
+        }),
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+  ).toBe(false)
+  // An answer within the limit is read whole.
+  expect(
+    await answersInitialize(
+      new Response(padded('x'.repeat(32 * 1024)), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+  ).toBe(true)
 })
 
 test('an answer without end is read no further than its limit', async () => {

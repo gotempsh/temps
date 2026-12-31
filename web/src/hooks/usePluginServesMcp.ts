@@ -10,9 +10,12 @@ export function pluginServesMcpOptions(name: string) {
     queryKey: ['plugin-serves-mcp', name],
     queryFn: ({ signal }) => pluginServesMcp(name, signal),
     retry: false,
-    // A choice is offered from the answer, so it is not asked again behind
-    // the reader's back: only a retry they press asks again.
-    staleTime: Infinity,
+    // The answer belongs to the build that gave it, and a plugin is updated
+    // under the same name: every visit of the page asks, and nothing is
+    // kept for the next one.
+    gcTime: 0,
+    refetchOnMount: 'always',
+    // While the page is open, only a retry the reader presses asks again.
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   })

@@ -326,6 +326,10 @@ export function PluginAiTools({
                     <Button
                       variant="outline"
                       size="sm"
+                      // It leaves this page, and a choice not saved yet
+                      // would be left behind with it.
+                      disabled={dirty}
+                      title={dirty ? 'Save the change first' : undefined}
                       onClick={() => {
                         setOpen(null)
                         onConnect()
