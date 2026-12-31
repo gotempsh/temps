@@ -63,6 +63,11 @@ fn main() {
         "cargo:rerun-if-changed={}/rsbuild.config.ts",
         web_dir.display()
     );
+    // The web build bundles the changelog as the console's "What's new" page.
+    println!(
+        "cargo:rerun-if-changed={}/CHANGELOG.md",
+        workspace_root.display()
+    );
     println!("cargo:rerun-if-env-changed=SKIP_WEB_BUILD");
     println!("cargo:rerun-if-env-changed=FORCE_WEB_BUILD");
     println!("cargo:rerun-if-env-changed=TEMPS_VERSION");

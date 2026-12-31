@@ -177,6 +177,7 @@ impl From<ChainError> for Problem {
             | ChainError::KeyMissing { .. }
             | ChainError::KeyUnusable { .. }
             | ChainError::KeyGeneration { .. }
+            | ChainError::InstallationKeyDoubted
             | ChainError::SequenceExhausted { .. }
             | ChainError::ExportLine { .. } => {
                 error!(error = %error, "audit chain request failed");

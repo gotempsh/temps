@@ -221,9 +221,16 @@ function GenerateTokenFirst({ missing }: { missing: MissingJoinToken }) {
 export function WorkerJoinGuide({
   token,
   missingToken,
+  sharedTokenRefused = false,
 }: {
   token: string | null
   missingToken?: MissingJoinToken
+  /**
+   * Registration no longer accepts the shared join token: the join commands
+   * carry a single-use enrollment token instead. Pairing and SSH are
+   * unaffected.
+   */
+  sharedTokenRefused?: boolean
 }) {
   const {
     data: mesh,
@@ -287,7 +294,20 @@ export function WorkerJoinGuide({
             <InstallCommandLine />
           </Step>
           <Step number={2} title="Join the cluster">
-            {missingToken ? (
+            {sharedTokenRefused ? (
+              <>
+                <EnrollmentJoinCommand
+                  command={(enrollment) =>
+                    joinCommand(url, enrollment, 'private')
+                  }
+                />
+                <p className="mt-1 text-xs">
+                  Replace <code>&lt;worker-private-ip&gt;</code> with the
+                  worker&apos;s address on the network it shares with this
+                  server (for example <code>10.0.0.5</code>).
+                </p>
+              </>
+            ) : missingToken ? (
               <GenerateTokenFirst missing={missingToken} />
             ) : (
               <>
@@ -328,6 +348,7 @@ export function WorkerJoinGuide({
               url={url}
               token={token}
               missingToken={missingToken}
+              sharedTokenRefused={sharedTokenRefused}
             />
           )}
         </TabsContent>
@@ -351,11 +372,13 @@ function InternetJoin({
   url,
   token,
   missingToken,
+  sharedTokenRefused,
 }: {
   mesh: WireguardMeshStatusResponse
   url: string
   token: string | null
   missingToken?: MissingJoinToken
+  sharedTokenRefused: boolean
 }) {
   if (mesh.state === 'disabled') return <MeshOnboarding mesh={mesh} />
 
@@ -375,6 +398,7 @@ function InternetJoin({
       url={url}
       token={token}
       missingToken={missingToken}
+      sharedTokenRefused={sharedTokenRefused}
     />
   )
 }
@@ -384,11 +408,13 @@ function InternetJoinReady({
   url,
   token,
   missingToken,
+  sharedTokenRefused,
 }: {
   mesh: WireguardMeshStatusResponse
   url: string
   token: string | null
   missingToken?: MissingJoinToken
+  sharedTokenRefused: boolean
 }) {
   const [method, setMethod] = useState<InternetJoinMethod | null>(null)
   const active = method ?? defaultInternetMethod(mesh, url)
@@ -440,6 +466,7 @@ function InternetJoinReady({
           url={url}
           token={token}
           missingToken={missingToken}
+          sharedTokenRefused={sharedTokenRefused}
           urlReachable={urlReachable}
         />
       )}
@@ -453,12 +480,14 @@ function UrlJoin({
   url,
   token,
   missingToken,
+  sharedTokenRefused,
   urlReachable,
 }: {
   mesh: WireguardMeshStatusResponse
   url: string
   token: string | null
   missingToken?: MissingJoinToken
+  sharedTokenRefused: boolean
   urlReachable: boolean
 }) {
   if (offersOutboundJoin(mesh, url)) {
@@ -543,7 +572,18 @@ function UrlJoin({
         <InstallCommandLine />
       </Step>
       <Step number={3} title="Join the cluster">
-        {missingToken ? (
+        {sharedTokenRefused ? (
+          <>
+            <EnrollmentJoinCommand
+              command={(enrollment) => joinCommand(url, enrollment, 'internet')}
+            />
+            <p className="mt-1 text-xs">
+              Replace <code>&lt;worker-public-ip&gt;</code> with the
+              worker&apos;s public IP. It is only used until the worker is on
+              the mesh.
+            </p>
+          </>
+        ) : missingToken ? (
           <GenerateTokenFirst missing={missingToken} />
         ) : (
           <>
@@ -573,11 +613,17 @@ function UrlJoin({
 }
 
 /**
- * The outbound join takes a per-node enrollment token, never the shared join
- * token (the server refuses it there: it has no use count). Each command
- * carries a fresh single-use token that expires in an hour.
+ * A `temps join` command carrying a per-node enrollment token: always for
+ * the outbound join (the server refuses the shared join token there: it has
+ * no use count), and for every join once the shared token is no longer
+ * accepted. Each command carries a fresh single-use token that expires in
+ * an hour.
  */
-function OutboundJoinCommand({ url }: { url: string }) {
+function EnrollmentJoinCommand({
+  command,
+}: {
+  command: (token: string) => string
+}) {
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
   const mint = useMutation({
@@ -618,7 +664,7 @@ function OutboundJoinCommand({ url }: { url: string }) {
   }
   return (
     <>
-      <CommandLine command={outboundJoinCommand(url, mint.data.token)} />
+      <CommandLine command={command(mint.data.token)} />
       <p className="mt-1 text-xs">
         Shown once. The token registers one worker and expires{' '}
         <TimeAgo date={mint.data.expires_at} />.{' '}
@@ -673,7 +719,9 @@ function OutboundJoin({
         <InstallCommandLine />
       </Step>
       <Step number={3} title="Join the cluster">
-        <OutboundJoinCommand url={url} />
+        <EnrollmentJoinCommand
+          command={(token) => outboundJoinCommand(url, token)}
+        />
         <p className="mt-1 text-xs">
           The worker sends its WireGuard key to this server over HTTPS, brings
           the mesh up by dialing <code>{mesh.control_plane?.endpoint}</code> and

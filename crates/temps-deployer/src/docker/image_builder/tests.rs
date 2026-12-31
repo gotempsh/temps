@@ -17,6 +17,8 @@ use tempfile::TempDir;
 use tokio::fs;
 use tokio::time::{timeout, Duration};
 
+mod own_name;
+
 #[tokio::test]
 async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
     let dir = tempfile::tempdir().unwrap();
@@ -37,10 +39,11 @@ async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
         std::fs::write(path, contents).unwrap();
     }
     let rt = runtime_for_diagnosis(true);
-    let mut stream = rt
-        .create_tar_context_body(dir.path().to_path_buf(), None)
+    let file = rt
+        .write_tar_context_file(dir.path().to_path_buf(), None)
         .await
         .unwrap();
+    let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.unwrap());
@@ -120,13 +123,14 @@ async fn local_context_preserves_symlinks_and_dockerfile_specific_ignore() {
     std::fs::write(dir.path().join("drop.txt"), "drop").unwrap();
     std::os::unix::fs::symlink("keep.txt", dir.path().join("link")).unwrap();
     let rt = runtime_for_diagnosis(true);
-    let mut stream = rt
-        .create_tar_context_body(
+    let file = rt
+        .write_tar_context_file(
             dir.path().to_path_buf(),
             Some(dir.path().join("docker/Buildfile")),
         )
         .await
         .unwrap();
+    let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.unwrap());
@@ -177,10 +181,11 @@ async fn local_workspace_archive_intersects_root_and_specific_rules() {
     )
     .unwrap();
     let rt = runtime_for_diagnosis(true);
-    let mut stream = rt
-        .create_tar_context_body(root.to_path_buf(), Some(root.join("apps/web/Dockerfile")))
+    let file = rt
+        .write_tar_context_file(root.to_path_buf(), Some(root.join("apps/web/Dockerfile")))
         .await
         .unwrap();
+    let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.unwrap());
@@ -214,7 +219,9 @@ async fn local_workspace_archive_intersects_root_and_specific_rules() {
 #[test]
 fn buildkit_arguments_extend_user_arguments() {
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "test".into(),
@@ -246,11 +253,13 @@ fn buildkit_arguments_extend_user_arguments() {
 #[test]
 fn build_args_keep_the_primary_endpoint_name() {
     let request = BuildRequest {
+        pull_base_images: false,
         build_args: HashMap::from([(
             "POSTGRES_PRIMARY_URL".into(),
             "postgresql://app:pw@temps-node.internal:6040/app".into(),
         )]),
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "test".into(),
@@ -275,6 +284,7 @@ fn build_args_keep_the_primary_endpoint_name() {
 #[test]
 fn built_images_carry_the_requested_labels_and_cannot_drop_built_by() {
     let mut request = BuildRequest {
+        pull_base_images: false,
         cache_from: Vec::new(),
         image_name: "app-1:latest".to_string(),
         context_path: PathBuf::from("/tmp"),
@@ -284,6 +294,7 @@ fn built_images_carry_the_requested_labels_and_cannot_drop_built_by() {
         platform: None,
         log_path: PathBuf::from("/tmp/build.log"),
         labels: HashMap::new(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
     };
     request
@@ -493,7 +504,9 @@ CMD ["cat", "/hello.txt"]
     match create_test_docker_runtime().await {
         Ok(runtime) => {
             let request = BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: Vec::new(),
                 image_name: "docker-test:latest".to_string(),
@@ -740,7 +753,9 @@ async fn buildkit_build_stage_sees_root_owned_context() {
     let runtime = DockerRuntime::new(Arc::new(docker.clone()), true, network.clone());
     let log_dir = TempDir::new().unwrap();
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: image.clone(),
@@ -798,7 +813,7 @@ async fn slow_image_archive_daemon(header_delay: Duration) -> Docker {
                         }
                     }
                     tokio::time::sleep(header_delay).await;
-                    b"{\"stream\":\"Loaded image: sha256:abc123\\n\"}\n"
+                    b"{\"stream\":\"Loaded image: temps.internal/app:immutable\\n\"}\n"
                 } else if path.contains("/get") {
                     tokio::time::sleep(header_delay).await;
                     b"image-archive-bytes"
@@ -828,15 +843,21 @@ async fn slow_image_archive_daemon(header_delay: Duration) -> Docker {
 #[tokio::test]
 async fn image_import_outlasts_the_default_client_timeout() {
     let docker = slow_image_archive_daemon(Duration::from_secs(2)).await;
-    let archive: ImageImportStream = Box::pin(futures::stream::once(async {
-        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"image-archive-bytes"))
-    }));
+    let mut archive = tar::Builder::new(Vec::new());
+    let manifest = br#"[{"Config":"config.json","Layers":[]}]"#;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    archive
+        .append_data(&mut header, "manifest.json", manifest.as_slice())
+        .unwrap();
+    let archive = bytes::Bytes::from(archive.into_inner().unwrap());
+    let archive: ImageImportStream = Box::pin(futures::stream::once(async { Ok(archive) }));
 
     let image_id = import_stream_into_docker(&docker, archive, "temps.internal/app:immutable")
         .await
         .expect("a slow import must not hit the short client timeout");
 
-    assert_eq!(image_id, "sha256:abc123");
+    assert_eq!(image_id, "temps.internal/app:immutable");
 }
 
 /// The same limit applies to `GET /images/{name}/get`.
@@ -1194,6 +1215,31 @@ async fn build_queries(
     bridge: Option<(u16, serde_json::Value)>,
     with_log_callback: bool,
 ) -> Vec<String> {
+    build_calls(bridge, with_log_callback, Default::default())
+        .await
+        .calls
+        .into_iter()
+        .map(|call| call.query)
+        .collect()
+}
+
+/// What a refused build sent and wrote.
+struct RefusedBuild {
+    /// The `POST /build` requests the daemon received.
+    calls: Vec<temps_docker_capture::Call>,
+    /// The build log.
+    log: String,
+    /// The error the build failed with.
+    error: String,
+}
+
+/// Runs an image build against a fake daemon that refuses it, with the given
+/// registry credentials, and returns what it sent and wrote.
+async fn build_calls(
+    bridge: Option<(u16, serde_json::Value)>,
+    with_log_callback: bool,
+    registry_credentials: crate::BuildRegistryCredentials,
+) -> RefusedBuild {
     use temps_docker_capture::{FakeDocker, Method};
 
     let fake = FakeDocker::start().await.expect("start the fake daemon");
@@ -1201,11 +1247,16 @@ async fn build_queries(
         fake.respond(Method::GET, "/networks/bridge", status, body);
     }
     let context = TempDir::new().expect("create a build context");
-    fs::write(context.path().join("Dockerfile"), "FROM scratch\n")
-        .await
-        .expect("write the Dockerfile");
+    fs::write(
+        context.path().join("Dockerfile"),
+        "FROM registry.example.com:5000/base/node:22\n",
+    )
+    .await
+    .expect("write the Dockerfile");
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
+        registry_credentials,
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "app:latest".to_string(),
@@ -1232,12 +1283,70 @@ async fn build_queries(
     } else {
         runtime.build_image(request).await
     };
-    assert!(result.is_err(), "the fake daemon refuses every build");
-    fake.calls()
-        .into_iter()
-        .filter(|call| call.path == "/build")
-        .map(|call| call.query)
-        .collect()
+    let error = match result {
+        Ok(_) => panic!("the fake daemon refuses every build"),
+        Err(error) => format!("{error} {error:?}"),
+    };
+    RefusedBuild {
+        calls: fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.path == "/build")
+            .collect(),
+        log: std::fs::read_to_string(context.path().join("build.log")).unwrap_or_default(),
+        error,
+    }
+}
+
+/// A Dockerfile whose `FROM` image is in the private registry configured in
+/// settings is pulled with that registry's credentials: the build request
+/// carries them, keyed by the registry host the daemon looks them up by.
+/// Without them the daemon pulls anonymously and the registry answers 401
+/// (the daemon does not read the host's `docker login` for an API build).
+/// The password never reaches the build log or the error.
+#[tokio::test]
+async fn builds_send_the_configured_registry_credentials_with_the_build() {
+    let password = "registry-password-7f3a";
+    for with_log_callback in [false, true] {
+        let credentials = crate::BuildRegistryCredentials::for_registry(
+            "https://Registry.example.com:5000/v2/",
+            crate::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some(password.to_string()),
+                identity_token: None,
+                server_address: Some("https://Registry.example.com:5000/v2/".to_string()),
+            },
+        )
+        .expect("the URL names a registry");
+        let build = build_calls(None, with_log_callback, credentials).await;
+        assert_eq!(build.calls.len(), 1, "{:?}", build.calls);
+        let config = build.calls[0]
+            .registry_config
+            .as_ref()
+            .expect("the build sends the registry credentials");
+        let registries: Vec<&String> = config
+            .as_object()
+            .expect("credentials by registry")
+            .keys()
+            .collect();
+        assert_eq!(registries, ["registry.example.com:5000"], "{config}");
+        let auth = &config["registry.example.com:5000"];
+        assert_eq!(auth["username"], "builder");
+        assert_eq!(auth["password"], password);
+        assert_eq!(auth["serveraddress"], "registry.example.com:5000");
+        assert!(!build.log.contains(password), "{}", build.log);
+        assert!(!build.error.contains(password), "{}", build.error);
+    }
+}
+
+/// With no registry configured the build sends no credentials at all.
+#[tokio::test]
+async fn builds_without_a_configured_registry_send_no_credentials() {
+    for with_log_callback in [false, true] {
+        let build = build_calls(None, with_log_callback, Default::default()).await;
+        assert_eq!(build.calls.len(), 1, "{:?}", build.calls);
+        assert_eq!(build.calls[0].registry_config, None);
+    }
 }
 
 /// With `"bridge": "none"` Docker cannot resolve the host gateway and fails

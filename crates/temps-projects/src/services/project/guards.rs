@@ -105,6 +105,54 @@ impl ProjectService {
             .await
     }
 
+    /// [`Self::preflight_guard_reserved_slug`] for the slug a creation would
+    /// get, asked before the creation is held for a second person (ADR-136):
+    /// the approved request runs with the approver's authority, so this is
+    /// the only time the person who asked is checked. Returns whether that
+    /// slug is granted host Docker access.
+    pub async fn preflight_new_project(
+        &self,
+        name: &str,
+        expected_slug: Option<&str>,
+        caller: &SlugClaimCaller<'_>,
+    ) -> Result<bool, ProjectError> {
+        let slug = match expected_slug {
+            Some(slug) => slug.to_string(),
+            None => self.plan_project_slug(name).await?,
+        };
+        self.preflight_guard_reserved_slug(&slug, caller).await?;
+        Ok(self.holds_docker_socket(&slug))
+    }
+
+    /// The same for a settings save that changes the slug: both the slug it
+    /// takes and the one it gives up.
+    pub async fn preflight_slug_change(
+        &self,
+        project_id: i32,
+        current_slug: &str,
+        new_slug: &str,
+        caller: &SlugClaimCaller<'_>,
+    ) -> Result<bool, ProjectError> {
+        let new_slug = slugify(new_slug);
+        if new_slug == current_slug {
+            return Ok(false);
+        }
+        for (slug, change) in [
+            (new_slug.as_str(), ReservedSlugChange::Claim),
+            (current_slug, ReservedSlugChange::Release),
+        ] {
+            self.guard_reserved_slug(slug, caller, Some(project_id), change)
+                .await?;
+        }
+        Ok(self.holds_docker_socket(&new_slug))
+    }
+
+    /// Whether containers of the project with this slug get the host's
+    /// Docker socket on this server, and so run as root on it.
+    pub fn holds_docker_socket(&self, slug: &str) -> bool {
+        temps_core::docker_socket_grant::slug_is_reserved(&self.docker_socket_grant, slug)
+    }
+
     /// The step-up half of [`Self::guard_reserved_slug`], reached only once
     /// the authority check has already said yes.
     ///
@@ -212,7 +260,7 @@ impl ProjectService {
     /// restrictive access grants, so without this any holder of
     /// `ProjectsWrite`/`DeploymentsCreate` on it could deploy their own image
     /// and command into a container that receives `/var/run/docker.sock`.
-    pub(super) fn guard_granted_project_deploy(
+    pub fn guard_granted_project_deploy(
         &self,
         project_slug: &str,
         caller: DeployCaller,
@@ -260,7 +308,7 @@ impl ProjectService {
     ///
     /// `field` is the caller-facing name of what they tried to change; it
     /// reaches the API message, so it must read as a noun phrase.
-    pub(super) fn guard_granted_project_write(
+    pub fn guard_granted_project_write(
         &self,
         project_slug: &str,
         field: &str,

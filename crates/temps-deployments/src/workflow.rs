@@ -18,6 +18,14 @@ pub enum WorkflowError {
     #[error("Job execution failed: {0}")]
     JobExecutionFailed(String),
 
+    /// A rule says that this image may not run here: a plugin's deployment
+    /// check, or the project's setting about images that run as root. Kept
+    /// apart from [`Self::JobExecutionFailed`], whose text it shares, because
+    /// deploying the same image again gives the same answer. A rule that could
+    /// not be asked is not this.
+    #[error("Job execution failed: {reason}")]
+    ImageRefused { reason: String },
+
     #[error("Job validation failed: {0}")]
     JobValidationFailed(String),
 
@@ -153,6 +161,7 @@ impl WorkflowError {
     pub fn is_workload_outcome(&self) -> bool {
         match self {
             Self::JobValidationFailed(_)
+            | Self::ImageRefused { .. }
             | Self::WorkflowCancelled
             | Self::BuildCancelled
             | Self::InvalidArchiveEntry { .. }
@@ -173,7 +182,8 @@ impl WorkflowError {
     }
 
     /// The failure text without the "Job execution failed:" prefix that
-    /// [`WorkflowError::JobExecutionFailed`] adds when displayed.
+    /// [`WorkflowError::JobExecutionFailed`] and [`WorkflowError::ImageRefused`]
+    /// add when displayed.
     ///
     /// Job failures are wrapped again when they stop a workflow, so using
     /// `to_string()` at each level repeats that prefix in the reason a user
@@ -181,6 +191,7 @@ impl WorkflowError {
     pub fn detail(&self) -> String {
         match self {
             WorkflowError::JobExecutionFailed(message) => message.clone(),
+            WorkflowError::ImageRefused { reason } => reason.clone(),
             other => other.to_string(),
         }
     }
@@ -478,6 +489,14 @@ pub trait WorkflowTask: Send + Sync + std::fmt::Debug {
 
     /// Execute the job with the given context
     async fn execute(&self, context: WorkflowContext) -> Result<JobResult, WorkflowError>;
+
+    /// Whether this job itself recorded its deployment as failed while it
+    /// ran. Such a job publishes nothing about it, and the deployment it
+    /// leaves `failed` looks already settled to whoever handles the job's
+    /// error, so the workflow that ran the job announces the failure.
+    fn recorded_deployment_failure(&self) -> bool {
+        false
+    }
 
     /// Execute the job with cancellation support (default implementation)
     async fn execute_with_cancellation(
@@ -941,6 +960,9 @@ mod tests {
     fn workload_outcomes_are_distinguished_from_internal_faults() {
         let outcomes = [
             WorkflowError::JobValidationFailed("no Dockerfile".into()),
+            WorkflowError::ImageRefused {
+                reason: "not signed".into(),
+            },
             WorkflowError::WorkflowCancelled,
             WorkflowError::BuildCancelled,
             WorkflowError::ArchiveTooLarge { limit_bytes: 1 },

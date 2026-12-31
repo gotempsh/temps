@@ -1,9 +1,15 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { defaultAllowedOrigins, defineConfig } from '@rsbuild/core'
 import { pluginReact } from '@rsbuild/plugin-react'
+import {
+  parseChangelog,
+  selectReleaseNotes,
+  type ReleaseNotes,
+} from './src/lib/whats-new/changelog'
 
 const rsbuildOutputPath = process.env.RSBUILD_OUTPUT_PATH as string | undefined
 const nodeEnv = process.env.NODE_ENV as string | undefined
@@ -131,6 +137,34 @@ export const devServerCors = {
   preflightContinue: true,
 }
 
+/** The repository's changelog, which the console's "What's new" page shows. */
+export const changelogPath = path.resolve(
+  import.meta.dirname,
+  '../CHANGELOG.md'
+)
+
+/**
+ * The release notes bundled into the console, newest first.
+ *
+ * A build without the changelog (a source archive of `web/` alone) still
+ * succeeds: the page then says it has no notes and links to the published
+ * ones. Any other read failure is a broken build and stops it.
+ */
+export const loadReleaseNotes = (file: string): ReleaseNotes[] => {
+  let markdown: string
+  try {
+    markdown = readFileSync(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    console.warn(
+      `[whats-new] ${file} not found: the console is built without release notes`
+    )
+    return []
+  }
+  return selectReleaseNotes(parseChangelog(markdown))
+}
+const releaseNotes = loadReleaseNotes(changelogPath)
+
 /** HTML shell for the console; carries `<html lang="en">`. */
 export const htmlTemplatePath = path.resolve(import.meta.dirname, 'index.html')
 const consoleKitEntry = path.resolve(
@@ -154,6 +188,12 @@ export default defineConfig({
   source: {
     define: {
       'import.meta.env.TEMPS_VERSION': JSON.stringify(tempsVersion),
+      // The notes are read on one page and stay in its chunk; the sidebar's
+      // unread mark needs only the newest version, on every page.
+      'import.meta.env.TEMPS_RELEASE_NOTES': JSON.stringify(releaseNotes),
+      'import.meta.env.TEMPS_RELEASE_NOTES_VERSION': JSON.stringify(
+        releaseNotes[0]?.version ?? ''
+      ),
     },
   },
   html: {

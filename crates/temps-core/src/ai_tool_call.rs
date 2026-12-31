@@ -198,6 +198,11 @@ pub const HUMAN_CONSENT_OPERATIONS: &[&str] = &[
     // Allowing a Linux capability weakens a project's container hardening;
     // the handler asks for this only when the change widens it.
     "update_container_security",
+    // Turning the read-only root filesystem off, or naming more writable
+    // folders, gives an intruder a place to write; same rule in the handler.
+    "update_read_only_root",
+    // Accepting images that run as root again; same rule in the handler.
+    "update_refuse_root_images",
     // Deleting a person destroys their visitors, events and replays for good
     // (ADR-126 D3). A data-subject request is a human decision; no approval
     // mode may make it on the owner's behalf.

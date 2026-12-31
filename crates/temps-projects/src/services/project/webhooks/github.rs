@@ -228,6 +228,8 @@ impl ProjectService {
     /// registration failed (e.g. the token lacked webhook permission) or the
     /// hook was deleted on GitHub.
     pub async fn reinstall_github_webhook(&self, project_id: i32) -> Result<i64, ProjectError> {
+        // The project is read once a running change has stored its webhooks.
+        let webhook_turn = self.webhook_turn(project_id).await?;
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
             .await?
@@ -278,6 +280,8 @@ impl ProjectService {
         active_project.github_webhook_signing_token = Set(Some(encrypted_secret));
         active_project.updated_at = Set(chrono::Utc::now());
         active_project.update(self.db.as_ref()).await?;
+
+        webhook_turn.release().await;
 
         info!(
             "Reinstalled GitHub repository webhook {} for project {}",

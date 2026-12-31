@@ -121,13 +121,11 @@ impl ComposeExecutor {
             })?;
 
         for key in ["configs", "secrets"] {
-            if !policy.enforced(if key == "configs" {
+            let paths_enforced = policy.enforced(if key == "configs" {
                 PolicyCheck::ConfigPaths
             } else {
                 PolicyCheck::SecretPaths
-            }) {
-                continue;
-            }
+            });
             let Some(files) = root.get(key).and_then(YamlValue::as_mapping) else {
                 continue;
             };
@@ -140,6 +138,11 @@ impl ComposeExecutor {
                 else {
                     continue;
                 };
+                // Compose bind-mounts the file, so it can be the socket.
+                Self::validate_socket_mount(&compose_base, file, &format!("{key}.{name}"), policy)?;
+                if !paths_enforced {
+                    continue;
+                }
                 Self::canonicalize_confined_existing_path(
                     &canonical_root,
                     &compose_base,
@@ -163,15 +166,7 @@ impl ComposeExecutor {
                 else {
                     continue;
                 };
-                let is_bind = options
-                    .get(YamlValue::String("type".to_string()))
-                    .and_then(YamlValue::as_str)
-                    == Some("none")
-                    || options
-                        .get(YamlValue::String("o".to_string()))
-                        .and_then(YamlValue::as_str)
-                        .is_some_and(|value| value.split(',').any(|option| option == "bind"));
-                if !is_bind {
+                if !Self::driver_opts_bind_a_path(options) {
                     continue;
                 }
                 if let Some(device) = options
@@ -900,5 +895,59 @@ services:
             )
             .is_ok()
         );
+    }
+
+    /// Every engine whose socket gives the Docker API is refused, by the
+    /// socket itself and by any directory above it.
+    #[cfg(unix)]
+    #[test]
+    fn mount_exceptions_still_reject_kiri_and_podman_sockets() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("podman.sock"), "test socket placeholder").unwrap();
+        std::os::unix::fs::symlink(root.path().join("podman.sock"), root.path().join("engine"))
+            .unwrap();
+        let policy = ComposeSecurityPolicy {
+            disabled_checks: [PolicyCheck::BindMounts, PolicyCheck::VolumeHostPaths].into(),
+        };
+        let validate = |source: &str, policy: &ComposeSecurityPolicy| {
+            ComposeExecutor::validate_compose_filesystem_confinement_with_policy(
+                root.path(),
+                "compose.yml",
+                "test",
+                &format!("services: {{app: {{image: nginx, volumes: ['{source}:/mnt']}}}}"),
+                policy,
+            )
+        };
+        for source in [
+            "/run/kiri/docker.sock",
+            "/run/kiri/cri.sock",
+            "/run/kiri",
+            "/run/podman/podman.sock",
+            "/run/podman",
+            "/var/run/podman/podman.sock",
+            "/var/run/podman",
+            "/run/user/1000/podman/podman.sock",
+            "./engine",
+        ] {
+            assert!(
+                matches!(
+                    validate(source, &policy),
+                    Err(ComposeError::SecurityPolicyViolation {
+                        check: Some(PolicyCheck::DockerSocket),
+                        ..
+                    })
+                ),
+                "engine socket reachable through {source}"
+            );
+        }
+        // An unrelated directory is still what the exception allows.
+        assert!(validate("/srv/app", &policy).is_ok());
+
+        // Allowing the Docker socket alone does not open Podman's: it stays
+        // an ordinary bind mount, refused by the bind mount check.
+        let socket_only = ComposeSecurityPolicy {
+            disabled_checks: [PolicyCheck::DockerSocket].into(),
+        };
+        assert!(validate("/run/podman/podman.sock", &socket_only).is_err());
     }
 }

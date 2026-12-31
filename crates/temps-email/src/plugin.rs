@@ -6,20 +6,24 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
-use tracing::debug;
+use tracing::{debug, info, warn};
 use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
 use crate::handlers::{self, AppState, EmailApiDoc};
 use crate::services::{
-    DomainService, EmailService, ProviderService, SuppressionService, TrackingService,
-    TrackingSetupService, ValidationConfig, ValidationService,
+    attachment_store, DomainService, EmailService, ProviderService, SuppressionService,
+    TrackingService, TrackingSetupService, ValidationConfig, ValidationService,
 };
 use temps_dns::services::DnsProviderService;
+
+/// How often the files kept for captured emails are checked for their age.
+const ATTACHMENT_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Email Plugin for managing email providers, domains, and sending emails
 pub struct EmailPlugin;
@@ -121,6 +125,31 @@ impl TempsPlugin for EmailPlugin {
             context.register_service(app_state);
 
             debug!("Email plugin services registered successfully");
+            Ok(())
+        })
+    }
+
+    fn initialize_plugin_services<'a>(
+        &'a self,
+        context: &'a PluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
+        Box::pin(async move {
+            let db = context.require_service::<sea_orm::DatabaseConnection>();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(ATTACHMENT_SWEEP_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    match attachment_store::sweep(&db).await {
+                        Ok(0) => {}
+                        Ok(files) => info!(files, "Deleted kept email attachments"),
+                        Err(error) => warn!(
+                            %error,
+                            "Deleting old email attachments failed; retrying next interval"
+                        ),
+                    }
+                }
+            });
             Ok(())
         })
     }

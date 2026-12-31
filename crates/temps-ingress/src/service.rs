@@ -49,6 +49,9 @@ const DEFAULT_EDGE_PORT: i32 = TUNNEL_ORIGIN_PORT as i32;
 /// belongs to the provider, which rewrites it on every `ensure`.
 const SETUP_KEY: &str = "setup";
 const SETUP_SECRETS_KEY: &str = "setup_secrets";
+/// The reachability run that created the connector, in `settings`: what tells
+/// that run's own from another of the same name.
+const CREATED_BY_RUN_KEY: &str = "created_by_run";
 /// Every node handed the current tunnel secret since it was last rotated.
 /// When one of them stops running the tunnel the secret is rotated, so it
 /// cannot keep serving the tunnel's traffic.
@@ -630,11 +633,13 @@ impl IngressConnectorService {
     /// path reads (ADR 065 D2): checked against the fields, proven by the
     /// provider, the secrets sealed with the encryption service. Returns the
     /// row id.
-    pub async fn save_credential(
+    /// Marked as made by reachability run `run_id`, when one saves it.
+    pub(crate) async fn save_credential(
         &self,
         kind: &str,
         name: &str,
         values: &BTreeMap<String, serde_json::Value>,
+        run_id: Option<i32>,
     ) -> Result<i32, IngressError> {
         let factory = self.registry.credential(kind)?;
         let info = factory.info();
@@ -649,6 +654,7 @@ impl IngressConnectorService {
             .encrypt_string(&json)
             .map_err(|e| IngressError::Encryption(e.to_string()))?;
         settings.insert(SETUP_SECRETS_KEY.into(), serde_json::Value::String(sealed));
+        mark_created_by(&mut settings, run_id);
         let now = Utc::now();
         let row = ingress_connectors::ActiveModel {
             name: Set(name.to_string()),
@@ -1074,6 +1080,15 @@ impl IngressConnectorService {
         self: &Arc<Self>,
         request: CreateConnectorRequest,
     ) -> Result<ConnectorView, CreateError> {
+        self.create_for(request, None).await
+    }
+
+    /// [`Self::create`], marked as made by reachability run `run_id`.
+    pub(crate) async fn create_for(
+        self: &Arc<Self>,
+        request: CreateConnectorRequest,
+        run_id: Option<i32>,
+    ) -> Result<ConnectorView, CreateError> {
         let name = request.name.trim().to_ascii_lowercase();
         if name.is_empty()
             || name.len() > 50
@@ -1120,6 +1135,7 @@ impl IngressConnectorService {
                 .map_err(|e| IngressError::Encryption(e.to_string()))?;
             settings.insert(SETUP_SECRETS_KEY.into(), serde_json::Value::String(sealed));
         }
+        mark_created_by(&mut settings, run_id);
         let now = Utc::now();
         let connector = ingress_connectors::ActiveModel {
             name: Set(name),
@@ -3009,6 +3025,21 @@ fn not_managed(domain: &str) -> IngressError {
     ))
 }
 
+fn mark_created_by(settings: &mut serde_json::Map<String, serde_json::Value>, run_id: Option<i32>) {
+    if let Some(run_id) = run_id {
+        settings.insert(CREATED_BY_RUN_KEY.into(), run_id.into());
+    }
+}
+
+/// Whether reachability run `run_id` created `connector`.
+pub(crate) fn created_by_run(connector: &ingress_connectors::Model, run_id: i32) -> bool {
+    connector
+        .settings
+        .get(CREATED_BY_RUN_KEY)
+        .and_then(serde_json::Value::as_i64)
+        == Some(i64::from(run_id))
+}
+
 fn tunnel_replaced(before: Option<&str>, after: &str) -> bool {
     before.is_some_and(|before| before != after)
 }
@@ -3019,7 +3050,12 @@ fn keep_setup(old: &serde_json::Value, new: serde_json::Value) -> serde_json::Va
     let serde_json::Value::Object(mut merged) = new else {
         return new;
     };
-    for key in [SETUP_KEY, SETUP_SECRETS_KEY, TOKEN_HOLDERS_KEY] {
+    for key in [
+        SETUP_KEY,
+        SETUP_SECRETS_KEY,
+        TOKEN_HOLDERS_KEY,
+        CREATED_BY_RUN_KEY,
+    ] {
         if let Some(value) = old.get(key) {
             merged.insert(key.into(), value.clone());
         }

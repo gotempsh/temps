@@ -27,6 +27,19 @@ pub struct Model {
     /// column (not name parsing) to keep the route's display name in sync
     /// when the provider is renamed.
     pub catch_all_provider_id: Option<i32>,
+    /// Whether the route is narrowed to the projects in
+    /// `notification_route_projects`. Stays set when those rows cascade away
+    /// with their projects, so the route then matches nothing instead of
+    /// widening to every project.
+    pub project_filter: bool,
+    /// Lowercase `NotificationSource` names the route forwards; `None` for
+    /// every source.
+    pub sources: Option<Vec<String>>,
+    /// Whether a route with a project or source filter is enabled. Such a
+    /// route keeps `enabled` false, so a binary that predates the filters
+    /// (and would ignore them) never delivers through it; a route is
+    /// enabled when either column is set.
+    pub filtered_enabled: bool,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }
@@ -35,6 +48,8 @@ pub struct Model {
 pub enum Relation {
     #[sea_orm(has_many = "super::notification_route_providers::Entity")]
     NotificationRouteProviders,
+    #[sea_orm(has_many = "super::notification_route_projects::Entity")]
+    NotificationRouteProjects,
     #[sea_orm(
         belongs_to = "super::notification_providers::Entity",
         from = "Column::CatchAllProviderId",
@@ -47,6 +62,12 @@ pub enum Relation {
 impl Related<super::notification_route_providers::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::NotificationRouteProviders.def()
+    }
+}
+
+impl Related<super::notification_route_projects::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::NotificationRouteProjects.def()
     }
 }
 

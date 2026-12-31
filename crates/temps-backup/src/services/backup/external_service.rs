@@ -241,6 +241,15 @@ ORDER BY esb.id ASC
     ) -> Result<temps_entities::external_service_backups::Model, BackupError> {
         info!("Starting external service backup process");
         let service_id = service.id;
+        // The engines below back up one container on this server, which a
+        // cluster does not have: its members are backed up by the
+        // `postgres_cluster` engine.
+        if service.topology == "cluster" {
+            return Err(BackupError::ClusterBackupUnsupported {
+                service_id,
+                service_name: service.name.clone(),
+            });
+        }
 
         // Get S3 source configuration
         let s3_source = temps_entities::s3_sources::Entity::find_by_id(s3_source_id)
@@ -365,47 +374,26 @@ ORDER BY esb.id ASC
         // up at all leaves no `running` row behind.
         let backup = backup.insert(self.db.as_ref()).await?;
 
-        // Cluster topology: route through the manager which knows how
-        // to find the current primary and dispatch exec to it (local
-        // bollard or remote agent). The trait method on
-        // PostgresClusterService doesn't have access to the agent
-        // protocol so it can't handle multi-host clusters; this is
-        // the deliberate carve-out.
-        let backup_outcome = if service.topology == "cluster" && service.service_type == "postgres"
-        {
-            self.external_service_manager
-                .backup_postgres_cluster(service, &s3_credentials, &subpath_root, backup.id)
-                .await
-                .map_err(|e| {
-                    error!(
-                        "Cluster WAL-G backup failed for service '{}' (id={}): {}",
-                        service.name, service.id, e
-                    );
-                    BackupError::ExternalService(e.to_string())
-                })
-        } else {
-            // Standalone: use the per-engine trait impl as before.
-            service_instance
-                .backup_to_s3(
-                    &s3_client,
-                    &s3_credentials,
-                    backup.clone(),
-                    &s3_source,
-                    &subpath,
-                    &subpath_root,
-                    &self.db,
-                    service,
-                    service_config,
-                )
-                .await
-                .map_err(|e| {
-                    error!(
-                        "External service backup failed for service '{}' (type={}, id={}): {}",
-                        service.name, service.service_type, service.id, e
-                    );
-                    BackupError::ExternalService(e.to_string())
-                })
-        };
+        let backup_outcome = service_instance
+            .backup_to_s3(
+                &s3_client,
+                &s3_credentials,
+                backup.clone(),
+                &s3_source,
+                &subpath,
+                &subpath_root,
+                &self.db,
+                service,
+                service_config,
+            )
+            .await
+            .map_err(|e| {
+                error!(
+                    "External service backup failed for service '{}' (type={}, id={}): {}",
+                    service.name, service.service_type, service.id, e
+                );
+                BackupError::ExternalService(e.to_string())
+            });
         let backup_outcome = match backup_outcome {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -621,6 +609,39 @@ mod tests {
         // offset
         let offset = (page - 1) * page_size;
         assert_eq!(offset, 0);
+    }
+
+    /// The engines this path runs back up one container on this server. For a
+    /// cluster they would find none, so it is refused before anything is read
+    /// or recorded, and the reason says where its backups are taken.
+    #[tokio::test]
+    async fn a_cluster_is_not_backed_up_inline() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = make_scope_test_service(db.clone());
+        let cluster = crate::handlers::test_support::postgres_cluster(7);
+        let error = service
+            .backup_external_service(&cluster, 1, "full", 1, None)
+            .await
+            .expect_err("a cluster has its own engine");
+        assert!(
+            matches!(
+                &error,
+                BackupError::ClusterBackupUnsupported { service_id: 7, service_name }
+                    if service_name == "orders"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            temps_core::problemdetails::Problem::from(error)
+                .status_code
+                .as_u16(),
+            409
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released the database")
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:?}");
     }
 
     /// Helper: build a minimal `ChildBackupEntry` BTreeMap row for MockDatabase.

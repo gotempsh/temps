@@ -76,6 +76,7 @@ impl From<CodingAgentError> for Problem {
             CodingAgentError::RegistryParse { .. } => {
                 (StatusCode::BAD_GATEWAY, "Invalid Registry Answer")
             }
+            CodingAgentError::PrivateServer(_) => (StatusCode::CONFLICT, "Private Server"),
             CodingAgentError::Database(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Coding Agent Settings Error",
@@ -373,6 +374,12 @@ mod tests {
                     reason: "x".into(),
                 },
                 StatusCode::BAD_GATEWAY,
+            ),
+            (
+                CodingAgentError::PrivateServer(temps_core::outbound::OutboundBlocked {
+                    call: temps_core::outbound::OutboundCall::CodingAgentVersions,
+                }),
+                StatusCode::CONFLICT,
             ),
             (
                 CodingAgentError::RegistryTimeout {

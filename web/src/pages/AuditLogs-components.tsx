@@ -158,13 +158,13 @@ export function AuditLogView({
     {
       key: 'actor',
       header: 'Actor',
-      className: 'hidden md:table-cell',
+      className: 'hidden @2xl:table-cell',
       render: () => null,
     },
     {
       key: 'origin',
       header: 'Origin',
-      className: 'hidden lg:table-cell',
+      className: 'hidden @4xl:table-cell',
       render: () => null,
     },
     {

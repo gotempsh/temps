@@ -161,6 +161,29 @@ impl ErrorTrackingPlugin {
         }
     }
 
+    /// Record the environments of the events the earlier release stored while
+    /// an upgrade to the one that records them was under way. Ends for good
+    /// once no such server can be left.
+    async fn reconcile_environments(tracking: Arc<ErrorTrackingService>) {
+        use crate::services::group_environments::{RECONCILE_DELAY, RECONCILE_INTERVAL};
+
+        tokio::time::sleep(RECONCILE_DELAY).await;
+        loop {
+            match tracking.workflow.reconcile_environments().await {
+                Ok(None) => return,
+                Ok(Some(0)) => {}
+                Ok(Some(added)) => tracing::info!(
+                    added,
+                    "recorded the environments of errors stored during the upgrade"
+                ),
+                Err(error) => tracing::error!(
+                    "recording the environments of errors stored during the upgrade failed: {error}"
+                ),
+            }
+            tokio::time::sleep(RECONCILE_INTERVAL).await;
+        }
+    }
+
     /// Periodically clean up old alert fire records
     async fn cleanup_loop(
         alert_service: Arc<ErrorAlertService>,
@@ -506,6 +529,8 @@ impl TempsPlugin for ErrorTrackingPlugin {
                     Self::cleanup_loop(alert_service_for_cleanup, tracking_for_cleanup).await;
                 });
 
+                tokio::spawn(Self::reconcile_environments(error_tracking_service.clone()));
+
                 let tracking_for_auto_resolve = error_tracking_service.clone();
                 tokio::spawn(async move {
                     Self::auto_resolve_loop(tracking_for_auto_resolve).await;
@@ -688,6 +713,15 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let alert_rules_routes =
             crate::handlers::alert_rules_handler::configure_alert_rules_routes()
                 .with_state(error_tracking_state);
+        let release_routes = crate::handlers::release_handler::routes().with_state(Arc::new(
+            crate::handlers::release_handler::ReleaseState {
+                releases: Arc::new(crate::services::release_service::ReleaseService::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    context.require_service::<temps_otel::OtelService>(),
+                )),
+                project_access_checker: project_access_checker.clone(),
+            },
+        ));
 
         // Admin: DSN management
         let forwarding = Arc::new(crate::sentry::forwarding::DsnForwardingService::new(
@@ -749,6 +783,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
 
         let routes = error_tracking_routes
             .merge(ingest_status_routes)
+            .merge(release_routes)
             .merge(alert_rules_routes)
             .merge(dsn_routes)
             .merge(source_map_routes)
@@ -961,7 +996,9 @@ fn alert_notification(
         .with_metadata("occurrences", alert.total_count.to_string())
         .with_metadata("first_seen", alert.first_seen.clone())
         .with_metadata("last_seen", alert.last_seen.clone())
-        .with_metadata("group_id", alert.group_id.to_string());
+        .with_metadata("group_id", alert.group_id.to_string())
+        .with_project(alert.project_id, alert.environment_id)
+        .with_source(temps_core::notifications::NotificationSource::ErrorTracking);
 
     // Identify the project by slug, matching the alarm notifications and the
     // console URLs. Enrichment has no slug when the project row can't be
@@ -1048,6 +1085,19 @@ mod tests {
             Some("Shop")
         );
         assert!(!unlinked.metadata.contains_key("_action_url"));
+    }
+
+    #[test]
+    fn an_alert_notification_carries_its_project_and_source_for_routing() {
+        let mut scoped = alert(Some("shop"));
+        scoped.environment_id = Some(9);
+        let n = alert_notification(&scoped, None);
+        assert_eq!(n.project_id, Some(7));
+        assert_eq!(n.environment_id, Some(9));
+        assert_eq!(
+            n.source,
+            Some(temps_core::notifications::NotificationSource::ErrorTracking)
+        );
     }
 
     #[tokio::test]

@@ -370,6 +370,13 @@ fn query_error_problem(
         temps_providers_core::query::DataError::NotFound(_) => {
             (StatusCode::NOT_FOUND, "Not Found", "not_found", None)
         }
+        // Only the IDs of the service and of the run.
+        temps_providers_core::query::DataError::RestoreMayBeWriting { .. } => (
+            StatusCode::CONFLICT,
+            RESTORE_MAY_BE_WRITING_TITLE,
+            "restore_may_be_writing",
+            Some(error.to_string()),
+        ),
         temps_providers_core::query::DataError::QueryTimeout(_) => (
             StatusCode::GATEWAY_TIMEOUT,
             "Query Timed Out",
@@ -393,7 +400,19 @@ fn query_error_problem(
     if let Some(detail) = safe_detail {
         problem = problem.with_detail(detail);
     }
-    problem
+    with_restore_run(problem, &error)
+}
+
+const RESTORE_MAY_BE_WRITING_TITLE: &str = "Restore May Still Be Running";
+
+/// Name the restore run that keeps the console out, if that is what `error` is.
+fn with_restore_run(problem: Problem, error: &temps_providers_core::query::DataError) -> Problem {
+    match error {
+        temps_providers_core::query::DataError::RestoreMayBeWriting { restore_run_id, .. } => {
+            problem.with_value("restore_run_id", *restore_run_id)
+        }
+        _ => problem,
+    }
 }
 
 /// Map a [`temps_providers_core::query::DataError`] raised while *navigating* a data source
@@ -419,6 +438,9 @@ fn navigation_error_problem(
             (StatusCode::BAD_REQUEST, "Invalid Request")
         }
         DataError::NotFound(_) => (StatusCode::NOT_FOUND, "Not Found"),
+        DataError::RestoreMayBeWriting { .. } => {
+            (StatusCode::CONFLICT, RESTORE_MAY_BE_WRITING_TITLE)
+        }
         DataError::QueryTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "Query Timed Out"),
         DataError::ResultLimitExceeded { .. } => {
             (StatusCode::PAYLOAD_TOO_LARGE, "Query Result Too Large")
@@ -442,9 +464,10 @@ fn navigation_error_problem(
         tracing::debug!(service_id, operation, error = %error, "external-service navigation rejected");
     }
 
-    temps_core::problemdetails::new(status)
+    let problem = temps_core::problemdetails::new(status)
         .with_title(title)
-        .with_detail(format!("Failed to {operation}: {error}"))
+        .with_detail(format!("Failed to {operation}: {error}"));
+    with_restore_run(problem, &error)
 }
 
 /// Fixed audit categories derived only from an allowlisted engine type.
@@ -1616,6 +1639,25 @@ mod tests {
             status_of(DataError::QueryFailed("boom".into())),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    /// Whoever browses the data learns which restore keeps them out.
+    #[test]
+    fn a_restore_that_may_be_writing_is_a_conflict_that_names_its_run() {
+        let error = || temps_providers_core::query::DataError::RestoreMayBeWriting {
+            service_id: 7,
+            restore_run_id: 91,
+        };
+        for problem in [
+            navigation_error_problem(error(), 7, "list entities"),
+            query_error_problem(error(), 7, 100),
+        ] {
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            let body = serde_json::to_value(&problem.body).expect("the body");
+            assert_eq!(body["restore_run_id"], 91, "{body}");
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("Restore run 91 may still be"), "{body}");
+        }
     }
 
     #[test]

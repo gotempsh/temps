@@ -141,6 +141,7 @@ impl TempsPlugin for EnvironmentsPlugin {
             telemetry,
             project_access_checker,
             sensitive_action_authorizer,
+            temps_auth::ApprovalGate::from_context(context),
         );
 
         let routes = crate::handlers::configure_routes()

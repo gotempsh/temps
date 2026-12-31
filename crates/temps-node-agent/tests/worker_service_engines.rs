@@ -3126,6 +3126,7 @@ async fn mongo_restore(
                 healthcheck_retries: None,
                 claim_token: None,
                 claim_heartbeat_at: None,
+                requested_members: None,
             };
             // The MongoDB restore reads no rows: a disconnected pool.
             let pool = Default::default();

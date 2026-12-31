@@ -17,13 +17,15 @@ use super::audit::{
     InboundAddressCreatedAudit, InboundAddressDeletedAudit, InboundAddressUpdatedAudit,
 };
 use super::types::*;
-use super::{audit_context, hidden_project_ids, record_audit, total_pages};
+use super::{audit_context, domain_authority, hidden_project_ids, record_audit, total_pages};
 use crate::services::{normalize_pagination, AddressFilter, AddressInput, AddressUpdate};
 
 /// Create a receiving address
 ///
 /// Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for
-/// the project and announced to its webhooks as `email.received`.
+/// the project and announced to its webhooks as `email.received`. Unless the
+/// caller is an instance administrator, an administrator must have linked the
+/// domain to the project (`POST /email-domains/{id}/projects/{project_id}`).
 #[utoipa::path(
     tag = "Email Inbound",
     post,
@@ -34,7 +36,7 @@ use crate::services::{normalize_pagination, AddressFilter, AddressInput, Address
         (status = 201, description = "Created", body = InboundAddressResponse),
         (status = 400, description = "Invalid local part"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or no access to the project"),
+        (status = 403, description = "Insufficient permissions, no access to the project, or the domain is not linked to it and the caller is not an instance administrator"),
         (status = 404, description = "Receiving domain or project not found"),
         (status = 409, description = "The address already exists")
     ),
@@ -51,16 +53,18 @@ pub async fn create_inbound_address(
     let project_id = request.project_id;
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let domain = state.setup_service.get(id).await?;
     let row = state
         .mailbox_service
-        .create_address(AddressInput {
-            inbound_domain_id: id,
-            project_id,
-            local_part: request.local_part,
-            name: request.name,
-            deliver_suspicious: request.deliver_suspicious,
-        })
+        .create_address(
+            AddressInput {
+                inbound_domain_id: id,
+                project_id,
+                local_part: request.local_part,
+                name: request.name,
+                deliver_suspicious: request.deliver_suspicious,
+            },
+            domain_authority(&auth),
+        )
         .await?;
     record_audit(
         &state,
@@ -74,9 +78,13 @@ pub async fn create_inbound_address(
         },
     )
     .await;
+    let domain = state.setup_service.get(id).await.ok();
     Ok((
         StatusCode::CREATED,
-        Json(InboundAddressResponse::new(row, Some(&domain.domain))),
+        Json(InboundAddressResponse::new(
+            row,
+            domain.as_ref().map(|d| d.domain.as_str()),
+        )),
     ))
 }
 

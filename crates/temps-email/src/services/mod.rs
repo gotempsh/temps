@@ -3,6 +3,8 @@
 
 //! Email services
 
+pub(crate) mod attachment_store;
+mod dns_setup;
 mod domain_service;
 mod email_service;
 mod provider_service;
@@ -15,10 +17,12 @@ mod tracking_setup_integration_tests;
 mod tracking_setup_service;
 mod validation;
 
+pub use dns_setup::{set_up_dns_records, DnsSetup, RecordSetup, SetupOutcome};
 pub use domain_service::{
-    CreateDomainRequest, DomainService, DomainWithDnsRecords, ImportDomainRequest,
+    CreateDomainRequest, DomainAuthority, DomainService, DomainWithDnsRecords, ImportDomainRequest,
 };
 pub(crate) use email_service::validate_email_recipients;
+pub(crate) use email_service::SMALL_SEND_BYTES;
 pub use email_service::{
     EmailService, EmailStats, ListEmailsOptions, SendEmailRequest, SendEmailResponse,
     TrackingRewriter, SUPPRESSED_RECIPIENTS_ERROR, WITHHELD_BODY, WITHHELD_RECIPIENT, WITHHELD_TAG,

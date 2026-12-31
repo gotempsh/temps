@@ -19,6 +19,7 @@ use temps_core::EncryptionService;
 pub(crate) mod cluster_state;
 pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
+mod container_names;
 mod engine_selection;
 mod healthcheck_defaults;
 mod manager;
@@ -27,27 +28,39 @@ pub use manager::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
 };
+pub(crate) mod running_replay;
 mod schema;
 mod service_metadata;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
-pub(crate) use test_support::environment_preview_project;
+use test_support::worker as test_worker;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_support::worker::{DENIED, HANGS_UP};
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use test_support::LocalClusterHealth;
+#[cfg(test)]
+pub(crate) use test_support::{environment_model, environment_preview_project};
 mod transactions;
 mod types;
 
 pub use cluster_state::*;
 pub(crate) use cluster_topology::*;
+pub use container_names::reserve_restored_service_containers;
+pub(crate) use container_names::*;
 use engine_selection::{EngineKind, EngineSelection};
 pub use healthcheck_defaults::*;
 pub use manager::in_place_cluster_restore_refusal;
 pub use manager::link_env_aliases::{
     apply_env_aliases, stored_env_aliases, validate_env_aliases, MAX_LINK_ENV_ALIASES,
 };
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use manager::member_labels;
 pub(crate) use manager::record_wal_outcome;
 pub use manager::FinishedMemberRemovals;
+pub use manager::ImportReach;
+pub use manager::RestoreRecords;
+pub(crate) use manager::WriteGuardStep;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
     ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
@@ -66,6 +79,7 @@ pub(crate) use manager::{
     members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
 };
 pub use manager::{routes_to, OverlayRestoreNetwork};
+pub use manager::{service_operation_command, MARIADB_PITR_TOOLS_PROBE};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
@@ -76,10 +90,12 @@ pub use manager::{
 };
 pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use manager::{
-    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ClusterMemberRemoval, KeptVolume, LostNode, OrphanedServiceContainer, RestoredLostServices,
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use manager::{DatabaseLoginPreview, LoginPreviewOutcome, PostgresLoginPreview};
+pub use manager::{EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope};
 pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
@@ -93,6 +109,7 @@ pub use manager::{
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]
 pub(crate) use manager::{HEALTHCHECK_CHANNEL, HEALTHCHECK_REGISTRY_TEST_LOCK};
+pub use running_replay::replay_that_may_run;
 pub use schema::*;
 pub use temps_providers_core::service_errors::*;
 pub use transactions::*;
@@ -136,6 +153,15 @@ pub(crate) async fn control_plane_member_dial_host<C: sea_orm::ConnectionTrait>(
             "failed to load node {node_id} of cluster member '{container_name}': {error}"
         )),
     }
+}
+
+/// The `port` recorded for the monitor `container_name` of a cluster. A monitor
+/// without one was never created: whatever listens on its host then is not it,
+/// and must not be offered the cluster's credentials.
+pub(crate) fn cluster_monitor_port(container_name: &str, port: Option<i32>) -> Result<i32, String> {
+    port.ok_or_else(|| {
+        format!("no port is recorded for monitor '{container_name}', so it was never created")
+    })
 }
 
 /// Every field is `Arc`-wrapped, so `Clone` is a cheap refcount bump that
@@ -214,9 +240,14 @@ pub struct ExternalServiceManager {
     /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
     /// for the cluster health report. Shared by every clone.
     switchovers: Arc<SwitchoverRegistry>,
-    /// The clusters a Retry is rebuilding in this process, which an
-    /// in-place restore refuses to tear down. Shared by every clone.
-    cluster_retries: Arc<manager::ClusterRetries>,
+    /// The Retries and member removals running in this process, which never
+    /// run on one cluster at once. An in-place restore refuses to tear down a
+    /// cluster a Retry is rebuilding. Shared by every clone.
+    cluster_work: Arc<manager::ClusterWork>,
+    /// Asked before a service runs an image somebody chose. The processes
+    /// that build a manager without [`Self::with_workload_sources`] create no
+    /// service from a request.
+    workload_sources: temps_core::WorkloadSources,
 }
 
 impl ExternalServiceManager {
@@ -258,7 +289,8 @@ impl ExternalServiceManager {
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
-            cluster_retries: Arc::default(),
+            cluster_work: Arc::default(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -289,7 +321,8 @@ impl ExternalServiceManager {
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
-            cluster_retries: Arc::default(),
+            cluster_work: Arc::default(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -299,6 +332,13 @@ impl ExternalServiceManager {
         scoper: Arc<crate::worker_s3_scope::WorkerCredentialScoper>,
     ) -> Self {
         self.worker_credentials = scoper;
+        self
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, about the images
+    /// named for new and changed services.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
         self
     }
 

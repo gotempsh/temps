@@ -17,13 +17,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    DatabaseTransaction, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    Set, Statement, TransactionTrait,
 };
 use temps_auth::context::AuthContext;
+use temps_auth::permissions::Permission;
 use temps_core::{AuditContext, AuditLogger, ErrorGroupOpenedJob, ProjectAccessChecker};
+use temps_entities::source_type::SourceType;
 use temps_entities::{
     ai_application_projects, ai_applications, ai_conversations, ai_messages,
     autofix_incident_events, autofix_incidents, deployments, environments, error_events,
@@ -31,6 +34,7 @@ use temps_entities::{
     repositories, source_bundles,
 };
 use temps_error_tracking::services::source_map_service::SourceMapService;
+use temps_git::services::git_provider::PullRequest;
 use temps_git::services::git_provider_manager::GitProviderManagerError;
 use temps_git::GitProviderManager;
 use temps_sandbox::services::{CreateSandboxRequest, ExecOptions, SandboxSource};
@@ -43,7 +47,8 @@ use super::{
     AutofixSettingsResponse, EventDetails, UpdateAutofixSettingsRequest, INCIDENT_METADATA_KEY,
 };
 use crate::sandbox_link::SandboxLinkService;
-use crate::{ApplicationService, ConversationService};
+use crate::unattended::UnattendedPrincipal;
+use crate::{ApplicationService, ConversationService, ToolAuthorizationRefreshError};
 
 /// Incidents allowed to wait behind the running one before new ones are
 /// refused (ADR-054 section 9).
@@ -247,14 +252,27 @@ impl AutofixService {
 
     /// Change the policy. The caller becomes the owner automatic incidents
     /// act as: changing who the server acts for always takes an explicit
-    /// write by that person.
+    /// write by that person. Through an API key, incidents act with what that
+    /// key allows, so a policy that starts them is refused to a key that could
+    /// not run one, or not read the repository they would copy.
     pub async fn update_settings(
         &self,
         project_id: i32,
-        user_id: i32,
+        owner: UnattendedPrincipal,
         request: UpdateAutofixSettingsRequest,
     ) -> Result<AutofixSettingsResponse, AutofixError> {
-        self.project(project_id).await?;
+        self.write_settings(project_id, owner, request, None).await
+    }
+
+    /// Write the policy and, when `paused` is given, the pause with it.
+    async fn write_settings(
+        &self,
+        project_id: i32,
+        owner: UnattendedPrincipal,
+        request: UpdateAutofixSettingsRequest,
+        paused: Option<bool>,
+    ) -> Result<AutofixSettingsResponse, AutofixError> {
+        let project = self.project(project_id).await?;
         let validation = |message: String| AutofixError::Validation {
             project_id,
             message,
@@ -307,96 +325,218 @@ impl AutofixService {
             }
         }
 
-        let existing = self.settings_row(project_id).await?;
+        // Whether this write starts incidents is decided on the locked row, so
+        // a resume or a mode change that lands in between counts. Only a write
+        // that does is checked, with the row released meanwhile: the check
+        // reads on connections of its own. The row is then decided on again.
+        let mut may_start = None;
+        let (txn, row) = loop {
+            let txn = self
+                .db
+                .begin()
+                .await
+                .map_err(AutofixError::db("starting the autofix settings change"))?;
+            let row = self.lock_settings_row(&txn, project_id).await?;
+            let mode = request.mode.as_deref().unwrap_or(&row.mode);
+            let starts_incidents = mode != "off" && !paused.unwrap_or(row.paused);
+            if !starts_incidents {
+                break (txn, row);
+            }
+            if let Some(checked) = may_start {
+                checked?;
+                break (txn, row);
+            }
+            txn.rollback()
+                .await
+                .map_err(AutofixError::db("releasing the project's autofix settings"))?;
+            may_start = Some(self.may_start_incidents(&project, &owner).await);
+        };
         let now = Utc::now();
         let clear = |value: Option<String>, current: Option<String>| match value {
             Some(value) if value.trim().is_empty() => None,
             Some(value) => Some(value.trim().to_string()),
             None => current,
         };
-        let row = match existing {
-            Some(row) => {
-                let mut active: project_autofix_settings::ActiveModel = row.clone().into();
-                if let Some(mode) = request.mode {
-                    active.mode = Set(mode);
-                }
-                if let Some(value) = request.min_confidence {
-                    active.min_confidence = Set(value);
-                }
-                if let Some(paths) = request.protected_paths {
-                    active.protected_paths = Set(normalized_paths(paths));
-                }
-                active.test_command = Set(clear(request.test_command, row.test_command));
-                active.ai_provider = Set(clear(request.ai_provider, row.ai_provider));
-                active.ai_model = Set(clear(request.ai_model, row.ai_model));
-                active.owner_user_id = Set(Some(user_id));
-                active.updated_at = Set(now);
-                active
-                    .update(self.db.as_ref())
-                    .await
-                    .map_err(AutofixError::db("updating the project's autofix settings"))?
-            }
-            None => project_autofix_settings::ActiveModel {
-                project_id: Set(project_id),
-                mode: Set(request.mode.unwrap_or_else(|| "off".into())),
-                min_confidence: Set(request.min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE)),
-                protected_paths: Set(normalized_paths(
-                    request.protected_paths.unwrap_or_default(),
-                )),
-                test_command: Set(clear(request.test_command, None)),
-                paused: Set(false),
-                owner_user_id: Set(Some(user_id)),
-                application_id: Set(None),
-                ai_provider: Set(clear(request.ai_provider, None)),
-                ai_model: Set(clear(request.ai_model, None)),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(self.db.as_ref())
+        let mut active: project_autofix_settings::ActiveModel = row.clone().into();
+        // Only what the request names is written.
+        if let Some(mode) = request.mode {
+            active.mode = Set(mode);
+        }
+        if let Some(paused) = paused {
+            active.paused = Set(paused);
+        }
+        if let Some(value) = request.min_confidence {
+            active.min_confidence = Set(value);
+        }
+        if let Some(paths) = request.protected_paths {
+            active.protected_paths = Set(normalized_paths(paths));
+        }
+        active.test_command = Set(clear(request.test_command, row.test_command));
+        active.ai_provider = Set(clear(request.ai_provider, row.ai_provider));
+        active.ai_model = Set(clear(request.ai_model, row.ai_model));
+        active.owner_user_id = Set(Some(owner.user_id));
+        active.owner_api_key_id = Set(owner.api_key_id());
+        active.owner_api_key_source = Set(owner.api_key_source());
+        active.owner_access_recorded = Set(true);
+        active.updated_at = Set(now);
+        let row = active
+            .update(&txn)
             .await
-            .map_err(AutofixError::db("creating the project's autofix settings"))?,
-        };
+            .map_err(AutofixError::db("updating the project's autofix settings"))?;
+        txn.commit()
+            .await
+            .map_err(AutofixError::db("saving the project's autofix settings"))?;
         Ok(AutofixSettingsResponse::from_row(project_id, Some(row)))
+    }
+
+    /// The project's settings, locked until `txn` ends. Created first, off, for
+    /// a project without any, so that two first saves also take turns.
+    async fn lock_settings_row(
+        &self,
+        txn: &DatabaseTransaction,
+        project_id: i32,
+    ) -> Result<project_autofix_settings::Model, AutofixError> {
+        let now = Utc::now();
+        project_autofix_settings::Entity::insert(project_autofix_settings::ActiveModel {
+            project_id: Set(project_id),
+            mode: Set("off".into()),
+            min_confidence: Set(DEFAULT_MIN_CONFIDENCE),
+            protected_paths: Set(normalized_paths(Vec::new())),
+            paused: Set(false),
+            owner_access_recorded: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::column(project_autofix_settings::Column::ProjectId)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(txn)
+        .await
+        .map_err(AutofixError::db("creating the project's autofix settings"))?;
+        project_autofix_settings::Entity::find_by_id(project_id)
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(AutofixError::db("reading the project's autofix settings"))?
+            .ok_or(AutofixError::ProjectNotFound { project_id })
+    }
+
+    /// Whether settings that start automatic incidents may be saved by `owner`:
+    /// one who can run an incident, and read the repository it would copy into
+    /// its sandbox. A project whose incidents copy none needs no such
+    /// permission.
+    async fn may_start_incidents(
+        &self,
+        project: &projects::Model,
+        owner: &UnattendedPrincipal,
+    ) -> Result<(), AutofixError> {
+        let auth = self.owner_authorization(project.id, owner).await?;
+        match self.repository_read_problem(project, owner, &auth).await? {
+            None => Ok(()),
+            Some(reason) => Err(AutofixError::NeedsRepositoryRead {
+                project_id: project.id,
+                reason,
+            }),
+        }
+    }
+
+    /// Why the project's incidents could not copy its repository as `owner`,
+    /// and what to do about it. `None` when they can, or copy none.
+    async fn repository_read_problem(
+        &self,
+        project: &projects::Model,
+        owner: &UnattendedPrincipal,
+        auth: &AuthContext,
+    ) -> Result<Option<String>, AutofixError> {
+        let needed = Permission::GitRepositoriesRead;
+        if auth.has_permission(&needed) || !self.incidents_copy_repository(project).await? {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{}, and automatic incidents need it to copy the project's repository. They act as whoever last saved or resumed autofix, so do that signed in, or with an API key that holds {needed}",
+            lacks_permission(owner, &needed)
+        )))
+    }
+
+    /// Whether the project's incidents work on a copy of its Git repository.
+    ///
+    /// Judged by its latest production deployment, as a Git project can also
+    /// run an image, static files or an upload. When that does not say where
+    /// it came from, or there is none yet, a Git project is taken to deploy
+    /// from Git.
+    ///
+    /// This answers for the project. An incident works on the deployment that
+    /// crashed, so copying its repository is authorized again each time.
+    async fn incidents_copy_repository(
+        &self,
+        project: &projects::Model,
+    ) -> Result<bool, AutofixError> {
+        if linked_repository(project).is_err() {
+            return Ok(false);
+        }
+        let is_git = project.source_type == SourceType::Git;
+        let Some(deployment) = self.latest_production_deployment(project.id).await? else {
+            return Ok(is_git);
+        };
+        if source_bundle_id(&deployment).is_some() {
+            return Ok(false);
+        }
+        Ok(repository_source(project, &deployment).is_ok()
+            || (is_git && !came_from_elsewhere(&deployment)))
     }
 
     /// Pause or resume all autofix work of a project. A paused project's
     /// queued incidents wait; running ones finish their current step.
+    ///
+    /// Resuming a policy that is on starts automatic incidents again, and they
+    /// act as whoever resumed it, so it takes what saving that policy does.
     pub async fn set_paused(
         &self,
         project_id: i32,
-        user_id: i32,
+        owner: UnattendedPrincipal,
         paused: bool,
     ) -> Result<AutofixSettingsResponse, AutofixError> {
-        let current = self.update_settings(
-            project_id,
-            user_id,
-            UpdateAutofixSettingsRequest {
-                mode: None,
-                min_confidence: None,
-                protected_paths: None,
-                test_command: None,
-                ai_provider: None,
-                ai_model: None,
-            },
-        );
-        current.await?;
-        project_autofix_settings::Entity::update_many()
-            .filter(project_autofix_settings::Column::ProjectId.eq(project_id))
-            .col_expr(
-                project_autofix_settings::Column::Paused,
-                Expr::value(paused),
-            )
-            .col_expr(
-                project_autofix_settings::Column::UpdatedAt,
-                Expr::value(Utc::now()),
-            )
-            .exec(self.db.as_ref())
-            .await
-            .map_err(AutofixError::db("pausing the project's autofix"))?;
+        let unchanged = UpdateAutofixSettingsRequest {
+            mode: None,
+            min_confidence: None,
+            protected_paths: None,
+            test_command: None,
+            ai_provider: None,
+            ai_model: None,
+        };
+        let settings = self
+            .write_settings(project_id, owner, unchanged, Some(paused))
+            .await?;
         if !paused {
             self.wake.notify_one();
         }
-        self.settings(project_id).await
+        Ok(settings)
+    }
+
+    /// Why automatic incidents cannot run as the settings' owner any more.
+    /// `None` when they can, or when nothing starts them (off or paused).
+    async fn owner_problem(
+        &self,
+        project: &projects::Model,
+        settings: Option<&project_autofix_settings::Model>,
+    ) -> Result<Option<String>, AutofixError> {
+        let project_id = project.id;
+        let Some(settings) = settings.filter(|row| row.mode != "off" && !row.paused) else {
+            return Ok(None);
+        };
+        let Some(owner) = settings_owner(settings) else {
+            return Ok(Some(format!(
+                "Autofix for project {project_id} has nobody to act as. Someone with access must save the project's autofix settings to take it over"
+            )));
+        };
+        match self.owner_authorization(project_id, &owner).await {
+            Ok(auth) => self.repository_read_problem(project, &owner, &auth).await,
+            Err(error @ AutofixError::OwnerCannotAct { .. }) => Ok(Some(error.to_string())),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether autofix can run for the project and what a fix would become.
@@ -405,8 +545,9 @@ impl AutofixService {
         project_id: i32,
     ) -> Result<AutofixCapabilityResponse, AutofixError> {
         let project = self.project(project_id).await?;
-        let settings =
-            AutofixSettingsResponse::from_row(project_id, self.settings_row(project_id).await?);
+        let settings = self.settings_row(project_id).await?;
+        let owner_problem = self.owner_problem(&project, settings.as_ref()).await?;
+        let settings = AutofixSettingsResponse::from_row(project_id, settings);
         let (configured, reason, setup_path) = if self.sandboxes.is_none() {
             (
                 false,
@@ -474,6 +615,7 @@ impl AutofixService {
             source_kind,
             delivery,
             delivery_reason,
+            owner_problem,
             settings,
         })
     }
@@ -508,17 +650,19 @@ impl AutofixService {
 
     /// Open an incident for an error group, or return the open one. `trigger`
     /// is `manual` (a user asked) or `automatic` (ingest saw a new crash).
+    /// The incident acts as `owner`: the caller, or the settings' owner.
     pub async fn open_incident(
         &self,
         project_id: i32,
         group_id: i32,
-        owner_user_id: i32,
+        owner: UnattendedPrincipal,
         trigger: &str,
     ) -> Result<(autofix_incidents::Model, bool), AutofixError> {
         self.project(project_id).await?;
         // An automatic incident acts as the stored settings owner; one who has
         // since lost the project must not be handed its crashes.
-        self.owner_authorization(project_id, owner_user_id).await?;
+        self.owner_authorization(project_id, &owner).await?;
+        let owner_user_id = owner.user_id;
         let group = error_groups::Entity::find_by_id(group_id)
             .filter(error_groups::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
@@ -609,6 +753,8 @@ impl AutofixService {
             status: Set("open".into()),
             phase: Set("queued".into()),
             owner_user_id: Set(owner_user_id),
+            owner_api_key_id: Set(owner.api_key_id()),
+            owner_api_key_source: Set(owner.api_key_source()),
             attempts: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -661,6 +807,7 @@ impl AutofixService {
                 error_group_id: group_id,
                 incident_id: incident.public_id.clone(),
                 trigger: trigger.to_string(),
+                api_key_id: owner.api_key_id(),
             })
             .await;
         }
@@ -679,29 +826,50 @@ impl AutofixService {
     }
 
     /// The owner's authorization, re-derived from their current account and
-    /// role, refused when they can no longer reach `project_id`.
+    /// role and from the API key they acted through, if any. Refused when it
+    /// can no longer reach `project_id` or run an incident in it.
     async fn owner_authorization(
         &self,
         project_id: i32,
-        owner_user_id: i32,
+        owner: &UnattendedPrincipal,
     ) -> Result<AuthContext, AutofixError> {
+        let owner_user_id = owner.user_id;
         let cannot_act = |reason: String| AutofixError::OwnerCannotAct {
             project_id,
             owner_user_id,
             reason,
         };
-        let auth = self
-            .conversations
-            .authorization_for_unattended(owner_user_id)
-            .await
-            .map_err(cannot_act)?;
+        let auth = match self.conversations.authorization_for_unattended(owner).await {
+            Ok(auth) => auth,
+            Err(ToolAuthorizationRefreshError::Database(source)) => {
+                return Err(AutofixError::Database {
+                    operation: "reading who the incident acts as",
+                    source,
+                })
+            }
+            Err(error) => {
+                return Err(cannot_act(match (error, owner.api_key_id()) {
+                    (ToolAuthorizationRefreshError::PrincipalInactive, Some(key_id)) => format!(
+                        "API key {key_id} was revoked, has expired or may not be used from where it was used"
+                    ),
+                    (error, _) => error.to_string(),
+                }))
+            }
+        };
+        if let Some(missing) = missing_permission(&auth) {
+            return Err(cannot_act(lacks_permission(owner, &missing)));
+        }
         let allowed =
             owner_may_access_project(&auth, project_id, self.project_access_checker.get())
                 .await
                 .map_err(cannot_act)?;
         if !allowed {
             return Err(cannot_act(format!(
-                "user {owner_user_id} no longer has access to project {project_id}"
+                "{} has no access to project {project_id}",
+                match owner.api_key_id() {
+                    Some(key_id) => format!("API key {key_id} of user {owner_user_id}"),
+                    None => format!("user {owner_user_id}"),
+                }
             )));
         }
         Ok(auth)
@@ -738,7 +906,7 @@ impl AutofixService {
         if settings.mode == "off" || settings.paused {
             return;
         }
-        let Some(owner) = settings.owner_user_id else {
+        let Some(owner) = settings_owner(&settings) else {
             tracing::warn!(
                 project_id = job.project_id,
                 "autofix is on for project {} but it has no owner to act as",
@@ -1495,7 +1663,8 @@ impl AutofixService {
         let project = self.project(incident.project_id).await?;
         // Nothing (chat, sandbox, source) is made for an owner who has lost
         // the project since the incident was queued.
-        self.owner_authorization(project.id, owner).await?;
+        self.owner_authorization(project.id, &incident_owner(incident))
+            .await?;
         let settings = self.settings_row(project.id).await?;
         let crash = self.crash_context(incident).await?;
 
@@ -1573,9 +1742,7 @@ impl AutofixService {
             Some((_, work_dir)) => fix_prompt(incident, &project.name, &crash, &plan, work_dir),
             None => report_prompt(incident, &project.name, &crash, &plan),
         };
-        let report = self
-            .run_agent(incident, owner, &conversation, &prompt)
-            .await?;
+        let report = self.run_agent(incident, &conversation, &prompt).await?;
         let summary = report.as_ref().and_then(AgentReport::summary);
         if let Some(summary) = &summary {
             let summary = summary.clone();
@@ -1804,17 +1971,12 @@ impl AutofixService {
         project: &projects::Model,
         deployment: Option<&deployments::Model>,
     ) -> Result<SourcePlan, AutofixError> {
-        use temps_entities::source_type::SourceType;
         let Some(deployment) = deployment else {
             return Ok(SourcePlan::ReportOnly {
                 reason: "the crash is not tied to a deployment".into(),
             });
         };
-        let bundle_id = deployment
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.source_bundle_id);
-        if let Some(bundle_id) = bundle_id {
+        if let Some(bundle_id) = source_bundle_id(deployment) {
             let bundle = source_bundles::Entity::find_by_id(bundle_id)
                 .one(self.db.as_ref())
                 .await
@@ -1845,47 +2007,10 @@ impl AutofixService {
             return Ok(SourcePlan::Bundle { bundle_id, archive });
         }
 
-        match project.source_type {
-            SourceType::Git | SourceType::External | SourceType::Manual => {}
-            SourceType::DockerImage => {
-                return Ok(SourcePlan::ReportOnly {
-                    reason: "the deployment is a prebuilt Docker image with no linked source"
-                        .into(),
-                })
-            }
-            SourceType::StaticFiles => {
-                return Ok(SourcePlan::ReportOnly {
-                    reason: "the deployment is static files with no linked source".into(),
-                })
-            }
-            SourceType::UploadedSource => {
-                return Ok(SourcePlan::ReportOnly {
-                    reason: format!(
-                        "deployment #{} does not reference its uploaded source bundle",
-                        deployment.id
-                    ),
-                })
-            }
-        }
-        let Some(commit_sha) = deployment
-            .commit_sha
-            .clone()
-            .filter(|sha| !sha.trim().is_empty())
-        else {
-            return Ok(SourcePlan::ReportOnly {
-                reason: format!("deployment #{} has no commit SHA", deployment.id),
-            });
+        let (commit_sha, connection_id) = match repository_source(project, deployment) {
+            Ok(source) => source,
+            Err(reason) => return Ok(SourcePlan::ReportOnly { reason }),
         };
-        let Some(connection_id) = project.git_provider_connection_id else {
-            return Ok(SourcePlan::ReportOnly {
-                reason: "the project has no Git connection, so the fix cannot be pushed".into(),
-            });
-        };
-        if project.repo_owner.trim().is_empty() || project.repo_name.trim().is_empty() {
-            return Ok(SourcePlan::ReportOnly {
-                reason: "the project has no repository".into(),
-            });
-        }
         let clone_url = self.clone_url(incident_id, project, connection_id).await?;
         Ok(SourcePlan::Git {
             clone_url,
@@ -2068,6 +2193,31 @@ impl AutofixService {
 
     /// Create the incident's own sandbox from the crashing deployment's
     /// source. Returns its public id and work directory.
+    /// The clone acts as the incident's owner, through a connection they
+    /// connected or one shared with the team. Checked before a sandbox exists,
+    /// so a refusal is the incident's error.
+    async fn authorize_repository_copy(
+        &self,
+        incident: &autofix_incidents::Model,
+        connection_id: i32,
+    ) -> Result<(), AutofixError> {
+        let git = self.git.as_ref().ok_or_else(|| AutofixError::Unavailable {
+            project_id: incident.project_id,
+            reason: "Git integration is not available on this server".into(),
+        })?;
+        let caller = temps_git::ConnectionCaller::from_auth(
+            &self
+                .owner_authorization(incident.project_id, &incident_owner(incident))
+                .await?,
+        );
+        git.authorize(&caller, connection_id, temps_git::ConnectionAccess::Read)
+            .await
+            .map_err(|error| {
+                AutofixError::step(&incident.public_id, "clone the repository", error)
+            })?;
+        Ok(())
+    }
+
     async fn build_sandbox(
         &self,
         incident: &autofix_incidents::Model,
@@ -2090,19 +2240,8 @@ impl AutofixService {
                 connection_id,
                 ..
             } => {
-                let connection = git_provider_connections::Entity::find_by_id(*connection_id)
-                    .one(self.db.as_ref())
-                    .await
-                    .map_err(AutofixError::db("reading the Git connection"))?;
-                if connection.as_ref().and_then(|c| c.user_id) != Some(owner) {
-                    return Err(AutofixError::step(
-                        id,
-                        "clone the repository",
-                        format!(
-                            "Git connection {connection_id} belongs to another user; the incident owner (user {owner}) must own the project's Git connection to clone it and open the pull request"
-                        ),
-                    ));
-                }
+                self.authorize_repository_copy(incident, *connection_id)
+                    .await?;
                 (
                     Some(SandboxSource::Git {
                         url: clone_url.clone(),
@@ -2359,7 +2498,6 @@ impl AutofixService {
     async fn run_agent(
         &self,
         incident: &autofix_incidents::Model,
-        owner: i32,
         conversation: &ai_conversations::Model,
         prompt: &str,
     ) -> Result<Option<AgentReport>, AutofixError> {
@@ -2371,7 +2509,9 @@ impl AutofixService {
             // Every turn spends AI quota and writes to the timeline: start
             // one only while the persisted incident is still running.
             self.ensure_running(incident).await?;
-            let auth = self.owner_authorization(incident.project_id, owner).await?;
+            let auth = self
+                .owner_authorization(incident.project_id, &incident_owner(incident))
+                .await?;
             let conversation = ai_conversations::Entity::find_by_id(conversation.id)
                 .one(self.db.as_ref())
                 .await
@@ -2878,6 +3018,10 @@ impl AutofixService {
         label: &str,
     ) -> Result<CommandOutcome, AutofixError> {
         self.check_stop(incident)?;
+        // A check can take minutes, so each one asks whether the owner may
+        // still act rather than relying on the answer the last one got.
+        self.owner_authorization(incident.project_id, &incident_owner(incident))
+            .await?;
         let outcome = self
             .run_command(
                 &incident.public_id,
@@ -2962,6 +3106,81 @@ impl AutofixService {
         })
     }
 
+    /// The incident's owner as a user of a Git connection, with what they may
+    /// do now: through a connection they connected or one shared with the
+    /// team. Asked again for each write, never kept between two.
+    async fn git_caller(
+        &self,
+        incident: &autofix_incidents::Model,
+    ) -> Result<temps_git::ConnectionCaller, AutofixError> {
+        let auth = self
+            .owner_authorization(incident.project_id, &incident_owner(incident))
+            .await?;
+        Ok(temps_git::ConnectionCaller::from_auth(&auth))
+    }
+
+    /// Commit the fix to the incident's branch and push it. The outer error
+    /// says that the owner may not act any more, the inner one what the Git
+    /// layer answered.
+    async fn push_fix(
+        &self,
+        git: &GitProviderManager,
+        incident: &autofix_incidents::Model,
+        target: &PullRequestTarget<'_>,
+        base_revision: &str,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Result<(String, String), GitProviderManagerError>, AutofixError> {
+        let id = incident.public_id.as_str();
+        let branch = format!("autofix/{}", id.trim_start_matches("afx_"));
+        let message = format!(
+            "fix: {}\n\nAutofix incident {id} for error group #{}.",
+            truncate_chars(&incident.title, 60),
+            incident.error_group_id
+        );
+        let caller = self.git_caller(incident).await?;
+        Ok(git
+            .commit_files_for_user(
+                target.connection_id,
+                &caller,
+                target.repo_owner,
+                target.repo_name,
+                Some(&branch),
+                // A first push starts the branch from the branch the pull
+                // request targets, not the repository's default branch.
+                Some(target.main_branch),
+                Some(base_revision),
+                files,
+                &message,
+            )
+            .await)
+    }
+
+    /// Open the pull request of a pushed fix, with errors as in
+    /// [`Self::push_fix`].
+    async fn open_fix_pull_request(
+        &self,
+        git: &GitProviderManager,
+        incident: &autofix_incidents::Model,
+        target: &PullRequestTarget<'_>,
+        branch: &str,
+        body: &str,
+    ) -> Result<Result<PullRequest, GitProviderManagerError>, AutofixError> {
+        let title = truncate_chars(&format!("Autofix: {}", incident.title), 120);
+        let caller = self.git_caller(incident).await?;
+        Ok(git
+            .open_pull_request_for_user(
+                target.connection_id,
+                &caller,
+                target.repo_owner,
+                target.repo_name,
+                &title,
+                body,
+                branch,
+                Some(target.main_branch),
+            )
+            .await)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn deliver_pull_request(
         &self,
@@ -2984,6 +3203,25 @@ impl AutofixService {
                 )
                 .await;
         };
+        // Asked before anything is prepared for the push. The push and the
+        // pull request ask again, each when it happens.
+        if let Err(error) = git
+            .authorize(
+                &self.git_caller(incident).await?,
+                target.connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
+            .await
+        {
+            let error = GitProviderManagerError::ConnectionAccess(error);
+            return match pull_request_refusal(&error, target.main_branch) {
+                Some(reason) => {
+                    self.fall_back_to_patch(incident, &collected.patch, &reason)
+                        .await
+                }
+                None => Err(AutofixError::step(id, "push the fix", error)),
+            };
+        }
         if !collected.deleted.is_empty() {
             return self
                 .fall_back_to_patch(
@@ -3029,27 +3267,15 @@ impl AutofixService {
                 .await;
         }
 
-        let branch = format!("autofix/{}", id.trim_start_matches("afx_"));
-        let message = format!(
-            "fix: {}\n\nAutofix incident {id} for error group #{}.",
-            truncate_chars(&incident.title, 60),
-            incident.error_group_id
-        );
-        let pushed = git
-            .commit_files_for_user(
-                target.connection_id,
-                owner,
-                target.repo_owner,
-                target.repo_name,
-                Some(&branch),
-                // A first push starts the branch from the branch the pull
-                // request targets, not the repository's default branch.
-                Some(target.main_branch),
-                Some(&base_revision),
+        let pushed = self
+            .push_fix(
+                git,
+                incident,
+                &target,
+                &base_revision,
                 collected.files.clone(),
-                &message,
             )
-            .await;
+            .await?;
         let (sha, branch) = match pushed {
             Ok(pushed) => pushed,
             Err(error) => match pull_request_refusal(&error, target.main_branch) {
@@ -3073,29 +3299,35 @@ impl AutofixService {
             },
         )
         .await;
-        let title = truncate_chars(&format!("Autofix: {}", incident.title), 120);
+        // The branch is there from now on, so the incident keeps it whatever
+        // becomes of the pull request.
+        let (pushed_branch, pushed_sha) = (branch.clone(), sha.clone());
+        self.update_working(incident, |active| {
+            active.branch = Set(Some(pushed_branch));
+            active.head_revision = Set(Some(pushed_sha));
+        })
+        .await?;
         let body = pull_request_body(incident, collected, assessment, report);
-        let pull_request = git
-            .open_pull_request_for_user(
-                target.connection_id,
-                owner,
-                target.repo_owner,
-                target.repo_name,
-                &title,
-                &body,
-                &branch,
-                Some(target.main_branch),
-            )
-            .await
-            .map_err(|error| AutofixError::step(id, "open the pull request", error))?;
+        let pull_request = match self
+            .open_fix_pull_request(git, incident, &target, &branch, &body)
+            .await?
+        {
+            Ok(pull_request) => pull_request,
+            // The connection can stop being usable between the push and this
+            // step.
+            Err(error) => match pull_request_refusal(&error, target.main_branch) {
+                Some(reason) => {
+                    return self
+                        .fall_back_to_patch(incident, &collected.patch, &reason)
+                        .await;
+                }
+                None => return Err(AutofixError::step(id, "open the pull request", error)),
+            },
+        };
         let url = pull_request.url.clone();
         let number = Some(pull_request.number);
-        let branch_stored = branch.clone();
-        let sha_stored = sha.clone();
         let url_stored = url.clone();
         self.update_working(incident, |active| {
-            active.branch = Set(Some(branch_stored));
-            active.head_revision = Set(Some(sha_stored));
             active.pr_url = Set(Some(url_stored));
             active.pr_number = Set(number);
             active.delivery = Set(Some("pull_request".into()));
@@ -3303,6 +3535,10 @@ impl PatchFile {
 /// that should fail the push.
 fn pull_request_refusal(error: &GitProviderManagerError, main_branch: &str) -> Option<String> {
     match error {
+        // The project's connection is someone else's and not shared, or the
+        // owner lost the permission: the patch is still useful, and the
+        // reason says who can share the connection.
+        GitProviderManagerError::ConnectionAccess(error) => Some(error.to_string()),
         GitProviderManagerError::FilesChangedSince { paths, .. } => Some(format!(
             "{} changed on {main_branch} since the crashing commit, so pushing the fixed files would undo those edits",
             paths.join(", ")
@@ -3882,6 +4118,116 @@ async fn owner_may_access_project(
         })
 }
 
+/// What an incident needs from whoever it acts as: what the routes that start
+/// one require, and running commands in its sandbox.
+fn missing_permission(auth: &AuthContext) -> Option<Permission> {
+    [Permission::ProjectsWrite, Permission::SandboxesExec]
+        .into_iter()
+        .find(|permission| !auth.has_permission(permission))
+}
+
+/// Why `owner` may not go on, naming the credential that lacks `missing`.
+fn lacks_permission(owner: &UnattendedPrincipal, missing: &Permission) -> String {
+    match owner.api_key_id() {
+        Some(key_id) => format!("API key {key_id} does not hold the {missing} permission"),
+        None => format!(
+            "user {} does not hold the {missing} permission",
+            owner.user_id
+        ),
+    }
+}
+
+/// The uploaded source `deployment` was built from, if it was.
+fn source_bundle_id(deployment: &deployments::Model) -> Option<i32> {
+    deployment
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.source_bundle_id)
+}
+
+/// Whether `deployment` was recorded as made from something other than a
+/// repository: an image, static files or an upload.
+fn came_from_elsewhere(deployment: &deployments::Model) -> bool {
+    let recorded = deployment
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.deployment_source_type);
+    match recorded {
+        Some(SourceType::DockerImage | SourceType::StaticFiles | SourceType::UploadedSource) => {
+            true
+        }
+        Some(SourceType::Git | SourceType::External | SourceType::Manual) | None => false,
+    }
+}
+
+/// The commit and Git connection an incident copies the source of
+/// `deployment` from, or why there is none to copy. A deployment with a
+/// [`source_bundle_id`] uses that instead.
+fn repository_source(
+    project: &projects::Model,
+    deployment: &deployments::Model,
+) -> Result<(String, i32), String> {
+    match project.source_type {
+        SourceType::Git | SourceType::External | SourceType::Manual => {}
+        SourceType::DockerImage => {
+            return Err("the deployment is a prebuilt Docker image with no linked source".into())
+        }
+        SourceType::StaticFiles => {
+            return Err("the deployment is static files with no linked source".into())
+        }
+        SourceType::UploadedSource => {
+            return Err(format!(
+                "deployment #{} does not reference its uploaded source bundle",
+                deployment.id
+            ))
+        }
+    }
+    let commit_sha = deployment
+        .commit_sha
+        .clone()
+        .filter(|sha| !sha.trim().is_empty())
+        .ok_or_else(|| format!("deployment #{} has no commit SHA", deployment.id))?;
+    Ok((commit_sha, linked_repository(project)?))
+}
+
+/// The Git connection the project's repository is reached through, or why it
+/// has none.
+fn linked_repository(project: &projects::Model) -> Result<i32, String> {
+    let connection_id = project
+        .git_provider_connection_id
+        .ok_or("the project has no Git connection, so the fix cannot be pushed")?;
+    if project.repo_owner.trim().is_empty() || project.repo_name.trim().is_empty() {
+        return Err("the project has no repository".into());
+    }
+    Ok(connection_id)
+}
+
+fn incident_owner(incident: &autofix_incidents::Model) -> UnattendedPrincipal {
+    UnattendedPrincipal::from_stored(
+        incident.owner_user_id,
+        incident.owner_api_key_id,
+        incident.owner_api_key_source.as_deref(),
+    )
+}
+
+/// Who automatic incidents act as. `None` once that user is deleted.
+///
+/// Settings saved before the key was recorded
+/// (`owner_access_recorded = false`) act as the user with their current role;
+/// the settings page asks for them to be saved again.
+fn settings_owner(settings: &project_autofix_settings::Model) -> Option<UnattendedPrincipal> {
+    settings.owner_user_id.map(|user_id| {
+        UnattendedPrincipal::from_stored(
+            user_id,
+            settings.owner_api_key_id,
+            settings.owner_api_key_source.as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod owner_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4108,6 +4454,19 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_the_owner_may_not_use_sends_the_fix_out_as_a_patch() {
+        let not_shared = GitProviderManagerError::ConnectionAccess(
+            temps_git::ConnectionAccessError::NotShared {
+                connection_id: 3,
+                account_name: "example-account".into(),
+                owner: Some("Ana".into()),
+            },
+        );
+        let reason = pull_request_refusal(&not_shared, "main").expect("falls back to a patch");
+        assert!(reason.contains("Ask Ana to share it"), "{reason}");
+    }
+
+    #[test]
     fn a_fix_with_no_complete_patch_fails_with_both_reasons() {
         let error = no_patch_to_deliver(
             "afx_1",
@@ -4265,6 +4624,8 @@ mod tests {
             source_kind: None,
             delivery: None,
             owner_user_id: 1,
+            owner_api_key_id: None,
+            owner_api_key_source: None,
             application_id: None,
             conversation_id: None,
             sandbox_id: None,

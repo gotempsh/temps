@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use temps_ai::{AiError, AiRequest, AiService, HarnessUpdateStatus};
+use temps_ai::{AiError, AiRequest, AiService, HarnessUpdateStatus, HarnessUpdateTrigger};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -46,6 +46,8 @@ struct FakeWorkspaces {
     unreadable: Vec<i32>,
     updates: Mutex<Vec<(String, i32)>>,
     status_checks: Mutex<usize>,
+    /// The server becomes private while the versions are being looked up.
+    goes_private: std::sync::atomic::AtomicBool,
 }
 
 fn status(provider: &str, installed: &str, latest: &str) -> HarnessUpdateStatus {
@@ -88,6 +90,13 @@ impl AiService for FakeWorkspaces {
         _refresh: bool,
     ) -> Result<HarnessUpdateStatus, AiError> {
         *self.status_checks.lock().unwrap() += 1;
+        if self
+            .goes_private
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // The guard the test holds restores the setting.
+            std::mem::forget(temps_core::outbound::testing::private_server(true));
+        }
         if self.lookup_failing.contains(&principal_id) {
             return Ok(HarnessUpdateStatus {
                 latest_version: None,
@@ -115,7 +124,17 @@ impl AiService for FakeWorkspaces {
         &self,
         provider: &str,
         principal_id: i32,
+        trigger: HarnessUpdateTrigger,
     ) -> Result<HarnessUpdateStatus, AiError> {
+        assert_eq!(trigger, HarnessUpdateTrigger::Automatic);
+        if temps_core::outbound::permit(OutboundCall::CodingAgentVersions).is_err() {
+            // Switched off again before the pass sees the refusal.
+            std::mem::forget(temps_core::outbound::testing::private_server(false));
+            return Err(AiError::Provider {
+                purpose: temps_ai::HARNESS_UPDATE_PRIVATE_SERVER.into(),
+                reason: "this server is private".into(),
+            });
+        }
         if self.busy.contains(&principal_id) {
             return Err(AiError::Provider {
                 purpose: "provider.harness.update.busy".into(),
@@ -293,6 +312,64 @@ async fn the_latest_release_is_read_once_and_a_failure_keeps_the_last_version() 
 }
 
 #[tokio::test]
+async fn a_private_server_does_not_ask_the_registry() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let _private = temps_core::outbound::testing::private_server(true);
+    let error = registry::fetch_latest(
+        &ProviderHttpClient::unrestricted_for_tests(),
+        &Url::parse(&format!("{}/", server.uri())).unwrap(),
+        "opencode-ai",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, CodingAgentError::PrivateServer(_)),
+        "{error}"
+    );
+}
+
+/// The refusal is not remembered like a failed lookup: once the setting is
+/// off, an ordinary read asks again.
+#[tokio::test]
+async fn a_release_not_looked_up_on_a_private_server_is_asked_for_afterwards() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/opencode-ai/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"name":"opencode-ai","version":"1.19.6"}"#),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let service = service(
+        Arc::new(DatabaseConnection::Disconnected),
+        Arc::new(FakeWorkspaces::default()),
+        Arc::new(RecordingAudit::default()),
+        &format!("{}/", server.uri()),
+    );
+    let package = *harness_packages()
+        .iter()
+        .find(|package| package.npm_package == "opencode-ai")
+        .unwrap();
+    {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let refused = service.release(package, false).await;
+        assert_eq!(refused.latest_version, None);
+        assert!(refused.error.unwrap().contains("Outgoing connections"));
+    }
+    let _open = temps_core::outbound::testing::private_server(false);
+    let asked = service.release(package, false).await;
+    assert_eq!(asked.latest_version.as_deref(), Some("1.19.6"));
+    assert_eq!(asked.error, None);
+}
+
+#[tokio::test]
 async fn an_oversized_registry_answer_is_refused() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -365,6 +442,61 @@ async fn nothing_is_updated_while_auto_update_is_off() {
     );
     assert!(ai.updates.lock().unwrap().is_empty());
     assert_eq!(*ai.status_checks.lock().unwrap(), 0);
+}
+
+/// Automatic updates ask npm from inside the workspaces, which a private
+/// server does not do either. They resume when it is switched off.
+#[tokio::test]
+async fn a_private_server_checks_and_updates_no_workspace() {
+    let Some(db) = test_db().await else { return };
+    let ai = Arc::new(FakeWorkspaces {
+        recent: HashMap::from([("claude_cli", vec![1])]),
+        behind: vec![1],
+        ..Default::default()
+    });
+    let service = service(
+        db.connection_arc(),
+        ai.clone(),
+        Arc::new(RecordingAudit::default()),
+        "https://registry.invalid/",
+    );
+    enable_auto_update(&service).await;
+    {
+        let _private = temps_core::outbound::testing::private_server(true);
+        assert_eq!(
+            service.run_auto_update_pass().await.unwrap(),
+            AutoUpdatePass::default()
+        );
+        assert_eq!(*ai.status_checks.lock().unwrap(), 0);
+    }
+    let _open = temps_core::outbound::testing::private_server(false);
+    assert_eq!(service.run_auto_update_pass().await.unwrap().updated, 1);
+}
+
+/// The installer does not start, and the workspace is not held back for hours
+/// when the setting is switched off again.
+#[tokio::test]
+async fn a_server_that_becomes_private_during_the_check_installs_nothing() {
+    let Some(db) = test_db().await else { return };
+    let ai = Arc::new(FakeWorkspaces {
+        recent: HashMap::from([("claude_cli", vec![1])]),
+        behind: vec![1],
+        goes_private: std::sync::atomic::AtomicBool::new(true),
+        ..Default::default()
+    });
+    let service = service(
+        db.connection_arc(),
+        ai.clone(),
+        Arc::new(RecordingAudit::default()),
+        "https://registry.invalid/",
+    );
+    enable_auto_update(&service).await;
+    let _open = temps_core::outbound::testing::private_server(false);
+    let pass = service.run_auto_update_pass().await.unwrap();
+    assert_eq!((pass.checked, pass.updated, pass.failed), (1, 0, 0));
+    assert!(ai.updates.lock().unwrap().is_empty());
+
+    assert_eq!(service.run_auto_update_pass().await.unwrap().updated, 1);
 }
 
 #[tokio::test]

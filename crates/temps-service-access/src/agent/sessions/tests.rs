@@ -223,6 +223,7 @@ async fn fixture(name: &str) -> Option<Fixture> {
                 bundle_id: first.id.clone(),
                 expires_at: Utc::now() + Duration::days(30),
             },
+            None,
         )
         .await
         .unwrap();
@@ -777,6 +778,7 @@ async fn the_instance_cap_counts_every_live_session_renewals_included() {
                 bundle_id: f.bundle.id.clone(),
                 expires_at: Utc::now() + Duration::days(30),
             },
+            None,
         )
         .await
         .unwrap();
@@ -1393,6 +1395,7 @@ async fn a_key_cannot_renew_or_end_another_key_s_session_of_the_same_bundle() {
                 bundle_id: f.bundle.id.clone(),
                 expires_at: Utc::now() + Duration::days(30),
             },
+            None,
         )
         .await
         .unwrap();
@@ -1576,7 +1579,7 @@ async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
     // starts a session of its own.
     assert!(rotated.api_key.starts_with(temps_auth::AGENT_KEY_PREFIX));
     let validated = keys
-        .validate_api_key_with_scope(&rotated.api_key)
+        .validate_api_key_with_scope(&rotated.api_key, None)
         .await
         .unwrap();
     assert_eq!(validated.id, f.key_id);
@@ -1680,12 +1683,13 @@ async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
         ADMIN,
         f.key_id,
         temps_auth::UpdateApiKeyRequest {
+            allowed_cidrs: None,
             name: None,
             is_active: None,
             permissions: None,
             expires_at: Some(Some(expiry)),
         },
-        true,
+        temps_auth::KeyCaller::confirmed_session(true),
     )
     .await
     .unwrap();
@@ -1707,12 +1711,13 @@ async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
         ADMIN,
         f.key_id,
         temps_auth::UpdateApiKeyRequest {
+            allowed_cidrs: None,
             name: None,
             is_active: None,
             permissions: None,
             expires_at: Some(Some(Utc::now() + Duration::days(20))),
         },
-        true,
+        temps_auth::KeyCaller::confirmed_session(true),
     )
     .await
     .unwrap();
@@ -1741,6 +1746,78 @@ async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
     f.agent.gateway().apply_now().await.unwrap();
     let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
     assert!(refused(&reply), "{reply}");
+}
+
+/// A session token is used where its key may be: the proxy refuses it from
+/// outside the key's allowed networks, exactly as it refuses an unknown
+/// token, and a changed list holds for the next connection.
+#[tokio::test]
+async fn a_session_is_served_only_from_its_key_s_allowed_networks() {
+    let Some(f) = fixture("agent key allowed networks").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    let host = "api0.example.com:443";
+    let reply = connect_through(&session, &session.token, host).await;
+    assert!(!refused(&reply), "a key without a list: {reply}");
+
+    let keys = temps_auth::ApiKeyService::new(f.db.clone());
+    let allow = |cidr: &'static str| {
+        let (keys, f) = (&keys, &f);
+        async move {
+            keys.update_api_key(
+                ADMIN,
+                f.key_id,
+                temps_auth::UpdateApiKeyRequest {
+                    name: None,
+                    is_active: None,
+                    permissions: None,
+                    expires_at: None,
+                    allowed_cidrs: Some(vec![cidr.to_owned()]),
+                },
+                temps_auth::KeyCaller::confirmed_session(true),
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    // What the API key routes run after a change, without a reconciliation.
+    // The connections here come from loopback.
+    allow("203.0.113.0/24").await;
+    f.agent
+        .gateway()
+        .cut_ended_sessions_of_key(f.key_id)
+        .await
+        .unwrap();
+    let reply = connect_through(&session, &session.token, host).await;
+    assert!(refused(&reply), "{reply}");
+    let unknown = connect_through(&session, &new_token(), host).await;
+    assert_eq!(reply, unknown, "the refusal says nothing about the list");
+    assert_eq!(
+        f.agent.gateway().live_sessions(),
+        1,
+        "the session itself goes on for the allowed networks"
+    );
+
+    // The reconciliation reads the same list.
+    f.agent.gateway().apply_now().await.unwrap();
+    let reply = connect_through(&session, &session.token, host).await;
+    assert!(refused(&reply), "{reply}");
+
+    allow("127.0.0.0/8").await;
+    f.agent.gateway().apply_now().await.unwrap();
+    let reply = connect_through(&session, &session.token, host).await;
+    assert!(!refused(&reply), "{reply}");
 }
 
 #[tokio::test]

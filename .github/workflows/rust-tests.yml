@@ -134,7 +134,7 @@ jobs:
     steps:
       - name: Checkout code
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The pull_request checkout is the merge commit; its first parent is
           # the base branch tip, so HEAD^1..HEAD is exactly what the PR changes.
@@ -188,7 +188,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify nightly release wiring
         run: .github/scripts/test-nightly-release-workflows.sh
@@ -234,6 +234,20 @@ jobs:
       - name: Test published image digest resolution
         run: python3 .github/scripts/test_published_image_digest.py
 
+      # The database and helper images Temps runs are pinned by digest. The
+      # registries are asked only when a pull request changes the table, so
+      # an outage of one of them cannot fail an unrelated change.
+      - name: Pinned platform images are consistent and cover amd64 and arm64
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/test_image_pins.py
+          python3 scripts/image_pins.py --check
+          if [[ -n "$PR_BASE" ]]; then
+            git fetch --no-tags --depth=1 origin "$PR_BASE"
+            python3 scripts/image_pins.py --verify --changed-since "$PR_BASE"
+          fi
+
       - name: Test skill scan isolation and gating
         run: python3 .github/scripts/test_skill_security_workflow.py
 
@@ -266,6 +280,11 @@ jobs:
           python3 .github/scripts/test-check-toolchain-pin.py
           python3 .github/scripts/check-toolchain-pin.py
 
+      - name: Verify every action is pinned to a commit
+        run: |
+          python3 .github/scripts/test-check-action-pins.py
+          python3 .github/scripts/check-action-pins.py
+
       # CLAUDE.md rules clippy cannot express (handler DB access, catch-all
       # Problem arms, lazy error variants, unguarded RequireAuth, #[ignore],
       # anyhow in libraries, file/function size), counted per crate against
@@ -274,6 +293,14 @@ jobs:
         run: |
           python3 scripts/test_rule_drift.py
           python3 scripts/rule_drift.py
+
+      # Every internet host the source names is in the list operators use as a
+      # firewall allow-list, and every call Temps makes on its own asks the
+      # private server setting first.
+      - name: Outgoing addresses are declared
+        run: |
+          python3 scripts/test_outbound_addresses.py
+          python3 scripts/outbound_addresses.py
 
       # The generated crate map must match `cargo metadata`; every workspace
       # member needs a Cargo `description` and a layer.
@@ -297,6 +324,9 @@ jobs:
       - name: Test release test gate
         run: python3 .github/scripts/test_release_test_gate.py
 
+      - name: Test which failed releases are retried
+        run: python3 .github/scripts/test_release_retry.py
+
       - name: Validate SDK release lifecycle
         run: |
           python3 scripts/sdk_release.py validate
@@ -304,6 +334,9 @@ jobs:
 
       - name: Test release binary signing
         run: python3 .github/scripts/test_sign_release_binaries.py
+
+      - name: Test the check for wrong addresses in the Linux ARM64 binary
+        run: python3 .github/scripts/test_check_arm64_got_relaxation.py
 
       - name: Test installer release lookup and channel selection
         run: python3 .github/scripts/test_install_release_lookup.py
@@ -333,7 +366,7 @@ jobs:
       # reuse this checkout, and the manifest validator (a third-party npm
       # package) runs without any write permission.
       - name: Install Bun for the Claude Desktop extension
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -358,7 +391,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install protobuf compiler
         run: |
@@ -442,7 +475,7 @@ jobs:
     timeout-minutes: 250
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The reuse lookup walks main's first-parent history back from the
           # merge commit's base, and diffs each candidate against the merge
@@ -462,7 +495,7 @@ jobs:
         id: reuse-download
         if: steps.reuse.outputs.run-id != ''
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ steps.reuse.outputs.artifact-name }}
           path: ci-prebuilt
@@ -505,7 +538,7 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.binary-source.outputs.reused-from == ''
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # The toolchain stage (apk deps, bun, wasm-pack/wasm-bindgen-cli compiled
       # from source) only changes when the Dockerfile does, so cache it as
@@ -515,7 +548,7 @@ jobs:
       # one thing an in-Docker build can never have.
       - name: Build toolchain image (GHA layer cache)
         if: steps.binary-source.outputs.reused-from == ''
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: toolchain
@@ -552,7 +585,7 @@ jobs:
       - name: Restore cargo target dir (musl, fast profile)
         if: steps.binary-source.outputs.reused-from == ''
         id: musl-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
@@ -653,7 +686,7 @@ jobs:
 
       - name: Save cargo target dir (musl, fast profile)
         if: steps.binary-source.outputs.reused-from == '' && github.ref == 'refs/heads/main' && steps.musl-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
@@ -676,13 +709,13 @@ jobs:
       # prune-superseded-caches.py deletes it once there is something newer.
       - name: Save the unfinished build for the next run
         if: steps.binary-source.outputs.reused-from == '' && failure() && steps.musl-partial.outcome == 'success'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ci-build-cache
           key: temps-musl-partial-${{ hashFiles('Cargo.lock', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload temps binary
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: temps-binary-musl-fast
           path: ci-prebuilt/temps
@@ -736,7 +769,8 @@ jobs:
 
   # Every Playwright spec, on its own runner so it adds no wall-clock time to
   # the gate above. Non-blocking by construction (see the `suite` input in
-  # e2e-tests.yml): failures surface as a warning and a step summary.
+  # e2e-tests.yml): a failed spec makes this job's check red, with a warning and
+  # a step summary, and leaves the result of the run as it was.
   #
   # Runs when a pull request changes web/ itself (`console`), and on every
   # push to `main` and in the merge queue. A Rust-only pull request skips it:
@@ -802,13 +836,13 @@ jobs:
     if: ${{ !cancelled() && needs.build-binary.result == 'success' && needs.changes.outputs.rust != 'false' && needs.changes.outputs.release != 'false' }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Download temps binary
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: temps-binary-musl-fast
           path: ci-prebuilt
@@ -819,7 +853,7 @@ jobs:
       # Assemble the production runtime stage around the prebuilt binary —
       # the builder stage is skipped entirely, so this takes ~1 minute.
       - name: Build temps image from prebuilt binary
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -881,7 +915,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
@@ -926,10 +960,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -943,7 +977,7 @@ jobs:
       # fails here instead of being silently rewritten.
       - name: Restore Bun dependencies
         id: bun-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/node_modules
           key: ${{ runner.os }}-bun-${{ hashFiles('web/bun.lock') }}
@@ -962,7 +996,7 @@ jobs:
       - name: Look up the cached console build
         id: console-cache
         if: github.ref == 'refs/heads/main'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/dist
           key: ${{ steps.console-key.outputs.key }}
@@ -973,7 +1007,7 @@ jobs:
 
       - name: Save Bun dependencies
         if: github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/node_modules
           key: ${{ runner.os }}-bun-${{ hashFiles('web/bun.lock') }}
@@ -1010,7 +1044,7 @@ jobs:
 
       - name: Save the console build
         if: github.ref == 'refs/heads/main' && steps.console-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/dist
           key: ${{ steps.console-key.outputs.key }}
@@ -1025,7 +1059,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The workflow engine templates' own tests. A step here rather than a
       # job: it had a runner to itself for a one-minute run with the same
@@ -1035,7 +1069,7 @@ jobs:
         run: python3 -m unittest discover -s examples/workflow-engines -p test_templates.py -v
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -1044,13 +1078,13 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: sdks/go/workflows/go.mod
           cache: false
@@ -1069,18 +1103,19 @@ jobs:
   openapi-canonical:
     name: OpenAPI Spec Format
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
 
-      # No `bun install`: the check reads the committed file and needs nothing
-      # but Bun itself, so it reports in seconds on every pull request.
+      # Before any `bun install`: the check reads the committed file and needs
+      # nothing but Bun itself, so it reports in seconds on every pull request.
       #
       # What it catches: the CLI's client is generated from a *committed* spec,
       # and the server serves that document minified on one line. Writing the
@@ -1096,6 +1131,31 @@ jobs:
       - name: Check the CLI covers the API
         run: bun test apps/temps-cli/scripts/api-coverage.test.ts
 
+      # Every test of the CLI. Steps here rather than a job of their own: this
+      # one already has Bun and is a required check, so a broken CLI test
+      # blocks the pull request that breaks it. They run on every pull request
+      # because the tests also read docs/, skills/, web/, crates/ and sdks/.
+      #
+      # Some tests run the CLI's code under Node, which must load TypeScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The plugin template test typechecks a new plugin against the SDK in
+      # sdks/node, so it needs that SDK's dependencies too.
+      - name: Install the CLI and Node SDK dependencies
+        run: |
+          (cd apps/temps-cli && bun install --frozen-lockfile)
+          (cd sdks/node && bun install --frozen-lockfile)
+
+      - name: Test the CLI
+        working-directory: apps/temps-cli
+        env:
+          # The tests compare plain output; GitHub Actions turns colors on.
+          NO_COLOR: '1'
+        run: bun run test
+
   clippy:
     name: Clippy
     needs: changes
@@ -1103,7 +1163,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
@@ -1113,7 +1173,7 @@ jobs:
           components: clippy
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Saved from `main` only: writes are scoped to the producing ref, so
           # `save-if: true` stored a separate ~886MB copy in every open PR's
@@ -1193,7 +1253,7 @@ jobs:
           fi
 
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
@@ -1202,7 +1262,10 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-nextest
+          fallback: none
 
       # The whole target dir is cached, not just third-party crates: with
       # only those restored, every run still spent ~21 minutes rebuilding all
@@ -1241,7 +1304,7 @@ jobs:
 
       - name: Restore the test build
         id: test-target
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target
@@ -1266,7 +1329,7 @@ jobs:
       # test-target entry main saves supersedes it.
       - name: Restore third-party crates when no test build is cached
         if: steps.test-target.outputs.cache-matched-key == ''
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nextest-archive
           save-if: false
@@ -1353,6 +1416,28 @@ jobs:
             exit 1
           }
 
+      # The network policy rules a node applies, judged by the runner's kernel.
+      # Here for the reason above: the binary is already built, and it needs
+      # root. It loads firewall rules, so it gets a network namespace of its
+      # own and refuses to run in the runner's.
+      - name: Run the network policy kernel test
+        run: |
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "kernel_rules"
+            and .target.kind == ["test"] and .profile.test and .executable != null) | .executable' \
+            cargo-messages-default.json)
+          if [ "$(printf '%s\n' "$binary" | grep -c .)" != 1 ] || [ ! -x "$binary" ]; then
+            echo "::error::Expected one kernel_rules test binary, found: '$binary'"
+            exit 1
+          fi
+          command -v nft >/dev/null || { sudo apt-get update && sudo apt-get install -y nftables; }
+          sudo modprobe br_netfilter
+          sudo timeout 300 unshare --net --mount "$binary" --ignored --nocapture \
+            | tee "$RUNNER_TEMP/kernel-rules-test.log"
+          grep -q "^test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/kernel-rules-test.log" || {
+            echo "::error::Expected the network policy kernel test to run and pass"
+            exit 1
+          }
+
       # The archive above builds every target, the `temps` binary included,
       # with the feature set the whole workspace resolves to. Building it on
       # its own (`cargo build -p temps-cli`) resolves different features for
@@ -1367,7 +1452,7 @@ jobs:
 
       - name: Upload debug temps binary
         if: needs.changes.outputs.e2e != 'false' || needs.changes.outputs.scenarios != 'false'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: temps-binary-debug
           path: ci-prebuilt/temps
@@ -1412,7 +1497,7 @@ jobs:
 
       - name: Save the test build
         if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target
@@ -1422,7 +1507,7 @@ jobs:
           key: test-target-v1-${{ runner.os }}-${{ steps.cache-key.outputs.os }}-${{ steps.cache-key.outputs.rustc }}-${{ steps.cache-key.outputs.lock }}-${{ github.sha }}
 
       - name: Upload the unit-a archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-binaries-unit-a
           path: test-binaries-unit-a.tar.zst
@@ -1431,7 +1516,7 @@ jobs:
           retention-days: 1
 
       - name: Upload the unit-b archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-binaries-unit-b
           path: test-binaries-unit-b.tar.zst
@@ -1440,7 +1525,7 @@ jobs:
           retention-days: 1
 
       - name: Upload the unit-integration archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-binaries-unit-integration
           path: test-binaries-unit-integration.tar.zst
@@ -1450,7 +1535,7 @@ jobs:
 
       - name: Upload default-feature archive
         if: needs.changes.outputs.integration != 'false'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-binaries-default
           path: test-binaries-default.tar.zst
@@ -1460,7 +1545,7 @@ jobs:
 
       - name: Upload docker-tests archive
         if: needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-binaries-docker-tests
           path: test-binaries-docker-tests.tar.zst
@@ -1527,14 +1612,17 @@ jobs:
         package(temps-cloud-client) or package(temps-config-handlers) or
         package(temps-credential-checks) or package(temps-edge) or
         package(temps-edge-rules) or package(temps-email-tracking) or
-        package(temps-file-store) or package(temps-flags) or package(temps-service-access) or package(temps-service-access-runtime) or
+        package(temps-file-store) or package(temps-flags) or package(temps-host-policy) or
+        package(temps-image-automation) or package(temps-service-access) or package(temps-service-access-runtime) or
         package(temps-surveys) or package(temps-insights) or
         package(temps-log-aggregator) or package(temps-mcp-server) or
         package(temps-memory) or package(temps-observability) or
         package(temps-product-telemetry) or
+        package(temps-registry-logins) or
         package(temps-revenue) or package(temps-signatures) or
         package(temps-teams) or package(temps-plugin-protocol))
-        and kind(=lib)
+        and kind(=lib) or
+        (package(temps-config-handlers) and binary(startup_settings_guard))
     steps: &unit-test-steps
       # These checks are required, and the build they test is not: without
       # this step a failed build would leave the group skipped, which GitHub
@@ -1614,7 +1702,7 @@ jobs:
             postgres -c timescaledb.max_background_workers=0 -c max_connections=400
 
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
@@ -1623,19 +1711,22 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-nextest
+          fallback: none
 
       - name: Wait for the freed disk space
         run: timeout 600 sh -c 'until [ -f "$RUNNER_TEMP/disk-freed" ]; do sleep 2; done'; df -h /
 
       - name: Download test binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-binaries-${{ env.NEXTEST_ARCHIVE }}
 
       - name: Verify TimescaleDB is ready
         run: |
-          timeout 60 bash -c 'until docker exec timescaledb pg_isready -U test_user -d test_db; do sleep 1; done'
+          timeout 60 bash -c 'until docker exec timescaledb pg_isready -h 127.0.0.1 -U test_user -d test_db; do sleep 1; done'
           echo "TimescaleDB is ready"
 
       - name: Serialise the tests CI has seen flake
@@ -1689,7 +1780,7 @@ jobs:
 
       - name: Upload JUnit report
         if: ${{ !cancelled() && needs.build-test-binaries.result == 'success' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-junit-${{ env.NEXTEST_GROUP }}
           path: nextest-junit.xml
@@ -1739,6 +1830,7 @@ jobs:
         package(temps-import-kamal) or package(temps-import-kubernetes) or
         package(temps-import-portainer) or package(temps-import-types) or
         package(temps-ingress) or package(temps-connector-pins) or
+        package(temps-image-pins) or
         package(temps-netpol-ebpf-common) or
         package(temps-netpol-probe) or package(temps-network-policy) or
         package(temps-node-dns) or package(temps-plugin-sdk) or
@@ -1896,7 +1988,9 @@ jobs:
                (kind(=lib) and (test(resolve_backup_location_from_s3_finds_mariadb) or
                 test(catalog_readiness_failure_restores_the_live_database) or
                 test(staged_catalog_recovers_an_older_base_without_the_live_wal) or
-                test(bundled_database_stops_retaining_wal_after_the_reconcile)))))
+                test(the_control_plane_database_gets_the_stored_key_once_it_can) or
+                test(bundled_database_stops_retaining_wal_after_the_reconcile) or
+                test(walg_deletion::worker_tests)))))
             extra_args: --no-capture
             test_threads: "1"
             redis_image: true
@@ -2048,7 +2142,7 @@ jobs:
 
       - name: Checkout code
         if: env.GROUP_RUNS == 'true'
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # rollback_order_tests reads which migrations main has from
       # origin/main's tree; a depth-1 checkout has no origin/main. Forced:
@@ -2068,11 +2162,14 @@ jobs:
 
       - name: Install cargo-nextest
         if: env.GROUP_RUNS == 'true'
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-nextest
+          fallback: none
 
       - name: Download test binaries
         if: env.GROUP_RUNS == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-binaries-${{ matrix.archive }}
 
@@ -2086,7 +2183,7 @@ jobs:
           # see the step above). A bare `nc -z` here would only prove the
           # TCP listener is up, not that Postgres has finished its
           # first-boot initdb+restart cycle.
-          timeout 60 bash -c 'until docker exec timescaledb pg_isready -U test_user -d test_db; do sleep 1; done'
+          timeout 60 bash -c 'until docker exec timescaledb pg_isready -h 127.0.0.1 -U test_user -d test_db; do sleep 1; done'
           echo "TimescaleDB is ready"
 
       - name: Serialise the tests CI has seen flake
@@ -2106,19 +2203,19 @@ jobs:
       # the TypeScript SDK with Bun; without it they skip.
       - name: Install Bun
         if: env.GROUP_RUNS == 'true' && matrix.group == 'docker-deployments'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Install Python for workflow conformance
         if: env.GROUP_RUNS == 'true' && matrix.group == 'docker-deployments'
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install Go for workflow conformance
         if: env.GROUP_RUNS == 'true' && matrix.group == 'docker-deployments'
-        uses: actions/setup-go@v7.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.23.x'
           cache: false
@@ -2155,7 +2252,7 @@ jobs:
 
       - name: Upload JUnit report
         if: ${{ !cancelled() && env.GROUP_RUNS == 'true' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-junit-${{ matrix.group }}
           path: nextest-junit.xml
@@ -2207,7 +2304,7 @@ jobs:
           df -h
 
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
@@ -2216,10 +2313,13 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-nextest
+          fallback: none
 
       - name: Download test binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-binaries-docker-tests
 
@@ -2271,7 +2371,7 @@ jobs:
 
       - name: Upload MariaDB PITR E2E log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mariadb-pitr-e2e-log
           path: /tmp/mariadb-pitr-e2e.log
@@ -2300,7 +2400,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
 
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
@@ -2309,26 +2409,29 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-nextest
+          fallback: none
 
       - name: Install Node
-        uses: actions/setup-node@v7.2.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: true
 
       - name: Install Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install Go
-        uses: actions/setup-go@v7.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.x'
           cache: false
@@ -2337,7 +2440,7 @@ jobs:
         run: bunx playwright@1.64.1 install-deps chromium
 
       - name: Download existing Rust test binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-binaries-default
 
@@ -2355,7 +2458,7 @@ jobs:
             postgres -c timescaledb.max_background_workers=0
           ready=false
           for attempt in {1..60}; do
-            if docker exec "$db_container" pg_isready -U test_user -d test_db; then
+            if docker exec "$db_container" pg_isready -h 127.0.0.1 -U test_user -d test_db; then
               ready=true
               break
             fi

@@ -49,9 +49,16 @@ impl TempsPlugin for AuditPlugin {
             context.register_service(chain_service.clone());
             tokio::spawn(chain_service.clone().run_sealer());
 
+            // Stored rows are offered to whichever plugin installs a sink
+            // on this tap (security notifications). Registered before the
+            // service so a plugin registering later can find it.
+            let event_tap = Arc::new(temps_core::AuditEventTap::new());
+            context.register_service(event_tap.clone());
+
             // Create AuditService
             let audit_service = Arc::new(
                 AuditService::new(db.clone(), ip_address_service.clone())
+                    .with_event_tap(event_tap)
                     .with_chain_signal(chain_service.written_signal()),
             );
             context.register_service(audit_service.clone());

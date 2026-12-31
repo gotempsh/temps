@@ -21,6 +21,27 @@ pub enum ClusterCaError {
     Pki(String),
     #[error("Cluster CA encryption failed: {0}")]
     Encryption(String),
+    /// A CA is stored, and its private key does not open with this server's
+    /// keys. It is never replaced on its own: every node trusts it.
+    #[error(
+        "The stored private key of the cluster CA cannot be decrypted with this server's \
+         encryption keys: {reason}"
+    )]
+    Unreadable { reason: String },
+    /// There is none yet, and this server's key does not fit the stored
+    /// secrets. A CA made with it could not be read once the right one is back.
+    #[error(
+        "No cluster CA was made, because it is not clear that this server runs with the right \
+         encryption key. Put the original encryption_key file back and restart, or keep this one \
+         as the notice in the console says"
+    )]
+    KeyDoubted,
+}
+
+fn unreadable(error: &dyn std::fmt::Display) -> ClusterCaError {
+    ClusterCaError::Unreadable {
+        reason: error.to_string(),
+    }
 }
 
 fn decrypt_key(
@@ -29,8 +50,8 @@ fn decrypt_key(
 ) -> Result<String, ClusterCaError> {
     let bytes = encryption_service
         .decrypt(encrypted)
-        .map_err(|error| ClusterCaError::Encryption(error.to_string()))?;
-    String::from_utf8(bytes).map_err(|error| ClusterCaError::Encryption(error.to_string()))
+        .map_err(|error| unreadable(&error))?;
+    String::from_utf8(bytes).map_err(|error| unreadable(&error))
 }
 
 /// Return the existing cluster CA or initialize it transactionally.
@@ -61,6 +82,12 @@ pub async fn ensure_cluster_ca(
             .into());
         }
         (None, None) => {}
+    }
+    if config_service
+        .encryption_key_is_doubted(encryption_service)
+        .await?
+    {
+        return Err(ClusterCaError::KeyDoubted);
     }
 
     let generated = temps_core::node_pki::generate_cluster_ca()

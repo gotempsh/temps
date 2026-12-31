@@ -90,6 +90,7 @@ async fn plugin_registers_the_coordinator_starts_once_and_aborts_owned_tasks_on_
     context.register_service(Arc::new(EncryptionService::new(&"ab".repeat(32)).unwrap()));
     let audit: Arc<dyn AuditLogger> = Arc::new(NoopAuditLogger);
     context.register_service(audit);
+    context.register_service(Arc::new(temps_core::CredentialLimitsSlot::new()));
     let provider: Arc<dyn temps_sandbox_providers::SandboxProvider> = Provider::new();
     context.register_service(provider);
     context.register_service(crate::plugin::tests::alarms(
@@ -593,6 +594,7 @@ async fn late_extension_checker_revokes_background_policy_permissions() {
     context.register_service(db);
     context.register_service(Arc::new(EncryptionService::new(&"ab".repeat(32)).unwrap()));
     context.register_service::<dyn AuditLogger>(Arc::new(NoopAuditLogger));
+    context.register_service(Arc::new(temps_core::CredentialLimitsSlot::new()));
     let provider = Provider::new();
     context.register_service::<dyn temps_sandbox_providers::SandboxProvider>(provider.clone());
     context.register_service(crate::plugin::tests::alarms(

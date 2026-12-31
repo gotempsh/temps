@@ -857,30 +857,17 @@ mod admin_gate_tests {
 
     #[test]
     fn public_only_listener_gets_the_console_timeout() {
-        let console = "127.0.0.1:8081";
         let ingress = "127.0.0.1:8082";
-        assert_eq!(
-            control_plane_address(ingress, console, Some(ingress)),
-            ingress
-        );
-        assert_eq!(
-            control_plane_address(console, console, Some(ingress)),
-            console
-        );
-        assert_eq!(
-            control_plane_address("10.0.0.9:3000", console, None),
-            console
-        );
+        let control_plane = ControlPlaneAddresses::resolve("127.0.0.1:8081", Some(ingress));
         // A request routed to the public-only listener is control-plane
         // traffic: it must not inherit a customer timeout (or lack of one).
         assert_eq!(
-            upstream_io_timeout(
-                ingress,
-                control_plane_address(ingress, console, Some(ingress)),
-                false,
-                None
-            ),
+            upstream_io_timeout(control_plane.contains(ingress), false, None),
             Some(std::time::Duration::from_secs(CONSOLE_IO_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            upstream_io_timeout(control_plane.contains("10.0.0.9:3000"), false, None),
+            None
         );
     }
 
@@ -1083,6 +1070,14 @@ mod traffic_classification_tests {
     fn classifies_temps_monitor_as_synthetic_system_traffic() {
         assert_eq!(
             LoadBalancer::traffic_classification("/api/health", "Temps-Status-Monitor/1.0"),
+            ("temps_monitor", true)
+        );
+    }
+
+    #[test]
+    fn classifies_temps_reachability_checks_as_synthetic_system_traffic() {
+        assert_eq!(
+            LoadBalancer::traffic_classification("/", "Temps-Reachability/1.0"),
             ("temps_monitor", true)
         );
     }
@@ -2121,12 +2116,13 @@ pub(super) mod status_page_host_tests {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let peer = if ctx.status_page_host {
-                Some(
-                    h.lb.upstream_peer(&mut session, &mut ctx)
-                        .await?
-                        .address()
-                        .to_string(),
-                )
+                let peer = h.lb.upstream_peer(&mut session, &mut ctx).await?;
+                assert_eq!(
+                    peer.options.idle_timeout,
+                    Some(crate::CONSOLE_POOL_IDLE_TIMEOUT),
+                    "a restarting console must not close a pooled connection under a request"
+                );
+                Some(peer.address().to_string())
             } else {
                 None
             };

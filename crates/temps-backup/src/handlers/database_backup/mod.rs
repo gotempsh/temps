@@ -393,6 +393,9 @@ impl From<DatabaseBackupError> for Problem {
             DatabaseBackupError::RestoreAlreadyActive { .. } => {
                 (StatusCode::CONFLICT, "Restore Already Running")
             }
+            DatabaseBackupError::ServiceBeingRestored { .. } => {
+                (StatusCode::CONFLICT, "Service Being Restored")
+            }
             DatabaseBackupError::ScheduleExists { .. } => {
                 (StatusCode::CONFLICT, "Schedule Already Exists")
             }

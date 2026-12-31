@@ -838,6 +838,29 @@ fn render_alert_chart_svg(chart: &AlertChart) -> String {
     s
 }
 
+/// The alarm a metric rule raises: scoped to the rule's project and, for a
+/// rule a deployment's config scoped to one environment, that environment, so
+/// a route filtered on the environment receives it.
+fn metric_alarm_request(
+    rule: &AlertRule,
+    title: String,
+    message: String,
+    metadata: serde_json::Value,
+) -> FireAlarmRequest {
+    FireAlarmRequest {
+        project_id: Some(rule.project_id),
+        environment_id: rule.environment_id,
+        deployment_id: None,
+        container_id: None,
+        service_id: None,
+        alarm_type: AlarmType::DeploymentMetricThreshold,
+        severity: map_severity(&rule.severity),
+        title,
+        message,
+        metadata: Some(metadata),
+    }
+}
+
 /// Map a rule severity string to an `AlarmSeverity`.
 fn map_severity(severity: &str) -> AlarmSeverity {
     match severity {
@@ -2303,18 +2326,7 @@ impl MetricAlertEvaluator {
             }
         }
 
-        let request = FireAlarmRequest {
-            project_id: Some(rule.project_id),
-            environment_id: None,
-            deployment_id: None,
-            container_id: None,
-            service_id: None,
-            alarm_type: AlarmType::DeploymentMetricThreshold,
-            severity: map_severity(&rule.severity),
-            title: details.title,
-            message,
-            metadata: Some(metadata),
-        };
+        let request = metric_alarm_request(rule, details.title, message, metadata);
         match self.alarm_service.fire_alarm(request).await {
             Ok(Some(alarm_id)) => {
                 info!(rule_id = rule.id, alarm_id, "OTel metric alert fired");
@@ -2406,18 +2418,7 @@ impl MetricAlertEvaluator {
             }
         }
 
-        let request = FireAlarmRequest {
-            project_id: Some(rule.project_id),
-            environment_id: None,
-            deployment_id: None,
-            container_id: None,
-            service_id: None,
-            alarm_type: AlarmType::DeploymentMetricThreshold,
-            severity: map_severity(&rule.severity),
-            title,
-            message,
-            metadata: Some(metadata),
-        };
+        let request = metric_alarm_request(rule, title, message, metadata);
         let fired = if notify {
             self.alarm_service_dynamic.fire_alarm(request).await
         } else {
@@ -2487,6 +2488,7 @@ impl MetricAlertEvaluator {
         self.alarm_service_dynamic
             .send_digest_notification(
                 rule.project_id,
+                rule.environment_id,
                 map_severity(&rule.severity),
                 title,
                 message,
@@ -3568,6 +3570,22 @@ pub(crate) mod tests {
         assert_eq!(evaluator.still_current(&rule).await, Currency::Changed);
         assert!(evaluator.breach_start.read().await.is_empty());
         assert!(evaluator.breach_start_series.read().await.is_empty());
+    }
+
+    #[test]
+    fn a_metric_alarm_carries_the_environment_its_rule_watches() {
+        let mut rule = make_rule_with_scope(json!([]), json!([]));
+        rule.environment_id = Some(31);
+        let request = metric_alarm_request(&rule, "t".into(), "m".into(), json!({}));
+        assert_eq!(request.project_id, Some(rule.project_id));
+        assert_eq!(
+            request.environment_id,
+            Some(31),
+            "a route narrowed to the rule's environment matches on it"
+        );
+        rule.environment_id = None;
+        let request = metric_alarm_request(&rule, "t".into(), "m".into(), json!({}));
+        assert_eq!(request.environment_id, None);
     }
 
     // ── rule_query_scope ────────────────────────────────────────────

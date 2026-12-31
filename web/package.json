@@ -36,7 +36,7 @@
     "format:check": "prettier --check \"src/**/*.{ts,tsx,js,jsx,json,css,md}\""
   },
   "dependencies": {
-    "@hookform/resolvers": "^7.0.22",
+    "@hookform/resolvers": "^7.0.29",
     "@json-render/core": "0.24.0",
     "@json-render/react": "0.24.0",
     "@monaco-editor/react": "^4.7.0",
@@ -68,7 +68,7 @@
     "@temps-sdk/console-kit": "workspace:*",
     "@temps-sdk/ds": "workspace:*",
     "@temps-sdk/react-analytics": "^0.0.9",
-    "@types/three": "^0.187.0",
+    "@types/three": "^0.188.0",
     "ansi-to-html": "^0.7.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -82,7 +82,7 @@
     "highlight.js": "^11.13.0",
     "iso-3166": "^4.3.0",
     "js-yaml": "^5.6.1",
-    "lucide-react": "^1.94.0",
+    "lucide-react": "^1.96.0",
     "monaco-editor": "^0.58.0",
     "nanoid": "^6.0.2",
     "next-themes": "^0.4.6",
@@ -92,21 +92,21 @@
     "react-hook-form": "^7.94.0",
     "react-icons": "^5.7.0",
     "react-markdown": "^10.1.0",
-    "react-resizable-panels": "^4.27.5",
+    "react-resizable-panels": "^4.28.1",
     "react-router": "^8.5.5",
     "react-simple-maps": "^5.1.0",
     "recharts": "3.11.3",
     "rehype-highlight": "^7.0.2",
     "remark-gfm": "^4.0.1",
-    "rrweb-player": "^2.4.0",
-    "shiki": "^4.6.1",
+    "rrweb-player": "^2.4.2",
+    "shiki": "^4.8.2",
     "simple-icons": "^16.41.0",
     "slugify": "^1.6.9",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.3",
     "tailwindcss": "^4.3.5",
     "tailwindcss-animate": "^1.0.7",
-    "three": "^0.187.0",
+    "three": "^0.188.0",
     "xterm": "^5.3.0",
     "xterm-addon-fit": "0.8.0",
     "zod": "^4.6.7"
@@ -126,8 +126,8 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@types/react-simple-maps": "^3.0.6",
-    "@typescript-eslint/eslint-plugin": "^8.76.0",
-    "@typescript-eslint/parser": "^8.76.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@typescript/old": "npm:typescript@~6.0.3",
     "axe-core": "^4.14.1",
@@ -141,7 +141,7 @@
     "happy-dom": "^21.0.4",
     "prettier": "^3.10.3",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.76.0"
+    "typescript-eslint": "^8.77.0"
   },
   "overrides": {
     "brace-expansion": "^5.0.11",
@@ -159,6 +159,6 @@
     "postcss": "^8.5.18",
     "source-map-js": "^1.2.2",
     "tar": "^7.5.7",
-    "ws": "^8.23.1"
+    "ws": "^8.23.4"
   }
 }

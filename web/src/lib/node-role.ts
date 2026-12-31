@@ -73,3 +73,32 @@ export function nodeRoleChangeCommand(labels: unknown): string {
     ? `temps agent labels unset ${NODE_ROLE_LABEL}`
     : `temps agent labels set ${NODE_ROLE_LABEL}=dedicated`
 }
+
+/** The facts about a node that decide where roles run. */
+export type TopologyRoleFacts = {
+  id: number
+  role: string
+  status: string
+  labels: unknown
+  public_ingress_enabled: boolean
+  /** Set while the scheduler passes the node over, such as on a full disk. */
+  placement_block?: { code: string } | null
+  /** Builds wait for a worker until it has reported this. */
+  architecture?: string | null
+}
+
+/**
+ * The facts the topology status counts for every node, as one string, so
+ * the status is re-read only when one of them changes.
+ */
+export function topologyRoleSignature(
+  nodes: ReadonlyArray<TopologyRoleFacts>
+): string {
+  return nodes
+    .map(
+      (node) =>
+        `${node.id}:${node.role}:${node.status}:${nodeSchedulingRole(node.labels) ?? ''}:${node.public_ingress_enabled}:${node.placement_block?.code ?? ''}:${node.architecture ?? ''}`
+    )
+    .sort()
+    .join('|')
+}

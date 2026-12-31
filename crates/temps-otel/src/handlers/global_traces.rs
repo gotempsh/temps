@@ -244,7 +244,7 @@ async fn read(
     ))
 }
 
-#[utoipa::path(get, path="/otel/global/trace-summaries", tag="Traces", params(GlobalTraceParams), responses((status=200,body=GlobalTraceSummariesResponse),(status=403,body=ProblemDetails)), security(("bearer_auth"=[])))]
+#[utoipa::path(get, path="/otel/global/trace-summaries", tag="Traces", params(GlobalTraceParams), responses((status=200,body=GlobalTraceSummariesResponse),(status=403,body=ProblemDetails),(status=503,description="Storage unavailable, try again",body=ProblemDetails)), security(("bearer_auth"=[])))]
 pub async fn query_global_trace_summaries(
     auth: RequireAuth,
     State(state): State<OtelAppState>,
@@ -272,7 +272,7 @@ pub async fn query_global_trace_summaries(
             .collect(),
     }))
 }
-#[utoipa::path(get, path="/otel/global/spans", tag="Traces", params(GlobalTraceParams), responses((status=200,body=GlobalTracesResponse),(status=403,body=ProblemDetails)), security(("bearer_auth"=[])))]
+#[utoipa::path(get, path="/otel/global/spans", tag="Traces", params(GlobalTraceParams), responses((status=200,body=GlobalTracesResponse),(status=403,body=ProblemDetails),(status=503,description="Storage unavailable, try again",body=ProblemDetails)), security(("bearer_auth"=[])))]
 pub async fn query_global_traces(
     auth: RequireAuth,
     State(state): State<OtelAppState>,

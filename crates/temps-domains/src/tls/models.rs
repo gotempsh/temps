@@ -160,6 +160,29 @@ pub struct AcmeOrder {
     pub expires_at: Option<UtcDateTime>,
 }
 
+impl From<temps_entities::acme_orders::Model> for AcmeOrder {
+    fn from(row: temps_entities::acme_orders::Model) -> Self {
+        Self {
+            id: row.id,
+            order_url: row.order_url,
+            domain_id: row.domain_id,
+            email: row.email,
+            status: row.status,
+            identifiers: row.identifiers,
+            authorizations: row.authorizations,
+            finalize_url: row.finalize_url,
+            certificate_url: row.certificate_url,
+            error: row.error,
+            error_type: row.error_type,
+            token: row.token,
+            key_authorization: row.key_authorization,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            expires_at: row.expires_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ChallengeType {
     Http01,
@@ -281,6 +304,12 @@ impl Certificate {
     pub fn days_until_expiry(&self) -> i64 {
         let now = chrono::Utc::now();
         (self.expiration_time - now).num_days()
+    }
+
+    /// Nobody can serve it: its private key does not open and is lost
+    /// ([`super::repository::DefaultCertificateRepository`] leaves it out).
+    pub fn has_lost_its_key(&self) -> bool {
+        self.private_key_pem.is_empty() && !self.certificate_pem.is_empty()
     }
 
     pub fn needs_renewal(&self) -> bool {

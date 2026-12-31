@@ -97,9 +97,17 @@ function renderPage(role: string | undefined, entry: string) {
   )
 }
 
+/** What a server without a longest lifetime answers. */
+const NO_LIMITS = {
+  max_lifetime_days: null,
+  require_expiry: false,
+  unused_warning_days: 90,
+}
+
 function mockCatalogue(onCreate?: (body: Record<string, unknown>) => void) {
   return mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /api-keys/limits': () => jsonResponse(NO_LIMITS),
     'GET /projects': () =>
       jsonResponse({
         projects: [{ id: 7, name: 'App', slug: 'app' }],
@@ -125,6 +133,14 @@ type View = ReturnType<typeof renderPage>
 
 const createButton = (view: View) =>
   view.getByRole('button', { name: 'Create key' })
+
+/** Create, once the server's limits are read and nothing else blocks it. */
+async function readyToCreate(view: View) {
+  await waitFor(() =>
+    expect(createButton(view).getAttribute('aria-disabled')).toBe('false')
+  )
+  return createButton(view)
+}
 
 /** The permission checkbox labelled `name` (its label holds the description too). */
 function permissionBox(view: View, name: string): HTMLElement | null {
@@ -230,7 +246,7 @@ test('creating clears the link from history and shows the key only on the page',
   )
   await view.findByLabelText('Name')
   expect(view.getByTestId('location').textContent).toContain('?name=')
-  fireEvent.click(createButton(view))
+  fireEvent.click(await readyToCreate(view))
 
   const secret = (await view.findByLabelText(
     'Your API key'
@@ -249,6 +265,72 @@ test('creating clears the link from history and shows the key only on the page',
   expect((view.getByLabelText('Your API key') as HTMLInputElement).value).toBe(
     'tk_example_secret'
   )
+  api.restore()
+})
+
+test('a new key defaults to the 90-day expiry the server applies', async () => {
+  let created: Record<string, unknown> | null = null
+  const api = mockCatalogue((body) => {
+    created = body
+  })
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+  await view.findByLabelText('Name')
+  expect(
+    view.getByRole('combobox', { name: 'Expires in' }).textContent
+  ).toContain('90 days')
+  const before = Date.now()
+  fireEvent.click(await readyToCreate(view))
+  await view.findByLabelText('Your API key')
+
+  const days =
+    (new Date(created!.expires_at as string).getTime() - before) / 86_400_000
+  expect(Math.round(days)).toBe(90)
+  // No networks typed: the field is left out, so the key works anywhere.
+  expect(created).not.toHaveProperty('allowed_cidrs')
+  api.restore()
+})
+
+test('allowed networks are sent as a list and shown on the created key', async () => {
+  let created: Record<string, unknown> | null = null
+  const api = mockCatalogue((body) => {
+    created = body
+  })
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.change(view.getByLabelText('Allowed networks'), {
+      target: { value: '203.0.113.0/24\n2001:db8::/32' },
+    })
+  })
+  fireEvent.click(createButton(view))
+  await view.findByLabelText('Your API key')
+
+  expect(created!.allowed_cidrs).toEqual(['203.0.113.0/24', '2001:db8::/32'])
+  expect(view.getByText('203.0.113.0/24, 2001:db8::/32')).toBeTruthy()
+  api.restore()
+})
+
+test('a network that is not an address or CIDR blocks Create and says which', async () => {
+  let created = false
+  const api = mockCatalogue(() => {
+    created = true
+  })
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.change(view.getByLabelText('Allowed networks'), {
+      target: { value: 'the-office' },
+    })
+  })
+
+  expect(view.getByRole('alert').textContent).toBe(
+    'Not an IP address or CIDR: the-office'
+  )
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+  expect(view.getByText('Fix the allowed networks')).toBeTruthy()
+  fireEvent.click(createButton(view))
+  await settle()
+  expect(created).toBe(false)
   api.restore()
 })
 
@@ -298,8 +380,72 @@ test('Copy link copies the current configuration, without the empty name', async
   })
   await waitFor(() => expect(copied).toHaveLength(1))
   expect(copied[0]).toEndWith(
-    '/settings/keys/new?expires_in=1y&scope=account&access=reader'
+    '/settings/keys/new?expires_in=90d&scope=account&access=reader'
   )
+  api.restore()
+})
+
+test('Copy link keeps the allowed networks, and the link fills them back in', async () => {
+  const copied: string[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text: string) => void copied.push(text) },
+    configurable: true,
+  })
+  const api = mockCatalogue()
+  const view = renderPage('admin', '/settings/keys/new?access=reader')
+  await view.findByLabelText('Name')
+  fireEvent.change(view.getByLabelText('Allowed networks'), {
+    target: { value: '203.0.113.0/24' },
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Copy link' }))
+  })
+  await waitFor(() => expect(copied).toHaveLength(1))
+  expect(copied[0]).toEndWith('&networks=203.0.113.0%2F24')
+  view.unmount()
+
+  const reopened = renderPage(
+    'admin',
+    copied[0].slice(copied[0].indexOf('/settings/'))
+  )
+  const field = (await reopened.findByLabelText(
+    'Allowed networks'
+  )) as HTMLTextAreaElement
+  expect(field.value).toBe('203.0.113.0/24')
+  api.restore()
+})
+
+test('a link with an invalid network blocks Create until the list is fixed or cleared', async () => {
+  let created: Record<string, unknown> | null = null
+  const api = mockCatalogue((body) => {
+    created = body
+  })
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci&access=reader&networks=203.0.113.0%2F24,office'
+  )
+  const field = (await view.findByLabelText(
+    'Allowed networks'
+  )) as HTMLTextAreaElement
+  // The link's list is in the field, not dropped for an unrestricted key.
+  expect(field.value).toBe('203.0.113.0/24\noffice')
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+  fireEvent.click(createButton(view))
+  await settle()
+  expect(created).toBeNull()
+
+  await act(async () => {
+    fireEvent.change(field, { target: { value: '203.0.113.0/24' } })
+  })
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('false')
+  await act(async () => {
+    fireEvent.click(createButton(view))
+  })
+  await waitFor(() => expect(created).not.toBeNull())
+  // Assigned in the mock's callback, which the compiler cannot see: without
+  // the annotation it narrows `created` to the `null` it started as.
+  const sent = created as Record<string, unknown> | null
+  expect(sent?.['allowed_cidrs']).toEqual(['203.0.113.0/24'])
   api.restore()
 })
 
@@ -359,6 +505,7 @@ test('the result shows what the server created, not later form edits', async () 
   let respond: (() => void) | undefined
   const api = mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /api-keys/limits': () => jsonResponse(NO_LIMITS),
     'GET /projects': () =>
       jsonResponse({
         projects: [{ id: 7, name: 'App', slug: 'app' }],
@@ -379,7 +526,7 @@ test('the result shows what the server created, not later form edits', async () 
   try {
     const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
     await view.findByLabelText('Name')
-    fireEvent.click(createButton(view))
+    fireEvent.click(await readyToCreate(view))
     await waitFor(() => expect(respond).toBeDefined())
     fireEvent.change(view.getByLabelText('Name'), {
       target: { value: 'renamed-while-pending' },
@@ -398,6 +545,7 @@ test('verifying a sensitive action retries the create once, without a second sub
   let creates = 0
   const api = mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /api-keys/limits': () => jsonResponse(NO_LIMITS),
     'POST /api-keys': async (request) => {
       creates += 1
       if (creates === 1) {
@@ -428,7 +576,7 @@ test('verifying a sensitive action retries the create once, without a second sub
   )
   await view.findByLabelText('Name')
   await act(async () => {
-    fireEvent.click(createButton(view))
+    fireEvent.click(await readyToCreate(view))
   })
   const code = await view.findByLabelText('TOTP or recovery code')
   fireEvent.change(code, { target: { value: '123456' } })
@@ -442,4 +590,138 @@ test('verifying a sensitive action retries the create once, without a second sub
   // does not reach the create form as a third.
   expect(creates).toBe(2)
   api.restore()
+})
+
+test('the longest lifetime allowed stays a choice after picking a shorter one', async () => {
+  let submitted: Record<string, unknown> | undefined
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'GET /api-keys/limits': () =>
+      jsonResponse({
+        max_lifetime_days: 45,
+        require_expiry: false,
+        unused_warning_days: 90,
+      }),
+    'POST /api-keys': async (request) => {
+      submitted = (await request.json()) as Record<string, unknown>
+      return jsonResponse({
+        ...submitted,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci-runner-1&access=reader'
+  )
+  await view.findByLabelText('Name')
+  const select = () => view.getByRole('combobox', { name: 'Expires in' })
+  // The form starts on 90 days, which this server does not allow.
+  await waitFor(() =>
+    expect(select().textContent).toContain('45 days (longest allowed)')
+  )
+  const choose = async (name: string) => {
+    await act(async () => {
+      fireEvent.keyDown(select(), { key: 'ArrowDown' })
+    })
+    await act(async () => {
+      fireEvent.click(await view.findByRole('option', { name }))
+    })
+  }
+  await choose('7 days')
+  expect(select().textContent).toContain('7 days')
+
+  // Without this the option was gone until the page was reloaded.
+  await act(async () => {
+    fireEvent.keyDown(select(), { key: 'ArrowDown' })
+  })
+  expect(view.queryByRole('option', { name: '1 year' })).toBeNull()
+  await act(async () => {
+    fireEvent.click(
+      await view.findByRole('option', { name: '45 days (longest allowed)' })
+    )
+  })
+  expect(select().textContent).toContain('45 days (longest allowed)')
+
+  await act(async () => {
+    fireEvent.click(createButton(view))
+  })
+  await waitFor(() => expect(submitted).toBeDefined())
+  // The server picks the longest expiry it allows.
+  expect(submitted?.expires_at).toBeUndefined()
+  api.restore()
+})
+
+test('Create waits for the limits of the server', async () => {
+  let answer: (() => void) | undefined
+  let creates = 0
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'GET /api-keys/limits': async () => {
+      await new Promise<void>((resolve) => (answer = resolve))
+      return jsonResponse({ ...NO_LIMITS, max_lifetime_days: 45 })
+    },
+    'POST /api-keys': () => {
+      creates += 1
+      return jsonResponse({}, 500)
+    },
+  })
+  try {
+    const view = renderPage(
+      'admin',
+      '/settings/keys/new?name=ci-runner-1&access=reader'
+    )
+    await view.findByLabelText('Name')
+    // Unread limits look like none: 90 days would be sent and refused.
+    expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+    expect(
+      view.getByText('Checking the longest lifetime this server allows')
+    ).toBeTruthy()
+    fireEvent.click(createButton(view))
+    await settle()
+    expect(creates).toBe(0)
+
+    await waitFor(() => expect(answer).toBeDefined())
+    await act(async () => answer!())
+    await readyToCreate(view)
+    expect(
+      view.getByRole('combobox', { name: 'Expires in' }).textContent
+    ).toContain('45 days (longest allowed)')
+  } finally {
+    api.restore()
+  }
+})
+
+test('the default lifetime is left to the server when its limits cannot be read', async () => {
+  let created: Record<string, unknown> | undefined
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'GET /api-keys/limits': () => jsonResponse({ title: 'Failed' }, 500),
+    'POST /api-keys': async (request) => {
+      created = (await request.json()) as Record<string, unknown>
+      return jsonResponse({
+        ...created,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
+  try {
+    const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+    await view.findByLabelText('Name')
+    fireEvent.click(await readyToCreate(view))
+    await view.findByLabelText('Your API key')
+    expect(created).toBeDefined()
+    expect(created).not.toHaveProperty('expires_at')
+  } finally {
+    api.restore()
+  }
 })

@@ -87,6 +87,9 @@ impl From<ShieldConsoleError> for Problem {
 }
 
 fn settings_problem(operation: &str, error: temps_config::ConfigServiceError) -> Problem {
+    if let Some(refused) = error.refusal_problem() {
+        return refused;
+    }
     error!("Failed to {operation} the Shield settings: {error}");
     problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
         .with_title("Settings Error")
@@ -1185,6 +1188,16 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_authz::{AuthContext, Role};
     use tower::ServiceExt;
+
+    #[test]
+    fn a_refused_settings_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let problem = settings_problem("save", refusal.into());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
 
     #[derive(Default)]
     struct RecordingAudit {

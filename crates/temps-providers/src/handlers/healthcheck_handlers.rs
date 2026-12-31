@@ -103,9 +103,12 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         ),
         E::ServiceNotFound { .. } => (not_found(), "Service Not Found"),
         E::Engine { .. }
+        | E::SettingsRefused(_)
         | E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
+        | E::RestoreMayBeWriting { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
@@ -115,6 +118,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -123,6 +127,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::SandboxAccessUnsupported { .. }
         | E::SandboxNamespaceConflict { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::ServiceClaimDenied { .. }
         | E::InvalidDatabaseProvisioning { .. }
         | E::ProjectNotFound { .. }
@@ -132,6 +137,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -143,6 +149,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
@@ -155,10 +162,16 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }

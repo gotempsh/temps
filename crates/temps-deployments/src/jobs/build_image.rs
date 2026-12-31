@@ -24,8 +24,12 @@ use temps_entities::preset::{Preset as StoredPreset, PresetConfig as StoredPrese
 use temps_presets;
 use tokio::time::{sleep, Duration};
 
+mod base_images;
 mod identical_build;
+mod other_deployments;
+mod registry_credentials;
 pub use identical_build::{IdenticalBuildSettings, REUSED_IMAGE_FROM_DEPLOYMENT_OUTPUT};
+pub(crate) use other_deployments::{describe_taken_over_image, OtherDeployments};
 
 // Generated JavaScript workspace builds need root lockfiles and sibling packages.
 // Existing Dockerfiles return before this helper and keep their selected context.
@@ -194,6 +198,24 @@ fn platform_build_args(
         }
     }
     args
+}
+
+/// The warning a platform built on worker `worker` gets when registry
+/// credentials are configured. Credentials, like build secrets, never leave
+/// the control plane, so the worker pulls `FROM` images anonymously; `None`
+/// when there are none to miss.
+fn worker_registry_credentials_warning(
+    credentials: &temps_deployer::BuildRegistryCredentials,
+    platform: &str,
+    worker: &str,
+) -> Option<String> {
+    (!credentials.is_empty()).then(|| {
+        format!(
+            "[{platform}] Building on worker '{worker}': registry credentials stay on the \
+             control plane, so the worker pulls FROM images anonymously; a private base image \
+             will fail to pull there."
+        )
+    })
 }
 
 /// The variables among `names` that a framework inlines at build time,
@@ -917,6 +939,9 @@ pub struct BuildConfig {
     /// project and deployment built it (`sh.temps.image.*`), so housekeeping
     /// recognises the image after the project's rows are gone.
     pub image_labels: HashMap<String, String>,
+    /// Credentials of the configured Docker registry, which the daemon uses to
+    /// pull a `FROM` image from it. `Debug` names the registries only.
+    pub registry_credentials: temps_deployer::BuildRegistryCredentials,
 }
 
 impl std::fmt::Debug for BuildConfig {
@@ -937,6 +962,7 @@ impl std::fmt::Debug for BuildConfig {
             .field("target_platforms", &self.target_platforms)
             .field("cache_from", &self.cache_from)
             .field("image_labels", &self.image_labels)
+            .field("registry_credentials", &self.registry_credentials)
             .finish()
     }
 }
@@ -951,6 +977,7 @@ impl Default for BuildConfig {
             target_platforms: Vec::new(),
             cache_from: Vec::new(),
             image_labels: HashMap::new(),
+            registry_credentials: Default::default(),
         }
     }
 }
@@ -1121,10 +1148,15 @@ pub struct BuildImageJob {
     /// instead of reaching `ImageBuilder::build_image_with_callback` and
     /// surfacing a raw `BuilderError::DockerUnavailable`.
     local_workloads_enabled: bool,
+    /// Asked about the Dockerfile's base images, for this scope.
+    base_image_gate: (temps_core::WorkloadSources, temps_core::WorkloadSourceScope),
     /// Untrusted CI execution: apply worker secret policy and fail every rejected platform.
     external_build: bool,
     /// Node whose agent owns the produced image; None means the local daemon.
     remote_builder_node_id: Option<i32>,
+    /// That node's name, for build-log lines; `None` when it is unknown or
+    /// the build is local.
+    remote_builder_node_name: Option<String>,
     /// Why this build is not running where the deployment's build location
     /// asked for, written to the build log before the build starts so a
     /// fallback to the control plane is never silent.
@@ -1260,6 +1292,11 @@ impl std::fmt::Debug for BuildImageJob {
 }
 
 impl BuildImageJob {
+    #[cfg(test)]
+    pub(crate) fn registry_credentials(&self) -> &temps_deployer::BuildRegistryCredentials {
+        &self.build_config.registry_credentials
+    }
+
     pub fn new(
         job_id: String,
         download_job_id: String,
@@ -1278,8 +1315,10 @@ impl BuildImageJob {
             preset_config: None,
             registry_mirror_prefix: None,
             local_workloads_enabled: true,
+            base_image_gate: Default::default(),
             external_build: false,
             remote_builder_node_id: None,
+            remote_builder_node_name: None,
             build_location_notice: None,
             control_plane_copy: None,
             worker_build_arg_keys: BTreeSet::new(),
@@ -1307,6 +1346,7 @@ impl BuildImageJob {
         let mut job = self.clone();
         job.image_builder = fallback.control_plane.clone();
         job.remote_builder_node_id = None;
+        job.remote_builder_node_name = None;
         job.control_plane_copy = None;
         job.offload_fallback = None;
         job.build_config.target_platforms = fallback.control_plane_target_platforms.clone();
@@ -1391,6 +1431,28 @@ impl BuildImageJob {
     pub fn with_remote_builder_node_id(mut self, node_id: i32) -> Self {
         self.remote_builder_node_id = Some(node_id);
         self
+    }
+
+    pub fn with_remote_builder_node_name(mut self, node_name: Option<String>) -> Self {
+        self.remote_builder_node_name = node_name;
+        self
+    }
+
+    /// The warning a build on a single worker writes before it starts when
+    /// registry credentials are configured (see
+    /// [`worker_registry_credentials_warning`]). `None` for a build on the
+    /// control plane, which sends the credentials with the build.
+    fn single_worker_registry_credentials_warning(&self, platform: Option<&str>) -> Option<String> {
+        let node_id = self.remote_builder_node_id?;
+        let worker = self
+            .remote_builder_node_name
+            .clone()
+            .unwrap_or_else(|| format!("node {node_id}"));
+        worker_registry_credentials_warning(
+            &self.build_config.registry_credentials,
+            platform.unwrap_or("default platform"),
+            &worker,
+        )
     }
 
     pub fn with_build_location_notice(mut self, notice: Option<String>) -> Self {
@@ -1523,8 +1585,8 @@ impl BuildImageJob {
         )
         .await
         {
-            Ok(super::node_image::NodeImageCopy::AlreadyPresent) => Ok(()),
-            Ok(super::node_image::NodeImageCopy::Transferred) => {
+            Ok(super::node_image::NodeImageCopy::AlreadyPresent(_)) => Ok(()),
+            Ok(super::node_image::NodeImageCopy::Transferred(_)) => {
                 self.log(
                     context,
                     format!(
@@ -2656,6 +2718,27 @@ impl BuildImageJob {
 
         let build_args_buildkit: HashMap<String, String> = buildkit_args.into_iter().collect();
 
+        self.check_base_images(
+            context,
+            &dockerfile_path,
+            &build_args,
+            &build_args_buildkit,
+            &output_secrets.redactor,
+        )
+        .await?;
+
+        // Only the registries this Dockerfile pulls from get their
+        // credentials, so a build that pulls nothing from the configured
+        // registry is never handed its account.
+        let registry_credentials = self
+            .registry_credentials_for_build(
+                context,
+                &dockerfile_path,
+                &build_args,
+                &build_args_buildkit,
+            )
+            .await?;
+
         // Create log callback to stream Docker build output to job logs with structured logging
         let log_service = self.log_service.clone();
         let log_id = self.log_id.clone();
@@ -2705,15 +2788,7 @@ impl BuildImageJob {
 
         // One build per requested platform. The empty case (`None` platform)
         // is the single-architecture path every existing deployment takes.
-        let platforms: Vec<Option<String>> = if self.build_config.target_platforms.is_empty() {
-            vec![None]
-        } else {
-            self.build_config
-                .target_platforms
-                .iter()
-                .map(|p| Some(p.clone()))
-                .collect()
-        };
+        let platforms = self.platforms_in_build_order();
 
         let mut image_tags_by_platform: HashMap<String, String> = HashMap::new();
         let mut primary: Option<temps_deployer::BuildResult> = None;
@@ -2738,12 +2813,23 @@ impl BuildImageJob {
                 )
                 .await?;
             }
+            // A build placed on one worker sends it no registry credentials
+            // either (`BuildRequest.registry_credentials` is `#[serde(skip)]`),
+            // so it is told the same as a per-architecture worker build.
+            if let Some(warning) =
+                self.single_worker_registry_credentials_warning(platform.as_deref())
+            {
+                self.log_with_level(context, LogLevel::Warning, warning)
+                    .await?;
+            }
 
             let build_request = BuildRequest {
+                pull_base_images: self.pulls_base_images(),
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                registry_credentials: registry_credentials.clone(),
                 build_secrets: build_secrets.clone(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -3100,6 +3186,29 @@ impl BuildImageJob {
         })
     }
 
+    /// The platforms this job builds for, as [`platform_build_args`] counts
+    /// them. `None` leaves the platform to the builder.
+    fn platforms_in_build_order(&self) -> Vec<Option<String>> {
+        let requested: Vec<Option<String>> = if self.is_per_architecture_worker_build() {
+            self.platform_builders
+                .iter()
+                .map(|target| Some(target.platform.clone()))
+                .collect()
+        } else {
+            self.build_config
+                .target_platforms
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect()
+        };
+        if requested.is_empty() {
+            vec![None]
+        } else {
+            requested
+        }
+    }
+
     /// One platform of [`Self::build_on_platform_workers`].
     #[allow(clippy::too_many_arguments)]
     async fn build_on_platform_worker(
@@ -3122,12 +3231,27 @@ impl BuildImageJob {
             ),
         )
         .await?;
+        if let Some(warning) = worker_registry_credentials_warning(
+            &self.build_config.registry_credentials,
+            platform,
+            &target.node_name,
+        ) {
+            self.log_with_level(context, LogLevel::Warning, warning)
+                .await?;
+        }
         let request = temps_deployer::BuildRequestWithCallback {
             request: BuildRequest {
+                pull_base_images: self.pulls_base_images(),
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                // Intentionally none: registry credentials, like build
+                // secrets, never leave the control plane
+                // (`BuildRequest.registry_credentials` is `#[serde(skip)]`),
+                // so the worker pulls `FROM` images anonymously. The warning
+                // above tells the user so.
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -3677,8 +3801,10 @@ pub struct BuildImageJobBuilder {
     preset_config: Option<StoredPresetConfig>,
     registry_mirror_prefix: Option<String>,
     local_workloads_enabled: bool,
+    base_image_gate: (temps_core::WorkloadSources, temps_core::WorkloadSourceScope),
     external_build: bool,
     remote_builder_node_id: Option<i32>,
+    remote_builder_node_name: Option<String>,
     build_location_notice: Option<String>,
     control_plane_copy: Option<(Arc<dyn ImageBuilder>, String)>,
     worker_build_arg_keys: BTreeSet<String>,
@@ -3700,8 +3826,10 @@ impl BuildImageJobBuilder {
             preset_config: None,
             registry_mirror_prefix: None,
             local_workloads_enabled: true,
+            base_image_gate: Default::default(),
             external_build: false,
             remote_builder_node_id: None,
+            remote_builder_node_name: None,
             build_location_notice: None,
             control_plane_copy: None,
             worker_build_arg_keys: BTreeSet::new(),
@@ -3752,6 +3880,17 @@ impl BuildImageJobBuilder {
         self
     }
 
+    /// Who is asked whether the build's base images may be used. Without
+    /// this call nobody is.
+    pub fn base_image_gate(
+        mut self,
+        gate: temps_core::WorkloadSources,
+        scope: temps_core::WorkloadSourceScope,
+    ) -> Self {
+        self.base_image_gate = (gate, scope);
+        self
+    }
+
     pub fn external_build(mut self, external: bool) -> Self {
         self.external_build = external;
         self
@@ -3759,6 +3898,13 @@ impl BuildImageJobBuilder {
 
     pub fn remote_builder_node_id(mut self, node_id: i32) -> Self {
         self.remote_builder_node_id = Some(node_id);
+        self
+    }
+
+    /// The name of the node set with [`Self::remote_builder_node_id`], for
+    /// build-log lines.
+    pub fn remote_builder_node_name(mut self, node_name: impl Into<String>) -> Self {
+        self.remote_builder_node_name = Some(node_name.into());
         self
     }
 
@@ -3830,6 +3976,16 @@ impl BuildImageJobBuilder {
         self
     }
 
+    /// Credentials the daemon uses to pull the Dockerfile's `FROM` images
+    /// from the configured Docker registry.
+    pub fn registry_credentials(
+        mut self,
+        registry_credentials: temps_deployer::BuildRegistryCredentials,
+    ) -> Self {
+        self.build_config.registry_credentials = registry_credentials;
+        self
+    }
+
     pub fn log_id(mut self, log_id: String) -> Self {
         self.log_id = Some(log_id);
         self
@@ -3883,8 +4039,11 @@ impl BuildImageJobBuilder {
         job = job.with_registry_mirror_prefix(self.registry_mirror_prefix);
         job = job.with_local_workloads_enabled(self.local_workloads_enabled);
         job.external_build = self.external_build;
+        job.base_image_gate = self.base_image_gate;
         if let Some(node_id) = self.remote_builder_node_id {
-            job = job.with_remote_builder_node_id(node_id);
+            job = job
+                .with_remote_builder_node_id(node_id)
+                .with_remote_builder_node_name(self.remote_builder_node_name);
         }
         job = job
             .with_build_location_notice(self.build_location_notice)
@@ -4080,6 +4239,38 @@ mod tests {
     use temps_deployer::{
         BuildRequest, BuildRequestWithCallback, BuildResult, BuilderError, ImageBuilder,
     };
+
+    /// A platform built on a worker warns that its `FROM` images are pulled
+    /// anonymously only when registry credentials are configured, names the
+    /// platform and the worker, and never shows the credentials.
+    #[test]
+    fn a_worker_build_warns_only_when_registry_credentials_stay_behind() {
+        assert_eq!(
+            worker_registry_credentials_warning(
+                &temps_deployer::BuildRegistryCredentials::default(),
+                "linux/arm64",
+                "arm-worker",
+            ),
+            None
+        );
+        let credentials = temps_deployer::BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            temps_deployer::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some("registry-pw".to_string()),
+                identity_token: None,
+                server_address: None,
+            },
+        )
+        .expect("names a registry");
+        let warning =
+            worker_registry_credentials_warning(&credentials, "linux/arm64", "arm-worker")
+                .expect("credentials are configured");
+        assert!(warning.starts_with("[linux/arm64] Building on worker 'arm-worker'"));
+        assert!(warning.contains("pulls FROM images anonymously"));
+        assert!(!warning.contains("registry-pw"));
+        assert!(!warning.contains("builder"));
+    }
 
     #[test]
     fn nextjs_workspace_context_is_limited_to_generated_workspace_builds() {
@@ -4502,6 +4693,7 @@ mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 
@@ -4874,6 +5066,7 @@ mod tests {
             created: None,
             working_dir: Some("/srv".to_string()),
             config: None,
+            repo_digests: Vec::new(),
         };
         assert_eq!(BuiltImageConfig::from_image_info(&info), None);
 
@@ -5786,6 +5979,149 @@ mod tests {
         assert!(lines.contains("builder-1"), "{lines}");
     }
 
+    fn synthetic_registry_credentials() -> temps_deployer::BuildRegistryCredentials {
+        temps_deployer::BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            temps_deployer::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some("registry-pw".to_string()),
+                identity_token: None,
+                server_address: None,
+            },
+        )
+        .expect("names a registry")
+    }
+
+    /// A build placed on a single worker takes the ordinary build loop, not
+    /// the per-architecture one, and still pulls its `FROM` images
+    /// anonymously there: it warns the same way, naming the platform and the
+    /// worker.
+    #[tokio::test]
+    async fn a_single_worker_build_warns_that_registry_credentials_stay_behind() {
+        let worker = Arc::new(RecordingImageBuilder::default());
+        let (args, public) = planned_build_args(StoredPreset::Vite);
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("app:latest".into())
+            .preset(StoredPreset::Vite)
+            .build_args(args)
+            .worker_build_arg_keys(public)
+            .registry_credentials(synthetic_registry_credentials())
+            .remote_builder_node_id(7)
+            .remote_builder_node_name("builder-1")
+            .target_platforms(vec!["linux/arm64".to_string()])
+            .build(worker.clone())
+            .unwrap();
+        let (_dir, _repo, context, logs) = worker_checkout(VITE_APP);
+
+        let result = job.execute(context).await;
+
+        assert_eq!(worker.builds().len(), 1, "the worker builds the image");
+        let lines = logs.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains(
+                "[linux/arm64] Building on worker 'builder-1': registry credentials stay on \
+                 the control plane"
+            ),
+            "{lines}"
+        );
+        assert!(!lines.contains("registry-pw"), "{lines}");
+        drop(result);
+    }
+
+    /// A control-plane build whose Dockerfile pulls from the configured
+    /// registry sends the credentials with the build, names the registry in
+    /// the build log (never the account or its password), and says nothing
+    /// about anonymous pulls.
+    #[tokio::test]
+    async fn a_control_plane_build_with_registry_credentials_does_not_warn() {
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("app:latest".into())
+            .registry_credentials(synthetic_registry_credentials())
+            .build(builder.clone())
+            .unwrap();
+        let (_dir, _repo, context, logs) = worker_checkout(&[(
+            "Dockerfile",
+            "FROM registry.example.com/team/base:1\nCOPY . /app\n",
+        )]);
+
+        let result = job.execute(context).await;
+
+        assert_eq!(
+            builder.builds().len(),
+            1,
+            "the control plane builds the image"
+        );
+        let request = builder.requests.lock().unwrap()[0].clone();
+        assert_eq!(
+            request
+                .registry_credentials
+                .registries()
+                .collect::<Vec<_>>(),
+            ["registry.example.com"],
+            "a control-plane build pulling from the registry receives its credentials"
+        );
+        // As registry auth for the daemon's pulls, never as a build argument.
+        for (name, value) in request
+            .build_args
+            .iter()
+            .chain(&request.build_args_buildkit)
+        {
+            assert!(
+                !value.contains("registry-pw") && !name.to_ascii_lowercase().contains("registry"),
+                "{name}"
+            );
+        }
+        let lines = logs.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains(
+                "Pulling images from registry.example.com with the configured registry credentials"
+            ),
+            "{lines}"
+        );
+        assert!(!lines.contains("registry-pw"), "{lines}");
+        assert!(!lines.contains("user:builder"), "{lines}");
+        assert!(!lines.contains("pulls FROM images anonymously"), "{lines}");
+        drop(result);
+    }
+
+    /// The registry configured in settings is instance-wide, but a build
+    /// whose Dockerfile pulls nothing from it is not handed its account: a
+    /// generated Dockerfile on public Docker Hub images gets no credentials.
+    #[tokio::test]
+    async fn a_build_that_pulls_nothing_from_the_registry_gets_no_credentials() {
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("app:latest".into())
+            .preset(StoredPreset::Vite)
+            .registry_credentials(synthetic_registry_credentials())
+            .build(builder.clone())
+            .unwrap();
+        let (_dir, _repo, context, logs) = worker_checkout(VITE_APP);
+
+        let result = job.execute(context).await;
+
+        assert_eq!(builder.builds().len(), 1, "the image is built");
+        assert!(
+            builder.requests.lock().unwrap()[0]
+                .registry_credentials
+                .is_empty(),
+            "a build pulling nothing from the configured registry gets no credentials"
+        );
+        let lines = logs.lines.lock().unwrap().join("\n");
+        assert!(
+            !lines.contains("with the configured registry credentials"),
+            "{lines}"
+        );
+        drop(result);
+    }
+
     /// A node with a free slot keeps the build, on its own platform.
     #[tokio::test]
     async fn a_node_with_a_free_slot_keeps_the_build() {
@@ -6552,6 +6888,123 @@ mod tests {
             "RUN |2 API_KEY=*** API_URL=https://api.example.test",
             "only the secret value is masked"
         );
+    }
+
+    /// A refusal repeats the image's name, and a build argument that is a
+    /// secret can be part of it.
+    #[tokio::test]
+    async fn a_refused_base_image_does_not_show_a_secret_build_argument() {
+        let (_dir, repo, context, logs) = worker_checkout(&[(
+            "Dockerfile",
+            "ARG API_KEY\nFROM registry.example.com/$API_KEY/base:1\n",
+        )]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let gate = temps_core::WorkloadSources::gated_by(Arc::new(
+            |_: temps_core::WorkloadSourceScope, sources: &[temps_core::WorkloadSource]| {
+                temps_core::GateDecision::Block {
+                    reason: format!("refused: {sources:?}"),
+                }
+            },
+        ));
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args(vec![("API_KEY".into(), "synthetic-secret-1725".into())])
+            .base_image_gate(gate, Default::default())
+            .build(builder.clone())
+            .unwrap();
+        let error = job.build_image(&repo, &context).await.unwrap_err();
+        assert!(builder.requests.lock().unwrap().is_empty());
+        let log = logs.lines.lock().unwrap().join("\n");
+        for shown in [error.to_string(), log] {
+            assert!(shown.contains("registry.example.com/***/base:1"), "{shown}");
+            assert!(!shown.contains("synthetic-secret-1725"), "{shown}");
+        }
+    }
+
+    /// The check judged names, so a build must get what the registry has under
+    /// them. Without a check nothing changes: a server may have no registry.
+    #[tokio::test]
+    async fn base_images_are_pulled_when_they_are_checked() {
+        let allowed = temps_core::WorkloadSources::gated_by(Arc::new(
+            |_: temps_core::WorkloadSourceScope, _: &[temps_core::WorkloadSource]| {
+                temps_core::GateDecision::Allow
+            },
+        ));
+        for (gate, pulls) in [(allowed, true), (Default::default(), false)] {
+            let (_dir, repo, context, _logs) = worker_checkout(&[("Dockerfile", "FROM node:22\n")]);
+            let builder = Arc::new(RecordingImageBuilder::default());
+            let job = BuildImageJobBuilder::new()
+                .job_id("build".into())
+                .download_job_id("download_repo".into())
+                .image_tag("custom:local".into())
+                .preset(StoredPreset::Dockerfile)
+                .base_image_gate(gate, Default::default())
+                .build(builder.clone())
+                .unwrap();
+            // The recording builder's image is not there to inspect.
+            drop(job.build_image(&repo, &context).await);
+            let requests = builder.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].pull_base_images, pulls);
+        }
+    }
+
+    /// Nor may the server's own log, where the error of a plugin that fails
+    /// goes: it can repeat what it was asked about.
+    #[tokio::test]
+    async fn a_failed_check_does_not_log_a_secret_build_argument() {
+        use crate::services::failure_report_service::tests::{
+            keep_dispatchers_from_being_alone, CapturedLogs,
+        };
+        struct Fails;
+        #[async_trait]
+        impl temps_core::WorkloadSourceGate for Fails {
+            async fn check(
+                &self,
+                _: temps_core::WorkloadSourceScope,
+                sources: &[temps_core::WorkloadSource],
+            ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err(format!("cannot judge {sources:?}").into())
+            }
+        }
+        let (_dir, repo, context, _logs) = worker_checkout(&[(
+            "Dockerfile",
+            "ARG API_KEY\nFROM registry.example.com/$API_KEY/base:1\n",
+        )]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args(vec![("API_KEY".into(), "synthetic-secret-1725".into())])
+            .base_image_gate(
+                temps_core::WorkloadSources::gated_by(Arc::new(Fails)),
+                Default::default(),
+            )
+            .build(builder.clone())
+            .unwrap();
+
+        keep_dispatchers_from_being_alone();
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let capturing = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let outcome = job.build_image(&repo, &context).await;
+        drop(capturing);
+
+        assert!(outcome.is_err());
+        assert!(builder.requests.lock().unwrap().is_empty());
+        let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("registry.example.com/***/base:1"), "{log}");
+        assert!(!log.contains("synthetic-secret-1725"), "{log}");
     }
 
     /// A secret that is not passed as a build argument never makes the builder
@@ -7676,6 +8129,7 @@ mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 

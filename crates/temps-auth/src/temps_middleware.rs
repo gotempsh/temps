@@ -141,9 +141,12 @@ impl AuthMiddleware {
                         || token.starts_with("tkp_")
                         || token.starts_with(crate::apikey_service::AGENT_KEY_PREFIX)
                     {
-                        let lookup =
-                            bounded_lookup(self.api_key_service.validate_api_key_with_scope(token))
-                                .await;
+                        let source = request_source(&req);
+                        let lookup = bounded_lookup(
+                            self.api_key_service
+                                .validate_api_key_with_scope(token, source),
+                        )
+                        .await;
                         match classify_api_key_lookup(lookup) {
                             CredentialLookup::Valid(validated) => {
                                 user = Some(validated.user.clone());
@@ -226,12 +229,16 @@ impl AuthMiddleware {
                     .map(|session_id| (plugin.to_string(), session_id))
                 },
             );
+            let session_use = crate::session_idle::SessionUse::of(req.headers());
             // The session behind the request, and the plugin whose page
             // ticket named it, when a ticket did.
             let mut verified = None;
             if let Some((plugin, session_id)) = page_ticket {
-                let lookup =
-                    bounded_lookup(self.auth_service.verify_session_by_id(session_id)).await;
+                let lookup = bounded_lookup(
+                    self.auth_service
+                        .verify_session_by_id(session_id, session_use),
+                )
+                .await;
                 match classify_session_lookup(lookup) {
                     CredentialLookup::Valid(session) => verified = Some((session, Some(plugin))),
                     // The session ended and the ticket with it. A cookie
@@ -247,9 +254,11 @@ impl AuthMiddleware {
             }
             if verified.is_none() {
                 if let Some(session_token) = &cookie_token {
-                    let lookup =
-                        bounded_lookup(self.auth_service.verify_session_details(session_token))
-                            .await;
+                    let lookup = bounded_lookup(
+                        self.auth_service
+                            .verify_session_details(session_token, session_use),
+                    )
+                    .await;
                     match classify_session_lookup(lookup) {
                         CredentialLookup::Valid(session) => verified = Some((session, None)),
                         CredentialLookup::Rejected => {}
@@ -466,6 +475,18 @@ fn timed_out_reason() -> String {
     )
 }
 
+/// The address a request came from, for a key that lists the networks it
+/// may be used from: the TCP peer, or the client a trusted proxy forwarded
+/// for. `None` when the listener recorded no peer, which such a key is
+/// refused for.
+fn request_source(req: &Request) -> Option<std::net::IpAddr> {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|connect| connect.0);
+    temps_core::client_ip::resolve_client_ip_addr(req.headers(), peer)
+}
+
 fn classify_api_key_lookup<T>(
     lookup: Result<Result<T, crate::apikey_service::ApiKeyServiceError>, LookupTimedOut>,
 ) -> CredentialLookup<T> {
@@ -473,6 +494,9 @@ fn classify_api_key_lookup<T>(
     match lookup {
         Ok(Ok(validated)) => CredentialLookup::Valid(validated),
         Ok(Err(E::DatabaseError(error))) => CredentialLookup::Unavailable(error.to_string()),
+        // Validating a key does not read the limits; if it ever does,
+        // limits that cannot be read say nothing about the key.
+        Ok(Err(E::Limits(error))) => CredentialLookup::Unavailable(error.to_string()),
         // Unknown, inactive, expired or mis-scoped keys, and a key whose
         // stored permissions cannot be read: the key itself is refused.
         Ok(Err(
@@ -483,18 +507,28 @@ fn classify_api_key_lookup<T>(
             | E::InternalServerError(_)
             | E::InvalidName { .. }
             | E::ExpiryInPast { .. }
+            | E::LifetimeTooLong { .. }
+            | E::InvalidAllowedCidr { .. }
+            | E::TooManyAllowedCidrs { .. }
+            | E::SourceNotAllowed { .. }
             | E::PermissionsNeedCustomRole { .. }
             | E::PermissionsImmutable { .. }
             | E::ExpiryRequired { .. }
             | E::OwnerNotFound { .. }
             | E::OwnerInactive { .. }
             | E::OwnerRequiresCustomRole { .. }
+            | E::CallingKeyIssuedByAnother { .. }
+            | E::RotationDropsKeyCreator { .. }
             | E::OwnerPermissionExceeded { .. }
             | E::AgentKeyIssuedFromVault { .. }
             | E::AgentKeyExpiryTooLate { .. }
             | E::AgentKeyLifetimeTooLong { .. }
             | E::AgentKeyRevoked { .. }
-            | E::AgentKeyAdminOnly { .. },
+            | E::AgentKeyAdminOnly { .. }
+            | E::NetworksWidenedByMachine { .. }
+            | E::NetworksWideningUnconfirmed { .. }
+            | E::NetworksExceedCaller { .. }
+            | E::ExpiryExceedsCaller { .. },
         )) => CredentialLookup::Rejected,
         Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
     }
@@ -523,8 +557,9 @@ fn classify_session_lookup<T>(
         Ok(Ok(verified)) => CredentialLookup::Valid(verified),
         Ok(Err(E::DatabaseError { reason })) => CredentialLookup::Unavailable(reason),
         Ok(Err(E::DatabaseConnectionError(reason))) => CredentialLookup::Unavailable(reason),
-        // Session verification only reads two rows; every other variant
-        // (not found, expired, deleted user) means the session is refused.
+        // Every other variant (not found, expired, idle for too long, no
+        // second factor where one is required, deleted user) means the
+        // session is refused.
         Ok(Err(_)) => CredentialLookup::Rejected,
         Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
     }

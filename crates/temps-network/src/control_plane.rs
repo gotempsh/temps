@@ -9,7 +9,7 @@
 //! CLI call the same idempotent entry point.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +22,9 @@ use temps_entities::network_config;
 use thiserror::Error;
 use tracing::{error, info, warn};
 
-use crate::allocator::{AllocatorError, PostgresAllocator};
+use crate::allocator::{
+    AllocatorError, ControlPlaneReservation, NodeAllocPersisted, PostgresAllocator,
+};
 use crate::overlay_routes::RouteSweep;
 use crate::{NetworkConfig, NetworkError, NetworkManager, NodeAlloc, Peer, Transport};
 
@@ -102,6 +104,9 @@ pub struct ControlPlaneOverlay {
     /// The control plane's end of the managed WireGuard mesh, when that is
     /// the underlay; the reconciler keeps its peers in step with the cluster.
     mesh: Option<MeshEnd>,
+    /// Where the mesh key is, while the mesh is off: the reconciler takes back
+    /// what was opened for the mesh until that worked.
+    mesh_off_key_dir: Option<PathBuf>,
 }
 
 /// What the control plane needs to (re)create its mesh interface.
@@ -173,6 +178,7 @@ impl ControlPlaneOverlay {
         let config = self.config.clone();
         let alloc = self.alloc.clone();
         let mesh = self.mesh.clone();
+        let mesh_off_key_dir = self.mesh_off_key_dir.clone();
         tokio::spawn(async move {
             let allocator = PostgresAllocator::new(db.clone());
             let mut tick: u32 = 0;
@@ -222,9 +228,13 @@ impl ControlPlaneOverlay {
                 }
                 // WireGuard first: a new node's VXLAN peer is useless until
                 // its tunnel exists.
-                if let Some(end) = &mesh {
-                    rebootstrap |= tend_mesh(end, &db).await;
-                }
+                rebootstrap |= mesh_tick(
+                    mesh.as_ref(),
+                    mesh_off_key_dir.as_deref(),
+                    &db,
+                    crate::mesh_host_access::remove,
+                )
+                .await;
                 match allocator.control_plane_peer_list().await {
                     Ok(peers) => {
                         let peers: Vec<_> = peers
@@ -304,6 +314,29 @@ fn transport_changed(built: &Transport, stored: &network_config::Model) -> bool 
     }
 }
 
+/// The mesh's part of one overlay tick. On: [`tend_mesh`]. Off: `remove`, given
+/// the mesh key's directory, takes back what was opened for the mesh in the
+/// host firewall, on every tick because an earlier attempt may have failed.
+async fn mesh_tick<'a, F, Fut>(
+    mesh: Option<&MeshEnd>,
+    mesh_off_key_dir: Option<&'a Path>,
+    db: &DatabaseConnection,
+    remove: F,
+) -> bool
+where
+    F: FnOnce(&'a Path) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    match (mesh, mesh_off_key_dir) {
+        (Some(end), _) => tend_mesh(end, db).await,
+        (None, Some(key_dir)) => {
+            remove(key_dir).await;
+            false
+        }
+        (None, None) => false,
+    }
+}
+
 /// One reconcile tick for the control plane's mesh end: lockdown, then
 /// peers, recreating the interface when it is gone. Returns whether the
 /// interface was recreated or reconfigured.
@@ -325,7 +358,7 @@ async fn tend_mesh(end: &MeshEnd, db: &DatabaseConnection) -> bool {
 async fn ensure_mesh_host_access(end: &MeshEnd, relay: bool) {
     match crate::mesh_host_access::MeshHostAccess::new(end.interface.address, &end.lockdown(relay))
     {
-        Ok(access) => crate::mesh_host_access::ensure(Some(&access)).await,
+        Ok(access) => crate::mesh_host_access::ensure(&access).await,
         Err(error) => warn!(
             error = %error,
             address = %end.interface.address,
@@ -451,7 +484,7 @@ pub async fn setup_mesh_only(
 ) -> Result<Option<ControlPlaneMesh>, ControlPlaneSetupError> {
     let Some(settings) = crate::mesh::load_settings(db).await? else {
         // Mesh off: take back what was opened for it in the host firewall.
-        crate::mesh_host_access::ensure(None).await;
+        crate::mesh_host_access::remove(mesh_key_dir).await;
         return Ok(None);
     };
     let end = setup_mesh(
@@ -584,7 +617,12 @@ async fn reconcile_mesh_peers(db: &DatabaseConnection) -> Result<(), ControlPlan
 /// changed while it was being set up (turned off, or on again with another
 /// pool or port), nothing is published: the reconciler notices the change
 /// and sets the end up again for the new settings.
-async fn publish_end(db: &DatabaseConnection, end: &MeshEnd) -> Result<(), ControlPlaneSetupError> {
+///
+/// Returns whether it was published.
+async fn publish_end(
+    db: &DatabaseConnection,
+    end: &MeshEnd,
+) -> Result<bool, ControlPlaneSetupError> {
     let published =
         crate::mesh::publish_control_plane(db, end.key.public_key(), end.endpoint, &end.settings)
             .await?;
@@ -596,7 +634,7 @@ async fn publish_end(db: &DatabaseConnection, end: &MeshEnd) -> Result<(), Contr
              not publishing it, the end is set up again for the current settings"
         );
     }
-    Ok(())
+    Ok(published)
 }
 
 async fn setup_mesh(
@@ -680,12 +718,50 @@ async fn setup_mesh(
     Ok(end)
 }
 
-/// `mesh_key_dir` holds the control plane's WireGuard private key; it is only
-/// read when `network_config.wireguard_enabled` is set.
-/// `underlay_address` is the operator's `--private-address` (or the persisted
-/// underlay); it may only be absent while the mesh is on, whose address is
-/// then the underlay. `advertised_endpoint` is its `--wg-endpoint`, the
-/// WireGuard endpoint published for workers when set (see [`setup_mesh`]).
+/// What one [`setup_reporting`] run saved in the database and left there,
+/// also when it then failed. Unlike the stored configuration, it never shows
+/// what another setup saved meanwhile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedControlPlane {
+    /// The addresses it reserved.
+    pub reserved: Option<NodeAllocPersisted>,
+    /// The WireGuard endpoint it published for workers.
+    pub published_endpoint: Option<SocketAddr>,
+}
+
+/// Settle the reservation of a setup that failed: release it, unless the host
+/// may already have been changed for it or it was serving before.
+///
+/// Public for the database test only.
+#[doc(hidden)]
+pub async fn settle_failed_setup(
+    allocator: &PostgresAllocator,
+    reservation: &ControlPlaneReservation,
+    privileged_setup_started: bool,
+    saved: &mut SavedControlPlane,
+) -> Result<(), AllocatorError> {
+    if reservation.was_ready || privileged_setup_started {
+        return Ok(());
+    }
+    // Route/Docker collision checks happen before privileged mutation. Their
+    // failure can safely release this exact unpublished generation so the
+    // operator may choose a corrected pool. Once mutation starts, retain the
+    // reservation and rely on idempotent retry: teardown here could destroy a
+    // newer concurrent attempt's healthy overlay.
+    match allocator
+        .release_unready_control_plane_reservation(reservation)
+        .await
+    {
+        // Released, or replaced by a newer setup: nothing of it is left.
+        Ok(()) | Err(AllocatorError::SupersededControlPlaneSetup { .. }) => {
+            saved.reserved = None;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// [`setup_reporting`] for a caller that does not need to know what was saved.
 pub async fn setup(
     db: Arc<DatabaseConnection>,
     docker: &Docker,
@@ -693,6 +769,35 @@ pub async fn setup(
     advertised_endpoint: Option<&str>,
     underlay_device: Option<&str>,
     mesh_key_dir: Option<&Path>,
+) -> Result<ControlPlaneOverlay, ControlPlaneSetupError> {
+    setup_reporting(
+        db,
+        docker,
+        underlay_address,
+        advertised_endpoint,
+        underlay_device,
+        mesh_key_dir,
+        &mut SavedControlPlane::default(),
+    )
+    .await
+}
+
+/// `mesh_key_dir` holds the control plane's WireGuard private key; it is only
+/// read when `network_config.wireguard_enabled` is set.
+/// `underlay_address` is the operator's `--private-address` (or the persisted
+/// underlay); it may only be absent while the mesh is on, whose address is
+/// then the underlay. `advertised_endpoint` is its `--wg-endpoint`, the
+/// WireGuard endpoint published for workers when set (see [`setup_mesh`]).
+/// `saved` is kept up to date with what this run stored, so it is right on
+/// failure too.
+pub async fn setup_reporting(
+    db: Arc<DatabaseConnection>,
+    docker: &Docker,
+    underlay_address: Option<&str>,
+    advertised_endpoint: Option<&str>,
+    underlay_device: Option<&str>,
+    mesh_key_dir: Option<&Path>,
+    saved: &mut SavedControlPlane,
 ) -> Result<ControlPlaneOverlay, ControlPlaneSetupError> {
     let mesh_settings = crate::mesh::load_settings(db.as_ref()).await?;
     let mut mesh_end = None;
@@ -713,7 +818,9 @@ pub async fn setup(
         }
         None => {
             // Mesh off: take back what was opened for it in the host firewall.
-            crate::mesh_host_access::ensure(None).await;
+            if let Some(key_dir) = mesh_key_dir {
+                crate::mesh_host_access::remove(key_dir).await;
+            }
             let underlay_address = underlay_address.unwrap_or_default();
             let address: IpAddr =
                 underlay_address
@@ -750,6 +857,7 @@ pub async fn setup(
     let reservation = allocator
         .ensure_control_plane_reservation(underlay_address)
         .await?;
+    saved.reserved = Some(reservation.alloc.clone());
     // Release the advisory lock and the connection-pool slot before the slow
     // privileged I/O begins. The generation counter in the reservation now
     // acts as the serialization backstop.
@@ -858,26 +966,14 @@ pub async fn setup(
             // Only now tell workers the mesh has a hub: a setup that failed
             // above must never move them onto it.
             if let Some(end) = &mesh_end {
-                publish_end(db.as_ref(), end).await?;
+                if publish_end(db.as_ref(), end).await? {
+                    saved.published_endpoint = end.endpoint;
+                }
             }
             Ok(overlay)
         }
         Err(setup_error) => {
-            if !reservation.was_ready && !privileged_setup_started {
-                // Route/Docker collision checks happen before privileged
-                // mutation. Their failure can safely release this exact
-                // unpublished generation so the operator may choose a
-                // corrected pool. Once mutation starts, retain the
-                // reservation and rely on idempotent retry: teardown here
-                // could destroy a newer concurrent attempt's healthy overlay.
-                match allocator
-                    .release_unready_control_plane_reservation(&reservation)
-                    .await
-                {
-                    Ok(()) | Err(AllocatorError::SupersededControlPlaneSetup { .. }) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            settle_failed_setup(&allocator, &reservation, privileged_setup_started, saved).await?;
             Err(setup_error)
         }
     };
@@ -894,6 +990,9 @@ pub async fn setup(
         config,
         manager,
         docker: docker.clone(),
+        mesh_off_key_dir: mesh_key_dir
+            .filter(|_| mesh_end.is_none())
+            .map(Path::to_path_buf),
         mesh: mesh_end,
     })
 }
@@ -1150,6 +1249,27 @@ mod tests {
             .append_query_results([Vec::<temps_entities::network_config::Model>::new()])
             .into_connection();
         assert!(!is_hub(&empty).await);
+    }
+
+    /// A clean-up that iptables refused at first works once the operator has
+    /// fixed that, without a restart: every tick asks for it again.
+    #[tokio::test]
+    async fn every_overlay_tick_with_the_mesh_off_removes_its_firewall_rules() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let removed = std::sync::Mutex::new(Vec::new());
+        let remove = |key_dir: &Path| {
+            removed.lock().unwrap().push(key_dir.to_path_buf());
+            std::future::ready(())
+        };
+        let key_dir = Path::new("/data/wireguard");
+        for _ in 0..2 {
+            // Nothing was rebuilt, so the overlay is not set up again.
+            assert!(!mesh_tick(None, Some(key_dir), &db, remove).await);
+        }
+        assert_eq!(*removed.lock().unwrap(), [key_dir, key_dir]);
+        // Nowhere to read whether this node was ever on the mesh.
+        assert!(!mesh_tick(None, None, &db, remove).await);
+        assert_eq!(removed.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

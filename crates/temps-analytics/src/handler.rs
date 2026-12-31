@@ -1798,45 +1798,6 @@ pub struct ActiveVisitorsQuery {
     pub window_minutes: Option<i32>,
 }
 
-/// Get count of active visitors
-#[utoipa::path(
-    tag = "Analytics",
-    get,
-    path = "/analytics/active-visitors/count",
-    params(
-        ("project_id" = i32, Query, description = "Project ID"),
-        ("environment_id" = Option<i32>, Query, description = "Environment ID (optional)"),
-        ("deployment_id" = Option<i32>, Query, description = "Deployment ID (optional)")
-    ),
-    responses(
-        (status = 200, description = "Successfully retrieved active visitors count", body = i64),
-        (status = 400, description = "Invalid parameters or project not found"),
-        (status = 500, description = "Internal server error")
-    ),
-    security(
-        ("bearer_auth" = [])
-    )
-)]
-pub async fn get_active_visitors_count(
-    RequireAuth(auth): RequireAuth,
-    State(app_state): State<Arc<AppState>>,
-    Query(query): Query<ActiveVisitorsQuery>,
-) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, AnalyticsRead);
-    project_scope_guard!(auth, query.project_id);
-    project_access_guard!(auth, query.project_id, app_state.project_access_checker);
-
-    let project_id = query.project_id;
-    match app_state
-        .analytics_service
-        .get_active_visitors_count(project_id, query.environment_id, query.deployment_id)
-        .await
-    {
-        Ok(count) => Ok(Json(count)),
-        Err(e) => Err(handle_analytics_error(e)),
-    }
-}
-
 /// Get detailed active visitors
 #[utoipa::path(
     tag = "Analytics",

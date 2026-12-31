@@ -16,13 +16,13 @@ use axum::{
 use bytes::Bytes;
 use futures::TryStreamExt;
 use std::collections::HashMap;
-use temps_authz::{permission_guard, project_scope_guard, RequireAuth};
+use temps_authz::{permission_guard, project_permission_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::RequestMetadata;
 use temps_providers::externalsvc::{ExternalService, ServiceType};
 use temps_providers::managed_names::{
-    enable_failure_problem, get_managed_service, ManagedContainerNameSettings, ManagedServiceKind,
-    UpdateManagedContainerName,
+    enable_failure_problem, get_managed_service, update_failure_problem,
+    ManagedContainerNameSettings, ManagedServiceKind, UpdateManagedContainerName,
 };
 use temps_providers::{CreateExternalServiceRequest, UpdateExternalServiceRequest};
 use tracing::{error, info};
@@ -36,15 +36,17 @@ use super::audit::{
 use super::types::*;
 use crate::services::{ListOptions, PutOptions};
 
-/// Extract project_id from request or authentication context
+/// The project a request is for, from the request or authentication context
+///
+/// Says nothing about what the caller may do there: every handler follows it
+/// with `project_permission_guard!`, or reads through [`extract_project_id`].
 ///
 /// Priority:
 /// 1. Deployment tokens: Use project_id from token (request value ignored for security)
 /// 2. API keys/sessions: Use project_id from request (required)
-async fn extract_project_id(
+fn requested_project_id(
     auth: &temps_authz::AuthContext,
     request_project_id: Option<i32>,
-    project_access_checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 ) -> Result<i32, Problem> {
     // For deployment tokens, always use the token's project_id (security: prevent access to other projects)
     if let Some(token_project_id) = auth.project_id() {
@@ -52,11 +54,21 @@ async fn extract_project_id(
     }
 
     // For API keys and sessions, require project_id in the request
-    let project_id = request_project_id.ok_or_else(|| {
+    request_project_id.ok_or_else(|| {
         temps_core::problemdetails::new(StatusCode::BAD_REQUEST)
             .with_title("Project ID Required")
             .with_detail("The 'project_id' field is required for API key or session authentication")
-    })?;
+    })
+}
+
+/// [`requested_project_id`], for a caller who may open that project. Enough to
+/// read; a change also depends on the caller's role in the project.
+async fn extract_project_id(
+    auth: &temps_authz::AuthContext,
+    request_project_id: Option<i32>,
+    project_access_checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+) -> Result<i32, Problem> {
+    let project_id = requested_project_id(auth, request_project_id)?;
 
     // Confine session/API-key callers to projects they may access; see the KV
     // handler for the full rationale. No-op in plain OSS, enforced when a
@@ -179,11 +191,9 @@ async fn blob_put(
     Query(query): Query<PutBlobQuery>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, BlobWrite);
-
     // Get project ID from query or auth context
-    let project_id =
-        extract_project_id(&auth, query.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, query.project_id)?;
+    project_permission_guard!(auth, BlobWrite, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     // Use pathname from query or default
@@ -219,10 +229,8 @@ async fn blob_delete(
     State(state): State<Arc<BlobAppState>>,
     Json(request): Json<DeleteBlobRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, BlobDelete);
-
-    let project_id =
-        extract_project_id(&auth, request.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, request.project_id)?;
+    project_permission_guard!(auth, BlobDelete, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     let deleted = state
@@ -293,11 +301,9 @@ async fn blob_copy(
     State(state): State<Arc<BlobAppState>>,
     Json(request): Json<CopyBlobRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, BlobRead);
-    permission_guard!(auth, BlobWrite);
-
-    let project_id =
-        extract_project_id(&auth, request.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, request.project_id)?;
+    project_permission_guard!(auth, BlobRead, project_id, state.project_access_checker);
+    project_permission_guard!(auth, BlobWrite, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     // Extract pathname from URL (handles both full URLs and relative paths)
@@ -801,6 +807,7 @@ pub async fn blob_enable(
         (status = 200, description = "Blob service updated", body = UpdateBlobResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Blob service not enabled"),
+        (status = 409, description = "The service runs on a worker node and the change needs a new container; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -873,9 +880,7 @@ pub async fn blob_update(
         .await
         .map_err(|e| {
             error!("Failed to update Blob service: {}", e);
-            temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Failed to Update Blob Service")
-                .with_detail(format!("Could not update S3/Blob service: {}", e))
+            update_failure_problem(ManagedServiceKind::Blob, &e)
         })?;
 
     // Get updated docker image from service details

@@ -114,3 +114,87 @@ test('preserves an unsaved choice across navigation and shows save errors inline
   expect(await second.findByText('The service is busy')).toBeTruthy()
   expect(toggle.getAttribute('aria-checked')).toBe('true')
 })
+
+test('checks the databases only when asked and shows what blocks the switch', async () => {
+  const database = {
+    service_id: 4,
+    service_name: 'main-db',
+    environment: 'production',
+    reasons: [],
+    objects: 0,
+    administrator_extensions: [],
+  }
+  const api = mockApi({
+    [`GET ${PATH}`]: () => jsonResponse({ enabled: false }),
+    [`GET ${PATH}/preview`]: () =>
+      jsonResponse({
+        databases: [
+          { ...database, database: 'shop', outcome: 'ready', objects: 7 },
+          {
+            ...database,
+            database: 'shared',
+            outcome: 'blocked',
+            reasons: ['The database is also linked to another project'],
+          },
+        ],
+        truncated: false,
+      }),
+  })
+  const screen = renderSettings('admin')
+  const toggle = await screen.findByRole('switch', { name: LABEL })
+  expect(screen.queryByRole('button', { name: 'Check databases' })).toBeNull()
+  fireEvent.click(toggle)
+  const check = await screen.findByRole('button', { name: 'Check databases' })
+  expect(api.called('GET', `${PATH}/preview`)).toBe(false)
+  fireEvent.click(check)
+  expect(await screen.findByText('7 objects change owner')).toBeTruthy()
+  expect(screen.getByText('Blocked')).toBeTruthy()
+  expect(
+    screen.getByText('The database is also linked to another project')
+  ).toBeTruthy()
+  expect(api.called('PUT', PATH)).toBe(false)
+})
+
+test('every check asks the server again, also after the switch was off', async () => {
+  let checks = 0
+  mockApi({
+    [`GET ${PATH}`]: () => jsonResponse({ enabled: false }),
+    [`GET ${PATH}/preview`]: () => {
+      checks += 1
+      return jsonResponse({
+        databases: [
+          {
+            service_id: 4,
+            service_name: 'main-db',
+            environment: null,
+            database: `answer-${checks}`,
+            outcome: 'new',
+            reasons: [],
+            objects: 0,
+            administrator_extensions: [],
+          },
+        ],
+        truncated: false,
+      })
+    },
+  })
+  const screen = renderSettings('admin')
+  const toggle = await screen.findByRole('switch', { name: LABEL })
+  const check = async () =>
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Check databases' })
+    )
+
+  fireEvent.click(toggle)
+  await check()
+  expect(await screen.findByText('answer-1')).toBeTruthy()
+  await check()
+  expect(await screen.findByText('answer-2')).toBeTruthy()
+
+  fireEvent.click(toggle)
+  await waitFor(() => expect(screen.queryByText('answer-2')).toBeNull())
+  fireEvent.click(toggle)
+  await check()
+  expect(await screen.findByText('answer-3')).toBeTruthy()
+  expect(checks).toBe(3)
+})

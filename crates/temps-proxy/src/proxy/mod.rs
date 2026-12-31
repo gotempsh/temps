@@ -222,8 +222,10 @@ use policy::{evaluate_request_policy, AccessRequest, IP_DENY_LOG_LIMITER};
 pub(crate) use policy::{legacy_ip_gate_denies, normalize_client_ip};
 use security_headers::{mark_served_by_proxy, strip_proxy_owned_response_headers};
 use temps_core::probe_auth::ResponseSource;
+pub use timeouts::CONSOLE_POOL_IDLE_TIMEOUT;
 use timeouts::{
-    control_plane_address, resolve_customer_io_timeout, upstream_io_timeout, TimeoutTrafficKind,
+    resolve_customer_io_timeout, upstream_idle_timeout, upstream_io_timeout, ControlPlaneAddresses,
+    TimeoutTrafficKind,
 };
 use visitor::{get_session_cookie_name, get_visitor_cookie_name};
 pub use visitor::{SESSION_ID_COOKIE, VISITOR_ID_COOKIE};
@@ -686,6 +688,8 @@ impl ProxyContext {
 /// Main load balancer proxy implementation using traits
 pub struct LoadBalancer {
     upstream_resolver: Arc<dyn UpstreamResolver>,
+    /// Which peers are this instance's console.
+    control_plane: ControlPlaneAddresses,
     proxy_log_handle: ProxyLogBatchHandle,
     tracking_handle: TrackingBatchHandle,
     project_context_resolver: Arc<dyn ProjectContextResolver>,
@@ -1042,6 +1046,10 @@ impl LoadBalancer {
         disable_https_redirect: bool,
     ) -> Self {
         Self {
+            control_plane: ControlPlaneAddresses::resolve(
+                upstream_resolver.console_address(),
+                upstream_resolver.console_ingress_address(),
+            ),
             upstream_resolver,
             proxy_log_handle,
             tracking_handle,
@@ -1293,6 +1301,16 @@ impl LoadBalancer {
         )
     }
 
+    /// Whether the request carries the mark of a probe that wants a visitor's
+    /// route. Anyone can send it: it counts only on a request
+    /// [`Self::authenticated_probe`] accepts.
+    fn asks_as_visitor(session: &PingoraSession) -> bool {
+        session
+            .req_header()
+            .headers
+            .contains_key(temps_core::probe_auth::AS_VISITOR_HEADER)
+    }
+
     fn expose_probe_markers(&self, session: &PingoraSession) -> bool {
         self.expose_platform_identity() || self.authenticated_probe(session)
     }
@@ -1344,8 +1362,7 @@ impl LoadBalancer {
         let Some(upstream) = ctx.upstream_host.as_deref() else {
             return ResponseSource::Platform;
         };
-        let console = upstream == self.upstream_resolver.console_address()
-            || self.upstream_resolver.console_ingress_address() == Some(upstream)
+        let console = self.control_plane.contains(upstream)
             || (ctx.project.is_none() && crate::services::is_internal_dns_sync_path(&ctx.path));
         if !console && ctx.preview_route.is_none() {
             return ResponseSource::Application;
@@ -1724,7 +1741,9 @@ impl LoadBalancer {
     }
 
     fn traffic_classification(path: &str, user_agent: &str) -> (&'static str, bool) {
-        if user_agent.starts_with("Temps-Status-Monitor/") {
+        if user_agent.starts_with("Temps-Status-Monitor/")
+            || user_agent.starts_with("Temps-Reachability/")
+        {
             ("temps_monitor", true)
         } else if path.starts_with(ROUTE_PREFIX_TEMPS) {
             ("proxy", true)
@@ -2919,6 +2938,201 @@ fn resolve_client_fingerprint_with_proxy_trust(
         Some(_) | None => (direct, Ja4Source::Direct),
     };
     ClientFingerprint { ja4, source }
+}
+
+impl LoadBalancer {
+    /// What `early_request_filter` does once it knows the client address.
+    ///
+    /// Nothing here looks at the `Host` header: the instance block list is
+    /// answered from the client address alone, so it covers the console and
+    /// its API exactly as it covers an application.
+    async fn early_filter_for_client(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+        client_ip: String,
+    ) -> Result<()> {
+        ctx.ip_address = Some(client_ip.clone());
+
+        // Extract user-agent FIRST (needed for TLS fingerprinting)
+        ctx.user_agent = session
+            .req_header()
+            .headers
+            .get("user-agent")
+            .map(|h| h.to_str().unwrap_or_default().to_string())
+            .unwrap_or_default();
+
+        // Extract TLS fingerprint AFTER IP and user-agent are set
+        self.extract_tls_info(session, ctx);
+
+        // Get the request path early to check if this is a CAPTCHA/WASM request
+        let path = session.req_header().uri.path();
+
+        // The solver files bypass IP access control: the challenge page needs them.
+        let is_wasm_request = path == temps_shield::assets::SOLVER_JS_PATH
+            || path == temps_shield::assets::SOLVER_WASM_PATH
+            || path == temps_shield::assets::NEUTRAL_SOLVER_JS_PATH
+            || path == temps_shield::assets::NEUTRAL_SOLVER_WASM_PATH;
+
+        // Check if IP is blocked - this happens at infrastructure level before any processing
+        // WASM routes bypass this check since they're needed for challenge solving
+        if !is_wasm_request {
+            match self.ip_access_control_service.is_blocked(&client_ip).await {
+                Ok(is_blocked) => {
+                    if is_blocked {
+                        warn!("Blocked request from IP: {}", client_ip);
+
+                        // Return 403 Forbidden immediately
+                        let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
+                        response.insert_header("Content-Type", "text/plain")?;
+                        response.insert_header("X-Blocked-Reason", "IP address blocked")?;
+                        self.mark_response_source(
+                            session,
+                            &mut response,
+                            ResponseSource::AccessRules,
+                        )?;
+
+                        session
+                            .write_response_header(Box::new(response), true)
+                            .await?;
+                        session
+                            .write_response_body(
+                                Some(Bytes::from("Access denied: IP address blocked")),
+                                true,
+                            )
+                            .await?;
+
+                        // Return error to stop request processing
+                        return Err(Error::because(
+                            pingora::ErrorType::HTTPStatus(403),
+                            "IP address blocked",
+                            pingora_core::Error::new(pingora::ErrorType::HTTPStatus(403)),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // Log error but don't block request if IP check fails
+                    error!("Failed to check IP access control for {}: {}", client_ip, e);
+                }
+            }
+        }
+
+        // Check if client accepts SSE (Server-Sent Events)
+        let accepts_sse = session
+            .req_header()
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(|accept| accept.contains("text/event-stream"))
+            .unwrap_or(false);
+        let is_chunked = session
+            .req_header()
+            .headers
+            .get("transfer-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(|transfer_encoding| transfer_encoding.to_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        // Check if this is a WebSocket upgrade request
+        let is_websocket_upgrade = session
+            .req_header()
+            .headers
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .map(|upgrade| upgrade.to_lowercase().contains("websocket"))
+            .unwrap_or(false);
+
+        // Check if the request path suggests it might return streaming data
+        let req_path = session.req_header().uri.path().to_string();
+        let is_streaming_path = req_path.starts_with("/api/")
+            || req_path.contains("/stream")
+            || req_path.contains("/events")
+            || req_path.contains("/logs")
+            || req_path.contains("/webhook");
+
+        // Compressed bodies are streamed with chunked transfer encoding, which
+        // an HTTP/1.0 client cannot parse.
+        let is_http10_client = matches!(
+            session.req_header().version,
+            pingora_http::Version::HTTP_09 | pingora_http::Version::HTTP_10
+        );
+        let compression_disabled = accepts_sse
+            || is_websocket_upgrade
+            || is_chunked
+            || is_streaming_path
+            || is_http10_client;
+        if compression_disabled {
+            // Disable compression for SSE/WebSocket/streaming paths
+            // compression requires buffering which breaks streaming responses
+            session.upstream_compression.adjust_level(0);
+            debug!(
+                "Disabling compression for: sse={}, ws={}, chunked={}, path={}",
+                accepts_sse, is_websocket_upgrade, is_chunked, req_path
+            );
+
+            if accepts_sse {
+                ctx.is_sse = true;
+                debug!("SSE request detected, disabling compression for streaming");
+            }
+
+            if is_websocket_upgrade {
+                ctx.is_websocket = true;
+                debug!("WebSocket upgrade detected, disabling compression for streaming");
+            }
+
+            if is_streaming_path {
+                debug!(
+                    "Streaming path detected: {}, disabling compression",
+                    req_path
+                );
+            }
+        } else {
+            // Enable compression for normal requests
+            session
+                .upstream_compression
+                .adjust_level(RESPONSE_COMPRESSION_LEVEL);
+        }
+
+        // Detect whether the client prefers a Markdown response.
+        // We check for `text/markdown` in the Accept header (case-insensitive substring match
+        // is sufficient — quality values and ordering are intentionally ignored here because
+        // we only convert when the client explicitly lists `text/markdown`, not as a fallback).
+        let wants_markdown = session
+            .req_header()
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(|accept| {
+                accept
+                    .split(',')
+                    .any(|part| part.trim().to_lowercase().starts_with("text/markdown"))
+            })
+            .unwrap_or(false);
+
+        if wants_markdown {
+            // Markdown conversion requires buffering the full body, which is incompatible
+            // with streaming responses. Guard here: if early_request_filter already detected
+            // SSE or WebSocket we must not buffer.
+            if !ctx.is_sse && !ctx.is_websocket {
+                ctx.wants_markdown = true;
+                if !compression_disabled {
+                    ctx.markdown_fallback_accept_encoding =
+                        compression::accept_encoding(session.req_header())
+                            .and_then(|value| String::from_utf8(value.into_owned()).ok());
+                }
+                // Don't compress the response ourselves, and ask the upstream
+                // not to either, so the body filter receives raw HTML.
+                session.upstream_compression.adjust_level(0);
+                request_identity_encoding_for_markdown(session.req_header_mut());
+                debug!("Client requested text/markdown — enabling HTML-to-Markdown conversion");
+            } else {
+                debug!(
+                    "Client requested text/markdown but response is streaming (SSE/WS) — ignoring"
+                );
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl LoadBalancer {
@@ -4218,186 +4432,7 @@ impl ProxyHttp for LoadBalancer {
             self.trust_loopback_forwarded_ip.load(Ordering::Relaxed),
         )
         .unwrap_or_else(|| "unknown".to_string());
-        ctx.ip_address = Some(client_ip.clone());
-
-        // Extract user-agent FIRST (needed for TLS fingerprinting)
-        ctx.user_agent = session
-            .req_header()
-            .headers
-            .get("user-agent")
-            .map(|h| h.to_str().unwrap_or_default().to_string())
-            .unwrap_or_default();
-
-        // Extract TLS fingerprint AFTER IP and user-agent are set
-        self.extract_tls_info(session, ctx);
-
-        // Get the request path early to check if this is a CAPTCHA/WASM request
-        let path = session.req_header().uri.path();
-
-        // The solver files bypass IP access control: the challenge page needs them.
-        let is_wasm_request = path == temps_shield::assets::SOLVER_JS_PATH
-            || path == temps_shield::assets::SOLVER_WASM_PATH
-            || path == temps_shield::assets::NEUTRAL_SOLVER_JS_PATH
-            || path == temps_shield::assets::NEUTRAL_SOLVER_WASM_PATH;
-
-        // Check if IP is blocked - this happens at infrastructure level before any processing
-        // WASM routes bypass this check since they're needed for challenge solving
-        if !is_wasm_request {
-            match self.ip_access_control_service.is_blocked(&client_ip).await {
-                Ok(is_blocked) => {
-                    if is_blocked {
-                        warn!("Blocked request from IP: {}", client_ip);
-
-                        // Return 403 Forbidden immediately
-                        let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
-                        response.insert_header("Content-Type", "text/plain")?;
-                        response.insert_header("X-Blocked-Reason", "IP address blocked")?;
-                        self.mark_response_source(
-                            session,
-                            &mut response,
-                            ResponseSource::AccessRules,
-                        )?;
-
-                        session
-                            .write_response_header(Box::new(response), true)
-                            .await?;
-                        session
-                            .write_response_body(
-                                Some(Bytes::from("Access denied: IP address blocked")),
-                                true,
-                            )
-                            .await?;
-
-                        // Return error to stop request processing
-                        return Err(Error::because(
-                            pingora::ErrorType::HTTPStatus(403),
-                            "IP address blocked",
-                            pingora_core::Error::new(pingora::ErrorType::HTTPStatus(403)),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    // Log error but don't block request if IP check fails
-                    error!("Failed to check IP access control for {}: {}", client_ip, e);
-                }
-            }
-        }
-
-        // Check if client accepts SSE (Server-Sent Events)
-        let accepts_sse = session
-            .req_header()
-            .headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .map(|accept| accept.contains("text/event-stream"))
-            .unwrap_or(false);
-        let is_chunked = session
-            .req_header()
-            .headers
-            .get("transfer-encoding")
-            .and_then(|v| v.to_str().ok())
-            .map(|transfer_encoding| transfer_encoding.to_lowercase().contains("chunked"))
-            .unwrap_or(false);
-        // Check if this is a WebSocket upgrade request
-        let is_websocket_upgrade = session
-            .req_header()
-            .headers
-            .get("upgrade")
-            .and_then(|v| v.to_str().ok())
-            .map(|upgrade| upgrade.to_lowercase().contains("websocket"))
-            .unwrap_or(false);
-
-        // Check if the request path suggests it might return streaming data
-        let req_path = session.req_header().uri.path().to_string();
-        let is_streaming_path = req_path.starts_with("/api/")
-            || req_path.contains("/stream")
-            || req_path.contains("/events")
-            || req_path.contains("/logs")
-            || req_path.contains("/webhook");
-
-        // Compressed bodies are streamed with chunked transfer encoding, which
-        // an HTTP/1.0 client cannot parse.
-        let is_http10_client = matches!(
-            session.req_header().version,
-            pingora_http::Version::HTTP_09 | pingora_http::Version::HTTP_10
-        );
-        let compression_disabled = accepts_sse
-            || is_websocket_upgrade
-            || is_chunked
-            || is_streaming_path
-            || is_http10_client;
-        if compression_disabled {
-            // Disable compression for SSE/WebSocket/streaming paths
-            // compression requires buffering which breaks streaming responses
-            session.upstream_compression.adjust_level(0);
-            debug!(
-                "Disabling compression for: sse={}, ws={}, chunked={}, path={}",
-                accepts_sse, is_websocket_upgrade, is_chunked, req_path
-            );
-
-            if accepts_sse {
-                ctx.is_sse = true;
-                debug!("SSE request detected, disabling compression for streaming");
-            }
-
-            if is_websocket_upgrade {
-                ctx.is_websocket = true;
-                debug!("WebSocket upgrade detected, disabling compression for streaming");
-            }
-
-            if is_streaming_path {
-                debug!(
-                    "Streaming path detected: {}, disabling compression",
-                    req_path
-                );
-            }
-        } else {
-            // Enable compression for normal requests
-            session
-                .upstream_compression
-                .adjust_level(RESPONSE_COMPRESSION_LEVEL);
-        }
-
-        // Detect whether the client prefers a Markdown response.
-        // We check for `text/markdown` in the Accept header (case-insensitive substring match
-        // is sufficient — quality values and ordering are intentionally ignored here because
-        // we only convert when the client explicitly lists `text/markdown`, not as a fallback).
-        let wants_markdown = session
-            .req_header()
-            .headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .map(|accept| {
-                accept
-                    .split(',')
-                    .any(|part| part.trim().to_lowercase().starts_with("text/markdown"))
-            })
-            .unwrap_or(false);
-
-        if wants_markdown {
-            // Markdown conversion requires buffering the full body, which is incompatible
-            // with streaming responses. Guard here: if early_request_filter already detected
-            // SSE or WebSocket we must not buffer.
-            if !ctx.is_sse && !ctx.is_websocket {
-                ctx.wants_markdown = true;
-                if !compression_disabled {
-                    ctx.markdown_fallback_accept_encoding =
-                        compression::accept_encoding(session.req_header())
-                            .and_then(|value| String::from_utf8(value.into_owned()).ok());
-                }
-                // Don't compress the response ourselves, and ask the upstream
-                // not to either, so the body filter receives raw HTML.
-                session.upstream_compression.adjust_level(0);
-                request_identity_encoding_for_markdown(session.req_header_mut());
-                debug!("Client requested text/markdown — enabling HTML-to-Markdown conversion");
-            } else {
-                debug!(
-                    "Client requested text/markdown but response is streaming (SSE/WS) — ignoring"
-                );
-            }
-        }
-
-        Ok(())
+        self.early_filter_for_client(session, ctx, client_ip).await
     }
 
     async fn request_filter(
@@ -4788,6 +4823,7 @@ impl ProxyHttp for LoadBalancer {
         Self::CTX: Send + Sync,
     {
         upstream_request.remove_header(temps_core::probe_auth::HEADER);
+        upstream_request.remove_header(temps_core::probe_auth::AS_VISITOR_HEADER);
         // A 304 merges into the client's old 200 and retains omitted proxy
         // diagnostics. Request a full representation while hiding identity;
         // leave app response validators and write preconditions untouched.
@@ -4795,15 +4831,10 @@ impl ProxyHttp for LoadBalancer {
         // Console APIs (including flag snapshots) depend on conditional reads.
         // Exempt only their resolved listener, never a client-selected path:
         // an app's /api routes still need the privacy refresh.
-        let console_bound = ctx.upstream_host.as_deref().is_some_and(|peer| {
-            !peer.is_empty()
-                && peer
-                    == control_plane_address(
-                        peer,
-                        self.upstream_resolver.console_address(),
-                        self.upstream_resolver.console_ingress_address(),
-                    )
-        });
+        let console_bound = ctx
+            .upstream_host
+            .as_deref()
+            .is_some_and(|peer| self.control_plane.contains(peer));
         if !self.expose_platform_identity()
             && !console_bound
             && matches!(
@@ -4893,6 +4924,7 @@ impl ProxyHttp for LoadBalancer {
             let mut peer = Box::new(HttpPeer::new(ingress_address, false, String::new()));
             peer.options.connection_timeout = Some(std::time::Duration::from_secs(5));
             peer.options.read_timeout = Some(std::time::Duration::from_secs(30));
+            peer.options.idle_timeout = Some(CONSOLE_POOL_IDLE_TIMEOUT);
             ctx.upstream_host = Some(ingress_address.to_string());
             return Ok(peer);
         }
@@ -5080,16 +5112,8 @@ impl ProxyHttp for LoadBalancer {
         // server-side — the import completes, but the browser sees a 503
         // and the user has no way to know it worked.
         let peer_address = peer.address().to_string();
-        let io_timeout = upstream_io_timeout(
-            &peer_address,
-            control_plane_address(
-                &peer_address,
-                self.upstream_resolver.console_address(),
-                self.upstream_resolver.console_ingress_address(),
-            ),
-            is_websocket,
-            customer_io_timeout,
-        );
+        let to_control_plane = self.control_plane.contains(&peer_address);
+        let io_timeout = upstream_io_timeout(to_control_plane, is_websocket, customer_io_timeout);
 
         // Configure upstream connection options. `io_timeout` is the
         // project/environment-configured (or global-default) value for this
@@ -5103,8 +5127,8 @@ impl ProxyHttp for LoadBalancer {
         peer.options.read_timeout = io_timeout;
         peer.options.write_timeout = io_timeout;
         // Close idle pooled connections after the same window to avoid stale
-        // keep-alive reuse.
-        peer.options.idle_timeout = io_timeout;
+        // keep-alive reuse, and those to the console sooner than it does.
+        peer.options.idle_timeout = upstream_idle_timeout(to_control_plane, io_timeout);
         // A replica's node that dies sends no reset: without this a pooled
         // connection to it, and a request written on one, waits until the
         // node is marked offline. Keep-alive and the user timeout find the

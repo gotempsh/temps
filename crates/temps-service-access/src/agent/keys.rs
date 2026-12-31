@@ -71,13 +71,27 @@ LIMIT $3 OFFSET $4
 impl AgentAccessService {
     /// Issues a key for one live bundle of a live vault, with its consumer
     /// and its vault link, in one transaction. The secret is returned once.
+    /// `caller_key_id` is the API key asking, if one is: the agent key is
+    /// held to its networks and lifetime.
     pub async fn issue_key(
         &self,
         vault_id: &str,
         issuer_user_id: i32,
         request: IssueAgentKeyRequest,
+        caller_key_id: Option<i32>,
     ) -> Result<(AgentKeyResponse, SecretString), AgentAccessError> {
         let db = |operation| move |e| AgentAccessError::database(operation, vault_id, e);
+        // Asked before the transaction opens, so no lock is held while a
+        // provider reads its store.
+        let limits =
+            self.credential_limits
+                .limits()
+                .await
+                .map_err(|error| AgentAccessError::IssueKey {
+                    name: request.name.clone(),
+                    bundle_id: request.bundle_id.clone(),
+                    source: error.into(),
+                })?;
         let tx = self.db.begin().await.map_err(db("begin agent key issue"))?;
         // Serializes with vault retirement and bundle edits.
         vaults::Entity::find_by_id(vault_id)
@@ -102,10 +116,12 @@ impl AgentAccessService {
             })?;
         let (key, secret) = temps_auth::ApiKeyService::insert_agent_key(
             &tx,
+            &limits,
             issuer_user_id,
             &request.name,
             &bundle.id,
             request.expires_at,
+            caller_key_id,
         )
         .await
         .map_err(|source| AgentAccessError::IssueKey {

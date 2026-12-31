@@ -52,6 +52,8 @@ use tracing::{error, info, warn};
 use handoff::capability::{HandoffDecision, HandoffFacts, SystemdNotify};
 use handoff::{HandoffPaths, HandoffSupport};
 
+use super::exit_signal::ExitSignal;
+
 use crate::commands::upgrade::{
     check_release_channel, check_write_permission, create_upgrade_temp_file, current_version_tag,
     download_asset_to_file, ensure_signature_published, extract_binary_from_tarball_file,
@@ -275,6 +277,11 @@ pub struct BinarySelfUpdater {
     /// `temps serve --disable-self-update` or `TEMPS_DISABLE_SELF_UPDATE`. A hard, API-proof off switch: unlike
     /// the settings toggle, nothing reachable over HTTP can clear it.
     disabled_by_flag: bool,
+    /// This machine's host policy (ADR-135). When it denies `self_update`,
+    /// the binary is never replaced from the console, whatever the settings
+    /// say: this updater is the execution site, so it refuses even a caller
+    /// that did not pass through the handler's check.
+    host_policy: temps_host_policy::LocalHostPolicy,
     supervisor: SupervisorKind,
     /// The unit's `Restart=` setting when `supervisor` is systemd and it could
     /// be read. `None` keeps the automatic restart: the non-zero exit status
@@ -309,6 +316,9 @@ pub struct BinarySelfUpdater {
     /// startup (`systemctl show` is a subprocess; the capability endpoint is
     /// polled). `None` under any other supervisor, and until the read lands.
     systemd_notify: Arc<RwLock<Option<SystemdNotify>>>,
+    /// Asked to end this process once the new binary is in place, so the
+    /// requests in progress are answered first.
+    exit: ExitSignal,
 }
 
 impl BinarySelfUpdater {
@@ -326,15 +336,17 @@ impl BinarySelfUpdater {
         reason = "every argument is a distinct process-wide fact or handle this updater owns \
                   for the life of the process; grouping them would only rename them"
     )]
-    pub fn new(
+    pub(crate) fn new(
         data_dir: PathBuf,
         disabled_by_flag: bool,
+        host_policy: temps_host_policy::LocalHostPolicy,
         topology_caveat: Option<String>,
         update_status: Arc<UpdateStatusSlot>,
         database_url: String,
         pre_migration_backup: bool,
         public: PublicListeners,
         handoff: Option<HandoffSupport>,
+        exit: ExitSignal,
     ) -> Self {
         let binary_path = std::env::current_exe()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
@@ -361,6 +373,7 @@ impl BinarySelfUpdater {
             binary_path,
             data_dir,
             disabled_by_flag,
+            host_policy,
             supervisor,
             systemd_restart,
             topology_caveat,
@@ -372,6 +385,7 @@ impl BinarySelfUpdater {
             listeners_bound: public.bound,
             handoff: handoff.map(Arc::new),
             systemd_notify: Arc::new(RwLock::new(None)),
+            exit,
         };
 
         let last_attempt = updater.reconcile_journal();
@@ -426,6 +440,7 @@ impl BinarySelfUpdater {
     /// reads; the unit's settings are the cached startup read.
     fn handoff_facts(&self) -> HandoffFacts {
         HandoffFacts {
+            console_only: self.public_listeners.is_empty(),
             serves_public_ports: !self.public_listeners.is_empty() && self.handoff.is_some(),
             linux: cfg!(target_os = "linux"),
             supervisor: self.supervisor,
@@ -800,6 +815,14 @@ impl BinarySelfUpdater {
     /// because "you turned this off" is the honest answer even on a host that
     /// also happens to be unsupervised.
     fn find_blocker(&self, policy: &SelfUpdatePolicy) -> Option<(SelfUpdateBlocker, String)> {
+        // First: like the flag, a host policy is a decision made on the
+        // machine, and no other blocker can be cleared while it stands.
+        if let Err(denied) = self
+            .host_policy
+            .ensure_allowed(temps_host_policy::HostCapability::SelfUpdate)
+        {
+            return Some((SelfUpdateBlocker::DisabledByHostPolicy, denied.to_string()));
+        }
         if self.disabled_by_flag {
             return Some((
                 SelfUpdateBlocker::DisabledByFlag,
@@ -1099,6 +1122,7 @@ impl SelfUpdater for BinarySelfUpdater {
             database_url: self.database_url.clone(),
             pre_migration_backup: self.pre_migration_backup.then(|| self.data_dir.clone()),
             handoff,
+            exit: self.exit.clone(),
         };
         tokio::spawn(job.run());
 
@@ -1215,6 +1239,7 @@ struct UpdateJob {
     /// Set when this update hands its public listeners to a successor instead
     /// of exiting (ADR-130). `None` keeps the exit-and-restart path.
     handoff: Option<Arc<HandoffSupport>>,
+    exit: ExitSignal,
 }
 
 /// A release that is on disk with its migrations applied: what is left is
@@ -1432,10 +1457,11 @@ impl UpdateJob {
                         from = %self.from_version,
                         to = %target,
                         exit_status = code,
-                        "Binary replaced and migrations applied — exiting so the supervisor \
-                         restarts temps on the new version"
+                        "Binary replaced and migrations applied — finishing requests in progress, \
+                         then exiting so the supervisor restarts temps on the new version"
                     );
                     tokio::time::sleep(RESTART_GRACE).await;
+                    self.exit.exit_for_update(code).await;
                     std::process::exit(code);
                 }
                 RestartPlan::Manual => {

@@ -4,7 +4,7 @@
 //! Bunny DNS API adapter. Account credentials never leave the fixed API origin.
 use super::{
     BunnyCredentials, DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord,
-    DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone,
+    DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone, METADATA_DISABLED,
 };
 use crate::errors::DnsError;
 use async_trait::async_trait;
@@ -146,6 +146,7 @@ impl BunnyProvider {
         path: &str,
         body: Option<&Record>,
     ) -> Result<reqwest::Response, DnsError> {
+        let is_write = method != Method::GET;
         let mut request = self
             .client
             .request(method, format!("{}{path}", self.base))
@@ -153,11 +154,15 @@ impl BunnyProvider {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| DnsError::ApiError(format!("Bunny DNS request failed for {path}")))?;
-        match response.status().as_u16() {
+        let response = request.send().await.map_err(|error| {
+            DnsError::send_failed(
+                is_write,
+                &error,
+                format!("Bunny DNS request failed for {path}"),
+            )
+        })?;
+        let status = response.status();
+        match status.as_u16() {
             200..=299 => Ok(response),
             401 | 403 => Err(DnsError::PermissionDenied(format!(
                 "Bunny DNS key lacks access to {path}"
@@ -166,9 +171,11 @@ impl BunnyProvider {
             429 => Err(DnsError::RateLimited(format!(
                 "Bunny DNS rate limited request for {path}"
             ))),
-            status => Err(DnsError::ApiError(format!(
-                "Bunny DNS request for {path} failed (HTTP {status})"
-            ))),
+            code => Err(DnsError::failed_status(
+                is_write,
+                status,
+                format!("Bunny DNS request for {path} failed (HTTP {code})"),
+            )),
         }
     }
     /// Read a response body, refusing anything above `max_response_bytes`
@@ -210,10 +217,20 @@ impl BunnyProvider {
         path: &str,
         body: Option<&Record>,
     ) -> Result<T, DnsError> {
+        let is_write = method != Method::GET;
         let response = self.request(method, path, body).await?;
-        let bytes = self.read_body(response, path).await?;
+        // From here on the request was accepted, so a write was applied.
+        let bytes = match self.read_body(response, path).await {
+            Err(DnsError::ApiError(message)) => {
+                return Err(DnsError::unanswered(is_write, message))
+            }
+            other => other?,
+        };
         serde_json::from_slice(&bytes).map_err(|_| {
-            DnsError::ApiError(format!("Bunny DNS returned an invalid response for {path}"))
+            DnsError::unanswered(
+                is_write,
+                format!("Bunny DNS returned an invalid response for {path}"),
+            )
         })
     }
     async fn zones(&self) -> Result<Vec<Zone>, DnsError> {
@@ -482,7 +499,7 @@ impl BunnyProvider {
         if let Some(comment) = record.comment {
             metadata.insert("comment".into(), comment);
         }
-        metadata.insert("disabled".into(), record.disabled.to_string());
+        metadata.insert(METADATA_DISABLED.into(), record.disabled.to_string());
         metadata.insert("accelerated".into(), record.accelerated.to_string());
         Ok(DnsRecord {
             id: Some(record.id.to_string()),
@@ -784,6 +801,8 @@ mod tests {
         matchers::{body_partial_json, header, method, path, query_param, query_param_is_missing},
         Mock, MockServer, ResponseTemplate,
     };
+
+    mod addition;
     fn fixture_record(id: u64, kind: u8) -> serde_json::Value {
         json!({"Id":id,"Type":kind,"Ttl":300,"Name":"www","Value":"192.0.2.1","Comment":"foreign owner","Priority":0,"Weight":0,"Port":0,"Flags":0,"Tag":""})
     }

@@ -41,6 +41,7 @@ use init::initialize_plugins;
 use nodes::start_node_control;
 use plugins::{register_plugins, PluginInputs};
 use router::{build_router, ConsoleRouters, RouterInputs};
+pub(in crate::commands::serve) use serve::LISTENERS_RELEASED_WITHIN;
 use serve::{serve, ServeInputs};
 use traefik_adapters::{AlarmServiceDriftSink, TraefikTlsProvisioner};
 use validate::validate_deps;
@@ -53,6 +54,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         config,
         cookie_crypto,
         encryption_service,
+        data_keys,
         route_table,
         runtime_context,
         queue,
@@ -67,10 +69,12 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         retention_resolver_slot,
         project_ip_gate_slot,
         request_policy_gate_slot,
+        control_plane_process,
         overlay_dns_slot,
         dns_policy_slot,
         update_status,
         self_updater,
+        host_policy,
         traefik_discovery,
         external_plugin_registry,
         profile,
@@ -78,7 +82,10 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         control_plane_tunnels,
         control_plane_private_ingress,
         handoff_gates,
+        exit,
     } = params;
+    // Whether the proxy of this installation runs here too (`--role=all`).
+    let proxy_in_process = control_plane_process.serves_public_traffic;
 
     // Count panics for the anonymous `error_summary` telemetry event. Only
     // the sanitized source location (crate-relative file:line) is recorded —
@@ -125,6 +132,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             db: db.clone(),
             config: config.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys,
             cookie_crypto: cookie_crypto.clone(),
             docker_handle: docker_handle.clone(),
             docker_available,
@@ -134,10 +142,12 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             retention_resolver_slot,
             project_ip_gate_slot,
             request_policy_gate_slot: request_policy_gate_slot.clone(),
+            control_plane_process,
             overlay_dns_slot,
             dns_policy_slot,
             update_status,
             self_updater,
+            host_policy,
             traefik_discovery: traefik_discovery.clone(),
             additional_templates,
             on_demand_waker,
@@ -207,6 +217,8 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             startup_state,
             release_listeners: handoff_gates.stop.clone(),
             drain: handoff_gates.drain.clone(),
+            exit,
+            proxy_in_process,
         },
     )
     .await

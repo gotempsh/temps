@@ -41,6 +41,10 @@ url.workspace = true
 utoipa.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 temps-test-utils = { path = "../temps-test-utils" }

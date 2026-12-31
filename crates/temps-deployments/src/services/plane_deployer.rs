@@ -686,7 +686,9 @@ pub fn deployment_workload_spec(
             return Err(DeployerError::DeploymentFailed(format!(
                 "Container {} has {} secret file(s), which the microVM runtime cannot mount at \
                  /run/secrets yet. Set this environment's workload_isolation back to process to \
-                 deploy it",
+                 deploy it. When the files are only the credentials that file credential \
+                 delivery moved (no declared secrets), setting its credential delivery back to \
+                 env also works; declared secrets always need process isolation",
                 request.container_name,
                 request.secrets.len()
             )));
@@ -737,6 +739,7 @@ pub fn deployment_workload_spec(
             // entrypoint under its own kernel without dropping capabilities,
             // so the Firecracker driver has nothing to add and ignores it.
             capabilities: request.allowed_capabilities.clone(),
+            read_only_root: request.read_only_root.clone(),
             ..Default::default()
         },
         env: EnvSpec {
@@ -774,9 +777,12 @@ pub fn deployment_workload_spec(
         },
         lifetime: Lifetime::LongRunning { restart },
         security: None,
+        // The plane stamps the kind and owner itself, from the spec's owner,
+        // and refuses a spec that brings them.
         labels: request
             .labels
             .iter()
+            .filter(|(key, _)| !temps_workload_plane::labels::RESERVED.contains(&key.as_str()))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<BTreeMap<_, _>>(),
     })
@@ -1286,6 +1292,20 @@ impl ContainerDeployer for PlaneContainerDeployer {
     ) -> Result<temps_deployer::LabelledImages, DeployerError> {
         self.local.list_owned_images(owner, project_id, after).await
     }
+
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<temps_deployer::NamedImage>, DeployerError> {
+        self.local.names_of_uploads(image_ids).await
+    }
+
+    async fn remove_image_names(
+        &self,
+        names: &[temps_deployer::ImageName],
+    ) -> Result<Vec<temps_deployer::NameRemoval>, DeployerError> {
+        self.local.remove_image_names(names).await
+    }
 }
 
 /// How often a handoff rereads a worker's replica while it waits for the
@@ -1519,6 +1539,7 @@ mod tests {
             project_slug: Some("shop".into()),
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         }
     }
@@ -1640,6 +1661,12 @@ mod tests {
         assert!(
             !message.contains("DATABASE_PASSWORD"),
             "never names a secret"
+        );
+        // Switching credential delivery back to env removes only the moved
+        // credentials, so it is never offered as the cure for declared ones.
+        assert!(
+            message.contains("declared secrets always need process isolation"),
+            "{message}"
         );
 
         let mut with_socket = plain;
@@ -1956,7 +1983,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!handoff.is_finished(), "no report, no handoff");
         let env = plane
-            .instance_env(7, instance.id)
+            .instance_env(7, instance.id, false)
             .await
             .expect("the node can still fetch the staged environment");
         assert!(env.env.contains(&("PORT".into(), "3000".into())));
@@ -1986,7 +2013,7 @@ mod tests {
         assert_eq!(result.container_port, 3000);
         assert_eq!(result.host_port, 40000);
         assert!(
-            plane.instance_env(7, instance.id).await.is_err(),
+            plane.instance_env(7, instance.id, false).await.is_err(),
             "the staged environment is dropped after the handoff"
         );
     }

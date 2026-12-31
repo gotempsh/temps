@@ -371,6 +371,62 @@ pub(crate) async fn close_pending_jobs_of_ended_deployment(
     Ok(closed)
 }
 
+/// Close every unfinished job row of a deployment that has ended and has no
+/// executor left to finish them: a rollback or promotion that stopped between
+/// creating its rows and running them. A `Running` row of a failed deployment
+/// becomes `Failure`; rows that never ran, and every unfinished row of a
+/// cancelled or stopped deployment, become `Cancelled`. Finished rows, and the
+/// rows of a deployment that has not ended, are left as they are.
+pub(crate) async fn close_unfinished_jobs_of_ended_deployment(
+    db: &DbConnection,
+    deployment_id: i32,
+    reason: &str,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::sea_query::{Expr, Query};
+    use temps_entities::deployments;
+
+    let steps = [
+        (
+            EntityJobStatus::Failure,
+            vec![EntityJobStatus::Running],
+            vec!["failed"],
+        ),
+        (
+            EntityJobStatus::Cancelled,
+            vec![
+                EntityJobStatus::Pending,
+                EntityJobStatus::Waiting,
+                EntityJobStatus::Running,
+            ],
+            ENDED_DEPLOYMENT_STATES.to_vec(),
+        ),
+    ];
+    for (closed_as, unfinished, states) in steps {
+        let ended = Query::select()
+            .column(deployments::Column::Id)
+            .from(deployments::Entity)
+            .and_where(deployments::Column::Id.eq(deployment_id))
+            .and_where(deployments::Column::State.is_in(states))
+            .to_owned();
+        deployment_jobs::Entity::update_many()
+            .col_expr(deployment_jobs::Column::Status, Expr::value(closed_as))
+            .col_expr(
+                deployment_jobs::Column::ErrorMessage,
+                Expr::value(reason.to_string()),
+            )
+            .col_expr(
+                deployment_jobs::Column::FinishedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+            .filter(deployment_jobs::Column::Status.is_in(unfinished))
+            .filter(deployment_jobs::Column::DeploymentId.in_subquery(ended))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

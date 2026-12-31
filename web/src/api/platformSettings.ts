@@ -3,6 +3,7 @@
 
 import { getSettings, updateSettings } from '@/api/client'
 import { errorWithStatus } from '@/lib/http-error-status'
+import { isStepUpRequired } from '@/lib/sensitiveActionProblem'
 import { isStaleRevision, STALE_REVISION_MESSAGE } from '@/lib/stale-revision'
 import type {
   AppSettings,
@@ -359,6 +360,10 @@ export async function updatePlatformSettings(
     // for a change that was actually rejected (e.g. a validation error).
     const detail =
       (result.error as { detail?: string })?.detail || 'Failed to save settings'
+    // Kept whole, so the page can ask for the second factor and save again.
+    if (isStepUpRequired(result.error)) {
+      throw Object.assign(new Error(detail), result.error)
+    }
     throw new Error(detail)
   }
 
@@ -481,6 +486,19 @@ export function buildPlatformSettingsUpdateBody(
       // Sent only by the save that edits it: the server keeps an omitted
       // block, so another page's save never rewrites the spool caps.
       error_ingest: changed.error_ingest,
+      // Sent only by the Security page's save, which edits it; the server
+      // keeps an omitted value, so another page never rewrites the lifetime.
+      session_lifetime_hours: changed.session_lifetime_hours,
+      // Sent only when the Security page changes them: turning one on is
+      // checked against the person doing it.
+      require_mfa_for_all_users: changed.require_mfa_for_all_users,
+      require_mfa_for_admins: changed.require_mfa_for_admins,
+      require_mfa_for_sensitive_actions:
+        changed.require_mfa_for_sensitive_actions,
+      second_factor_awaits_administrator:
+        changed.second_factor_awaits_administrator,
+      session_idle_minutes: changed.session_idle_minutes,
+      default_deployment_api_access: changed.default_deployment_api_access,
     }
   return body
 }

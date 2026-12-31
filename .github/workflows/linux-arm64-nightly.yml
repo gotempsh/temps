@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name: Linux ARM64 Nightly Tests
+
+# Runs the first-run suite and the upgrade test against the published
+# `temps-linux-arm64.tar.gz` of a nightly, on an ARM64 runner. Every other run
+# of those suites uses x64, so without this an ARM-only bug reaches users first.
+#
+# How it starts: release.yml dispatches it with the tag right after it creates
+# a nightly's GitHub Release. Not `on: release`: the release is created with
+# GITHUB_TOKEN, whose events start no workflows, except `workflow_dispatch` and
+# `repository_dispatch`. Not `schedule`: nightlies are published hours apart
+# from one day to the next, so a fixed time would often test the previous one.
+#
+# It runs after publication, in a run of its own: a failure here cannot block,
+# fail or undo a release. The run title and both job names carry the release.
+#
+# Manual run: gh workflow run linux-arm64-nightly.yml [-f tag=<release tag>]
+run-name: "Linux ARM64 tests: ${{ inputs.tag || 'newest nightly' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to test (default: the most recently published nightly)"
+        required: false
+        type: string
+  # Only when the ARM64 path itself changes. A nightly is the first other
+  # thing that exercises it, and that is after the change has merged.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-arm64-nightly.yml
+      - .github/workflows/first-run.yml
+      - .github/workflows/upgrade-tests.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  # Supersede a pull request's older runs; never drop a published nightly's.
+  group: linux-arm64-nightly-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Resolved once, so both suites test the same release.
+  resolve:
+    name: Resolve the release to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Resolve a published release with a Linux ARM64 binary
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: temps-linux-arm64.tar.gz
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            # By publication date: two nightlies cut on one day differ only by
+            # commit hash, which says nothing about which is newer.
+            TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+              [.[] | select(.draft | not)
+                   | select(.tag_name | test("-nightly\\."))
+                   | select(any(.assets[]; .name == env.ASSET))]
+              | max_by(.published_at) | .tag_name // ""')
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::No published release to test: '$TAG' is not a release tag."
+            exit 1
+          fi
+          if ! url=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '
+              select(.draft | not) | select(any(.assets[]; .name == env.ASSET)) | .html_url') ||
+              [ -z "$url" ]; then
+            echo "::error::$TAG is not a published release with $ASSET."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Testing \`$ASSET\` from [$TAG]($url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Testing $ASSET from $TAG"
+
+  first-run:
+    name: First run ${{ needs.resolve.outputs.tag }}
+    needs: resolve
+    uses: ./.github/workflows/first-run.yml
+    permissions:
+      contents: read
+      # Declared by first-run.yml's build job, which is skipped here; GitHub
+      # still refuses the call without it.
+      actions: read
+    with:
+      arch: arm64
+      release-tag: ${{ needs.resolve.outputs.tag }}
+
+  # Upgrades from the workflow's default, the highest stable release (beta
+  # until there is one): two nightlies in a row often have no migration between
+  # them, which would leave the pre-migration backup untested.
+  upgrade:
+    name: Upgrade to ${{ needs.resolve.outputs.tag }}
+    needs: resolve
+    uses: ./.github/workflows/upgrade-tests.yml
+    with:
+      arch: arm64
+      candidate-version: ${{ needs.resolve.outputs.tag }}
+      source-ref: refs/tags/${{ needs.resolve.outputs.tag }}

@@ -1014,6 +1014,37 @@ async fn a_rewound_log_verifies_alone_and_differs_from_an_export() {
     fixture.done().await;
 }
 
+/// With the wrong encryption_key file no key is made: the chain would keep it,
+/// and could not read it once the right file is back.
+#[tokio::test]
+async fn no_key_is_made_while_the_encryption_key_does_not_fit() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture
+        .sql(
+            "INSERT INTO encryption_key_doubts (id, key_refs, judged_by, unopened_columns, \
+             values_opened, values_tried, noted_at, last_start_at) \
+             VALUES (1, '[]', '[]', '[]', 0, 1, now(), now())",
+        )
+        .await;
+    fixture.write(2).await;
+    assert!(matches!(
+        fixture.chain.seal_pending().await,
+        Err(ChainError::InstallationKeyDoubted)
+    ));
+    let made = "SELECT count(*) FROM audit_chain_state WHERE signing_key_encrypted IS NOT NULL";
+    assert_eq!(fixture.number(made).await, 0);
+    let queued = "SELECT count(*) FROM audit_chain_pending";
+    assert_eq!(fixture.number(queued).await, 2);
+
+    // The right file is back: the rows written meanwhile are linked.
+    fixture.sql("DELETE FROM encryption_key_doubts").await;
+    assert_eq!(fixture.chain.seal_pending().await.unwrap(), 2);
+    fixture.assert_intact(2).await;
+    fixture.done().await;
+}
+
 #[tokio::test]
 async fn an_unusable_key_is_reported_and_never_replaced() {
     let Some(fixture) = Fixture::with_rows(2).await else {

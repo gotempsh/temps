@@ -41,6 +41,7 @@ fn private_ingress_problem(error: PrivateIngressError) -> Problem {
             .title("Invalid Private Ingress Address")
             .detail(error.to_string())
             .build(),
+        PrivateIngressError::ChangeRefused(refusal) => refusal.to_problem(),
         PrivateIngressError::Database(_) => {
             error!(%error, "Failed to read or write the private ingress consent");
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)

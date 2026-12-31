@@ -622,6 +622,25 @@ fn apply_removal_within(
     ))
 }
 
+/// How the unit relates to the container engine. Docker is wanted, not
+/// required, so the agent starts on a host that only has Kiri or Podman: a
+/// unit that does not exist is ignored by all three directives. `PartOf=`
+/// keeps what `Requires=` did on a Docker host: stopping or restarting
+/// Docker stops or restarts the agent.
+const ENGINE_DEPENDENCIES: &str = "\
+Wants=network-online.target docker.service
+After=network-online.target docker.service kiri.service podman.socket
+PartOf=docker.service
+";
+
+/// The same lines as Temps wrote them before it supported other engines.
+/// Units installed then keep working and are still recognised as ours.
+const DOCKER_ONLY_DEPENDENCIES: &str = "\
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+";
+
 /// The systemd unit for the agent, running `binary agent` with `data_dir`.
 fn render_unit(binary: &Path, data_dir: &Path) -> anyhow::Result<String> {
     let binary = systemd_program(binary)?;
@@ -631,10 +650,7 @@ fn render_unit(binary: &Path, data_dir: &Path) -> anyhow::Result<String> {
 [Unit]
 Description=Temps worker agent
 Documentation=https://temps.sh/docs/multi-node
-Wants=network-online.target
-After=network-online.target docker.service
-Requires=docker.service
-
+{ENGINE_DEPENDENCIES}
 [Service]
 Type=simple
 Environment=\"TEMPS_DATA_DIR={data_dir}\"
@@ -1304,11 +1320,17 @@ fn classify_unit(unit: &str, data_dir: &Path) -> UnitFile {
     }
     // Only the unit exactly as this Temps writes it: a hand-edited one, or
     // one from an older Temps (without KillMode=process, a restart would take
-    // every sandbox VM down), is rewritten by install instead.
+    // every sandbox VM down), is rewritten by install instead. The one older
+    // form accepted differs only in requiring Docker, which is harmless on
+    // the Docker host it was installed on.
     let Some(binary) = unit_binary(unit) else {
         return UnitFile::Refused(format!("{UNIT_PATH} has no ExecStart Temps can read"));
     };
-    if render_unit(&binary, data_dir).ok().as_deref() != Some(unit) {
+    let ours = render_unit(&binary, data_dir).is_ok_and(|current| {
+        unit == current
+            || unit == current.replacen(ENGINE_DEPENDENCIES, DOCKER_ONLY_DEPENDENCIES, 1)
+    });
+    if !ours {
         return UnitFile::Refused(format!(
             "{UNIT_PATH} differs from the unit this version of Temps writes (edited by hand, or \
              installed by an older Temps)"
@@ -1890,7 +1912,63 @@ mod tests {
         assert!(unit.starts_with(MANAGED_MARKER));
         assert!(unit.contains("Environment=\"TEMPS_DATA_DIR=/root/.temps\""));
         assert!(unit.contains("ExecStart=\"/usr/local/bin/temps\" agent"));
-        assert!(unit.contains("Requires=docker.service"));
+    }
+
+    #[test]
+    fn the_unit_starts_without_docker_and_follows_it_where_it_runs() {
+        let unit =
+            render_unit(Path::new("/usr/local/bin/temps"), Path::new("/root/.temps")).unwrap();
+        // Requires= fails the start on a host with only Kiri or Podman.
+        assert!(!unit.contains("Requires="), "{unit}");
+        for line in [
+            "Wants=network-online.target docker.service",
+            "After=network-online.target docker.service kiri.service podman.socket",
+            "PartOf=docker.service",
+        ] {
+            assert!(unit.lines().any(|l| l == line), "{line} missing in {unit}");
+        }
+    }
+
+    #[test]
+    fn join_still_restarts_a_unit_installed_when_docker_was_required() {
+        let installed = "# Managed by Temps. Do not edit by hand.
+[Unit]
+Description=Temps worker agent
+Documentation=https://temps.sh/docs/multi-node
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+Environment=\"TEMPS_DATA_DIR=/root/.temps\"
+ExecStart=\"/usr/local/bin/temps\" agent
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+# Stop only the agent, not the sandbox VMs it started: Firecracker and
+# microsandbox VMMs are its child processes, and the default
+# KillMode=control-group would take every running sandbox down with each
+# `systemctl restart`. The restarted agent finds them again by name.
+KillMode=process
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+";
+        assert_eq!(
+            classify_unit(installed, Path::new("/root/.temps")),
+            UnitFile::Ours {
+                binary: PathBuf::from("/usr/local/bin/temps")
+            }
+        );
+        // Only that exact form: an edited one is still left to install.
+        let edited = installed.replace("Requires=docker.service", "Requires=other.service");
+        assert!(matches!(
+            classify_unit(&edited, Path::new("/root/.temps")),
+            UnitFile::Refused(_)
+        ));
     }
 
     #[test]

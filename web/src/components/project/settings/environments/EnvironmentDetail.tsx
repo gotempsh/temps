@@ -6,6 +6,7 @@ import {
   deleteEnvironmentMutation,
   getEnvironmentOptions,
   getEnvironmentQueryKey,
+  getEnvironmentReachabilityQueryKey,
   getEnvironmentsQueryKey,
   updateEnvironmentSubdomainMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -14,6 +15,7 @@ import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ReachNow } from '@/components/reachability/ReachNow'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
@@ -23,18 +25,23 @@ import { supersedes } from '@/lib/server-draft'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Globe, Loader2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { useParams } from 'react-router'
+import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
+import { EnvironmentEgressCard } from './EnvironmentEgressCard'
+import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
+import { EnvironmentPostgresLoginCard } from './EnvironmentPostgresLoginCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
 import { InternalAccessCard } from '../InternalAccessCard'
+import { CredentialDeliveryCard } from '@/components/workloads/CredentialDeliveryCard'
 import { environmentEgress } from '@/components/workloads/egress-recording'
 import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
 import { OutboundRecordingCard } from '@/components/workloads/OutboundRecordingCard'
 import { ProjectIpAccessCard } from '../ProjectIpAccessCard'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 
 interface EnvironmentDetailProps {
@@ -142,6 +149,7 @@ function SubdomainCard({
       description="Rename the auto-managed hostname for this environment. The previous subdomain stops resolving as soon as the change is applied. Custom domains attached to this environment are unaffected."
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        <ReachNow projectId={project.id} environmentId={environment.id} />
         <div>
           <Label htmlFor="subdomain-input">Subdomain</Label>
           <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-stretch">
@@ -202,6 +210,7 @@ export function EnvironmentDetail({
   }>()
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const queryClient = useQueryClient()
+  const isInstanceAdmin = useIsInstanceAdmin()
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
 
@@ -306,6 +315,18 @@ export function EnvironmentDetail({
         onUpdate={storeSavedEnvironment}
       />
 
+      {/* A preview cannot follow an image, so the card is not even asked
+          for; the server decides the rest. A project hosted elsewhere is
+          asked: it may still hold the source it had before it moved, and the
+          card is where that is said and removed. */}
+      {!environment.is_preview && (
+        <EnvironmentImageSourceCard
+          key={`image-source:${environment.id}`}
+          projectId={project.id}
+          environmentId={environment.id}
+        />
+      )}
+
       <ProjectIpAccessCard
         key={`ip-access:${environment.id}`}
         projectId={project.id}
@@ -330,6 +351,24 @@ export function EnvironmentDetail({
         environmentId={environment.id}
       />
 
+      <CredentialDeliveryCard
+        key={`credential-delivery:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <EnvironmentPostgresLoginCard
+        key={`postgres-login:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <EnvironmentEgressCard
+        key={`egress-profile:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
       <OutboundRecordingCard
         key={`egress-recording:${environment.id}`}
         workload={environmentEgress(project.id, environment.id)}
@@ -337,6 +376,17 @@ export function EnvironmentDetail({
       <OutboundActivityCard
         key={`egress-activity:${environment.id}`}
         workload={environmentEgress(project.id, environment.id)}
+        action={
+          isInstanceAdmin ? (
+            <Button asChild variant="outline" size="sm">
+              <Link
+                to={`/settings/network-policy?kind=deployment&id=${environment.id}`}
+              >
+                Build allow-list
+              </Link>
+            </Button>
+          ) : undefined
+        }
       />
 
       <EnvironmentContainerExecCard
@@ -362,6 +412,12 @@ export function EnvironmentDetail({
         onUpdate={() => {
           queryClient.invalidateQueries({ queryKey: ['environment'] })
           queryClient.invalidateQueries({ queryKey: ['environments'] })
+          // The line above the field names the address that was renamed.
+          queryClient.invalidateQueries({
+            queryKey: getEnvironmentReachabilityQueryKey({
+              path: { project_id: project.id, environment_id: environment.id },
+            }),
+          })
         }}
       />
 

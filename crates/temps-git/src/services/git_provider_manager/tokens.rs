@@ -8,6 +8,14 @@ use super::token_refresh::BlockedConnection;
 use super::*;
 use sea_orm::sea_query::Expr;
 
+/// A connection whose token was replaced, and who could use it before.
+#[derive(Clone, Debug)]
+pub struct TokenReplacement {
+    pub previous_scope: git_provider_connections::GitConnectionScope,
+    /// The connection as the write left it.
+    pub connection: git_provider_connections::Model,
+}
+
 impl GitProviderManager {
     fn url_has_origin(url: &str, expected_host: &str) -> bool {
         let Ok(url) = Url::parse(url) else {
@@ -204,14 +212,11 @@ impl GitProviderManager {
                                 connection_id
                             );
 
-                            // Update the database with new token
                             let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
-
-                            self.update_connection_tokens(
+                            self.store_installation_token(
                                 &connection,
                                 new_access_token.clone(),
-                                None, // No refresh token for GitHub Apps
-                                Some(expires_at),
+                                expires_at,
                             )
                             .await?;
 
@@ -428,11 +433,10 @@ impl GitProviderManager {
                 // replaced meanwhile: that write matches no row and returns
                 // `ConnectionGrantReplaced`, so a replacement PAT is never
                 // overwritten by an hour-long installation token.
-                self.update_connection_tokens(
+                self.store_installation_token(
                     &connection,
                     new_access_token.clone(),
-                    None,
-                    Some(Utc::now() + chrono::Duration::hours(1)),
+                    Utc::now() + chrono::Duration::hours(1),
                 )
                 .await?;
 
@@ -661,6 +665,29 @@ impl GitProviderManager {
         }
     }
 
+    /// Store a token minted for a GitHub App installation, unless this server's
+    /// encryption key does not fit what is stored. Then the caller uses the
+    /// token, and the stored one stays: Temps mints them on its own, so it would
+    /// replace what still shows which key is the right one.
+    pub(in crate::services) async fn store_installation_token(
+        &self,
+        connection: &git_provider_connections::Model,
+        access_token: String,
+        expires_at: UtcDateTime,
+    ) -> Result<(), GitProviderManagerError> {
+        if temps_config::installation_key_is_doubted(self.db.as_ref(), &self.encryption_service)
+            .await?
+        {
+            debug!(
+                connection_id = connection.id,
+                "Not storing the installation token: the encryption key does not fit"
+            );
+            return Ok(());
+        }
+        self.update_connection_tokens(connection, access_token, None, Some(expires_at))
+            .await
+    }
+
     /// Store tokens issued for the grant `connection` was read under.
     ///
     /// Compares the credential generation, not the stored ciphertext. The
@@ -829,7 +856,7 @@ impl GitProviderManager {
         })
     }
 
-    pub(super) async fn decrypt_string(
+    pub(in crate::services) async fn decrypt_string(
         &self,
         data: &str,
     ) -> Result<String, GitProviderManagerError> {
@@ -838,33 +865,46 @@ impl GitProviderManager {
         })
     }
 
+    /// A provider's `auth_config` with its credentials encrypted, to be stored.
     pub(super) async fn encrypt_sensitive_data(
         &self,
         data: &serde_json::Value,
     ) -> Result<serde_json::Value, GitProviderManagerError> {
-        // For now, just return the data as-is
-        // In production, encrypt sensitive fields
-        Ok(data.clone())
+        provider_secrets::seal(&self.encryption_service, data).map_err(|e| {
+            GitProviderManagerError::InvalidConfiguration(format!("Encryption failed: {}", e))
+        })
     }
 
+    /// The credentials of a provider's `auth_config`, readable.
     pub async fn decrypt_sensitive_data(
         &self,
         data: &serde_json::Value,
     ) -> Result<serde_json::Value, GitProviderManagerError> {
-        // For now, just return the data as-is
-        // In production, decrypt sensitive fields
-        Ok(data.clone())
+        provider_secrets::open(&self.encryption_service, data).map_err(|e| {
+            GitProviderManagerError::InvalidConfiguration(format!("Decryption failed: {}", e))
+        })
     }
 
-    /// Update access token for a connection (for when tokens expire or are rotated)
-    /// Validates the new token before updating the database
-    pub async fn update_connection_token(
+    /// Check a replacement token for a connection (its token expired or was
+    /// rotated) with the provider, and return it ready for
+    /// [`Self::store_replacement_token`].
+    ///
+    /// This waits up to 30 seconds for the provider and writes nothing. Await it
+    /// in the request itself, never on a detached task: a check that outlives
+    /// its request could store its token over one the user entered later.
+    ///
+    /// An App installation given a token becomes that token's connection:
+    /// `replaced_by` owns it, and it is personal until they share it. So does
+    /// a connection nobody owns, which is how one is taken over.
+    pub async fn check_replacement_token(
         &self,
+        replaced_by: i32,
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<CheckedReplacementToken, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
+        self.ensure_may_become_active(&connection).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
         // using the /user endpoint, not the /installation/repositories endpoint
@@ -907,15 +947,14 @@ impl GitProviderManager {
                             "New access token validated successfully for connection {}",
                             connection_id
                         );
-                        // Continue to save the token
-                        return self
-                            .save_updated_connection_token(
-                                new_access_token,
-                                new_refresh_token,
-                                connection_id,
-                                false, // Don't clear installation_id for non-GitHub/GitLab providers
-                            )
-                            .await;
+                        return Ok(CheckedReplacementToken {
+                            connection_id,
+                            replaced_by,
+                            access_token: new_access_token,
+                            refresh_token: new_refresh_token,
+                            // Only GitHub connections have an installation.
+                            clear_installation_id: false,
+                        });
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1009,23 +1048,28 @@ impl GitProviderManager {
             );
         }
 
-        self.save_updated_connection_token(
-            new_access_token,
-            new_refresh_token,
+        Ok(CheckedReplacementToken {
             connection_id,
+            replaced_by,
+            access_token: new_access_token,
+            refresh_token: new_refresh_token,
             clear_installation_id,
-        )
-        .await
+        })
     }
 
-    /// Helper method to save updated connection token
-    async fn save_updated_connection_token(
+    /// Store a checked token, and return the connection as this write left it
+    /// with what that did to who may use it.
+    pub async fn store_replacement_token(
         &self,
-        new_access_token: String,
-        new_refresh_token: Option<String>,
-        connection_id: i32,
-        clear_installation_id: bool,
-    ) -> Result<(), GitProviderManagerError> {
+        checked: CheckedReplacementToken,
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
+        let CheckedReplacementToken {
+            connection_id,
+            replaced_by,
+            access_token: new_access_token,
+            refresh_token: new_refresh_token,
+            clear_installation_id,
+        } = checked;
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {
@@ -1046,9 +1090,49 @@ impl GitProviderManager {
             update.refresh_token = Set(encrypted_refresh);
         }
 
+        // The caller's read is older than the validation request. The scope
+        // the connection had is read from the row as locked by this write, so
+        // a change made meanwhile is not misreported in the audit log.
+        let not_found = || {
+            GitProviderManagerError::ConnectionNotFound(format!(
+                "no git connection with id {connection_id} to store its new token on"
+            ))
+        };
+        // This turns the connection on. It may have been turned off since the
+        // token was checked; then whether git is accepted is asked again, with
+        // no transaction open, as the answer can take a while.
+        let mut may_become_active = false;
+        let (txn, locked) = loop {
+            let txn = self.db.begin().await?;
+            let locked = git_provider_connections::Entity::find_by_id(connection_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or_else(not_found)?;
+            if locked.is_active || may_become_active {
+                break (txn, locked);
+            }
+            txn.rollback().await?;
+            self.ensure_may_become_active(&locked).await?;
+            may_become_active = true;
+        };
+
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {
             update.installation_id = Set(None);
+        }
+        let app_stays = !clear_installation_id
+            && locked
+                .installation_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        let takes_over = clear_installation_id || (locked.owner_id().is_none() && !app_stays);
+        if takes_over {
+            // The connection was the organisation's or nobody's. The token is
+            // the person's who entered it, so sharing it is their choice.
+            // Without an owner nobody could use or share it.
+            update.user_id = Set(Some(replaced_by));
+            update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
         }
 
         // A token entered by the user replaces the grant, so a refresh still in
@@ -1056,26 +1140,26 @@ impl GitProviderManager {
         // caller's read is older than the validation request made since, and a
         // value computed from it could repeat a generation that a refresh has
         // already started from.
-        let result = git_provider_connections::Entity::update_many()
+        let updated = git_provider_connections::Entity::update_many()
             .set(update)
             .col_expr(
                 git_provider_connections::Column::CredentialGeneration,
                 Expr::col(git_provider_connections::Column::CredentialGeneration).add(1),
             )
             .filter(git_provider_connections::Column::Id.eq(connection_id))
-            .exec(self.db.as_ref())
+            .exec_with_returning(&txn)
             .await?;
-        if result.rows_affected == 0 {
-            return Err(GitProviderManagerError::ConnectionNotFound(format!(
-                "no git connection with id {connection_id} to store its new token on"
-            )));
-        }
+        let connection = updated.into_iter().next().ok_or_else(not_found)?;
+        txn.commit().await?;
 
         tracing::info!(
             "Successfully updated and validated access token for connection {}",
             connection_id
         );
-        Ok(())
+        Ok(TokenReplacement {
+            previous_scope: locked.scope,
+            connection,
+        })
     }
 
     /// Mark a connection as expired or not expired
@@ -1152,6 +1236,7 @@ impl GitProviderManager {
 mod tests {
     use super::*;
     use crate::services::git_provider_manager::test_support::*;
+    use temps_entities::encryption_key_doubts;
     use temps_test_utils::TestDatabase;
 
     #[test]
@@ -1440,6 +1525,8 @@ mod tests {
             credential_generation: 0,
             token_refresh_lease_id: None,
             token_refresh_lease_expires_at: None,
+            scope: temps_entities::git_provider_connections::GitConnectionScope::Personal,
+            team_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -1531,6 +1618,53 @@ mod tests {
         manager.providers_cache.write().await.insert(7, minter);
     }
 
+    /// No encryption key is on record.
+    fn no_record() -> [Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>>; 1] {
+        [Vec::new()]
+    }
+
+    /// With the wrong encryption_key file the stored token still shows which
+    /// key is the right one.
+    #[tokio::test]
+    async fn a_minted_installation_token_replaces_nothing_while_the_key_does_not_fit() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let doubt = encryption_key_doubts::Model {
+            id: encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!([]),
+            judged_by: serde_json::json!([]),
+            unopened_columns: serde_json::json!([]),
+            values_opened: 0,
+            values_tried: 1,
+            remembers_all: true,
+            not_judged: serde_json::json!([]),
+            noted_at: chrono::Utc::now(),
+            last_start_at: chrono::Utc::now(),
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[installation_connection()]])
+                .append_query_results([[github_app_provider()]])
+                .append_query_results(no_record())
+                .append_query_results([[doubt]])
+                .into_connection(),
+        );
+        let encryption = Arc::new(temps_core::EncryptionService::new(&"b".repeat(64)).unwrap());
+        let manager = github_app_manager(db.clone(), encryption);
+        use_stand_in_minter(&manager).await;
+
+        let token = manager
+            .validate_and_refresh_connection_token(11)
+            .await
+            .expect("the token is used all the same");
+        assert_eq!(token, "", "the stand-in minter's token is returned");
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("the manager released the database")
+            .into_transaction_log();
+        assert!(!format!("{log:?}").contains("UPDATE"), "{log:?}");
+    }
+
     #[tokio::test]
     async fn a_minted_installation_token_is_stored_only_for_the_grant_it_was_minted_for() {
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
@@ -1545,6 +1679,8 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([[installation_connection()]])
                 .append_query_results([[github_app_provider()]])
+                .append_query_results(no_record())
+                .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
@@ -1599,6 +1735,8 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([[installation_connection()]])
                 .append_query_results([[github_app_provider()]])
+                .append_query_results(no_record())
+                .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
                 // The generation-checked write matches no row.
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,

@@ -1057,6 +1057,23 @@ fn legacy_preview_gateway_settings_default_to_enabled() {
 }
 
 #[test]
+fn the_recorded_serve_profile_survives_a_malformed_sibling_section() {
+    for (stored, expected) in [
+        (serde_json::json!("control-plane"), Some("control-plane")),
+        (serde_json::json!("full"), Some("full")),
+        (serde_json::json!(null), None),
+        // Not a profile name: still recorded, and no profile the proxy knows.
+        (serde_json::json!(7), Some("7")),
+    ] {
+        let settings = AppSettings::from_json(serde_json::json!({
+            "serve_profile": stored,
+            "trusted_proxy_cidrs": 42
+        }));
+        assert_eq!(settings.serve_profile.as_deref(), expected);
+    }
+}
+
+#[test]
 fn preview_gateway_choice_survives_a_malformed_sibling_section() {
     // An administrator's "off" must not read as the default (on) because an
     // unrelated field does not parse.
@@ -1139,6 +1156,36 @@ fn legacy_settings_json_without_require_mfa_for_admins_deserializes() {
     assert!(!parsed.require_mfa_for_admins);
 }
 
+/// Who needs a second factor, and who may set one up with a password alone.
+#[test]
+fn the_mfa_rules_combine_with_the_administrator_rule_as_the_stricter_one() {
+    let rules = |admins, everyone| AppSettings {
+        require_mfa_for_admins: admins,
+        require_mfa_for_all_users: everyone,
+        ..AppSettings::default()
+    };
+    // (admins, everyone, is_admin) -> (required, a password may enrol)
+    for ((admins, everyone, is_admin), expected) in [
+        ((false, false, true), (false, false)),
+        ((true, false, false), (false, false)),
+        ((true, false, true), (true, false)),
+        ((false, true, false), (true, true)),
+        ((false, true, true), (true, true)),
+        ((true, true, false), (true, true)),
+        ((true, true, true), (true, false)),
+    ] {
+        let settings = rules(admins, everyone);
+        assert_eq!(
+            (
+                settings.requires_mfa(is_admin),
+                settings.enrols_mfa_with_password(is_admin)
+            ),
+            expected,
+            "admins={admins} everyone={everyone} is_admin={is_admin}"
+        );
+    }
+}
+
 #[test]
 fn require_mfa_for_admins_round_trips_through_json() {
     let s = AppSettings {
@@ -1149,6 +1196,51 @@ fn require_mfa_for_admins_round_trips_through_json() {
     let json = s.to_json();
     let back = AppSettings::from_json(json);
     assert!(back.require_mfa_for_admins);
+}
+
+/// The stored name is what the trigger on `projects` reads
+/// (`m20261229_000001`). Settings saved before it existed give new projects full
+/// access, as that trigger does.
+#[test]
+fn the_default_deployment_api_access_is_full_and_stored_by_name() {
+    use temps_entities::project_deployment_api_access::DeploymentApiAccess;
+    let legacy = AppSettings::from_json(serde_json::json!({ "preview_domain": "localho.st" }));
+    for settings in [legacy, AppSettings::default()] {
+        assert_eq!(
+            settings.default_deployment_api_access,
+            DeploymentApiAccess::Full
+        );
+    }
+    for (access, stored) in [
+        (DeploymentApiAccess::Full, "full"),
+        (DeploymentApiAccess::Features, "features"),
+        (DeploymentApiAccess::NoToken, "none"),
+    ] {
+        let json = AppSettings {
+            default_deployment_api_access: access,
+            ..AppSettings::default()
+        }
+        .to_json();
+        assert_eq!(json["default_deployment_api_access"], stored);
+        assert_eq!(
+            AppSettings::from_json(json).default_deployment_api_access,
+            access
+        );
+    }
+
+    // An unrelated section that does not parse keeps the stored choice.
+    for (stored, expected) in [
+        ("none", DeploymentApiAccess::NoToken),
+        ("features", DeploymentApiAccess::Features),
+        ("full", DeploymentApiAccess::Full),
+        ("later", DeploymentApiAccess::NoToken),
+    ] {
+        let settings = AppSettings::from_json(serde_json::json!({
+            "default_deployment_api_access": stored,
+            "trusted_proxy_cidrs": 42
+        }));
+        assert_eq!(settings.default_deployment_api_access, expected, "{stored}");
+    }
 }
 
 #[test]
@@ -1445,6 +1537,150 @@ fn malformed_settings_preserve_platform_identity_choice() {
         }));
         assert!(!settings.expose_platform_identity());
     }
+}
+
+#[test]
+fn session_lifetime_defaults_to_seven_days_for_legacy_rows() {
+    let parsed: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(parsed.session_lifetime_hours, 168);
+    assert_eq!(AppSettings::default().session_lifetime_hours, 168);
+}
+
+#[test]
+fn session_lifetime_is_validated_and_clamped() {
+    let mut s = AppSettings {
+        session_lifetime_hours: 12,
+        ..Default::default()
+    };
+    assert!(s.validate_session_lifetime().is_ok());
+    assert_eq!(s.effective_session_lifetime_hours(), 12);
+
+    s.session_lifetime_hours = 0;
+    let message = s.validate_session_lifetime().unwrap_err();
+    assert!(message.contains("session_lifetime_hours"), "{message}");
+    assert_eq!(s.effective_session_lifetime_hours(), 1);
+
+    s.session_lifetime_hours = 100_000;
+    assert!(s.validate_session_lifetime().is_err());
+    assert_eq!(s.effective_session_lifetime_hours(), 90 * 24);
+}
+
+#[test]
+fn session_settings_survive_a_malformed_sibling_section() {
+    // An administrator's shorter lifetime and the admin MFA rule must not
+    // read as their defaults because an unrelated field does not parse.
+    let stored = AppSettings::from_json(serde_json::json!({
+        "session_lifetime_hours": 1,
+        "require_mfa_for_admins": true,
+        "require_mfa_for_all_users": true,
+        "require_mfa_for_sensitive_actions": true,
+        "session_idle_minutes": 15,
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(stored.require_mfa_for_sensitive_actions);
+    assert_eq!(stored.session_idle_minutes, Some(15));
+    assert_eq!(stored.session_lifetime_hours, 1);
+    assert!(stored.require_mfa_for_admins);
+    assert!(stored.require_mfa_for_all_users);
+
+    // Absent or null is the default, as on a clean read.
+    for absent in [
+        serde_json::json!({ "trusted_proxy_cidrs": 42 }),
+        serde_json::json!({ "session_lifetime_hours": null, "trusted_proxy_cidrs": 42 }),
+    ] {
+        let settings = AppSettings::from_json(absent);
+        assert_eq!(
+            settings.session_lifetime_hours,
+            default_session_lifetime_hours()
+        );
+        assert!(!settings.require_mfa_for_admins);
+        assert!(!settings.require_mfa_for_all_users);
+    }
+
+    // A lifetime that is itself unreadable is the shortest one, never the
+    // 7-day default.
+    for unreadable in [
+        serde_json::json!("12"),
+        serde_json::json!(-5),
+        serde_json::json!(2.5),
+        serde_json::json!(u64::from(u32::MAX) + 1),
+    ] {
+        let settings = AppSettings::from_json(serde_json::json!({
+            "session_lifetime_hours": unreadable,
+        }));
+        assert_eq!(
+            settings.session_lifetime_hours, SESSION_LIFETIME_HOURS_MIN,
+            "{unreadable}"
+        );
+    }
+}
+
+#[test]
+fn the_idle_limit_is_off_by_default_and_validated() {
+    let mut settings: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(settings.session_idle_minutes, None);
+    assert!(settings.validate_session_idle().is_ok());
+    for (minutes, accepted) in [
+        (4, false),
+        (5, true),
+        (7 * 24 * 60, true),
+        (7 * 24 * 60 + 1, false),
+    ] {
+        settings.session_idle_minutes = Some(minutes);
+        let outcome = settings.validate_session_idle();
+        assert_eq!(outcome.is_ok(), accepted, "{minutes}: {outcome:?}");
+    }
+    // One that is not a number is the shortest, never "no limit".
+    let unreadable = AppSettings::from_json(serde_json::json!({ "session_idle_minutes": "soon" }));
+    assert_eq!(
+        unreadable.session_idle_minutes,
+        Some(SESSION_IDLE_MINUTES_MIN)
+    );
+}
+
+#[test]
+fn only_loosening_a_sign_in_rule_counts_as_relaxing_it() {
+    let strict = AppSettings {
+        require_mfa_for_admins: true,
+        require_mfa_for_all_users: true,
+        require_mfa_for_sensitive_actions: true,
+        session_lifetime_hours: 12,
+        session_idle_minutes: Some(30),
+        ..AppSettings::default()
+    };
+    assert!(!strict.sign_in_rules_relaxed_by(&strict));
+    type Change = fn(&mut AppSettings);
+    let loosened: [Change; 6] = [
+        |s| s.require_mfa_for_admins = false,
+        |s| s.require_mfa_for_all_users = false,
+        |s| s.require_mfa_for_sensitive_actions = false,
+        |s| s.session_lifetime_hours = 13,
+        |s| s.session_idle_minutes = Some(31),
+        |s| s.session_idle_minutes = None,
+    ];
+    for (index, change) in loosened.into_iter().enumerate() {
+        let mut next = strict.clone();
+        change(&mut next);
+        assert!(strict.sign_in_rules_relaxed_by(&next), "change {index}");
+        assert!(!next.sign_in_rules_relaxed_by(&strict), "change {index}");
+    }
+
+    // A rule that waits for an administrator is one too: it may turn on, not
+    // go away.
+    let waiting = AppSettings {
+        second_factor_awaits_administrator: true,
+        ..AppSettings::default()
+    };
+    let on = AppSettings {
+        require_mfa_for_sensitive_actions: true,
+        ..AppSettings::default()
+    };
+    assert!(!waiting.sign_in_rules_relaxed_by(&on));
+    assert!(waiting.sign_in_rules_relaxed_by(&AppSettings::default()));
+    assert!(
+        on.sign_in_rules_relaxed_by(&waiting),
+        "waiting asks nobody yet"
+    );
 }
 
 /// A proxy section saved before the bind address existed keeps binding every

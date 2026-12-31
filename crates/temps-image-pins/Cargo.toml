@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-image-pins"
+version.workspace = true
+edition.workspace = true
+description = "The database and helper images Temps runs, each pinned to a digest per release, and the pull that fetches exactly that digest"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bollard = { workspace = true }
+temps-docker-util = { path = "../temps-docker-util" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+temps-docker-capture = { path = "../temps-docker-capture" }
+
+[lints]
+workspace = true

@@ -75,6 +75,12 @@ impl LoadBalancer {
                     self.upstream_resolver.is_public_ingress_host(&ctx.host)
                 })
             {
+                // ACME HTTP-01 first, as for a signed-in address below: Let's
+                // Encrypt never signs in to a preview. Only a challenge stored
+                // for this host is answered; any other path meets the gate.
+                if self.answer_stored_acme_challenge(session, ctx).await? {
+                    return Ok(Flow::Answered);
+                }
                 if self
                     .handle_preview_request(session, ctx, preview_host, &settings)
                     .await?

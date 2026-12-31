@@ -5,7 +5,6 @@
 //! arguments, and bounded, redacted, streamed output.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -13,7 +12,7 @@ use tokio::io::AsyncReadExt;
 use super::diagnostics::{
     drop_leading_fragment, redact_byte_ranges, sanitize_compose_diagnostic, truncated_line_head,
 };
-use super::files::RESERVED_GENERATED_COMPOSE_FILES;
+use super::inputs::ComposeInputs;
 use super::readiness::ComposePsEntry;
 use super::{
     ComposeError, ComposeExecutor, COMPOSE_BUILD_TIMEOUT, COMPOSE_CONFIG_TIMEOUT,
@@ -125,14 +124,13 @@ impl ComposeExecutor {
     /// Run docker compose build for services with build: directives
     pub(super) async fn compose_build(
         &self,
-        project_dir: &Path,
+        inputs: &ComposeInputs,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
         build_args: &HashMap<String, String>,
         output_sink: Option<&ComposeOutputSink>,
     ) -> Result<(), ComposeError> {
-        let cmd = Self::compose_build_command(project_dir, project_name, compose_file, build_args);
+        let cmd = Self::compose_build_command(inputs, project_name, build_args);
 
         debug!(project = %project_name, "Running docker compose build");
 
@@ -162,17 +160,12 @@ impl ComposeExecutor {
     }
 
     fn compose_build_command(
-        project_dir: &Path,
+        inputs: &ComposeInputs,
         project_name: &str,
-        compose_file: &str,
         build_args: &HashMap<String, String>,
     ) -> tokio::process::Command {
-        let mut cmd = isolated_docker_command();
-        cmd.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut cmd, project_dir, compose_file);
-        cmd.args(["build", "--pull"])
-            .current_dir(project_dir)
-            .env("PWD", project_dir.to_string_lossy().to_string());
+        let mut cmd = inputs.command(project_name);
+        cmd.args(["build", "--pull"]);
 
         // Sort for deterministic command construction and test output. Build
         // arguments are appended explicitly, so they override any tenant
@@ -400,39 +393,19 @@ impl ComposeExecutor {
         }
     }
 
-    /// The `-f` and `--env-file` arguments shared by every `docker compose`
-    /// command against a deployed stack (`build`, `pull`, `up`, `ps`, `stop`,
-    /// `down`), so each one sees exactly the model `up` deployed.
+    /// A `docker compose` command on the containers, networks and volumes a
+    /// project has, which Compose finds by their labels.
     ///
-    /// Generated overrides follow the user's compose file; the secrets
-    /// override is last so a repository cannot redirect where secrets land.
-    /// Env files are passed repository `.env` first and Temps' `.env.temps`
-    /// second: Compose lets a later `--env-file` override an earlier one, and
-    /// project variables configured in Temps must win over repository
-    /// defaults — the same order configuration resolution uses.
-    pub(crate) fn compose_input_args(project_dir: &Path, compose_file: &str) -> Vec<String> {
-        let mut args = vec!["-f".to_string(), compose_file.to_string()];
-        for generated in RESERVED_GENERATED_COMPOSE_FILES {
-            if project_dir.join(generated).exists() {
-                args.push("-f".to_string());
-                args.push((*generated).to_string());
-            }
-        }
-        for env_file in [".env", ".env.temps"] {
-            if project_dir.join(env_file).exists() {
-                args.push("--env-file".to_string());
-                args.push(env_file.to_string());
-            }
-        }
-        args
-    }
-
-    pub(super) fn append_compose_input_args(
-        cmd: &mut tokio::process::Command,
-        project_dir: &Path,
-        compose_file: &str,
-    ) {
-        cmd.args(Self::compose_input_args(project_dir, compose_file));
+    /// It loads no Compose file and no `.env`: the ones the stack was started
+    /// from may be gone, and a stack that mounts its project directory can
+    /// write there. It runs in the root directory because Compose reads the
+    /// `.env` of the directory it is run in.
+    pub(super) fn compose_project_command(project_name: &str) -> tokio::process::Command {
+        let mut command = isolated_docker_command();
+        command
+            .args(["compose", "-p", project_name])
+            .current_dir("/");
+        command
     }
 
     /// Idempotently create the shared Docker network every Temps-managed
@@ -470,19 +443,13 @@ impl ComposeExecutor {
     /// project mixes built and pulled services.
     pub(super) async fn compose_pull(
         &self,
-        project_dir: &Path,
+        inputs: &ComposeInputs,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
         output_sink: Option<&ComposeOutputSink>,
     ) -> Result<(), ComposeError> {
-        let mut cmd = isolated_docker_command();
-        cmd.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut cmd, project_dir, compose_file);
-
-        cmd.args(["pull", "--ignore-buildable"])
-            .current_dir(project_dir)
-            .env("PWD", project_dir.to_string_lossy().to_string());
+        let mut cmd = inputs.command(project_name);
+        cmd.args(["pull", "--ignore-buildable"]);
 
         // Cancellation drops the command future; terminate the Compose CLI so
         // compensating `compose down` cannot race a still-running `compose pull`.
@@ -517,15 +484,12 @@ impl ComposeExecutor {
 
     pub(super) async fn compose_up(
         &self,
-        project_dir: &Path,
+        inputs: &ComposeInputs,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
         output_sink: Option<&ComposeOutputSink>,
     ) -> Result<(), ComposeError> {
-        let mut cmd = isolated_docker_command();
-        cmd.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut cmd, project_dir, compose_file);
+        let mut cmd = inputs.command(project_name);
 
         // Anonymous volumes are renewed, as they are after `docker compose
         // down`: they belong to the image, which may have changed.
@@ -535,11 +499,7 @@ impl ComposeExecutor {
             "--remove-orphans",
             "--force-recreate",
             "--renew-anon-volumes",
-        ])
-        .current_dir(project_dir);
-
-        // Set PWD so compose files using ${PWD} resolve correctly
-        cmd.env("PWD", project_dir.to_string_lossy().to_string());
+        ]);
 
         // Cancellation drops the command future; terminate the Compose CLI so
         // compensating `compose down` cannot race a still-running `compose up`.
@@ -566,12 +526,7 @@ impl ComposeExecutor {
             // this fix, that surfaced as just "container X is unhealthy" with
             // no indication of *why* X was unhealthy.
             let container_logs = self
-                .describe_unhealthy_containers(
-                    project_dir,
-                    project_name,
-                    compose_file,
-                    redact_values,
-                )
+                .describe_unhealthy_containers(project_name, redact_values)
                 .await;
             let diagnostic = sanitize_compose_diagnostic(
                 &format!("{}{}", stderr, container_logs),
@@ -594,19 +549,10 @@ impl ComposeExecutor {
     /// `wait_for_services_ready` (readiness polling).
     pub(super) async fn compose_ps(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
     ) -> Result<Vec<ComposePsEntry>, ComposeError> {
-        // Same `-f`/`--env-file` inputs as `up`: a `${VAR:?}` that only the
-        // Temps variables satisfy would otherwise fail discovery after a
-        // successful `up`, and generated overrides change the model.
-        let mut command = isolated_docker_command();
-        command.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut command, project_dir, compose_file);
-        command
-            .args(["ps", "--format", "json", "--all"])
-            .current_dir(project_dir);
+        let mut command = Self::compose_project_command(project_name);
+        command.args(["ps", "--format", "json", "--all"]);
         let output = Self::bounded_command_output(
             command,
             COMPOSE_CONFIG_TIMEOUT,
@@ -657,18 +603,14 @@ mod tests {
 
     #[test]
     fn compose_build_forces_platform_build_args_over_tenant_values() {
-        let project_dir = Path::new("/tmp/temps-compose-command-test");
+        let project_dir = std::path::Path::new("/tmp/temps-compose-command-test");
+        let inputs = ComposeInputs::new(project_dir, "docker-compose.yml").unwrap();
         let build_args = HashMap::from([(
             "BUILDKIT_CACHE_MOUNT_NS".to_string(),
             "platform-derived".to_string(),
         )]);
 
-        let command = ComposeExecutor::compose_build_command(
-            project_dir,
-            "temps-42-7",
-            "docker-compose.yml",
-            &build_args,
-        );
+        let command = ComposeExecutor::compose_build_command(&inputs, "temps-42-7", &build_args);
         let command = command.as_std();
         let args: Vec<String> = command
             .get_args()
@@ -1048,16 +990,24 @@ mod tests {
             ("GREETING".to_string(), greeting.clone()),
             ("API_TOKEN".to_string(), "tok-7f3a9c1e5b".to_string()),
         ]);
-        let env_path = project_dir.path().join(".env.temps");
-        tokio::fs::write(&env_path, render_env_file(&project_vars).unwrap())
+        let mut inputs = ComposeInputs::new(project_dir.path(), "compose.yml").unwrap();
+        inputs.set_compose_file(compose).await.unwrap();
+        inputs.set_repository_env("").await.unwrap();
+        let env_path = inputs
+            .set_temps_env(&render_env_file(&project_vars).unwrap())
             .await
             .unwrap();
-        tokio::fs::write(
-            project_dir.path().join("docker-compose.temps-env.yml"),
-            executor.generate_env_override(compose, &env_path.to_string_lossy(), &project_vars),
-        )
-        .await
-        .unwrap();
+        inputs
+            .set_override(
+                "docker-compose.temps-env.yml",
+                &executor.generate_env_override(
+                    compose,
+                    &env_path.to_string_lossy(),
+                    &project_vars,
+                ),
+            )
+            .await
+            .unwrap();
 
         let (sink, recording) = recording_sink();
         // Only the token is sensitive here, so the greeting stays readable.
@@ -1066,9 +1016,8 @@ mod tests {
 
         let error = executor
             .compose_build(
-                project_dir.path(),
+                &inputs,
                 &project_name,
-                "compose.yml",
                 &redact,
                 &HashMap::new(),
                 Some(&sink),
@@ -1095,37 +1044,60 @@ mod tests {
     }
 
     #[test]
-    fn every_compose_command_shares_files_and_env_files_in_override_order() {
+    fn a_command_on_a_project_loads_no_files() {
+        let command = ComposeExecutor::compose_project_command("temps-42-7");
+        let command = command.as_std();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["compose", "-p", "temps-42-7"]);
+        // Compose reads the `.env` of the directory it runs in.
+        assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
+    }
+
+    #[tokio::test]
+    async fn every_compose_command_shares_files_and_env_files_in_override_order() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            ComposeExecutor::compose_input_args(dir.path(), "deploy/compose.yaml"),
-            vec!["-f", "deploy/compose.yaml"]
-        );
-        for file in [
-            "docker-compose.temps-env.yml",
-            "docker-compose.temps-labels.yml",
+        let mut inputs = ComposeInputs::new(dir.path(), "deploy/compose.yaml").unwrap();
+        inputs.set_compose_file("services: {}").await.unwrap();
+        inputs.set_repository_env("").await.unwrap();
+        inputs.set_temps_env("").await.unwrap();
+        // Set in another order than they are passed in.
+        for name in [
             TEMPS_SECRETS_OVERRIDE,
-            ".env",
-            ".env.temps",
+            "docker-compose.temps-labels.yml",
+            "docker-compose.temps-env.yml",
         ] {
-            std::fs::write(dir.path().join(file), "").unwrap();
+            inputs.set_override(name, "services: {}").await.unwrap();
         }
+        inputs
+            .set_override("docker-compose.temps-override.yml", "")
+            .await
+            .unwrap();
+
+        let args = inputs.args();
+        assert_eq!(args[0], "--project-directory");
+        assert_eq!(args[1], dir.path().join("deploy").to_string_lossy());
+        let files: Vec<(&str, &str)> = args[2..]
+            .chunks(2)
+            .map(|pair| {
+                let path = std::path::Path::new(&pair[1]);
+                assert!(path.is_absolute() && path.is_file(), "{path:?}");
+                assert!(!path.starts_with(dir.path()), "{path:?}");
+                (
+                    pair[0].as_str(),
+                    path.file_name().unwrap().to_str().unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(
-            ComposeExecutor::compose_input_args(dir.path(), "deploy/compose.yaml"),
-            vec![
-                "-f",
-                "deploy/compose.yaml",
-                "-f",
-                "docker-compose.temps-env.yml",
-                "-f",
-                "docker-compose.temps-labels.yml",
-                "-f",
-                TEMPS_SECRETS_OVERRIDE,
+            files,
+            [
+                ("-f", "docker-compose.yml"),
+                ("-f", "docker-compose.temps-env.yml"),
+                ("-f", "docker-compose.temps-labels.yml"),
+                ("-f", TEMPS_SECRETS_OVERRIDE),
                 // Later --env-file wins: Temps variables override the repo .env.
-                "--env-file",
-                ".env",
-                "--env-file",
-                ".env.temps",
+                ("--env-file", ".env"),
+                ("--env-file", ".env.temps"),
             ]
         );
     }

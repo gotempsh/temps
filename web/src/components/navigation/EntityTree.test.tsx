@@ -283,6 +283,20 @@ describe('the tree', () => {
     )
   })
 
+  test('answers with no list in them leave the tree standing', async () => {
+    const { view, client } = renderAt('/projects/web', {
+      ...projects,
+      'GET /projects': () => jsonResponse([]),
+      'GET /monitors-health/projects': () => jsonResponse([]),
+    })
+    await view.findByRole('link', { name: 'api' })
+    await waitFor(() => expect(client.isFetching()).toBe(0))
+    // The service shown has its views under it, which read health too.
+    expect(view.getByRole('link', { name: 'Deployments' })).toBeTruthy()
+    const row = view.getByRole('link', { name: 'api' })
+    expect(row.querySelector('[data-tone]')).toBeNull()
+  })
+
   test('a folded project says the worst of its services', async () => {
     window.localStorage.setItem(
       TREE_FOLD_KEY,

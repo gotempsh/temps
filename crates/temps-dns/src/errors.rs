@@ -111,6 +111,12 @@ pub enum DnsError {
         reason: String,
     },
 
+    /// A change was sent to the provider and no usable answer came back (a
+    /// timeout, a dropped connection, a server error), so it may have been
+    /// applied. Never report it as not done.
+    #[error("The DNS provider did not confirm a change, which may have been applied: {reason}")]
+    WriteUnconfirmed { reason: String },
+
     #[error("{resource} {id} ('{name}') is in use: {reason}")]
     ResourceInUse {
         resource: &'static str,
@@ -264,6 +270,49 @@ pub enum DnsError {
     /// finished. Boxed to keep `DnsError` small.
     #[error("{0}")]
     HostnameModeIncomplete(Box<HostnameModeIncomplete>),
+}
+
+impl DnsError {
+    /// An API request that was sent and got no usable answer. Only a write
+    /// leaves something to confirm.
+    pub(crate) fn unanswered(is_write: bool, message: String) -> Self {
+        if is_write {
+            Self::WriteUnconfirmed { reason: message }
+        } else {
+            Self::ApiError(message)
+        }
+    }
+
+    /// An API request whose sending failed with `error`. One that never
+    /// connected changed nothing.
+    pub(crate) fn send_failed(is_write: bool, error: &reqwest::Error, message: String) -> Self {
+        Self::unanswered(is_write && !error.is_connect(), message)
+    }
+
+    /// An API request answered with the failure `status`. A server error does
+    /// not say whether a write was applied; any other one refused it.
+    pub(crate) fn failed_status(
+        is_write: bool,
+        status: reqwest::StatusCode,
+        message: String,
+    ) -> Self {
+        Self::unanswered(is_write && status.is_server_error(), message)
+    }
+
+    /// What stands for the body of an answer with `status` whose body could
+    /// not be read: `message` for a refusal (4xx), which is known without its
+    /// body, else an error.
+    pub(crate) fn unread_body(
+        is_write: bool,
+        status: reqwest::StatusCode,
+        message: String,
+    ) -> Result<String, Self> {
+        if status.is_client_error() {
+            Ok(message)
+        } else {
+            Err(Self::unanswered(is_write, message))
+        }
+    }
 }
 
 /// A state-changing step of a domain delivery apply or binding cleanup.

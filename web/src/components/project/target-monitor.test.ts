@@ -42,6 +42,7 @@ function monitor(check: MonitorResponse['check']): MonitorResponse {
     probe_from_nodes: false,
     location_results: null,
     check_interval_seconds: 60,
+    failure_threshold: 1,
     is_active: true,
     is_managed: false,
     next_check_at: null,

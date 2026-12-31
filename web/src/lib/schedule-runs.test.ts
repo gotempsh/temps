@@ -1,25 +1,18 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { httpStatusOf } from './http-error-status'
 import { isVerifiedNotFound } from './read-failure'
 import { shouldRetryQuery } from './query-retry'
 import { listScheduleRunJobs } from './schedule-runs'
-
-const realFetch = globalThis.fetch
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 
 function respondWith(status: number, body: unknown) {
-  globalThis.fetch = (async () =>
-    new Response(JSON.stringify(body), {
-      status,
-      headers: { 'content-type': 'application/problem+json' },
-    })) as unknown as typeof fetch
+  mockApi({
+    'GET /backups/schedule-runs/9/jobs': () => jsonResponse(body, status),
+  })
 }
-
-afterEach(() => {
-  globalThis.fetch = realFetch
-})
 
 describe('run history reads keep the HTTP status', () => {
   test('a missing run is a verified 404 the retry policy does not repeat', async () => {

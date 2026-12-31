@@ -7,6 +7,7 @@ mod health;
 mod ingest;
 mod mailbox;
 mod probe;
+mod recovery;
 mod retention;
 mod setup;
 mod stats;
@@ -18,6 +19,7 @@ pub use mailbox::{
     MessageFilter, MessageSummary, MessageWithAttachments,
 };
 pub use probe::{ProbeService, ProbeState, ProbeStatus};
+pub use recovery::{RecoveryService, RecoveryStatus};
 pub use retention::RetentionService;
 #[cfg(test)]
 pub(crate) use setup::bucket_policy;

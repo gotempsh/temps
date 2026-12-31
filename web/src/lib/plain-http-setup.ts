@@ -28,9 +28,14 @@ export function endpointUrl(setup: IngestSignalSetup, name: string): string {
   return (found ?? setup.endpoints[0])?.url ?? ''
 }
 
-/** Minimal `/_temps/event` payloads: a page view and a custom event. */
-export function analyticsPayloads() {
-  return {
+/**
+ * Minimal `/_temps/event` payloads: a page view and a custom event. A
+ * cookieless project's payloads carry no visitor or session id (ADR 109 D3).
+ */
+export function analyticsPayloads({
+  cookieless = false,
+}: { cookieless?: boolean } = {}) {
+  const payloads = {
     page_view: {
       event_name: 'page_view',
       request_path: '/pricing',
@@ -51,6 +56,16 @@ export function analyticsPayloads() {
       session_id: 's_4f5a6b7c',
     },
   }
+  if (!cookieless) return payloads
+  const withoutIds = ({
+    visitor_id: _visitor,
+    session_id: _session,
+    ...rest
+  }: (typeof payloads)['page_view'] | (typeof payloads)['custom']) => rest
+  return {
+    page_view: withoutIds(payloads.page_view),
+    custom: withoutIds(payloads.custom),
+  }
 }
 
 function shellQuote(value: string): string {
@@ -70,20 +85,65 @@ function headerFlags(setup: IngestSignalSetup): string[] {
 const ORIGIN_NOTE =
   "# If the key lists allowed origins, add a matching one: -H 'Origin: https://apps.example.com'"
 
-export function analyticsCurl(setup: IngestSignalSetup): string {
+export function analyticsCurl(
+  setup: IngestSignalSetup,
+  { cookieless = false }: { cookieless?: boolean } = {}
+): string {
   const url = endpointUrl(setup, 'event')
   return [
     ORIGIN_NOTE,
     `curl -i -X POST ${shellQuote(url)} \\`,
     ...headerFlags(setup).map((h) => `${h} \\`),
     `  -H 'Content-Type: application/json' \\`,
-    `  -d ${shellQuote(JSON.stringify(analyticsPayloads().page_view))}`,
+    `  -d ${shellQuote(JSON.stringify(analyticsPayloads({ cookieless }).page_view))}`,
     '# Expect: HTTP 204',
   ].join('\n')
 }
 
+/**
+ * The device ids the persistent snippets on this page hand out: the
+ * analytics snippet's visitor and session ids, and the session replay
+ * example's tab id. A cookieless snippet deletes them.
+ */
+export const STORED_BROWSER_IDS = {
+  localStorage: ['temps_vid'],
+  sessionStorage: ['temps_sid', 'temps_rid'],
+} as const
+
+/**
+ * How the browser snippet tells visitors apart. A persistent project keeps a
+ * visitor id in `localStorage` and a session id in `sessionStorage`; a
+ * cookieless one (ADR 109 D3) stores nothing on the device and sends no ids,
+ * since the server counts the visitor from the request. It also deletes the
+ * ids a persistent snippet stored before the project switched, as the
+ * tracker does.
+ */
+function browserIdsBlock(cookieless: boolean): string {
+  if (cookieless) {
+    const removals = Object.entries(STORED_BROWSER_IDS).flatMap(
+      ([store, keys]) => keys.map((key) => `${store}.removeItem('${key}');`)
+    )
+    return `// Cookieless project: nothing is stored on the device. The server tells
+// visitors apart from the request alone, so no ids are sent. Ids an earlier
+// persistent snippet stored are deleted.
+try {
+  ${removals.join(' ')}
+} catch {
+  // Storage blocked by the browser: there is nothing to delete.
+}
+const ids = {};`
+  }
+  return `const ids = (() => {
+  const get = (k, store) => store.getItem(k) || (store.setItem(k, crypto.randomUUID()), store.getItem(k));
+  return { visitor_id: get('temps_vid', localStorage), session_id: get('temps_sid', sessionStorage) };
+})();`
+}
+
 /** Browser snippet: `fetch` for page views and events, `sendBeacon` on unload. */
-export function analyticsBrowserSnippet(setup: IngestSignalSetup): string {
+export function analyticsBrowserSnippet(
+  setup: IngestSignalSetup,
+  { cookieless = false }: { cookieless?: boolean } = {}
+): string {
   const url = endpointUrl(setup, 'event')
   const param = setup.auth.query_param ?? 'temps_key'
   return `// The analytics key (pa_…) is public by design: it can only write
@@ -92,10 +152,7 @@ export function analyticsBrowserSnippet(setup: IngestSignalSetup): string {
 const TEMPS_URL = ${JSON.stringify(url)};
 const TEMPS_KEY = '<value of ${setup.auth.env_var}>';
 
-const ids = (() => {
-  const get = (k, store) => store.getItem(k) || (store.setItem(k, crypto.randomUUID()), store.getItem(k));
-  return { visitor_id: get('temps_vid', localStorage), session_id: get('temps_sid', sessionStorage) };
-})();
+${browserIdsBlock(cookieless)}
 
 function track(event_name, event_data = {}) {
   return fetch(TEMPS_URL, {
@@ -572,11 +629,13 @@ service:
 export function verificationCurl(
   setup: IngestSignalSetup,
   serviceName: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  /** The project's analytics store nothing on the device (ADR 109 D3). */
+  { cookieless = false }: { cookieless?: boolean } = {}
 ): string {
   switch (setup.signal) {
     case 'analytics':
-      return analyticsCurl(setup)
+      return analyticsCurl(setup, { cookieless })
     case 'session_replay':
       return sessionReplayCurl(setup)
     case 'errors':

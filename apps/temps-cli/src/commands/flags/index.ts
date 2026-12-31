@@ -5,6 +5,7 @@ import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { readStdinText, readTextFile } from '../../lib/files.js'
 import {
   listFlags,
   createFlag,
@@ -305,14 +306,14 @@ export function effectiveValue(flag: FlagResponse, environmentId: number): strin
 export async function readJsonArgument(raw: string, what: string): Promise<unknown> {
   let text = raw
   if (raw === '-') {
-    text = await Bun.stdin.text()
+    text = await readStdinText()
   } else if (raw.startsWith('@')) {
     const path = raw.slice(1)
-    const file = Bun.file(path)
-    if (!(await file.exists())) {
+    const content = await readTextFile(path)
+    if (content === undefined) {
       throw new Error(`Cannot read ${what}: file "${path}" does not exist`)
     }
-    text = await file.text()
+    text = content
   }
   try {
     return JSON.parse(text)

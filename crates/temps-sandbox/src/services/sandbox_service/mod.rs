@@ -59,6 +59,7 @@ mod create;
 mod data_network;
 mod destroy;
 mod egress;
+mod image_source;
 mod lifecycle;
 mod links;
 mod node_placement;
@@ -84,7 +85,7 @@ use create::{backend_unavailable_message, API_SANDBOX_SOURCE};
 pub use destroy::node_cleanup_command;
 use destroy::{container_label_for, ContainerOutcome, DestroyMode, EvictionGate};
 pub use egress::EGRESS_POLICY_REAPPLY_FAILED;
-pub use links::{LinkedService, ScopedRuntime};
+pub use links::{IssuedRuntimeEnvironment, LinkedService, ScopedRuntime};
 pub(crate) use node_placement::bounded_reason;
 pub use node_placement::{
     NodeEviction, NodeSandbox, NodeSandboxes, NODE_SANDBOXES_DEFAULT_PAGE_SIZE,
@@ -357,6 +358,22 @@ pub struct SandboxSummary {
     pub access: Option<SandboxAccess>,
 }
 
+/// Where a sandbox's files are, as its backend mounts them. The row is
+/// written before the backend is chosen and always holds the container path,
+/// which on a microVM is not the workspace. Until the backend is recorded
+/// (the create is still running) there is only the row to go by.
+fn effective_work_dir(m: &sandboxes::Model) -> String {
+    m.backend
+        .as_deref()
+        .and_then(temps_sandbox_providers::driver::backend_named)
+        .map(|backend| {
+            temps_sandbox_providers::driver::work_dir_for(backend)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| m.work_dir.clone())
+}
+
 impl From<&sandboxes::Model> for SandboxSummary {
     fn from(m: &sandboxes::Model) -> Self {
         Self {
@@ -370,7 +387,7 @@ impl From<&sandboxes::Model> for SandboxSummary {
             name: m.name.clone(),
             status: m.status.clone(),
             image: m.image.clone(),
-            work_dir: m.work_dir.clone(),
+            work_dir: effective_work_dir(m),
             created_at: m.created_at,
             expires_at: m.expires_at,
             preview_password_hint: m.preview_password_hint.clone(),
@@ -477,6 +494,8 @@ pub struct SandboxResourceHints {
 #[derive(Clone)]
 pub struct SandboxService {
     db: Arc<DatabaseConnection>,
+    /// Asked before a sandbox runs an image somebody chose.
+    workload_sources: temps_core::WorkloadSources,
     registry: Arc<StandaloneSandboxRegistry>,
     jobs: Arc<JobTracker>,
     platform_config: Arc<ConfigService>,
@@ -657,6 +676,7 @@ impl SandboxService {
         node_probe: Arc<dyn placement::NodeProbe>,
     ) -> Self {
         Self {
+            workload_sources: temps_core::WorkloadSources::default(),
             db,
             registry,
             jobs,
@@ -680,6 +700,13 @@ impl SandboxService {
             shared_change_audits: Arc::default(),
             telemetry: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, about the images
+    /// chosen for new sandboxes.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
     }
 
     /// Wires what a recorded sandbox's policy change refreshes. Set once.

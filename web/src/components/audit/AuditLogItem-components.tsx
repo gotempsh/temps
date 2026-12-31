@@ -7,7 +7,16 @@ import { AuditLogUserInfo } from '@/api/client'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { TableCell, TableRow } from '@/components/ui/table'
+import {
+  containerAccessTokenActor,
+  describeContainerAccess,
+} from '@/lib/container-access-audit'
 import { describePermissionDenial } from '@/lib/permission-denial-display'
+import {
+  HOST_ACTOR_LABEL,
+  describeHostOperation,
+  hostAuditActor,
+} from '@/lib/host-audit-actor'
 import { pluginAuditActor } from '@/lib/plugin-audit-actor'
 import {
   VISITOR_ENRICHED_OPERATION,
@@ -18,7 +27,7 @@ import {
 import { groupHref } from '@/lib/terminology'
 import { cn } from '@/lib/utils'
 import { format } from 'date-fns'
-import { ChevronDown, ChevronRight, KeyRound, Plug } from 'lucide-react'
+import { ChevronDown, ChevronRight, KeyRound, Plug, Server } from 'lucide-react'
 import { ReactNode, useState } from 'react'
 import { Link } from 'react-router'
 import {
@@ -222,6 +231,7 @@ function describe(
   // The API's "project" scope is a single service in console wording.
   const scopeLabel = !scope || scope === 'project' ? 'service' : scope
   const serviceName = get<string>(data, 'service_name')
+  const sourceServiceName = get<string>(data, 'source_service_name')
   const sourceName = get<string>(data, 'source_name')
   const username = get<string>(data, 'username')
   const role = get<string>(data, 'role')
@@ -244,6 +254,8 @@ function describe(
 
   const vaultLabel = vaultAuditLabel(op)
   if (vaultLabel) return vaultLabel
+  const hostLabel = describeHostOperation(op, data)
+  if (hostLabel) return hostLabel
   switch (op) {
     case 'EXTERNAL_PLUGIN_HOST_OPERATION_ALLOWED':
     case 'EXTERNAL_PLUGIN_HOST_OPERATION_DENIED':
@@ -305,6 +317,8 @@ function describe(
       return `${user?.name ?? 'User'} started multi-factor authentication setup`
     case 'MFA_ENABLED':
       return `${user?.name ?? 'User'} enabled multi-factor authentication`
+    case 'SECOND_FACTOR_RULE_TURNED_ON':
+      return 'Sensitive actions need a second factor, now that an administrator has one'
     case 'MFA_DISABLED':
       return `${user?.name ?? 'User'} disabled multi-factor authentication`
     case 'MFA_VERIFIED':
@@ -321,6 +335,19 @@ function describe(
       return `Deleted external service${serviceName ? ` "${serviceName}"` : ''}`
     case 'EXTERNAL_SERVICE_STATUS_CHANGED':
       return `Changed status of external service${serviceName ? ` "${serviceName}"` : ''} to ${status ?? 'unknown'}`
+    case 'EXTERNAL_SERVICE_RESTORE_RUN': {
+      const verb =
+        status === 'completed'
+          ? 'Restored'
+          : status === 'failed'
+            ? 'Failed to restore'
+            : 'Started restoring'
+      // `source_service_name` is the service the restore was started on. The
+      // backup may come from another one, so its origin is not named here.
+      const restored =
+        get<string>(data, 'target_service_name') ?? sourceServiceName
+      return `${verb} external service${restored ? ` "${restored}"` : ''} from a backup`
+    }
     case 'EXTERNAL_SERVICE_PROJECT_LINKED':
       return projectSlug ? (
         <>Linked external service to {projectLink(projectSlug)}</>
@@ -474,6 +501,9 @@ function describe(
         : ''
       return `Performed ${verb}${tail}`
     }
+    case 'CONTAINER_COMMAND':
+    case 'CONTAINER_TERMINAL':
+      return describeContainerAccess(op, data)
 
     // Workspaces
     case 'WORKSPACE_TERMINAL_ATTACHED':
@@ -520,6 +550,8 @@ function describe(
       return `Added email domain${domain ? ` "${domain}"` : ''}`
     case 'EMAIL_DOMAIN_VERIFIED':
       return `Verified email domain${domain ? ` "${domain}"` : ''}`
+    case 'EMAIL_DOMAIN_DNS_SETUP':
+      return `Set up DNS records for email domain${domain ? ` "${domain}"` : ''}`
     case 'EMAIL_DOMAIN_DELETED':
       return `Removed email domain${domain ? ` "${domain}"` : ''}`
     case 'EMAIL_PROVIDER_CREATED':
@@ -604,14 +636,16 @@ function deploymentTokenLabel(actor: DeploymentTokenAuditActor): string {
 }
 
 /**
- * Who performed the action. Records written by a non-user actor (a plugin, or
- * a deployment token enriching a visitor) carry their identity in the payload —
- * showing "system" for those would hide which credential did the write.
+ * Who performed the action. Records written by a non-user actor (a plugin, a
+ * deployment token enriching a visitor, or a command run on the server host)
+ * carry their identity in the payload — showing "system" for those would hide
+ * what did the write.
  */
 function actorCell(
   user: AuditLogUserInfo | undefined,
   pluginActor: { id: string; name: string } | null,
-  tokenActor: DeploymentTokenAuditActor | null
+  tokenActor: DeploymentTokenAuditActor | null,
+  hostActor: { command: string } | null
 ): ReactNode {
   if (pluginActor) {
     return (
@@ -647,6 +681,19 @@ function actorCell(
       </div>
     )
   }
+  if (hostActor) {
+    return (
+      <div title={`Run on the server host: ${hostActor.command}`}>
+        <span className="inline-flex items-center gap-1.5">
+          <Server className="size-3.5" aria-hidden="true" />
+          {HOST_ACTOR_LABEL}
+        </span>
+        <span className="block font-mono text-xs text-muted-foreground">
+          {hostActor.command}
+        </span>
+      </div>
+    )
+  }
   return (
     user?.name ?? <span className="text-muted-foreground italic">system</span>
   )
@@ -669,7 +716,9 @@ export function AuditLogItemRow({
   // record genuinely has no user attached.
   const tokenActor = user
     ? null
-    : deploymentTokenAuditActor(operation_type, data)
+    : (deploymentTokenAuditActor(operation_type, data) ??
+      containerAccessTokenActor(operation_type, data))
+  const hostActor = user ? null : hostAuditActor(data)
   const location = ip_address
     ? [ip_address.city, ip_address.country].filter(Boolean).join(', ')
     : ''
@@ -699,27 +748,32 @@ export function AuditLogItemRow({
           </Badge>
         </TableCell>
         <TableCell className="min-w-0">
-          <div className="font-medium text-sm">
+          <div className="font-medium text-sm [overflow-wrap:anywhere]">
             {describe(operation_type, data, user)}
           </div>
-          <div className="text-xs text-muted-foreground font-mono mt-0.5">
+          <div className="text-xs text-muted-foreground font-mono mt-0.5 [overflow-wrap:anywhere]">
             {operation_type}
           </div>
           {pluginActor && (
-            <div className="mt-1 text-xs text-muted-foreground md:hidden">
+            <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] @2xl:hidden">
               Plugin: {pluginActor.name}
             </div>
           )}
           {tokenActor && (
-            <div className="mt-1 text-xs text-muted-foreground md:hidden">
+            <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] @2xl:hidden">
               {deploymentTokenLabel(tokenActor)}
             </div>
           )}
+          {hostActor && (
+            <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] @2xl:hidden">
+              {HOST_ACTOR_LABEL} · {hostActor.command}
+            </div>
+          )}
         </TableCell>
-        <TableCell className="hidden md:table-cell text-sm">
-          {actorCell(user, pluginActor, tokenActor)}
+        <TableCell className="hidden text-sm [overflow-wrap:anywhere] @2xl:table-cell">
+          {actorCell(user, pluginActor, tokenActor, hostActor)}
         </TableCell>
-        <TableCell className="hidden lg:table-cell text-sm text-muted-foreground">
+        <TableCell className="hidden text-sm text-muted-foreground @4xl:table-cell">
           {ip_address ? (
             <div className="flex flex-col">
               <IpLink ip={ip_address.ip} />

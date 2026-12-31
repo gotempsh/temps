@@ -79,7 +79,7 @@ A project can have at most 50 active surveys, and a survey's questions and displ
 | Share of visitors | `sample_rate`, 0 to 1 (default 1) | The server |
 | Feature flag | `flag: { "key": "checkout.v2", "value": true }` | The server |
 
-Sampling is sticky: the same visitor is always in or out of a survey's sample. Below 100%, only visitors Temps can recognise — the visitor cookie or a key you pass — are sampled; anyone else does not see the survey.
+Sampling is sticky: the same visitor is always in or out of a survey's sample. Below 100%, only visitors Temps can recognise — the visitor cookie or a key you pass — are sampled; anyone else does not see the survey. A [cookieless](/docs/analytics#cookieless) project, which every new project is, has no visitor cookie: without a key the visitor is the one Temps derives from the request for that day, so the sample holds for the day and can change the next.
 
 A flag condition is evaluated with the same rules, environment and attributes as the flag itself. If the flag does not exist, is archived, or cannot be evaluated, the survey is not shown.
 

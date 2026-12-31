@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { UpdateCaveat } from '@/components/alerts/UpdateCaveat'
 import { PageHeader, SettingsSurface } from '@temps-sdk/ds'
 import { HighlightedCode } from '@/components/ui/code-block'
 
@@ -25,6 +26,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { UpdateNowDialog } from '@/components/alerts/UpdateNowDialog'
+import { ReleaseImagesCard } from './ReleaseImagesCard'
 import { UpdateAvailability } from './UpdateAvailability'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -97,6 +99,9 @@ export function VersionPage() {
   // A launch flag beats the database, so the toggle is inert (and says so)
   // rather than pretending to control something it doesn't.
   const overriddenByFlag = capability?.blocker === 'disabled_by_flag'
+  // So does the host policy file: only someone on the machine can lift it.
+  const deniedByHostPolicy = capability?.blocker === 'disabled_by_host_policy'
+  const overridden = overriddenByFlag || deniedByHostPolicy
 
   const saveSelfUpdate = async (
     patch: { enabled?: boolean; channel?: string | null },
@@ -147,6 +152,7 @@ export function VersionPage() {
               />
             </CardContent>
           </Card>
+          <ReleaseImagesCard />
         </div>
       </SettingsSurface>
     )
@@ -321,8 +327,8 @@ export function VersionPage() {
               </div>
               <Switch
                 id="self-update-enabled"
-                checked={enabled && !overriddenByFlag}
-                disabled={overriddenByFlag || updateSettings.isPending}
+                checked={enabled && !overridden}
+                disabled={overridden || updateSettings.isPending}
                 onCheckedChange={(next) =>
                   saveSelfUpdate(
                     { enabled: next },
@@ -347,7 +353,16 @@ export function VersionPage() {
               </p>
             )}
 
-            {capability && !capability.can_apply && !overriddenByFlag && (
+            {deniedByHostPolicy && (
+              <p className="flex gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  {capability?.reason} This overrides the setting above.
+                </span>
+              </p>
+            )}
+
+            {capability && !capability.can_apply && !overridden && (
               <div className="space-y-2 rounded border bg-muted/40 p-2 text-sm">
                 <p className="flex gap-2">
                   <Info className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
@@ -357,18 +372,15 @@ export function VersionPage() {
               </div>
             )}
 
-            {capability?.caveat && (
-              <p className="flex gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{capability.caveat}</span>
-              </p>
-            )}
+            {capability?.caveat && <UpdateCaveat caveat={capability.caveat} />}
           </CardContent>
         </Card>
 
         {capability?.last_attempt && (
           <LastAttemptCard attempt={capability.last_attempt} />
         )}
+
+        <ReleaseImagesCard />
 
         <UpdateNowDialog
           open={updateOpen}

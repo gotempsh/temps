@@ -264,7 +264,8 @@ skipped = lambda do |name, seen = []|
   next false if seen.include?(name) || job["if"].to_s.match?(/always\(\)|cancelled\(\)|failure\(\)/)
   Array(job["needs"]).any? { |need| skipped.call(need, seen + [name]) }
 end
-(jobs.keys - sdk_jobs).each { |name| abort "#{name} can run for a libraries-only tag" unless skipped.call(name) }
+# request-retry runs past failed jobs, so it carries the server gate itself (checked below).
+(jobs.keys - sdk_jobs - %w[request-retry]).each { |name| abort "#{name} can run for a libraries-only tag" unless skipped.call(name) }
 sdk_jobs.each { |name| abort "#{name} would be skipped for a libraries-only tag" if skipped.call(name) }
 web = jobs.fetch("build-web-assets").fetch("steps")
 first_sdk_step = web.index { |step| step["name"] == "Install pinned SDK Bun" }
@@ -388,6 +389,46 @@ Dir.mktmpdir("scanned-server-test-") do |directory|
       File.readlines(environment["PROMOTED"], chomp: true) == [refs["amd64_ref"], refs["arm64_ref"]]
   end
 end
+# The published nightly's ARM64 binary is tested after publication, in a run
+# whose result cannot reach the release.
+workflow = ->(name) { YAML.safe_load(File.read(File.join(repository_root, ".github/workflows", name)), aliases: true) }
+arm64_dispatch = release.dig("jobs", "test-nightly-linux-arm64")
+abort "a published nightly does not start the Linux ARM64 tests" unless
+  arm64_dispatch && arm64_dispatch["needs"] == "create-release" &&
+  arm64_dispatch["if"] == "inputs.dry_run != true && contains(github.ref_name, '-nightly.')" &&
+  arm64_dispatch.fetch("steps").any? { |step|
+    step.dig("env", "RELEASE_TAG") == "${{ github.ref_name }}" &&
+    step.fetch("run", "").include?("gh workflow run linux-arm64-nightly.yml") &&
+    step.fetch("run", "").include?('--field tag="$RELEASE_TAG"') }
+abort "starting the ARM64 tests can fail a release that is already published" unless
+  arm64_dispatch["continue-on-error"] == true && arm64_dispatch["permissions"] == {"actions" => "write"} &&
+  jobs.none? { |_, job| Array(job["needs"]).include?("test-nightly-linux-arm64") }
+arm64 = workflow.call("linux-arm64-nightly.yml")
+abort "the ARM64 nightly tests must stay read-only" if
+  [arm64, *arm64.fetch("jobs").values].any? { |scope| scope.fetch("permissions", {}).values.include?("write") }
+resolved_tag = "${{ needs.resolve.outputs.tag }}"
+abort "the ARM64 suites do not test the one resolved release" unless
+  arm64.dig("jobs", "first-run", "with") == {"arch" => "arm64", "release-tag" => resolved_tag} &&
+  arm64.dig("jobs", "upgrade", "with") ==
+    {"arch" => "arm64", "candidate-version" => resolved_tag, "source-ref" => "refs/tags/#{resolved_tag}"}
+%w[first-run.yml upgrade-tests.yml].each do |name|
+  suite = workflow.call(name)
+  triggers = suite["on"] || suite[true]
+  %w[workflow_call workflow_dispatch].each do |event|
+    abort "#{name} must default to amd64 on #{event}" unless
+      triggers.dig(event, "inputs", "arch", "default") == "amd64"
+  end
+end
+# A fork's pull request has the release tag resolved here, not in the fork.
+suite_env = workflow.call("first-run.yml").dig("jobs", "first-run", "steps")
+  .find { |step| step["name"] == "Run the first-run suite" }.fetch("env")
+abort "a release's sample app must be cloned from this repository at the release tag" unless
+  suite_env["FIRST_RUN_GIT_URL"].include?("!inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository") &&
+  suite_env["FIRST_RUN_GIT_BRANCH"].start_with?("${{ inputs.release-tag ||")
+upgrade_call = rust_tests.fetch("jobs").values.find { |job| job["uses"] == "./.github/workflows/upgrade-tests.yml" }
+abort "pull requests must run the amd64 upgrade test on the binary they built" unless
+  upgrade_call && upgrade_call.fetch("with").keys == ["binary-artifact"]
+
 dependency_scan = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/dependency-scan.yml")), aliases: true)
 audit_job = dependency_scan.fetch("jobs").fetch("cargo-audit")
 audit_steps = audit_job.fetch("steps")
@@ -601,17 +642,19 @@ expected_release_permissions = {
   "validate-release-ref" => read_contents,
   "require-tests" => {"actions" => "read", "contents" => "read"},
   "runtime-image-manifest" => {"contents" => "read", "packages" => "read"},
-  "promote-runtime-images" => publish_packages,
+  "promote-runtime-images" => publish_packages.merge("actions" => "read"),
   "build-web-assets" => read_contents,
   # OIDC uploads plus immutable package tags, isolated from SDK builds.
-  "publish-sdks" => {"contents" => "write", "id-token" => "write"},
+  "publish-sdks" => {"actions" => "read", "contents" => "write", "id-token" => "write"},
   "build-linux-amd64" => read_contents,
   "build-linux-arm64" => read_contents,
   "build-darwin-amd64" => read_contents,
   "build-darwin-arm64" => read_contents,
-  "create-release" => {"contents" => "write", "id-token" => "write", "attestations" => "write"},
+  "create-release" => {"actions" => "read", "contents" => "write", "id-token" => "write", "attestations" => "write"},
+  "test-nightly-linux-arm64" => {"actions" => "write"},
   "build-and-push-docker" => publish_packages,
-  "create-docker-manifest" => publish_packages.merge("id-token" => "write", "attestations" => "write"),
+  "create-docker-manifest" => publish_packages.merge("actions" => "read", "id-token" => "write", "attestations" => "write"),
+  "request-retry" => {"actions" => "write"},
   "prepare-sandbox-context" => read_contents,
   "build-and-push-sandbox-images" => publish_packages.merge("id-token" => "write"),
   "build-and-push-preview-gateway" => publish_packages.merge("id-token" => "write"),
@@ -623,6 +666,59 @@ unless actual_release_permissions == expected_release_permissions
   abort "release job permissions differ from the least-privilege allowlist:\n" \
     "expected #{expected_release_permissions.inspect}\nactual #{actual_release_permissions.inspect}"
 end
+
+# A release that got no runner is retried, and an automatic retry never
+# publishes over a newer release: it asks right before every step that moves
+# something shared, and leaves the beta aliases `main` also moves alone.
+automatic = "github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'"
+{"promote-runtime-images" => "Promote only after every binary build succeeds",
+ "create-release" => "Create GitHub Release",
+ "create-docker-manifest" => "Create and push manifest for channel",
+ "publish-sdks" => "Stage npm artifacts for maintainer approval (trusted publishing)"}.each do |name, title|
+  steps = release.dig("jobs", name, "steps")
+  index = steps.index { |step| step["name"] == title }
+  guard = steps[index - 1]
+  abort "#{name}: an automatic retry can publish over a newer release" unless
+    guard["if"] == automatic && !guard.key?("continue-on-error") &&
+    guard["run"] == 'python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"' &&
+    guard.dig("env", "RUN_ID") == "${{ github.run_id }}" &&
+    (steps[index]["timeout-minutes"] == 10 || name == "publish-sdks")
+end
+promote_if = release.dig("jobs", "promote-runtime-images", "steps")
+  .find { |step| step["name"] == "Promote only after every binary build succeeds" }.fetch("if")
+abort "an automatic retry can move the beta image aliases back" unless
+  promote_if.end_with?("&& !(contains(github.ref_name, '-') && #{automatic})")
+retry_script = File.read(File.join(repository_root, ".github/scripts/release_retry.py"))
+request = release.dig("jobs", "request-retry")
+abort "release_retry.py looks for another job than the one that starts it" unless
+  retry_script.include?("REQUEST_JOB = \"#{request["name"]}\"")
+abort "the retry is not asked for once every publishing job has ended" unless
+  (%w[validate-release-ref require-tests database-images build-linux-amd64 build-linux-arm64 build-darwin-amd64
+      build-darwin-arm64 promote-runtime-images create-release build-and-push-docker create-docker-manifest publish-sdks] -
+    request["needs"]).empty? &&
+  request["if"] == "always() && inputs.dry_run != true && #{server_gate} && " \
+    "(contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))" &&
+  request.dig("steps", 0, "run").include?("gh workflow run release-retry.yml") &&
+  jobs.none? { |_, job| Array(job["needs"]).include?("request-retry") }
+artifact_steps = jobs.values.flat_map { |job| job.fetch("steps", []) }
+one_day = artifact_steps.select { |step| step["uses"].to_s.start_with?("actions/upload-artifact@") && step.dig("with", "retention-days") == 1 }
+  .map { |step| step.dig("with", "name") }
+late_downloads = %w[build-darwin-amd64 build-darwin-arm64 promote-runtime-images create-release build-and-push-docker create-docker-manifest]
+  .flat_map { |name| jobs.dig(name, "steps") }
+  .select { |step| step["uses"].to_s.start_with?("actions/download-artifact@") }.map { |step| step.dig("with", "name") }
+needed = retry_script[/^NEEDED_ARTIFACTS = \((.*)\)$/, 1].scan(/"([^"]+)"/).flatten
+abort "release_retry.py does not check every short-lived artifact a retry reads" unless
+  needed.sort == (one_day & late_downloads).sort
+# The retry workflow can write to Actions only, and runs the default branch.
+retry_workflow = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/release-retry.yml")), aliases: true)
+retry_job = retry_workflow.dig("jobs", "retry")
+abort "the retry workflow can do more than re-run a release" unless
+  retry_workflow["permissions"] == {} && retry_workflow["jobs"].keys == ["retry"] &&
+  retry_job["permissions"] == {"actions" => "write", "checks" => "read", "contents" => "read"} &&
+  retry_job["if"] == "github.ref_name == github.event.repository.default_branch" &&
+  !retry_job["steps"].first.fetch("with").key?("ref") &&
+  retry_job["steps"].none? { |step| step["run"].to_s.include?("${{") } &&
+  retry_job["timeout-minutes"] == 60
 
 # A full disk in this job must leave evidence of what filled it.
 # The three unit groups share one list of steps, written under unit-a.
@@ -663,6 +759,11 @@ abort "the Linux ARM64 release build must link with lld (GNU ld overflows AArch6
   release.fetch("jobs").fetch("build-linux-arm64").fetch("steps").any? { |step|
     step["name"] == "Install build dependencies" && step.fetch("run", "").split.include?("lld")
   }
+# lld rewrites half of a shared GOT load, and the binary then misreads the CPU's
+# features: SIGILL on Neoverse N1 (llvm/llvm-project#138254).
+abort "the Linux ARM64 release build must link with --no-relax and check the linked binary" unless
+  arm64_build.fetch("env", {})["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"].to_s.include?("-C link-arg=-Wl,--no-relax") &&
+  arm64_run.lines.map(&:strip).include?("python3 .github/scripts/check_arm64_got_relaxation.py target/release/temps")
 
 otel_protobuf_compat = rust_tests.fetch("jobs").fetch("otel-protobuf-compat")
 abort "OTEL protobuf compatibility must use the release runner image" unless

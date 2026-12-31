@@ -12,6 +12,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+temps-connector-pins = { path = "../temps-connector-pins" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-config = { path = "../temps-config" }
 # Use workspace dependencies
 tokio = { workspace = true }
@@ -37,6 +39,7 @@ temps-authz = { path = "../temps-authz" }
 tracing = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 sea-orm = { workspace = true }
 tower = { workspace = true }
 chrono = { workspace = true }

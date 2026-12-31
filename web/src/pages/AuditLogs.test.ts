@@ -31,6 +31,16 @@ describe('audit operation filters', () => {
       keywords: 'VISITOR_ENRICHED',
     })
   })
+  test('offers container commands and terminals', () => {
+    const containers = buildOperationOptions().filter(
+      (option) => option.group === 'Containers'
+    )
+    expect(containers.map((option) => option.value)).toEqual([
+      'CONTAINER_ACTION',
+      'CONTAINER_COMMAND',
+      'CONTAINER_TERMINAL',
+    ])
+  })
   test('offers every project group operation under Projects', () => {
     const projectOptions = buildOperationOptions().filter(
       (option) => option.group === 'Projects'
@@ -92,4 +102,29 @@ test('Vault operations are selectable in the shared audit table', () => {
     operations.find((entry) => entry.value === 'SANDBOX_SERVICE_GRANT_REVOKED')
       ?.label
   ).toBe('Service access revoked')
+})
+
+test('operations recorded by commands run on the server host are selectable', () => {
+  const offered = buildOperationOptions().map((option) => option.value)
+  for (const operation of [
+    'ADMIN_PASSWORD_RESET',
+    'ADMIN_MFA_RESET',
+    'API_KEY_CREATED',
+    'CLUSTER_COMPUTE_POOL_CHANGED',
+    'CONTROL_PLANE_NETWORK_CONFIGURED',
+    'CONTROL_PLANE_RESTORE_RUN',
+    'DNS_PROVIDER_CREATED',
+    'DOMAIN_CERTIFICATE_IMPORTED',
+    'EXTERNAL_SERVICE_RESTORE_RUN',
+    'GIT_CONNECTION_CREATED',
+    'GIT_CONNECTION_OWNER_CHANGED',
+    'GIT_PROVIDER_CREATED',
+    'SETTINGS_UPDATED',
+    'STATELESS_CONTROL_PLANE_BOUND',
+    'USER_CREATED',
+    'WIREGUARD_MESH_ENABLED',
+  ]) {
+    expect(offered).toContain(operation)
+  }
+  expect(new Set(offered).size).toBe(offered.length)
 })

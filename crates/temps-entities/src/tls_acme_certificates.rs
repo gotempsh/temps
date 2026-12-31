@@ -10,6 +10,10 @@ use temps_core::DBDateTime;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
+    /// The `domains` row this copy belongs to; deleting the row deletes it.
+    /// `None` for an old copy no row's name matched when copies were linked:
+    /// never read for serving.
+    pub domain_id: Option<i32>,
     pub domain: String,
     pub certificate: String,
     #[serde(skip_serializing)]

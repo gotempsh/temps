@@ -11,6 +11,7 @@ import {
   getInboundMessage,
   getInboundStats,
   getRoundTrip,
+  listEmailDomainProjects,
   listInboundAddresses,
   listInboundDomains,
   listInboundMessages,
@@ -89,6 +90,16 @@ export async function fetchCapability(): Promise<InboundCapabilityResponse> {
 export async function fetchInboundDomains(): Promise<InboundDomainResponse[]> {
   return unwrap(await listInboundDomains(), 'Could not load receiving domains')
     .data
+}
+
+/** Projects an administrator linked to an email domain, as the viewer sees them. */
+export async function fetchLinkedProjectIds(
+  emailDomainId: number
+): Promise<number[]> {
+  return unwrap(
+    await listEmailDomainProjects({ path: { id: emailDomainId } }),
+    'Could not check which services may use this domain'
+  ).map((project) => project.id)
 }
 
 export async function planSetup(

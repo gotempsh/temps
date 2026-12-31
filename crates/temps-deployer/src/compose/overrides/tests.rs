@@ -7,7 +7,7 @@ use super::*;
 use crate::compose::test_support::{
     disabled_executor, executor_with_checks_disabled, test_executor,
 };
-use crate::compose::{ComposeError, ComposeExecutor};
+use crate::compose::{ComposeError, ComposeExecutor, ComposeInputs};
 use bollard::Docker;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -506,6 +506,7 @@ services:
         &["web".to_string()],
         &HashSet::new(),
         &overrides,
+        &RestartDefaults::default(),
     );
     let parsed: YamlValue = yaml_serde::from_str(&override_yaml).unwrap();
     assert_eq!(parsed["services"]["web"].get("privileged"), None);
@@ -636,6 +637,7 @@ services:
         &[],
         &detected,
         &HashMap::new(),
+        &RestartDefaults::default(),
     );
     let override_value: Value = yaml_serde::from_str(&override_yaml).unwrap();
     let image_init = override_value["services"]["image-init"]
@@ -691,23 +693,23 @@ services:
   ordinary-image:
     image: alpine:latest
 "#;
-    tokio::fs::write(project_dir.path().join("docker-compose.yml"), compose)
+    let mut inputs = ComposeInputs::new(project_dir.path(), "docker-compose.yml").unwrap();
+    inputs.set_compose_file(compose).await.unwrap();
+    inputs.set_repository_env("").await.unwrap();
+    inputs
+        .set_override(
+            "docker-compose.temps-security.yml",
+            &executor.generate_security_override(compose, &[]),
+        )
         .await
         .unwrap();
-    tokio::fs::write(
-        project_dir.path().join("docker-compose.temps-security.yml"),
-        executor.generate_security_override(compose, &[]),
-    )
-    .await
-    .unwrap();
 
+    let project = "temps-image-init-metadata-test";
+    let resolved = ComposeExecutor::resolved_model(&inputs, project, &[])
+        .await
+        .unwrap();
     let detected = executor
-        .detect_image_owned_init_services(
-            project_dir.path(),
-            "temps-image-init-metadata-test",
-            "docker-compose.yml",
-            &[],
-        )
+        .detect_image_owned_init_services(&resolved, project, &[])
         .await
         .unwrap();
 
@@ -868,6 +870,28 @@ services:
     assert_eq!(sandboxed_host.pids_limit, Some(512));
 }
 
+/// The user's file may use the label too, so it is always set.
+#[test]
+fn the_on_stop_label_is_set_on_every_service() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let value = r#"{"service":{"pre_stop":[{"command":["echo","$$HOME \"x\""]}]}}"#;
+    let on_stop = HashMap::from([("web".to_string(), value.to_string())]);
+    let rendered = executor.generate_labels_override(
+        "services: {web: {image: app}, worker: {image: app}}",
+        &HashMap::new(),
+        &on_stop,
+    );
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&rendered).unwrap();
+    let label = |service: &str| {
+        let label = &parsed["services"][service]["labels"]["sh.temps.compose.on-stop"];
+        // As Compose reads it.
+        label.as_str().unwrap().replace("$$", "$")
+    };
+    assert_eq!(label("web"), value);
+    assert_eq!(label("worker"), "");
+}
+
 #[test]
 fn labels_override_supports_inline_service_mappings() {
     let Some(executor) = test_executor() else {
@@ -879,7 +903,7 @@ fn labels_override_supports_inline_service_mappings() {
         ("sh.temps.project_id".to_string(), "42".to_string()),
     ]);
 
-    let rendered = executor.generate_labels_override(compose, &labels);
+    let rendered = executor.generate_labels_override(compose, &labels, &HashMap::new());
     let parsed: yaml_serde::Value = yaml_serde::from_str(&rendered).unwrap();
     let services = parsed
         .get("services")
@@ -976,7 +1000,14 @@ services:
 
     // ...and both get cap_add back, with exactly the minimal safe set.
     assert_eq!(override_yaml.matches("cap_add:").count(), 2);
-    for cap in ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"] {
+    for cap in [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "KILL",
+    ] {
         assert_eq!(
             override_yaml.matches(cap).count(),
             2,
@@ -995,7 +1026,14 @@ services:
             .collect::<Vec<_>>();
         assert_eq!(
             caps,
-            vec!["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"]
+            vec![
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FOWNER",
+                "SETUID",
+                "SETGID",
+                "KILL"
+            ]
         );
     }
 }

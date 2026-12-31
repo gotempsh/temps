@@ -64,6 +64,9 @@ pub struct ResolverConfig {
     /// forwarder (we fall back to NXDOMAIN like a strict authoritative
     /// server).
     pub upstream_resolvers: Vec<SocketAddr>,
+    /// Those of `upstream_resolvers` that Temps added itself, skipped while
+    /// the private server setting is on.
+    pub added_public_resolvers: Vec<SocketAddr>,
 
     /// Control-plane / single-node mode. When `true`, the resolver does NOT
     /// spawn the HTTP long-poll [`crate::sync_client::SyncClient`]; the caller
@@ -98,6 +101,8 @@ impl ResolverConfig {
         bridge_gateway: IpAddr,
         snapshot_dir: PathBuf,
     ) -> Self {
+        let (upstream_resolvers, added_public_resolvers) =
+            crate::host_dns::host_upstream_resolvers(&[bridge_gateway]);
         Self {
             node_id,
             node_token,
@@ -110,7 +115,8 @@ impl ResolverConfig {
             http_timeout: Duration::from_secs(10),
             // The host's own servers, then public fallbacks (see
             // `crate::host_dns`). `with_upstream_resolvers` overrides.
-            upstream_resolvers: crate::host_dns::host_upstream_resolvers(&[bridge_gateway]),
+            upstream_resolvers,
+            added_public_resolvers,
             disable_sync: false,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,
@@ -125,6 +131,8 @@ impl ResolverConfig {
     /// plane is the authoritative `service_endpoints` source, so it feeds the
     /// `ZoneStore` directly instead of long-polling itself.
     pub fn new_local_feed(node_id: i32, bridge_gateway: IpAddr, snapshot_dir: PathBuf) -> Self {
+        let (upstream_resolvers, added_public_resolvers) =
+            crate::host_dns::host_upstream_resolvers(&[bridge_gateway]);
         Self {
             node_id,
             node_token: String::new(),
@@ -135,7 +143,8 @@ impl ResolverConfig {
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             http_timeout: Duration::from_secs(10),
-            upstream_resolvers: crate::host_dns::host_upstream_resolvers(&[bridge_gateway]),
+            upstream_resolvers,
+            added_public_resolvers,
             disable_sync: true,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,
@@ -148,6 +157,7 @@ impl ResolverConfig {
     /// disable forwarding (strict authoritative-only mode).
     pub fn with_upstream_resolvers(mut self, upstreams: Vec<SocketAddr>) -> Self {
         self.upstream_resolvers = upstreams;
+        self.added_public_resolvers.clear();
         self
     }
 

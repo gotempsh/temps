@@ -9,6 +9,11 @@
  *   (`failSpinner`), a printed failure (`failure()` / `error()`), a deployment
  *   that ended failed, cancelled or timed out, or a confirmation the user
  *   declined (`cancelled()`): the change asked for did not happen.
+ * - 3: a deployment was started, but the server refused to say how it is
+ *   going, or never did, so nobody knows whether it will succeed. Not 0, because the
+ *   release may not have shipped; not 1, because it may have, and a pipeline
+ *   that deploys again or rolls back on a failure must be able to tell.
+ *   (2 is taken: `login --resume` exits with it while approval is pending.)
  * - 130: the user interrupted an interactive prompt with Ctrl+C (128 + SIGINT,
  *   what a shell reports for an interrupted program).
  *
@@ -19,6 +24,7 @@
 
 export const EXIT_SUCCESS = 0
 export const EXIT_FAILURE = 1
+export const EXIT_OUTCOME_UNKNOWN = 3
 export const EXIT_INTERRUPTED = 130
 
 /** The exit code set so far, as a number (0 when unset). */

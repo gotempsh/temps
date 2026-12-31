@@ -351,6 +351,17 @@ pub enum DataImportError {
         restore_run_id: i32,
     },
 
+    /// The run ended, but not known is whether its replay did.
+    #[error(
+        "Restore run {restore_run_id} may still be writing into service {service_id}, so no data \
+         was imported. Temps checks every minute whether it ended; import again then. Restarting \
+         the service also ends it"
+    )]
+    RestoreMayBeWriting {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
     #[error("Data import {run_id} cannot be cancelled (status '{status}'): {reason}")]
     NotCancellable {
         run_id: i32,
@@ -478,7 +489,8 @@ impl From<DataImportError> for Problem {
                     builder.build()
                 }
             }
-            DataImportError::RestoreInProgress { restore_run_id, .. } => problem(
+            DataImportError::RestoreInProgress { restore_run_id, .. }
+            | DataImportError::RestoreMayBeWriting { restore_run_id, .. } => problem(
                 StatusCode::CONFLICT,
                 "restore-in-progress",
                 "Restore In Progress",

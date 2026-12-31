@@ -87,6 +87,7 @@ let router: Router = Router::new()
 ## API Endpoints
 
 - `GET /.well-known/temps.json` - Platform compatibility information
+- `GET /platform/images` - The images this release runs, by digest
 - `GET /platform/public-ip` - Server's public IP address
 - `GET /platform/private-ip` - Server's private IP addresses
 - `GET /platform/access-info` - Service access mode and configuration
@@ -101,8 +102,9 @@ pub mod types;
 // Re-export commonly used types and services
 pub use plugin::{InfraPlugin, InfraState};
 pub use routes::{configure_routes, DnsApiDoc, DnsAppState, InfraAppState, PlatformInfoApiDoc};
-pub use services::{DnsService, PlatformInfoError, PlatformInfoService};
+pub use services::{release_images, DnsService, PlatformInfoError, PlatformInfoService};
 pub use types::{
     DnsLookupError, DnsLookupRequest, DnsLookupResponse, NetworkInterface, PlatformFeatures,
-    PlatformInfo, PrivateIpInfo, PublicIpInfo, ServerMode, ServiceAccessInfo,
+    PlatformInfo, PrivateIpInfo, PublicIpInfo, ReleaseImage, ReleaseImageList, ReleaseImageUse,
+    ServerMode, ServiceAccessInfo,
 };

@@ -82,9 +82,9 @@ use temps_otel::storage::{
 };
 use temps_otel::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, IngestErrorSummary, Insight,
-    InsightStatus, LogQuery, LogRecord, MetricBucket, MetricPoint, MetricQuery, ResourceInfo,
-    SortOrder, SpanKind, SpanRecord, SpanStats, SpanStatsQuery, SpanStatsSortField, SpanStatusCode,
-    StorageQuota, TraceQuery, TraceSummary,
+    InsightStatus, LogDestination, LogDestinationQuery, LogQuery, LogRecord, MetricBucket,
+    MetricPoint, MetricQuery, ResourceInfo, SortOrder, SpanKind, SpanRecord, SpanStats,
+    SpanStatsQuery, SpanStatsSortField, SpanStatusCode, StorageQuota, TraceQuery, TraceSummary,
 };
 use uuid::Uuid;
 
@@ -212,6 +212,10 @@ impl OtelStorage for LocalSpanStoreSpy {
 
     async fn count_logs(&self, _: LogQuery) -> StorageResult<u64> {
         Ok(0)
+    }
+
+    async fn log_destinations(&self, _: LogDestinationQuery) -> StorageResult<Vec<LogDestination>> {
+        Ok(Vec::new())
     }
 
     async fn record_trace_refs(&self, trace_ids: &[String], _: i32) -> StorageResult<u64> {

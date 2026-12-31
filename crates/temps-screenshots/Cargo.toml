@@ -43,6 +43,7 @@ temps-core = { path = "../temps-core" }
 temps-file-store = { path = "../temps-file-store" }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 mockito = { workspace = true }
 tempfile = { workspace = true }

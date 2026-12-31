@@ -545,6 +545,11 @@ pub struct RemoteByteChannelQuery {
     /// ignored by the other channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Every binary frame the control plane sends is sealed to the node (see
+    /// `temps_core::sealed_request`). The node confirms it with the
+    /// `x-temps-sealed-input` response header, or refuses the channel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_input: bool,
 }
 
 /// The one text frame a node sends on a byte channel: the guest side failed,
@@ -629,7 +634,7 @@ pub struct RemoteSandboxProvider {
 /// wherever it runs — the worker's own provider only knows built-in defaults.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteSandboxDefaults {
-    pub image: Option<String>,
+    pub image: Option<super::DefaultImage>,
     pub cpu_limit: Option<f64>,
     pub memory_limit_mb: Option<u64>,
     /// The operator's sandbox network mode. The worker's own provider is
@@ -823,6 +828,7 @@ impl RemoteSandboxProvider {
         handle: &SandboxHandle,
         channel: RemoteByteChannel,
         port: Option<u16>,
+        sealed_input: bool,
         operation: &'static str,
     ) -> Result<PtyAttachment, AgentError> {
         use futures::{SinkExt, StreamExt};
@@ -841,6 +847,14 @@ impl RemoteSandboxProvider {
                 ),
             });
         }
+        let seal_path = temps_core::sealed_request::byte_channel_seal_path(&handle.sandbox_name);
+        if sealed_input {
+            // Refused here, before the node hears of it, when the node has no
+            // usable key or is reached without TLS.
+            self.sealing
+                .seal(&self.node_name, &seal_path, &[])
+                .map_err(|error| self.failed(Some(handle), operation, error.to_string()))?;
+        }
         let base = if let Some(rest) = self.agent_url.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = self.agent_url.strip_prefix("http://") {
@@ -857,6 +871,9 @@ impl RemoteSandboxProvider {
         );
         if let Some(port) = port {
             url.push_str(&format!("&port={port}"));
+        }
+        if sealed_input {
+            url.push_str("&sealed_input=true");
         }
         let mut request = url.into_client_request().map_err(|e| {
             tracing::warn!(node_id = self.node_id, error = %e, "Invalid byte-channel URL");
@@ -886,7 +903,7 @@ impl RemoteSandboxProvider {
                 SHORT_TIMEOUT.as_secs()
             ))
         })?;
-        let (socket, _) = match connected {
+        let (mut socket, response) = match connected {
             Ok(connection) => connection,
             Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                 let status = reqwest::StatusCode::from_u16(response.status().as_u16())
@@ -910,10 +927,23 @@ impl RemoteSandboxProvider {
                 return Err(self.unavailable(format!("connection failed ({operation})")));
             }
         };
+        let opens_sealed = response
+            .headers()
+            .get(temps_core::sealed_request::SEALED_INPUT_HEADER)
+            .is_some_and(|value| value.as_bytes() == b"1");
+        if sealed_input && !opens_sealed {
+            let _ = socket.close(None).await;
+            return Err(self.failed(
+                Some(handle),
+                operation,
+                temps_core::sealed_request::older_agent_message(&self.node_name),
+            ));
+        }
         tracing::info!(
             node_id = self.node_id,
             sandbox = %handle.sandbox_name,
             channel = channel.as_str(),
+            sealed_input,
             "Opened a sandbox byte channel on a worker node"
         );
 
@@ -961,14 +991,31 @@ impl RemoteSandboxProvider {
         // Bytes written to `input` travel as binary frames; dropping it
         // closes the socket, which shuts the guest side's stdin.
         let (input, mut from_caller) = tokio::io::duplex(BYTE_CHANNEL_BUFFER);
+        let sealing = sealed_input.then(|| self.sealing.clone());
+        let node_name = self.node_name.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; BYTE_CHANNEL_BUFFER];
             loop {
                 match from_caller.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let frame = Message::Binary(bytes::Bytes::copy_from_slice(&buf[..n]));
-                        if sink.send(frame).await.is_err() {
+                        let frame = match &sealing {
+                            None => bytes::Bytes::copy_from_slice(&buf[..n]),
+                            Some(sealing) => {
+                                match sealing.seal(&node_name, &seal_path, &buf[..n]) {
+                                    Ok(sealed) => sealed.into(),
+                                    Err(error) => {
+                                        tracing::error!(
+                                            node = %node_name,
+                                            %error,
+                                            "Closed a sandbox byte channel: its input could not be encrypted"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        if sink.send(Message::Binary(frame)).await.is_err() {
                             return;
                         }
                     }
@@ -1405,13 +1452,21 @@ impl RemoteSandboxProvider {
         })
     }
 
+    /// The operator's configured image, if this control plane says one.
+    fn default_image_reference(&self) -> Option<String> {
+        self.defaults
+            .image
+            .as_ref()
+            .map(|image| image.reference.clone())
+    }
+
     /// The image a create on this node uses when the request names none:
     /// the operator's configured image, else the node's own default.
     fn prepare_target(&self, image: Option<&str>) -> Option<String> {
         image
             .filter(|image| !image.is_empty())
             .map(str::to_string)
-            .or_else(|| self.defaults.image.clone())
+            .or_else(|| self.default_image_reference())
     }
 
     /// Status for a node whose agent predates image preparation.
@@ -1794,7 +1849,7 @@ impl SandboxProvider for RemoteSandboxProvider {
             image: config
                 .image
                 .filter(|image| !image.is_empty())
-                .or_else(|| self.defaults.image.clone()),
+                .or_else(|| self.default_image_reference()),
             cpu_is_default: config.cpu_limit.is_none(),
             memory_is_default: config.memory_limit_mb.is_none(),
             cpu_limit: config.cpu_limit.or(self.defaults.cpu_limit),
@@ -2190,8 +2245,25 @@ impl SandboxProvider for RemoteSandboxProvider {
     }
 
     async fn attach_pty(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
-        self.open_byte_channel(handle, RemoteByteChannel::Terminal, None, "terminal attach")
-            .await
+        self.open_byte_channel(
+            handle,
+            RemoteByteChannel::Terminal,
+            None,
+            false,
+            "terminal attach",
+        )
+        .await
+    }
+
+    async fn attach_pty_sealed(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
+        self.open_byte_channel(
+            handle,
+            RemoteByteChannel::Terminal,
+            None,
+            true,
+            "terminal attach",
+        )
+        .await
     }
 
     async fn take_snapshot(
@@ -2260,6 +2332,7 @@ impl SandboxProvider for RemoteSandboxProvider {
             handle,
             RemoteByteChannel::AgentRuntime,
             None,
+            false,
             "agent runtime connect",
         )
         .await
@@ -2270,8 +2343,14 @@ impl SandboxProvider for RemoteSandboxProvider {
         handle: &SandboxHandle,
         port: u16,
     ) -> Result<PtyAttachment, AgentError> {
-        self.open_byte_channel(handle, RemoteByteChannel::Port, Some(port), "port connect")
-            .await
+        self.open_byte_channel(
+            handle,
+            RemoteByteChannel::Port,
+            Some(port),
+            false,
+            "port connect",
+        )
+        .await
     }
 
     async fn resize_disk(
@@ -2316,6 +2395,23 @@ impl SandboxProvider for RemoteSandboxProvider {
 
     async fn is_available(&self) -> bool {
         self.status().await.map(|s| s.available).unwrap_or(false)
+    }
+
+    async fn default_image(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<Option<super::DefaultImage>, AgentError> {
+        match &self.defaults.image {
+            Some(image) => Ok(Some(image.clone())),
+            None => Err(AgentError::SandboxProviderUnavailable {
+                provider: self.node_name.clone(),
+                reason: format!(
+                    "the control plane does not say which image a sandbox runs there when none \
+                     is named (requested backend: {:?})",
+                    config.backend
+                ),
+            }),
+        }
     }
 
     async fn image_status(&self) -> Result<(bool, String), AgentError> {
@@ -2624,7 +2720,7 @@ mod tests {
         )
         .await;
         let provider = provider_at(&url).with_defaults(RemoteSandboxDefaults {
-            image: Some("img:op".into()),
+            image: Some(operators_image("img:op")),
             ..Default::default()
         });
         let status = provider.prepare_image(None, None).await.unwrap();
@@ -2717,6 +2813,13 @@ mod tests {
         let mut h = handle("temps-sandbox-abc");
         h.node_id = Some(2);
         h
+    }
+
+    fn operators_image(reference: &str) -> crate::DefaultImage {
+        crate::DefaultImage {
+            reference: reference.to_string(),
+            chosen_by_operator: true,
+        }
     }
 
     fn create_config() -> SandboxCreateConfig {
@@ -3447,6 +3550,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_terminal_with_credentials_sends_nothing_to_a_node_that_cannot_open_them() {
+        use temps_core::sealed_request::NodeSealing;
+        // No key, or no TLS: refused before the node is contacted.
+        for (sealing, says) in [
+            (NodeSealing::NoKey, "worker-2"),
+            (NodeSealing::PlainHttp, "worker-2"),
+            (NodeSealing::Key("not a key".into()), "worker-2"),
+        ] {
+            let (url, queries) = fake_byte_channel_agent(false).await;
+            let provider = provider_at(&url).with_sealing(sealing.clone());
+            let Err(error) = provider.attach_pty_sealed(&remote_handle()).await else {
+                panic!("attached although {sealing:?} cannot protect the credentials");
+            };
+            assert!(error.to_string().contains(says), "{error}");
+            assert!(queries.lock().await.is_empty(), "{sealing:?} was dialled");
+        }
+        // An agent from before sealed input upgrades without confirming it.
+        let (url, _queries) = fake_byte_channel_agent(false).await;
+        let Err(error) = provider_at(&url).attach_pty_sealed(&remote_handle()).await else {
+            panic!("attached to an agent that does not open sealed input");
+        };
+        assert!(error.to_string().contains("too old"), "{error}");
+        assert!(error.to_string().contains("worker-2"), "{error}");
+    }
+
+    #[tokio::test]
     async fn the_agent_runtime_opens_over_the_same_channel() {
         let (url, queries) = fake_byte_channel_agent(false).await;
         let provider = provider_at(&url);
@@ -3983,11 +4112,15 @@ mod tests {
         let created = serde_json::to_value(remote_handle()).unwrap();
         let (url, seen) = fake_agent(200, Some(created)).await;
         let provider = provider_at(&url).with_defaults(RemoteSandboxDefaults {
-            image: Some("img:1".into()),
+            image: Some(operators_image("img:1")),
             cpu_limit: Some(1.5),
             memory_limit_mb: Some(512),
             network_mode: Some("none".into()),
         });
+        assert_eq!(
+            provider.default_image(&create_config()).await.unwrap(),
+            Some(operators_image("img:1"))
+        );
         provider.create(create_config()).await.unwrap();
         let body = seen.lock().await.clone().unwrap();
         assert_eq!(body["network_mode"], "none");
@@ -4001,7 +4134,7 @@ mod tests {
         for (requested, expected) in [(Some(""), "img:1"), (Some("custom:2"), "custom:2")] {
             let (url, seen) = fake_agent(200, Some(created.clone())).await;
             let provider = provider_at(&url).with_defaults(RemoteSandboxDefaults {
-                image: Some("img:1".into()),
+                image: Some(operators_image("img:1")),
                 ..Default::default()
             });
             let mut config = create_config();

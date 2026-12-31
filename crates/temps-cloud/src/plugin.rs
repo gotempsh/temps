@@ -60,6 +60,16 @@ impl TempsPlugin for CloudPlugin {
                     error: error.to_string(),
                 }
             })?;
+            // The start judged the key before any plugin was registered.
+            let key_is_recorded =
+                temps_config::installation_key_is_recorded(db.as_ref(), &encryption)
+                    .await
+                    .map_err(|error| PluginError::PluginRegistrationFailed {
+                        plugin_name: "cloud".to_string(),
+                        error: format!(
+                            "could not read whether the encryption key is recorded: {error}"
+                        ),
+                    })?;
             let link = if stateless {
                 Arc::new(
                     CloudLink::load_encrypted_postgres(
@@ -85,12 +95,14 @@ impl TempsPlugin for CloudPlugin {
                     self.data_dir.clone(),
                     self.agent_version.clone(),
                     encryption.clone(),
+                    key_is_recorded,
                 ))
             } else {
                 Arc::new(CloudLink::load_encrypted(
                     self.data_dir.clone(),
                     self.agent_version.clone(),
                     encryption.clone(),
+                    key_is_recorded,
                 ))
             };
             let service = Arc::new(CloudService::new(
@@ -157,6 +169,7 @@ impl TempsPlugin for CloudPlugin {
                         .require_service::<temps_cloud_client::ConsoleDispatchSlot>()
                         .as_ref()
                         .clone(),
+                    context.require_service::<dyn temps_core::AuditLogger>(),
                 );
                 service.start_backup_lifecycle_notify(
                     context.require_service::<dyn temps_core::JobQueue>(),
@@ -170,6 +183,8 @@ impl TempsPlugin for CloudPlugin {
         Some(PluginRoutes::new(cloud_routes(
             context.require_service::<CloudService>(),
             context.require_service::<dyn temps_core::AuditLogger>(),
+            temps_auth::ApprovalGate::from_context(context),
+            context.require_service::<dyn temps_core::security_events::CloudSecurityDestination>(),
             // ADR-042 P3, and deliberately `get_service`: a build with no OTel
             // plugin, or an instance with no local span source, has nothing to
             // activate and must still be able to enroll. `require_service` here

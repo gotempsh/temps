@@ -16,6 +16,7 @@ import {
   serviceNameFor,
 } from "./image.js";
 import type { ServicePlugin } from "./services.js";
+import { handleError } from "../../utils/errors.js";
 
 const IMAGE = "registry.example.com/acme/reports:1.2.0";
 const DIGEST = `registry.example.com/acme/reports@sha256:${"a".repeat(64)}`;
@@ -90,6 +91,8 @@ interface Fake {
   /** What the plugin list answers, call after call; the last one repeats. */
   lists?: ServicePlugin[][];
   live?: boolean;
+  /** The server refuses to say how the deployment is going. */
+  refuseStatus?: boolean;
   refuseDeploy?: boolean;
   /** The API cannot list the service's environments. */
   environmentsDown?: boolean;
@@ -123,6 +126,8 @@ function server(fake: Fake) {
     async ({ deploymentId }) => {
       watched.push(deploymentId);
       watchedWithUploadLineEnded.push(!uploadLineRuns);
+      if (fake.refuseStatus)
+        return { success: false, statusUnknown: true, error: "HTTP 403" };
       return fake.live === false
         ? { success: false, error: "the container exited" }
         : { success: true };
@@ -434,6 +439,35 @@ test("a deployment that does not become live adds nothing and says how to try ag
     expect(api.posts()).not.toContain("/x/plugins/services");
   } finally {
     api.restore();
+  }
+});
+
+test("a deployment whose status is refused adds nothing and ends with exit code 3, not as a failure", async () => {
+  const codes: number[] = [];
+  const exit = spyOn(process, "exit").mockImplementation(((code: number) => {
+    codes.push(code);
+    throw new Error("exit");
+  }) as typeof process.exit);
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const fake of [{ refuseStatus: true }, { live: false }]) {
+      const api = server(fake);
+      try {
+        const error = await run(["--image", IMAGE]).catch((e: unknown) => e);
+        // What `run()` in cli.ts does with it.
+        expect(() => handleError(error)).toThrow("exit");
+        expect(api.posts()).not.toContain("/x/plugins/services");
+      } finally {
+        api.restore();
+      }
+    }
+    expect(codes).toEqual([3, 1]);
+    const printed = String(stderr.mock.calls[0]?.[0]);
+    expect(printed).toContain("was started, but its status could not be read: HTTP 403");
+    expect(printed).toContain("stays set aside for a plugin");
+  } finally {
+    stderr.mockRestore();
+    exit.mockRestore();
   }
 });
 

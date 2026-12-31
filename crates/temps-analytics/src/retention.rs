@@ -1807,7 +1807,7 @@ mod integration_tests {
 
     use super::*;
     use crate::testing::test_utils::TestDatabase;
-    use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
     use temps_entities::upstream_config::UpstreamList;
     use temps_entities::{audit_logs, environments, ip_geolocations, projects, visitor};
 
@@ -2240,6 +2240,77 @@ mod integration_tests {
             .expect("remaining visitors");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].visitor_id, "recent");
+    }
+
+    /// A Speed sample measured before its session existed keeps the session
+    /// id the request named (`session_key`). Retention deletes the visitor
+    /// and the foreign key only unlinks the sample, which an erasure then can
+    /// no longer reach; the key must go with the link. A sample of a visitor
+    /// still within the window keeps its key.
+    #[tokio::test]
+    async fn an_expired_visitors_speed_sample_loses_its_session_key() {
+        use temps_entities::performance_metrics;
+        let Some(test_db) = database("retention_session_key").await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let ids = seed_environment(db).await;
+        insert_visitor(db, ids, "expired", 480, None).await;
+        insert_visitor(db, ids, "live", 3, None).await;
+        let visitor_id = |name: &'static str| async move {
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq(name))
+                .one(db)
+                .await
+                .expect("query visitor")
+                .expect("visitor exists")
+                .id
+        };
+        let sample = |visitor: i32, session: &'static str| performance_metrics::ActiveModel {
+            project_id: Set(ids.0),
+            environment_id: Set(Some(ids.1)),
+            visitor_id: Set(Some(visitor)),
+            session_key: Set(Some(session.to_string())),
+            recorded_at: Set(Utc::now()),
+            is_crawler: Set(false),
+            ..Default::default()
+        };
+        let expired = sample(visitor_id("expired").await, "expired-session")
+            .insert(db)
+            .await
+            .expect("insert expired sample")
+            .id;
+        let live_visitor = visitor_id("live").await;
+        let live = sample(live_visitor, "live-session")
+            .insert(db)
+            .await
+            .expect("insert live sample")
+            .id;
+
+        let service = AnalyticsRetentionService::new(test_db.db.clone());
+        let deleted = service
+            .purge_visitors(Utc::now() - chrono::Duration::days(425))
+            .await
+            .expect("purge runs");
+        assert_eq!(deleted, 1);
+
+        let expired = performance_metrics::Entity::find_by_id(expired)
+            .one(db)
+            .await
+            .expect("query sample")
+            .expect("retention keeps the sample, unlinked");
+        assert_eq!(expired.visitor_id, None);
+        assert_eq!(
+            expired.session_key, None,
+            "no session id outlives its visitor"
+        );
+        let live = performance_metrics::Entity::find_by_id(live)
+            .one(db)
+            .await
+            .expect("query sample")
+            .expect("the live visitor's sample stays");
+        assert_eq!(live.visitor_id, Some(live_visitor));
+        assert_eq!(live.session_key.as_deref(), Some("live-session"));
     }
 
     #[tokio::test]

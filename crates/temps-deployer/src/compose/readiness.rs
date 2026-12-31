@@ -7,12 +7,13 @@
 use bollard::query_parameters::{LogsOptions, RemoveContainerOptions};
 use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
 
+use super::database_server::ServiceProcess;
 use super::diagnostics::{
     looks_like_capability_denial, quote_service_list, sanitize_compose_diagnostic,
 };
+use super::restart_default::{completion_dependencies, services_of, RestartDefaults};
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposePortBinding,
     ComposeServiceResult, PreviousStack, COMPOSE_READY_POLL_INTERVAL,
@@ -39,15 +40,10 @@ impl ComposeExecutor {
     /// the (already-failing) deploy from reporting its real error.
     pub(super) async fn describe_unhealthy_containers(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
     ) -> String {
-        let entries = match self
-            .compose_ps(project_dir, project_name, compose_file)
-            .await
-        {
+        let entries = match self.compose_ps(project_name).await {
             Ok(entries) => entries,
             Err(e) => {
                 return format!(
@@ -62,7 +58,8 @@ impl ComposeExecutor {
         for entry in &entries {
             let is_unhealthy = !entry.health.is_empty() && entry.health != "healthy";
             let is_not_running = entry.state != "running";
-            if !is_unhealthy && !is_not_running {
+            // One in a crash loop may happen to be running right now.
+            if !is_unhealthy && !is_not_running && self.restart_count(&entry.id).await == 0 {
                 continue;
             }
 
@@ -118,8 +115,8 @@ impl ComposeExecutor {
         format!(
             "\n\nService(s) {} failed with \"Operation not permitted\" despite Temps granting \
              every sandboxed Compose service {} by default — the capabilities official image \
-             entrypoints commonly need to fix ownership on a data/cache directory and drop from \
-             root to a service user. This means the image needs a capability outside that \
+             entrypoints commonly need to fix ownership on a data/cache directory, drop from root \
+             to a service user and stop it. This means the image needs a capability outside that \
              default set, or hit an unrelated permission problem (e.g. a read-only mount). If \
              the image genuinely needs broader permissions, use \"Disable sandbox\" for it in \
              {}, then redeploy.",
@@ -166,9 +163,7 @@ impl ComposeExecutor {
     /// instead of waiting out the full timeout.
     pub(super) async fn wait_for_services_ready(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
         timeout: std::time::Duration,
         expectations: &ReadinessExpectations,
@@ -176,10 +171,12 @@ impl ComposeExecutor {
         let start = std::time::Instant::now();
         let mut observed_ready_once = false;
         loop {
-            let entries = self
-                .compose_ps(project_dir, project_name, compose_file)
-                .await?;
-            match Self::classify_readiness_with(&entries, expectations) {
+            let entries = self.compose_ps(project_name).await?;
+            let restarted = self
+                .exits_hidden_by_default_restart(&entries, expectations)
+                .await;
+            let readiness = Self::classify_readiness_with(&entries, expectations);
+            match readiness.with_failures(restarted) {
                 ComposeReadiness::Ready => {
                     // `docker compose ps` reports a container "running" the
                     // instant its process starts — for a service with no
@@ -210,12 +207,7 @@ impl ComposeExecutor {
                     observed_ready_once = false;
                     if start.elapsed() >= timeout {
                         let container_logs = self
-                            .describe_unhealthy_containers(
-                                project_dir,
-                                project_name,
-                                compose_file,
-                                redact_values,
-                            )
+                            .describe_unhealthy_containers(project_name, redact_values)
                             .await;
                         return Err(ComposeError::ServicesNotReady {
                             project: project_name.to_string(),
@@ -227,12 +219,7 @@ impl ComposeExecutor {
                 }
                 ComposeReadiness::Failed(reasons) => {
                     let container_logs = self
-                        .describe_unhealthy_containers(
-                            project_dir,
-                            project_name,
-                            compose_file,
-                            redact_values,
-                        )
+                        .describe_unhealthy_containers(project_name, redact_values)
                         .await;
                     return Err(ComposeError::ServicesNotReady {
                         project: project_name.to_string(),
@@ -244,12 +231,7 @@ impl ComposeExecutor {
                     observed_ready_once = false;
                     if start.elapsed() >= timeout {
                         let container_logs = self
-                            .describe_unhealthy_containers(
-                                project_dir,
-                                project_name,
-                                compose_file,
-                                redact_values,
-                            )
+                            .describe_unhealthy_containers(project_name, redact_values)
                             .await;
                         return Err(ComposeError::ServicesNotReady {
                             project: project_name.to_string(),
@@ -259,6 +241,61 @@ impl ComposeExecutor {
                     }
                     tokio::time::sleep(COMPOSE_READY_POLL_INTERVAL).await;
                 }
+            }
+        }
+    }
+
+    /// Services that exited but were started again by the policy Temps gave them.
+    /// Without that policy an exit fails the deployment at once, so it must here
+    /// too: waiting for a crash loop would keep the previous stack down for the
+    /// whole timeout. A policy from the Compose file is the author's choice, and
+    /// such a service may still recover.
+    async fn exits_hidden_by_default_restart(
+        &self,
+        entries: &[ComposePsEntry],
+        expectations: &ReadinessExpectations,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        for entry in entries {
+            if !expectations.restart.applied.contains(&entry.service)
+                || !matches!(entry.state.as_str(), "running" | "restarting")
+                || self.restart_count(&entry.id).await == 0
+            {
+                continue;
+            }
+            reasons.push(match (entry.state.as_str(), entry.exit_code) {
+                ("restarting", 0) => Self::clean_exit_failure(
+                    &entry.service,
+                    expectations
+                        .why_long_running(&entry.service)
+                        .unwrap_or("is required to keep running"),
+                ),
+                ("restarting", code) => format!("service '{}' exited (code {code})", entry.service),
+                // Docker clears the exit code once the container runs again.
+                _ => format!(
+                    "service '{}' exited while starting and Docker started it again",
+                    entry.service
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn clean_exit_failure(service: &str, reason: &str) -> String {
+        format!("service '{service}' exited (code 0) but must keep running because it {reason}")
+    }
+
+    /// How often Docker has restarted a container on its own; 0 when Docker
+    /// does not say, so a failed inspect never fails a deployment.
+    async fn restart_count(&self, container_id: &str) -> i64 {
+        let Some(docker) = self.docker.get() else {
+            return 0;
+        };
+        match docker.inspect_container(container_id, None).await {
+            Ok(container) => container.restart_count.unwrap_or(0),
+            Err(error) => {
+                debug!(container_id, %error, "Could not read a container's restart count");
+                0
             }
         }
     }
@@ -278,8 +315,8 @@ impl ComposeExecutor {
     ///
     /// A service that exited with status 0 is a completed one-shot task — a
     /// migration, seed or init container — unless `expectations` says it
-    /// must keep running (it is routed, publishes ports, has a healthcheck,
-    /// or another service waits for it to be healthy). A stack in which
+    /// must keep running (it is routed, publishes ports, has a healthcheck, runs
+    /// a database server, or another service waits for it to be healthy). A stack in which
     /// nothing is left running is still a failure.
     fn classify_readiness_with(
         entries: &[ComposePsEntry],
@@ -308,10 +345,7 @@ impl ComposeExecutor {
                 }
                 "exited" if entry.exit_code == 0 => {
                     if let Some(reason) = expectations.why_long_running(&entry.service) {
-                        failed.push(format!(
-                            "service '{}' exited (code 0) but must keep running because it {reason}",
-                            entry.service
-                        ));
+                        failed.push(Self::clean_exit_failure(&entry.service, reason));
                     }
                 }
                 "exited" => failed.push(format!(
@@ -351,14 +385,10 @@ impl ComposeExecutor {
         for service in routed_services {
             reasons.insert(service.clone(), "receives the deployment's public traffic");
         }
-        for document in std::iter::once(compose_content).chain(compose_override) {
-            let mut root: YamlValue = match yaml_serde::from_str(document) {
-                Ok(root) => root,
-                Err(_) => return ReadinessExpectations::all_long_running(),
-            };
-            if root.apply_merge().is_err() {
-                return ReadinessExpectations::all_long_running();
-            }
+        let Some(documents) = Self::merged_documents(compose_content, compose_override) else {
+            return ReadinessExpectations::all_long_running();
+        };
+        for root in &documents {
             let Some(services) = root.get("services").and_then(YamlValue::as_mapping) else {
                 continue;
             };
@@ -405,9 +435,34 @@ impl ComposeExecutor {
                 }
             }
         }
+        let mut processes: BTreeMap<&str, ServiceProcess> = BTreeMap::new();
+        for (name, definition) in services_of(&documents) {
+            processes.entry(name).or_default().apply(definition);
+        }
+        let tasks = completion_dependencies(&documents);
+        for (name, process) in processes {
+            if process.runs_database_server() && !tasks.contains(name) {
+                reasons
+                    .entry(name.to_string())
+                    .or_insert("runs a database or cache server");
+            }
+        }
         ReadinessExpectations {
             all_long_running: false,
             long_running: reasons,
+            ..Default::default()
+        }
+    }
+
+    /// [`Self::readiness_expectations`] with the restart policies Temps adds.
+    pub(super) fn deployment_expectations(request: &ComposeDeployRequest) -> ReadinessExpectations {
+        let (content, inline) = (
+            &request.compose_content,
+            request.compose_override.as_deref(),
+        );
+        ReadinessExpectations {
+            restart: Self::restart_defaults(content, inline, &request.routed_services),
+            ..Self::readiness_expectations(content, inline, &request.routed_services)
         }
     }
 
@@ -477,13 +532,9 @@ impl ComposeExecutor {
 
     pub(super) async fn discover_containers(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
     ) -> Result<Vec<ComposeServiceResult>, ComposeError> {
-        let ps_entries = self
-            .compose_ps(project_dir, project_name, compose_file)
-            .await?;
+        let ps_entries = self.compose_ps(project_name).await?;
         let mut results = Vec::new();
 
         for ps_entry in ps_entries {
@@ -526,16 +577,11 @@ impl ComposeExecutor {
     /// no safe live diagnostic surface to retain.
     pub(super) async fn failure_with_discovered_containers(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
         request: &ComposeDeployRequest,
         error: ComposeError,
     ) -> ComposeDeployFailure {
-        let containers = match self
-            .discover_containers(project_dir, project_name, compose_file)
-            .await
-        {
+        let containers = match self.discover_containers(project_name).await {
             Ok(containers) => containers,
             Err(discovery_error) => {
                 warn!(
@@ -794,18 +840,21 @@ impl ComposeExecutor {
 
 /// Which services a Compose deployment needs running to be ready.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ReadinessExpectations {
+pub struct ReadinessExpectations {
     /// Every service must keep running (no service may exit, even with 0).
     all_long_running: bool,
     /// Services that must keep running, with the reason shown when one exits.
     long_running: HashMap<String, &'static str>,
+    /// The restart policies Temps added (see [`super::restart_default`]):
+    /// Docker restarting one of those services means it exited.
+    pub(super) restart: RestartDefaults,
 }
 
 impl ReadinessExpectations {
     fn all_long_running() -> Self {
         Self {
             all_long_running: true,
-            long_running: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -828,6 +877,22 @@ enum ComposeReadiness {
     Pending(Vec<String>),
     /// Reached a terminal failure state (`exited`, `dead`, `unhealthy`).
     Failed(Vec<String>),
+}
+
+impl ComposeReadiness {
+    /// Add failures found outside the snapshot; any of them is terminal.
+    fn with_failures(self, found: Vec<String>) -> Self {
+        if found.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Failed(mut reasons) => {
+                reasons.extend(found);
+                Self::Failed(reasons)
+            }
+            Self::Ready | Self::Pending(_) => Self::Failed(found),
+        }
+    }
 }
 
 /// JSON output from `docker compose ps --format json`
@@ -1265,8 +1330,8 @@ services:
     /// command inputs and env files, and is ready once the migration exits 0.
     #[tokio::test]
     async fn sample_compose_app_scenario_is_deployable() {
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-compose-app");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sample-compose-app");
         let checkout = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(checkout.path().join("deploy")).unwrap();
         for file in ["deploy/compose.yaml", "deploy/app.env"] {
@@ -1297,16 +1362,23 @@ services:
         request.routed_services = vec!["web".into()];
         let data_dir = tempfile::tempdir().unwrap();
         let writer = disabled_executor(data_dir.path().to_path_buf());
-        writer
+        let inputs = writer
             .write_compose_files(checkout.path(), &request, "gen-1")
             .await
             .unwrap();
-        let args = ComposeExecutor::compose_input_args(checkout.path(), compose_file);
-        assert_eq!(&args[..2], ["-f", compose_file]);
-        let env_files: Vec<&String> = args
+        let args = inputs.args();
+        // Relative paths resolve against the compose file's own directory.
+        assert_eq!(
+            args[..2],
+            [
+                "--project-directory".to_string(),
+                checkout.path().join("deploy").display().to_string()
+            ]
+        );
+        let env_files: Vec<_> = args
             .windows(2)
             .filter(|pair| pair[0] == "--env-file")
-            .map(|pair| &pair[1])
+            .map(|pair| std::path::Path::new(&pair[1]).file_name().unwrap())
             .collect();
         assert_eq!(env_files, [".env", ".env.temps"]);
 

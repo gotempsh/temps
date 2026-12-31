@@ -13,13 +13,13 @@ use axum::{
     Json, Router,
 };
 use std::collections::HashMap;
-use temps_authz::{permission_guard, project_scope_guard, RequireAuth};
+use temps_authz::{permission_guard, project_permission_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::Problem;
 use temps_core::RequestMetadata;
 use temps_providers::externalsvc::{ExternalService, ServiceType};
 use temps_providers::managed_names::{
-    enable_failure_problem, get_managed_service, ManagedContainerNameSettings, ManagedServiceKind,
-    UpdateManagedContainerName,
+    enable_failure_problem, get_managed_service, update_failure_problem,
+    ManagedContainerNameSettings, ManagedServiceKind, UpdateManagedContainerName,
 };
 use temps_providers::{CreateExternalServiceRequest, UpdateExternalServiceRequest};
 use tracing::{error, info};
@@ -163,10 +163,8 @@ pub async fn kv_set(
     State(state): State<Arc<KvAppState>>,
     Json(request): Json<SetRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, KvWrite);
-
-    let project_id =
-        extract_project_id(&auth, request.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, request.project_id)?;
+    project_permission_guard!(auth, KvWrite, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     info!(
@@ -224,10 +222,8 @@ pub async fn kv_del(
     State(state): State<Arc<KvAppState>>,
     Json(request): Json<DelRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, KvDelete);
-
-    let project_id =
-        extract_project_id(&auth, request.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, request.project_id)?;
+    project_permission_guard!(auth, KvDelete, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     let deleted = state.kv_service.del(project_id, request.keys).await?;
@@ -253,10 +249,8 @@ pub async fn kv_incr(
     State(state): State<Arc<KvAppState>>,
     Json(request): Json<IncrRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, KvWrite);
-
-    let project_id =
-        extract_project_id(&auth, request.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, request.project_id)?;
+    project_permission_guard!(auth, KvWrite, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     let value = match request.amount {
@@ -290,10 +284,8 @@ pub async fn kv_expire(
     State(state): State<Arc<KvAppState>>,
     Json(request): Json<ExpireRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, KvWrite);
-
-    let project_id =
-        extract_project_id(&auth, request.project_id, &state.project_access_checker).await?;
+    let project_id = requested_project_id(&auth, request.project_id)?;
+    project_permission_guard!(auth, KvWrite, project_id, state.project_access_checker);
     project_scope_guard!(auth, project_id);
 
     let success = state
@@ -362,15 +354,17 @@ pub async fn kv_keys(
     Ok(Json(KeysResponse { keys }))
 }
 
-/// Extract project_id from request body or authentication context
+/// The project a request is for, from the request body or authentication context
+///
+/// Says nothing about what the caller may do there: every handler follows it
+/// with `project_permission_guard!`, or reads through [`extract_project_id`].
 ///
 /// Priority:
 /// 1. Deployment tokens: Use project_id from token (request body ignored for security)
 /// 2. API keys/sessions: Use project_id from request body (required)
-async fn extract_project_id(
+fn requested_project_id(
     auth: &temps_authz::AuthContext,
     request_project_id: Option<i32>,
-    project_access_checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 ) -> Result<i32, Problem> {
     // For deployment tokens, always use the token's project_id (security: prevent access to other projects)
     if let Some(token_project_id) = auth.project_id() {
@@ -378,13 +372,23 @@ async fn extract_project_id(
     }
 
     // For API keys and sessions, require project_id in the request body
-    let project_id = request_project_id.ok_or_else(|| {
+    request_project_id.ok_or_else(|| {
         temps_core::problemdetails::new(axum::http::StatusCode::BAD_REQUEST)
             .with_title("Project ID Required")
             .with_detail(
                 "The 'project_id' field is required in the request body for API key or session authentication",
             )
-    })?;
+    })
+}
+
+/// [`requested_project_id`], for a caller who may open that project. Enough to
+/// read; a change also depends on the caller's role in the project.
+async fn extract_project_id(
+    auth: &temps_authz::AuthContext,
+    request_project_id: Option<i32>,
+    project_access_checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+) -> Result<i32, Problem> {
+    let project_id = requested_project_id(auth, request_project_id)?;
 
     // Confine session/API-key callers to projects they may access. Without this
     // the client-supplied project_id was trusted verbatim, allowing cross-tenant
@@ -714,6 +718,7 @@ pub async fn kv_enable(
         (status = 200, description = "KV service updated", body = UpdateKvResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "KV service not enabled"),
+        (status = 409, description = "The service runs on a worker node and the change needs a new container; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -786,9 +791,7 @@ pub async fn kv_update(
         .await
         .map_err(|e| {
             error!("Failed to update KV service: {}", e);
-            temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Failed to Update KV Service")
-                .with_detail(format!("Could not update Redis service: {}", e))
+            update_failure_problem(ManagedServiceKind::Kv, &e)
         })?;
 
     // Get updated docker image from service details

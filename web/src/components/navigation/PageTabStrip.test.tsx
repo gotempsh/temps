@@ -182,3 +182,41 @@ test('a strip with room shows every tab and no More', () => {
     expect(view.queryByRole('button', { name: 'More Area pages' })).toBeNull()
   })
 })
+
+test('the one tab left beside More gives way, so More and what follows stay in the strip', () => {
+  // 100px holds no tab beside More: the tab shown is kept and cut short.
+  withLayout(100, () => {
+    const view = render(
+      <MemoryRouter>
+        <PageTabStrip
+          label="Area pages"
+          tabs={[tab('Alpha'), tab('Beta'), tab('A very long title', true)]}
+          trailing={<button type="button">Add</button>}
+        />
+      </MemoryRouter>
+    )
+    const nav = view.getByRole('navigation', { name: 'Area pages' })
+    const shown = nav.querySelector('[data-tab]') as HTMLElement
+    expect(titles(nav)).toEqual(['A very long title'])
+    // It may shrink and its title is truncated; nothing else may.
+    expect(shown.className).toContain('min-w-0')
+    expect(shown.className).not.toContain('shrink-0')
+    expect(shown.querySelector('.truncate')?.textContent).toBe(
+      'A very long title'
+    )
+    expect(view.getByRole('button', { name: 'More Area pages' })).toBeTruthy()
+    expect(nav.querySelector('[data-trailing]')?.className).toContain(
+      'shrink-0'
+    )
+  })
+})
+
+test('tabs that fit keep their full width', () => {
+  withLayout(1000, () => {
+    const view = renderStrip([tab('Alpha'), tab('Beta', true)])
+    const nav = view.getByRole('navigation', { name: 'Area pages' })
+    for (const shown of nav.querySelectorAll('[data-tab]'))
+      expect(shown.className).toContain('shrink-0')
+    expect(nav.querySelector('.truncate')).toBeNull()
+  })
+})

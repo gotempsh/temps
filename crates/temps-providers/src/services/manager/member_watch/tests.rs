@@ -192,6 +192,7 @@ fn an_agent_reported_transitional_state_changes_nothing() {
         state: Some(state.to_string()),
         compute_ip: None,
         observed: None,
+        data_volume: None,
     };
     for busy in ["restarting", "paused", "removing"] {
         let observed = MemberContainerState::from_agent_status(&status(busy));
@@ -233,6 +234,7 @@ fn agent_states_are_classified() {
         state: None,
         compute_ip: None,
         observed: None,
+        data_volume: None,
     };
     assert_eq!(
         MemberContainerState::from_agent_status(&status(true, true)),
@@ -589,6 +591,7 @@ mod docker {
                 bollard::models::ContainerCreateBody {
                     image: Some(IMAGE.to_string()),
                     cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
+                    labels: Some(crate::services::member_labels(name)),
                     ..Default::default()
                 },
             )
@@ -1027,16 +1030,15 @@ mod docker {
             .await
             .expect("a retried removal finishes, even once its node is back");
         assert!(retried.already_admitted, "decided from the locked row");
-        let failed_drop = Err(ExternalServiceError::InternalError {
-            reason: "pg_autoctl drop node failed".to_string(),
+        use crate::services::manager::cluster_members::{removal_not_confirmed, DropFailure};
+        let failed_drop = Err(DropFailure {
+            error: ExternalServiceError::InternalError {
+                reason: "pg_autoctl drop node failed".to_string(),
+            },
+            may_have_run: true,
         });
         assert!(
-            crate::services::manager::cluster_members::removal_left_registered(
-                &failed_drop,
-                false,
-                retried.already_admitted,
-            )
-            .is_some(),
+            removal_not_confirmed(&failed_drop, true, false, retried.already_admitted,).is_some(),
             "a retried removal whose drop failed keeps the member"
         );
 

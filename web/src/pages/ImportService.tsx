@@ -236,15 +236,12 @@ export function ImportService() {
       toast.success('Service imported successfully')
       navigate('/storage')
     },
-    onError: (error) => {
-      toast.error(error?.message || 'Failed to import service')
-    },
   })
 
-  const onSubmit = async (values: FormValues) => {
+  const onSubmit = (values: FormValues) => {
     if (!selectedContainer || !selectedServiceType) return
 
-    await importServiceMut.mutateAsync({
+    importServiceMut.mutate({
       body: {
         container_id: selectedContainer.container_id,
         name: values.name,
@@ -315,8 +312,9 @@ export function ImportService() {
                 <Alert>
                   <AlertCircle className="h-4 w-4" />
                   <AlertDescription>
-                    No containers available to import. Make sure you have
-                    running containers in your environment.
+                    No containers available to import. A database must be
+                    running in Docker on the Temps server. Containers of
+                    projects you cannot open are not listed.
                   </AlertDescription>
                 </Alert>
               )}

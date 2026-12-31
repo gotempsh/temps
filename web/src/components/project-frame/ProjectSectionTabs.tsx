@@ -3,8 +3,21 @@
 
 import { Rocket } from 'lucide-react'
 import { useLocation, useSearchParams } from 'react-router'
-import { PageTabStrip } from '@/components/navigation/PageTabStrip'
+import {
+  AreaOffItems,
+  type AreaOffEntry,
+} from '@/components/console-areas/AreaOffItems'
+import {
+  AddTabTrigger,
+  PageTabStrip,
+} from '@/components/navigation/PageTabStrip'
 import { ViewMenuButton } from '@/components/navigation/ViewMenuButton'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+} from '@/components/ui/dropdown-menu'
+import { SERVICE_SECTION_AREA, isAreaOn } from '@/lib/console-areas/areas'
+import { useConsoleAreas } from '@/lib/console-areas/store'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import {
   heldSectionOf,
@@ -12,6 +25,7 @@ import {
   projectRoot,
   tabHoldsLocation,
   type ProjectNavLocation,
+  type ProjectNavTab,
 } from '@/lib/project-navigation'
 
 /**
@@ -43,6 +57,22 @@ export function ProjectSectionTabs({
   const onHosting =
     pathname === `${root}/hosting` || pathname.startsWith(`${root}/hosting/`)
   const shown = onHosting ? undefined : projectEntityViewOf(project, location)
+  const areas = useConsoleAreas()
+  // A section this view holds whose area the reader switched off (Traces
+  // in Logs) is not a tab unless it is the page shown; "Add" lists it.
+  const areaOff = (item: ProjectNavTab) => {
+    const held = shown && heldSectionOf(shown, item)
+    const area = held && SERVICE_SECTION_AREA[held]
+    return area && !isAreaOn(areas, area) && !tabHoldsLocation(item, location)
+      ? area
+      : undefined
+  }
+  const off: AreaOffEntry[] = (shown?.tabs ?? []).flatMap((item) => {
+    const areaId = areaOff(item)
+    return areaId
+      ? [{ areaId, title: item.title, icon: item.icon, to: to(item.url) }]
+      : []
+  })
   return (
     <>
       <ViewMenuButton
@@ -52,23 +82,35 @@ export function ProjectSectionTabs({
       {shown && (
         <PageTabStrip
           label={`${shown.title} pages`}
-          tabs={shown.tabs.map((item) => ({
-            key: item.url,
-            title: item.title,
-            icon: item.icon,
-            to: to(item.url),
-            active: tabHoldsLocation(item, location),
-            // A section held by this view (Traces in Logs) is where the
-            // quick tour points for it.
-            tour: heldSectionOf(shown, item),
-            pages: item.views?.map((page) => ({
-              key: page.url,
-              title: page.title,
-              icon: page.icon,
-              to: to(page.url),
-              active: page.url === shownUrl,
-            })),
-          }))}
+          trailing={
+            off.length > 0 && (
+              <DropdownMenu>
+                <AddTabTrigger />
+                <DropdownMenuContent align="start" className="w-72">
+                  <AreaOffItems entries={off} />
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )
+          }
+          tabs={shown.tabs
+            .filter((item) => !areaOff(item))
+            .map((item) => ({
+              key: item.url,
+              title: item.title,
+              icon: item.icon,
+              to: to(item.url),
+              active: tabHoldsLocation(item, location),
+              // A section held by this view (Traces in Logs) is where the
+              // quick tour points for it.
+              tour: heldSectionOf(shown, item),
+              pages: item.views?.map((page) => ({
+                key: page.url,
+                title: page.title,
+                icon: page.icon,
+                to: to(page.url),
+                active: page.url === shownUrl,
+              })),
+            }))}
         />
       )}
     </>

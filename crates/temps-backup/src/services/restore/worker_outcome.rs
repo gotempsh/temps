@@ -1348,6 +1348,7 @@ mod tests {
             use sea_orm::{ActiveValue::Set, NotSet};
             insert_restore_run(
                 self.db.as_ref(),
+                &temps_core::EncryptionService::new_from_password("test"),
                 temps_entities::restore_runs::ActiveModel {
                     id: NotSet,
                     source_backup_id: Set(Some(self.backup_id)),
@@ -1372,6 +1373,7 @@ mod tests {
                     cancel_requested_by: Set(None),
                     restored_login_encrypted: Set(None),
                     restored_inventory: Set(None),
+                    login_rules: Set(None),
                 },
                 Some(self.backup_id),
                 self.service_id,
@@ -1666,6 +1668,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
     }
 
@@ -1740,6 +1743,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 
@@ -2132,6 +2136,7 @@ mod tests {
         let before_upgrade = temps_entities::restore_runs::Model {
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
             ..none_recorded.clone()
         };
         assert_eq!(
@@ -2146,6 +2151,7 @@ mod tests {
         let unreadable = temps_entities::restore_runs::Model {
             restored_login_encrypted: Some("not-a-sealed-value".to_string()),
             restored_inventory: None,
+            login_rules: None,
             ..none_recorded
         };
         assert_eq!(

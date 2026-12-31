@@ -109,7 +109,7 @@ export function UpdateTokenDialog({
 
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
           {/* Display API error if present */}
-          {updateTokenMutation.error &&
+          {updateTokenMutation.isError &&
             (() => {
               const problemDetails =
                 updateTokenMutation.error as unknown as ProblemDetails

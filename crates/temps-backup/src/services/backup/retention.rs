@@ -92,6 +92,25 @@ pub struct RetentionCleanupFailure {
     pub deleted_objects: u64,
 }
 
+impl RetentionCleanupFailure {
+    /// The report is sent to clients, so it says what they may read. The caller
+    /// logs the whole error.
+    fn new(backup_id: String, error: &BackupError) -> Self {
+        let (partial, deleted_objects) = match error {
+            BackupError::PartialDeletion {
+                deleted_objects, ..
+            } => (true, *deleted_objects),
+            _ => (false, 0),
+        };
+        Self {
+            backup_id,
+            reason: error.client_message(),
+            partial,
+            deleted_objects,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, utoipa::ToSchema)]
 pub struct RetentionCleanupReport {
     /// True when this report is a non-destructive preview.
@@ -265,12 +284,8 @@ impl BackupService {
                             }
                             Err(e) => {
                                 report.failed += 1;
-                                let (partial, deleted_objects) = match &e {
-                                    BackupError::PartialDeletion {
-                                        deleted_objects, ..
-                                    } => (true, *deleted_objects),
-                                    _ => (false, 0),
-                                };
+                                let failure = RetentionCleanupFailure::new(backup_uuid.clone(), &e);
+                                let partial = failure.partial;
                                 error!(
                                     backup_id = %backup_uuid,
                                     schedule_id = schedule.id,
@@ -278,12 +293,7 @@ impl BackupService {
                                     "Failed to delete expired backup"
                                 );
                                 if report.failures.len() < 100 {
-                                    report.failures.push(RetentionCleanupFailure {
-                                        backup_id: backup_uuid.clone(),
-                                        reason: e.to_string(),
-                                        partial,
-                                        deleted_objects,
-                                    });
+                                    report.failures.push(failure);
                                 }
                                 if partial {
                                     if report.partially_deleted_backup_ids.len() < 100 {
@@ -407,23 +417,18 @@ impl BackupService {
                 }
                 Err(error) => {
                     report.failed += 1;
-                    let (partial, deleted_objects) = match &error {
-                        BackupError::PartialDeletion {
-                            deleted_objects, ..
-                        } => (true, *deleted_objects),
-                        _ => (false, 0),
-                    };
-                    if partial {
+                    let failure = RetentionCleanupFailure::new(backup_uuid.clone(), &error);
+                    if failure.partial {
                         report
                             .partially_deleted_backup_ids
                             .push(backup_uuid.clone());
                     }
-                    report.failures.push(RetentionCleanupFailure {
-                        backup_id: backup_uuid,
-                        reason: error.to_string(),
-                        partial,
-                        deleted_objects,
-                    });
+                    error!(
+                        backup_id = %backup_uuid,
+                        error = %error,
+                        "Failed to delete a previewed expired backup"
+                    );
+                    report.failures.push(failure);
                 }
             }
         }
@@ -700,6 +705,47 @@ mod tests {
             .expect_err("retention drift must force a new preview");
 
         assert!(matches!(error, BackupError::CleanupPreviewStale { .. }));
+    }
+
+    /// The report names what failed and keeps the container runtime's message,
+    /// which names containers and hosts, for the log.
+    #[test]
+    fn a_failure_in_the_report_leaves_out_the_runtime_message() {
+        let runtime = "connect /internal/docker.sock".to_string();
+        for (error, says) in [
+            (
+                BackupError::BackupCleanupUnavailable {
+                    backup_id: "uuid-7".to_string(),
+                    problem: "Docker on the control plane did not answer".to_string(),
+                    reason: runtime.clone(),
+                },
+                "Docker on the control plane did not answer",
+            ),
+            (
+                BackupError::ServiceContainerUnavailable {
+                    service_name: "orders-db".to_string(),
+                    container: "internal-container".to_string(),
+                    reason: runtime,
+                    deleted_objects: 0,
+                },
+                "Managed service 'orders-db'",
+            ),
+        ] {
+            let failure = RetentionCleanupFailure::new("uuid-7".to_string(), &error);
+            assert!(failure.reason.contains(says), "{}", failure.reason);
+            assert!(!failure.reason.contains("internal"), "{}", failure.reason);
+            assert!(!failure.partial);
+        }
+
+        let partial = BackupError::PartialDeletion {
+            backup_id: "uuid-7".to_string(),
+            deleted_objects: 1,
+            reason: "the rest is still stored".to_string(),
+        };
+        let failure = RetentionCleanupFailure::new("uuid-7".to_string(), &partial);
+        assert!(failure.partial);
+        assert_eq!(failure.deleted_objects, 1);
+        assert_eq!(failure.reason, partial.to_string());
     }
 
     /// A one-day retention moves the deadline exactly 24 hours past

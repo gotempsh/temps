@@ -136,12 +136,17 @@ impl GuardState {
 /// Build the verifier with the exact parameters used at enrolment
 /// (`generate_mfa_setup_candidate`): SHA1, 6 digits, skew 1, 30 s step.
 pub(crate) fn build_totp(user_id: i32, secret: &str) -> Result<Totp, MfaGuardError> {
-    let decoded = base32::decode(base32::Alphabet::Rfc4648 { padding: true }, secret).ok_or(
+    let decoded = base32::RFC4648.decode(secret).map_err(|error| {
+        // Which character is wrong is part of the secret: not named.
+        let reason = match error {
+            base32::Error::InvalidSymbol { .. } => "it has a character that is not base32",
+            _ => "its length or padding is wrong",
+        };
         MfaGuardError::InvalidSecret {
             user_id,
-            reason: "stored secret is not valid base32".to_string(),
-        },
-    )?;
+            reason: format!("stored secret is not valid base32: {reason}"),
+        }
+    })?;
     Builder::new()
         .with_algorithm(Algorithm::SHA1)
         .with_digits(6)
@@ -457,7 +462,23 @@ pub(crate) async fn record_success<C: ConnectionTrait>(
             })?)
         }
     };
-    let upgraded_secret = upgrade_legacy_secret(encryption, &user);
+    let upgraded_secret = match user.mfa_secret.as_deref() {
+        Some(stored) if is_legacy_plaintext_secret(stored) => {
+            let key_is_recorded = temps_config::installation_key_is_recorded(conn, encryption)
+                .await
+                .map_err(|source| MfaGuardError::Database {
+                    operation: "read whether the encryption key is recorded",
+                    user_id,
+                    source,
+                })?;
+            // With another key than the installation's, the second factor would
+            // be gone once the right key is back.
+            key_is_recorded
+                .then(|| upgrade_legacy_secret(encryption, &user))
+                .flatten()
+        }
+        _ => None,
+    };
     if remaining_codes.is_none() && upgraded_secret.is_none() {
         return Ok(user);
     }
@@ -610,7 +631,7 @@ pub(crate) mod test_support {
     pub(crate) fn new_secret() -> String {
         use rand::RngExt;
         let bytes: Vec<u8> = (0..20).map(|_| rand::rng().random::<u8>()).collect();
-        base32::encode(base32::Alphabet::Rfc4648 { padding: true }, &bytes)
+        base32::RFC4648.encode(&bytes)
     }
 }
 
@@ -657,6 +678,27 @@ mod tests {
             oidc_provider_id: None,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    /// Secrets stored by earlier releases (20 bytes, base32 without padding)
+    /// must keep giving the codes an authenticator app shows: the RFC 6238
+    /// reference secret and its SHA-1 code at 59 seconds, last six digits.
+    #[test]
+    fn a_stored_secret_gives_the_reference_code() {
+        let totp = build_totp(42, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").expect("a valid secret");
+        assert_eq!(totp.generate(59).to_string(), "287082");
+
+        for (secret, reason) in [
+            ("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJ1", "not base32"),
+            ("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJ", "length or padding"),
+        ] {
+            let Err(error) = build_totp(42, secret) else {
+                panic!("a secret that is not base32 was accepted");
+            };
+            let error = error.to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("GEZDGNBV"), "{error}");
         }
     }
 

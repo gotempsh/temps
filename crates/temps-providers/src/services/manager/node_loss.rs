@@ -115,6 +115,26 @@ impl std::fmt::Display for OrphanedServiceContainer {
     }
 }
 
+/// The data volume of a removed cluster member, left in place because it may be
+/// another service's. No row knows of it any more: whoever removes the member
+/// is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptVolume {
+    pub volume_name: String,
+    /// The worker it is on, or `None` for the control plane.
+    pub node_id: Option<i32>,
+}
+
+impl std::fmt::Display for KeptVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "'{}' on ", self.volume_name)?;
+        match self.node_id {
+            Some(node_id) => write!(f, "node {node_id}"),
+            None => f.write_str("the control plane"),
+        }
+    }
+}
+
 /// What deleting a service left behind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceDeletion {
@@ -125,6 +145,8 @@ pub struct ServiceDeletion {
     /// because its node was offline. They are valid only against the
     /// orphaned container left there, and go with it.
     pub unrevoked_credential_project_ids: Vec<i32>,
+    /// Data volumes of a cluster's members that were not removed.
+    pub kept_volumes: Vec<KeptVolume>,
 }
 
 /// What removing a cluster member left behind.
@@ -133,6 +155,8 @@ pub struct ClusterMemberRemoval {
     /// The member's container, when its node was offline and it could not
     /// be removed.
     pub orphaned_container: Option<OrphanedServiceContainer>,
+    /// The member's data volume, if it was not removed.
+    pub kept_volume: Option<KeptVolume>,
     /// Why the cluster's monitor did not confirm it dropped the member, if
     /// it did not: the monitor may still list it, and needs
     /// `pg_autoctl drop node` by hand.

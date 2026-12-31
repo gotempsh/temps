@@ -92,6 +92,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -114,7 +118,7 @@ jobs:
           curl -X POST "$TEMPS_API_URL/projects/$PROJECT_ID/trigger-pipeline" \
             -H "Authorization: Bearer $TEMPS_API_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"environment_id\": $ENVIRONMENT_ID, \"branch\": \"main\"}"
+            -d "{\"environment_id\": $ENVIRONMENT_ID, \"branch\": \"main\", \"commit\": \"${{ github.sha }}\"}"
         env:
           TEMPS_API_URL: ${{ secrets.TEMPS_API_URL }}
           TEMPS_API_TOKEN: ${{ secrets.TEMPS_API_TOKEN }}
@@ -130,6 +134,7 @@ stages:
 test:
   stage: test
   image: node:22
+  interruptible: true
   script:
     - npm ci
     - npm run lint
@@ -146,10 +151,14 @@ deploy:
       curl -X POST "$TEMPS_API_URL/projects/$TEMPS_PROJECT_ID/trigger-pipeline"
       -H "Authorization: Bearer $TEMPS_API_TOKEN"
       -H "Content-Type: application/json"
-      -d "{\"environment_id\": $TEMPS_ENVIRONMENT_ID, \"branch\": \"main\"}"
+      -d "{\"environment_id\": $TEMPS_ENVIRONMENT_ID, \"branch\": \"main\", \"commit\": \"$CI_COMMIT_SHA\"}"
 ```
 
 </CodeGroup>
+
+Send the `commit` that CI tested, as both examples do. Without it, Temps deploys the newest commit on the branch, which may be one that CI has not tested yet.
+
+A newer push must also cancel the CI run of an older commit. Otherwise a slow run can finish last and put the older commit back. `concurrency` does this in GitHub Actions. In GitLab, `interruptible: true` does it while **Auto-cancel redundant pipelines** is on in **Settings** > **CI/CD** > **General pipelines**.
 
 ### Step 3: Store secrets in CI
 
@@ -166,14 +175,14 @@ Add these secrets to your CI provider:
 
 ## Using the Temps CLI {{ anchor: true, id: 'temps-cli' }}
 
-The Temps CLI provides more control than raw API calls. Install it in your CI environment:
+The Temps CLI provides more control than raw API calls. Install it in your CI environment, which needs Node.js 20 or newer to run it, also when you install it with Bun:
 
 ```bash
-# Install
-npx @temps-sdk/cli --help
+# Install the temps command
+npm install -g @temps-sdk/cli
 
 # Or with bun
-bunx @temps-sdk/cli --help
+bun add -g @temps-sdk/cli
 ```
 
 ### Deploy from Git
@@ -181,17 +190,17 @@ bunx @temps-sdk/cli --help
 Trigger a deployment for a specific branch, tag, or commit:
 
 ```bash
-# Deploy the current branch
-temps deploy git --project my-app --environment production
+# Deploy the project's main branch and wait for the result
+temps deploy --project my-app --environment production --yes
+
+# Deploy another branch
+temps deploy --project my-app --environment production --branch release --yes
 
 # Deploy a specific commit
-temps deploy git --project my-app --environment production --commit abc123
+temps deploy --project my-app --environment production --commit abc123 --yes
 
-# Deploy a tag
-temps deploy git --project my-app --environment production --tag v1.2.3
-
-# Wait for deployment to complete (with timeout)
-temps deploy git --project my-app --environment production --wait --timeout 300
+# Start the deployment without waiting for it
+temps deploy --project my-app --environment production --no-wait --yes
 ```
 
 ### Deploy a pre-built image
@@ -199,11 +208,11 @@ temps deploy git --project my-app --environment production --wait --timeout 300
 If your CI builds a Docker image, deploy it directly without rebuilding on Temps:
 
 ```bash
-temps deploy image \
+temps deploy:image \
   --image ghcr.io/your-org/your-app:latest \
   --project my-app \
   --environment production \
-  --wait
+  --yes
 ```
 
 ### Deploy static files
@@ -211,10 +220,11 @@ temps deploy image \
 Upload static files from your CI build output:
 
 ```bash
-temps deploy static \
+temps deploy:static \
   --path ./dist \
   --project my-app \
-  --environment production
+  --environment production \
+  --yes
 ```
 
 ### Authentication
@@ -225,6 +235,26 @@ Set these environment variables for the CLI:
 export TEMPS_API_URL=https://temps.example.com
 export TEMPS_API_TOKEN=your-api-token
 ```
+
+An API key limited to one project may not look the project up by name, and one limited to one environment may not look up the environment either. Pass numeric IDs instead. To deploy an image or static files with a key limited to one environment:
+
+```bash
+temps deploy:image \
+  --image ghcr.io/your-org/your-app:latest \
+  --project 7 \
+  --environment-id 9 \
+  --yes
+```
+
+The command waits for the deployment to finish, which also needs the `deployments:read` permission. Pass `--no-wait` to only start it.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | The deployment succeeded, or was started with `--no-wait` |
+| `1` | It failed or was never started, or the wait timed out: the last status that could be read was not a final one, or a triggered Git deployment had not appeared yet. After a timeout it may still finish: check it before you deploy again |
+| `3` | It was started, but its status could not be read, so its outcome is unknown. It may still succeed: check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment |
 
 ---
 
@@ -303,6 +333,10 @@ on:
   push:
     branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:

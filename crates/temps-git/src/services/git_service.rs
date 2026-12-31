@@ -652,7 +652,8 @@ impl GitService {
             let local_branches = repo.branches(Some(BranchType::Local))?;
             for branch_result in local_branches {
                 let (branch, _) = branch_result?;
-                if let Some(name) = branch.name()? {
+                // One that is not UTF-8 has no name to show; the others do.
+                if let Ok(name) = std::str::from_utf8(branch.name_bytes()?) {
                     branches.push(BranchInfo {
                         name: name.to_string(),
                         is_current: name == current_branch,
@@ -665,7 +666,8 @@ impl GitService {
             let remote_branches = repo.branches(Some(BranchType::Remote))?;
             for branch_result in remote_branches {
                 let (branch, _) = branch_result?;
-                if let Some(name) = branch.name()? {
+                // One that is not UTF-8 has no name to show; the others do.
+                if let Ok(name) = std::str::from_utf8(branch.name_bytes()?) {
                     branches.push(BranchInfo {
                         name: name.to_string(),
                         is_current: false,
@@ -811,6 +813,41 @@ mod tests {
             .expect("create branch");
         let branches = service.get_branches(&path).await.expect("branches");
         assert!(branches.iter().any(|b| b.name == "feature" && b.is_current));
+    }
+
+    /// Git allows any bytes in a branch name. One that is not UTF-8 is left
+    /// out of the list and does not hide the others.
+    #[tokio::test]
+    async fn a_branch_name_that_is_not_utf8_does_not_hide_the_others() {
+        let (_dir, path) = repository();
+        let service = GitService::new();
+        commit_file(&service, &path, "a.txt").await;
+        let head = Repository::open(&path)
+            .and_then(|repo| repo.head()?.peel_to_commit().map(|commit| commit.id()))
+            .expect("head");
+        // Packed, for not every file system takes such a file name.
+        let mut packed = Vec::new();
+        for name in [
+            b"refs/heads/bad-\xff".as_slice(),
+            b"refs/heads/good",
+            b"refs/remotes/origin/bad-\xff",
+            b"refs/remotes/origin/good",
+        ] {
+            packed.extend_from_slice(format!("{head} ").as_bytes());
+            packed.extend_from_slice(name);
+            packed.push(b'\n');
+        }
+        std::fs::write(path.join(".git/packed-refs"), packed).expect("packed refs");
+
+        let listed = service.get_branches(&path).await.expect("branches");
+
+        let names: Vec<_> = listed
+            .iter()
+            .map(|branch| (branch.name.as_str(), branch.is_remote))
+            .collect();
+        assert!(names.contains(&("good", false)), "{names:?}");
+        assert!(names.contains(&("origin/good", true)), "{names:?}");
+        assert!(!names.iter().any(|(name, _)| name.contains("bad")));
     }
 
     #[tokio::test]

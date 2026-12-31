@@ -398,6 +398,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 
@@ -441,6 +442,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
     }
 

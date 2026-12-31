@@ -330,12 +330,7 @@ pub async fn upgrade_preview_gateway(
         .platform_config_service
         .update_preview_gateway_settings(|gateway| gateway.image = new_image.clone())
         .await
-        .map_err(|e| {
-            internal(sanitize_gateway_diagnostic(
-                &format!("failed to persist new image: {e}"),
-                &[],
-            ))
-        })?;
+        .map_err(|error| image_not_saved(&error))?;
     let spec = PreviewGatewaySpec::from_settings(&settings);
     preview_gateway::reconcile(&held, docker.clone(), &state.db, spec)
         .await
@@ -462,6 +457,7 @@ pub async fn patch_preview_gateway_settings(
 
     // The proxy reads the committed port. Only publish a new destination
     // after Docker has verified the gateway and bound its loopback ingress.
+    let mut refused = None;
     let save = async {
         let replaced_image = if staged {
             let mut spec = PreviewGatewaySpec::from_settings(&requested);
@@ -482,15 +478,18 @@ pub async fn patch_preview_gateway_settings(
                 patch.apply_to(gateway, container_name.as_deref());
             })
             .await
-            .map_err(|error| format!("persisting the preview gateway settings failed: {error}"))?;
+            .map_err(|error| {
+                refused = error.refusal_problem();
+                format!("persisting the preview gateway settings failed: {error}")
+            })?;
         Ok::<_, String>((settings, replaced_image))
     }
     .await;
     let (settings, replaced_image) = match save {
         Ok(saved) => saved,
-        Err(mut detail) => {
-            if staged || renaming {
-                if let Err(error) = preview_gateway::restore_after_failed_save(
+        Err(detail) => {
+            let not_restored = if staged || renaming {
+                preview_gateway::restore_after_failed_save(
                     &held,
                     docker,
                     &state.db,
@@ -499,16 +498,17 @@ pub async fn patch_preview_gateway_settings(
                     previous_spec,
                 )
                 .await
-                {
-                    detail.push_str(&format!(
-                        "; restoring the previous gateway failed: {error:#}"
-                    ));
-                }
-            }
-            return Err(internal(sanitize_gateway_diagnostic(
-                &detail,
-                &[&previous.shared_secret],
-            )));
+                .err()
+                .map(|error| format!("{error:#}"))
+            } else {
+                None
+            };
+            return Err(settings_not_saved(
+                detail,
+                refused,
+                not_restored,
+                &previous.shared_secret,
+            ));
         }
     };
     if let Some(mut name) = provider_name {
@@ -777,6 +777,34 @@ impl AuditOperation for PreviewGatewaySettingsUpdatedAudit {
     }
 }
 
+fn image_not_saved(error: &temps_config::ConfigServiceError) -> Problem {
+    error.refusal_problem().unwrap_or_else(|| {
+        internal(sanitize_gateway_diagnostic(
+            &format!("failed to persist new image: {error}"),
+            &[],
+        ))
+    })
+}
+
+/// The answer to a settings save that failed, once the previous gateway has
+/// been put back or that has failed too.
+fn settings_not_saved(
+    mut detail: String,
+    refused: Option<Problem>,
+    not_restored: Option<String>,
+    shared_secret: &str,
+) -> Problem {
+    match (not_restored, refused) {
+        (None, Some(refused)) => return refused,
+        (None, None) => {}
+        // The gateway is now the more urgent problem of the two.
+        (Some(error), _) => {
+            detail.push_str(&format!("; restoring the previous gateway failed: {error}"));
+        }
+    }
+    internal(sanitize_gateway_diagnostic(&detail, &[shared_secret]))
+}
+
 fn internal(detail: String) -> Problem {
     use temps_core::error_builder;
     error_builder::internal_server_error()
@@ -857,6 +885,39 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("so the restart did not run"), "{body}");
         assert!(body.contains("pool timed out"), "{body}");
+    }
+
+    fn refused() -> temps_config::ConfigServiceError {
+        temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn a_refused_save_answers_with_its_reason_unless_the_gateway_is_not_back() {
+        let json = problem_json(image_not_saved(&refused()), StatusCode::CONFLICT).await;
+        assert_eq!(json["detail"], "Not on this instance.");
+
+        let save = |not_restored| {
+            settings_not_saved(
+                "persisting failed".to_string(),
+                refused().refusal_problem(),
+                not_restored,
+                "fixture-secret",
+            )
+        };
+        let json = problem_json(save(None), StatusCode::CONFLICT).await;
+        assert_eq!(json["detail"], "Not on this instance.");
+
+        let not_back = save(Some("port taken, secret fixture-secret".to_string()));
+        let json = problem_json(not_back, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let detail = json["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("restoring the previous gateway failed: port taken"),
+            "{detail}"
+        );
+        assert!(!detail.contains("fixture-secret"), "{detail}");
     }
 
     #[tokio::test]

@@ -17,29 +17,41 @@
 //!   that outlives the deployment checkout
 //! - `secrets`: materialising per-service secret files and their override
 //! - `files`: writing the compose files and env files Temps generates
+//! - `inputs`: the files one preparation passes to `docker compose`
+//! - `stop_hooks`: what a stack wants run when it stops
 //! - `resolve`: resolving and checking the effective configuration, and
 //!   snapshotting the files it includes or references
 //! - `normalize`: the narrowing rewrites applied before the policy judges a
 //!   model (loopback ports, container names as network aliases)
+//! - `images`: the registry images a checked configuration uses
 //! - `security_policy`: the deny-list applied to compose documents and overrides
 //! - `fs_confinement`: keeping every host path inside the project directory
 //! - `overrides`: generated env, network, security and label overrides
+//! - `database_server`: recognising services that run a database or a cache
+//! - `restart_default`: the restart policy of services that set none
 //! - `readiness`: waiting for services and verifying the started containers
 //! - `diagnostics`: redacting values and classifying `compose config` failures
 
 mod bind_sources;
+mod database_server;
 mod diagnostics;
 mod exec;
 mod files;
 mod fs_confinement;
+#[cfg(test)]
+mod host_policy_tests;
+mod images;
+mod inputs;
 mod lifecycle;
 mod normalize;
 mod overrides;
 mod previous_stack;
 mod readiness;
 mod resolve;
+mod restart_default;
 mod secrets;
 mod security_policy;
+mod stop_hooks;
 mod support;
 #[cfg(test)]
 mod test_support;
@@ -49,9 +61,14 @@ pub(crate) use bind_sources::VOLUME_RECORDS_PATH;
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
+pub use images::{StackImage, StackImagesError};
+pub use inputs::ComposeInputs;
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
+pub use readiness::ReadinessExpectations;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
+pub(crate) use restart_default::DEFAULT_RESTART_POLICY;
+pub(crate) use stop_hooks::ON_STOP_LABEL;
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
 };
@@ -512,13 +529,11 @@ pub struct ComposePortBinding {
 /// pass an arbitrary directory to `deploy_prepared` — it must come from the
 /// same preparation step that wrote the files to disk.
 pub struct PreparedComposeDeploy {
-    /// Resolved working directory (repo checkout when available, otherwise the
-    /// Temps data-dir project directory).
-    pub effective_dir: PathBuf,
+    /// What `docker compose up` is run with: the files the same preparation
+    /// wrote and validated.
+    pub inputs: ComposeInputs,
     /// Compose project name (e.g., `"temps-{project_id}-{env_id}"`).
     pub project_name: String,
-    /// Compose file name relative to `effective_dir`.
-    pub compose_file: String,
     /// Values to strip from diagnostic messages (secrets, env values, etc.).
     pub redact_values: Vec<String>,
     /// Deployment-scoped directory containing only this candidate's secrets.
@@ -526,12 +541,32 @@ pub struct PreparedComposeDeploy {
     /// candidate has started successfully.
     pub secret_generation: String,
     pub has_materialized_secrets: bool,
+    /// Which services must keep running, and the restart policies written for
+    /// this candidate. Taken from the resolved files: the request may still hold
+    /// an unmerged override, `extends` or variables.
+    pub expectations: ReadinessExpectations,
 }
+
+/// The words that mark a rejection already explained by
+/// [`ComposeExecutor::explain_host_policy`].
+const HOST_POLICY_EXPLANATION_MARKER: &str = "the host policy on";
 
 /// Docker Compose deployment executor.
 #[derive(Debug, Clone)]
 pub struct ComposeExecutor {
+    /// The policy every check reads: the project's exceptions minus the checks
+    /// this host pins (ADR-135). Only [`Self::apply_host_policy`] writes it, so
+    /// no path can install an exception the host refuses.
     policy: temps_entities::compose_security::ComposeSecurityPolicy,
+    /// The exceptions the project asked for, before this host's pins.
+    requested_policy: temps_entities::compose_security::ComposeSecurityPolicy,
+    /// What this machine refuses whatever the project's policy says. The
+    /// executor is the execution site for Compose: it computes the effective
+    /// policy itself, so a control plane cannot make a worker honour an
+    /// exception the worker's own file pins.
+    host_policy: Arc<temps_host_policy::HostPolicy>,
+    /// This machine's name in a refusal: `control-plane`, or the worker's.
+    host_name: String,
     policy_authoritative: bool,
     /// The process-wide Docker client, which may be unavailable on a
     /// control-plane node that runs no local workloads. Every method that
@@ -593,13 +628,150 @@ impl ComposeExecutor {
     }
 
     /// Immutable deployment-scoped grants, loaded by the workflow from administrator settings.
+    ///
+    /// The exceptions this host pins are removed before any check reads the
+    /// policy, whoever supplied it.
     pub fn with_security_policy(
         mut self,
         policy: temps_entities::compose_security::ComposeSecurityPolicy,
     ) -> Self {
-        self.policy = policy;
+        self.requested_policy = policy;
         self.policy_authoritative = true;
+        self.apply_host_policy();
         self
+    }
+
+    /// This machine's host policy (ADR-135) and the name it is refused under.
+    ///
+    /// Every process that runs Compose stacks sets this from the file it
+    /// loaded at startup. The order relative to [`Self::with_security_policy`]
+    /// does not matter: the effective policy is recomputed by both.
+    pub fn with_host_policy(
+        mut self,
+        host_policy: Arc<temps_host_policy::HostPolicy>,
+        host_name: impl Into<String>,
+    ) -> Self {
+        self.host_policy = host_policy;
+        self.host_name = host_name.into();
+        self.apply_host_policy();
+        self
+    }
+
+    /// Recompute the policy the checks read: what the project asked for,
+    /// minus every check this host pins.
+    fn apply_host_policy(&mut self) {
+        self.policy = self
+            .host_policy
+            .effective_compose_policy(&self.requested_policy);
+    }
+
+    /// The exceptions the project's policy carries that this host refuses to
+    /// apply, sorted.
+    pub fn pinned_exceptions(&self) -> Vec<PolicyCheck> {
+        self.host_policy.pinned_exceptions(&self.requested_policy)
+    }
+
+    /// The exceptions not to send to the worker that will merge `resolution`,
+    /// sorted: those through which the unread files could bring in something
+    /// this host's pins refuse. Empty when this host merged the files itself,
+    /// because it then checked all of them,
+    /// or when there was nothing it could not read.
+    pub fn exceptions_to_withhold(
+        &self,
+        resolution: &ResolvedComposeConfiguration,
+    ) -> Vec<PolicyCheck> {
+        if !resolution.unread_here() {
+            return Vec::new();
+        }
+        self.host_policy
+            .exceptions_to_withhold_unread(&self.requested_policy)
+    }
+
+    /// What [`Self::exceptions_to_withhold`] means for a deployment on `host`,
+    /// for the deployment log and the check report.
+    pub fn withheld_exceptions_message(withheld: &[PolicyCheck], host: &str) -> String {
+        let names = withheld
+            .iter()
+            .map(|check| format!("`{}`", check.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "This server has no Docker to merge the Compose files, so it cannot check the \
+             merged result against its host policy. A deployment on {host} therefore does not \
+             get the project's exception(s) for {names}. To have them applied, give this server \
+             Docker, or write the stack as one Compose file without include, extends or merge \
+             tags."
+        )
+    }
+
+    /// Say why a check was enforced when the project has an exception for it.
+    ///
+    /// Without this, a project whose stored exception stopped applying fails
+    /// with the ordinary rejection, and the settings page still shows the
+    /// exception as granted: the two disagree with no explanation.
+    pub(crate) fn explain_host_policy(&self, error: ComposeError) -> ComposeError {
+        match error {
+            ComposeError::SecurityPolicyViolation {
+                check: Some(check),
+                service,
+                field,
+                reason,
+            } if self.host_policy_caused(check, &reason) => ComposeError::SecurityPolicyViolation {
+                check: Some(check),
+                service,
+                field,
+                reason: self.with_host_policy_explanation(check, &reason),
+            },
+            // Inline override checks report through their own variant; a
+            // pinned one needs the same explanation.
+            ComposeError::InvalidOverride {
+                check: Some(check),
+                project,
+                reason,
+            } if self.host_policy_caused(check, &reason) => ComposeError::InvalidOverride {
+                check: Some(check),
+                project,
+                reason: self.with_host_policy_explanation(check, &reason),
+            },
+            other => other,
+        }
+    }
+
+    /// Whether this host's pin, not the project's own policy, enforced
+    /// `check`. Entry points nest (a check runs the preflight), so a reason
+    /// already explained is left alone.
+    fn host_policy_caused(&self, check: PolicyCheck, reason: &str) -> bool {
+        self.host_policy.compose_pins().pins(check)
+            && !self.requested_policy.enforced(check)
+            && !reason.contains(HOST_POLICY_EXPLANATION_MARKER)
+    }
+
+    fn with_host_policy_explanation(&self, check: PolicyCheck, reason: &str) -> String {
+        format!(
+            "{reason}. This project has an exception for `{}`, but \
+             {HOST_POLICY_EXPLANATION_MARKER} {} pins that check, so the exception \
+             does not apply there. {}",
+            check.as_str(),
+            self.host_name,
+            temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
+        )
+    }
+
+    /// Whether this machine's file pins `check`, whatever the project asked.
+    fn host_pins(&self, check: PolicyCheck) -> bool {
+        self.host_policy.compose_pins().pins(check)
+    }
+
+    /// The reason for refusing something `check` covers on this machine only
+    /// because its file pins `check`.
+    fn pinned_here(&self, check: PolicyCheck, what: &str) -> String {
+        format!(
+            "{what}, which `{}` refuses, and {HOST_POLICY_EXPLANATION_MARKER} {} pins that \
+             check. {}",
+            check.as_str(),
+            self.host_name,
+            temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
+        )
     }
 
     fn enforced(&self, check: PolicyCheck) -> bool {
@@ -671,6 +843,9 @@ impl ComposeExecutor {
             docker,
             data_dir,
             policy: Default::default(),
+            requested_policy: Default::default(),
+            host_policy: Arc::new(temps_host_policy::HostPolicy::unrestricted()),
+            host_name: temps_core::docker_socket_grant::CONTROL_PLANE_NODE_NAME.to_string(),
             policy_authoritative: false,
             published_host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             node_hosts: None,

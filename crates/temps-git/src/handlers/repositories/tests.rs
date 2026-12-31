@@ -234,6 +234,8 @@ mod branch_lookup_handler_tests {
             credential_generation: 1,
             token_refresh_lease_id: None,
             token_refresh_lease_expires_at: None,
+            scope: temps_entities::git_provider_connections::GitConnectionScope::Personal,
+            team_id: None,
             created_at: now,
             updated_at: now,
         }

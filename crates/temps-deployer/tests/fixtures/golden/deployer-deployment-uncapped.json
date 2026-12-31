@@ -28,7 +28,12 @@
         "no-new-privileges:true"
       ]
     },
-    "Image": "registry.example.test/shop/web:4f2a9c1"
+    "Image": "registry.example.test/shop/web:4f2a9c1",
+    "Labels": {
+      "sh.temps.environment": "",
+      "sh.temps.kind": "",
+      "sh.temps.owner_id": ""
+    }
   },
   "name": "worker-production-12",
   "platform": null

@@ -153,6 +153,23 @@ pub fn clone_repo_with_progress(
     clone_repo_inner(url, target_dir, branch, true, Some(progress))
 }
 
+/// Clone `branch` instead of the remote's default one. A name libgit2 cannot
+/// take (it contains a NUL byte) is refused here.
+fn set_clone_branch(
+    builder: &mut RepoBuilder<'_>,
+    url: &str,
+    branch: &str,
+) -> Result<(), GitOpsError> {
+    builder
+        .branch(branch)
+        .map(|_| ())
+        .map_err(|e| GitOpsError::InvalidRef {
+            url: temps_core::url_validation::redact_url_password(url),
+            ref_name: branch.chars().take(200).collect(),
+            reason: e.message().to_string(),
+        })
+}
+
 fn clone_repo_inner(
     url: &str,
     target_dir: &Path,
@@ -172,7 +189,7 @@ fn clone_repo_inner(
     }
 
     if let Some(branch) = branch {
-        builder.branch(branch);
+        set_clone_branch(&mut builder, url, branch)?;
         if shallow {
             fetch_opts.depth(1);
         }
@@ -287,7 +304,7 @@ fn clone_repo_with_credentials_inner(
     fetch_opts.remote_callbacks(callbacks);
 
     if let Some(branch) = branch {
-        builder.branch(branch);
+        set_clone_branch(&mut builder, url, branch)?;
         fetch_opts.depth(1);
     }
 
@@ -1222,6 +1239,28 @@ mod tests {
             .success());
         redirect.assert_async().await;
         forbidden.assert_async().await;
+    }
+
+    #[test]
+    fn a_branch_name_with_a_nul_byte_is_refused_before_cloning() {
+        let target = TempDir::new().unwrap();
+        let url = "https://user:secret@git.example.test/repository.git";
+        let checkout = target.path().join("checkout");
+        let clones = [
+            clone_repo(url, &checkout, Some("main\0evil")),
+            clone_repo_with_credentials(url, &checkout, "example", "unused", Some("main\0evil")),
+        ];
+        for clone in clones {
+            let Err(error) = clone else {
+                panic!("a NUL byte is not a branch name");
+            };
+            assert!(
+                matches!(&error, GitOpsError::InvalidRef { ref_name, .. } if ref_name == "main\0evil"),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        assert!(!checkout.exists());
     }
 
     #[test]

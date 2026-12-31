@@ -129,10 +129,11 @@ test("a service's views are listed under it in the sidebar, and its page has one
   await settings.click()
   const menu = page.getByRole('menu')
   await expect(menu.getByRole('menuitem')).toHaveText([
-    'Source maps',
+    'Source maps and mappings',
     'Inbound filters',
     'Attachments',
     'Ownership',
+    'Automation',
     'SDK health',
     'Setup',
   ])

@@ -5,6 +5,9 @@ pub(crate) mod admin_gate;
 mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
+mod env_var_encryption;
+mod exit_signal;
+mod git_credential_encryption;
 mod internal_routing;
 mod listener_probe;
 mod node_api;
@@ -13,9 +16,11 @@ mod private_ingress;
 pub(crate) mod proxy;
 pub(crate) mod self_update;
 mod shutdown;
+mod split_restart;
 pub(crate) mod startup_failure;
 pub(crate) mod stateless;
 mod static_files;
+mod topology;
 mod tunnel_connectors;
 pub(crate) mod upgrade_telemetry;
 
@@ -379,6 +384,9 @@ pub struct ServeCommand {
     )]
     pub database_startup_wait: u64,
 
+    #[command(flatten)]
+    pub data_keys: crate::key_providers::DataKeyArgs,
+
     /// Data directory for storing configuration and runtime files
     #[arg(long, env = "TEMPS_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
@@ -441,6 +449,22 @@ pub struct ServeCommand {
         value_parser = crate::commands::parse_bool_setting
     )]
     pub disable_self_update: bool,
+
+    /// Path of this machine's host policy file: the capabilities and Compose
+    /// security exceptions it refuses whatever the API is asked (ADR-135).
+    ///
+    /// Without the flag, /etc/temps/host-policy.toml is read if it exists and
+    /// its absence means no restrictions. With the flag, the file must exist.
+    /// A file this binary cannot understand in full (a parse error, an unknown
+    /// key, capability or Compose check, a newer `version`, or one that group
+    /// or others can write) stops the server from starting. The file is read
+    /// once: a change takes effect at the next restart. Test one first with
+    /// `temps host-policy check`.
+    ///
+    /// A flag only, with no environment variable: the file itself is the one
+    /// place host-level denials live.
+    #[arg(long, value_name = "PATH")]
+    pub host_policy: Option<PathBuf>,
 
     /// Before applying pending database migrations, dump the database to
     /// `<data dir>/backups/pre-migration/` so you can roll back to the
@@ -559,6 +583,42 @@ fn ingress_listener_clash(
     }
 }
 
+/// Record a setting that a `temps serve` flag changed.
+async fn audit_serve_setting(db: &sea_orm::DatabaseConnection, setting: &str) {
+    crate::host_audit::record(
+        db,
+        &crate::host_audit::operations::SettingsUpdatedAudit {
+            actor: crate::host_audit::operations::SERVE,
+            changed_settings: vec![setting.to_string()],
+        },
+    )
+    .await;
+}
+
+/// Save the value a start was given for a multi-node setting. A flag is saved
+/// on every start; only one that changes the stored value, read under the lock
+/// it is written with, is audited.
+async fn save_multi_node_flag(
+    config: &temps_config::ConfigService,
+    db: &sea_orm::DatabaseConnection,
+    setting: &str,
+    field: fn(&mut temps_config::MultiNodeSettings) -> &mut Option<String>,
+    value: Option<String>,
+) -> Result<(), temps_config::ConfigServiceError> {
+    let mut changed = false;
+    config
+        .update_multi_node_settings(|multi_node| {
+            let stored = field(multi_node);
+            changed = *stored != value;
+            *stored = value;
+        })
+        .await?;
+    if changed {
+        audit_serve_setting(db, setting).await;
+    }
+    Ok(())
+}
+
 /// `--wg-endpoint` / `TEMPS_WG_ENDPOINT`: a literal `ip:port` other machines
 /// can dial, held to the rules a node's endpoint is (no hostnames, no
 /// loopback, link-local, multicast or metadata addresses, no port 0).
@@ -600,6 +660,12 @@ impl ServeCommand {
         ip_gate_builder: Option<crate::commands::proxy::FallibleProjectIpGateBuilder>,
         request_policy_gate_builder: Option<crate::commands::proxy::RequestPolicyGateBuilder>,
     ) -> anyhow::Result<()> {
+        // ADR-135: read once, before anything the policy governs exists. A
+        // file that cannot be understood in full stops the server here.
+        let host_policy = crate::commands::host_policy::load_for_process(
+            self.host_policy.as_deref(),
+            "temps serve",
+        )?;
         // Only this process's own sources: the server never adopts another
         // service definition's URL. Missing, this lists what was checked.
         let database_url = crate::database_url_source::resolve_database_url(
@@ -742,11 +808,17 @@ impl ServeCommand {
 
         let external_plugin_registry = temps_external_plugins::catalog::RegistryConfig::default();
 
-        let serve_config = temps_config::ServerConfig::new(
-            effective_proxy_address,
-            database_url.clone(),
-            effective_proxy_tls_address,
-            self.console_address.clone(),
+        let serve_config = crate::server_secrets::checking_for_a_missing_key(
+            &database_url,
+            std::time::Duration::from_secs(self.database_startup_wait),
+            || {
+                temps_config::ServerConfig::new(
+                    effective_proxy_address,
+                    database_url.clone(),
+                    effective_proxy_tls_address,
+                    self.console_address.clone(),
+                )
+            },
         )?;
         // ADR-051: the in-process proxy is handed the public-only listener's
         // address directly, so it can live on a random loopback port. A split
@@ -757,6 +829,20 @@ impl ServeCommand {
         } else {
             serve_config.with_default_ingress_listener()?
         });
+        // Before anything is opened or changed: a key provider this program
+        // does not have stops the start here.
+        let mut server_keys = crate::key_providers::ServerKeys::new(
+            "temps serve",
+            &serve_config.data_dir,
+            self.data_keys,
+        )?;
+        if server_keys.provider_name() != temps_core::key_provider::LOCAL_KEY_PROVIDER {
+            warn!(
+                key_provider = server_keys.provider_name(),
+                "The key provider protects the data keys, but this release still encrypts stored \
+                 values with the installation key: keep protecting it as before"
+            );
+        }
         let encryption_service = Arc::new(temps_core::EncryptionService::new(
             &serve_config.encryption_key,
         )?);
@@ -784,6 +870,7 @@ impl ServeCommand {
         // detached plugin tasks) shuts down before the ownership guard drops.
         let _control_plane_owner;
         let rt = tokio::runtime::Runtime::new()?;
+        let key_provider = rt.block_on(server_keys.build(&encryption_service))?;
         // Before anything opens a connection: a database that is briefly or
         // slowly unavailable (started alongside this server, a short outage)
         // is waited for here, instead of exiting and letting a supervisor's
@@ -801,6 +888,14 @@ impl ServeCommand {
             None
         };
         let db = rt.block_on(connect_server_database(&database_url))?;
+        // Before the first encrypted value is read, which stateless mode does
+        // to check this installation's identity.
+        let data_keys = temps_config::data_keys::DataKeys::new(
+            db.clone(),
+            encryption_service.clone(),
+            key_provider,
+        );
+        rt.block_on(server_keys.open(&data_keys))?;
         let persisted_mode = rt.block_on(temps_config::installation_mode(db.as_ref()))?;
         if persisted_mode.is_stateless() && !bootstrap_stateless {
             rt.block_on(stateless::reject_local_mode_for_managed_database(
@@ -867,6 +962,14 @@ impl ServeCommand {
                 &storage_identity,
             ))?;
         }
+        // A successor writes nothing until it is released (ADR-130), and does
+        // this then, before anything else.
+        let keys_after_handoff = data_keys.clone();
+        if !handoff_gates.is_successor() {
+            rt.block_on(server_keys.ensure_derivation_key(&data_keys))?;
+            rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
+        }
+        rt.spawn(data_keys.clone().keep_open());
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.
@@ -886,13 +989,18 @@ impl ServeCommand {
             let private_addr = private_address.clone();
             let serve_config_for_addr = serve_config.clone();
             rt.block_on(async move {
-                let config_service =
-                    temps_config::ConfigService::new(serve_config_for_addr, db_for_settings);
-                if let Err(e) = config_service
-                    .update_setting_field(|settings| {
-                        settings.multi_node.private_address = Some(private_addr);
-                    })
-                    .await
+                let config_service = temps_config::ConfigService::new(
+                    serve_config_for_addr,
+                    db_for_settings.clone(),
+                );
+                if let Err(e) = save_multi_node_flag(
+                    &config_service,
+                    db_for_settings.as_ref(),
+                    "multi_node.private_address",
+                    |multi_node| &mut multi_node.private_address,
+                    Some(private_addr),
+                )
+                .await
                 {
                     tracing::error!("Failed to update private address setting: {}", e);
                 }
@@ -912,15 +1020,19 @@ impl ServeCommand {
                 );
             }
             let config_service = temps_config::ConfigService::new(serve_config.clone(), db.clone());
+            let db_for_audit = db.clone();
             rt.block_on(async move {
                 match config_service.get_settings().await {
                     Ok(settings) if settings.multi_node.wg_endpoint == wg_endpoint => {}
                     Ok(_) => {
-                        if let Err(e) = config_service
-                            .update_setting_field(|settings| {
-                                settings.multi_node.wg_endpoint = wg_endpoint;
-                            })
-                            .await
+                        if let Err(e) = save_multi_node_flag(
+                            &config_service,
+                            db_for_audit.as_ref(),
+                            "multi_node.wg_endpoint",
+                            |multi_node| &mut multi_node.wg_endpoint,
+                            wg_endpoint,
+                        )
+                        .await
                         {
                             tracing::error!(
                                 "Failed to record the --wg-endpoint setting: {}; workers keep \
@@ -943,22 +1055,49 @@ impl ServeCommand {
         // upgrade. This runs for BOTH ServeRole::All and ServeRole::Console —
         // the role branches happen later, so this single write covers both.
         // Best-effort: skew detection is advisory and must never fail startup.
+        //
+        // The serve profile is recorded first, on its own: that proxy reads it
+        // before it wakes or sleeps a local container (ADR-134). Under
+        // `control-plane` a stale `full` left in the row would let it start
+        // workloads here, so there a failed write stops the start.
         {
             let db_for_version = db.clone();
             let serve_config_for_version = serve_config.clone();
             let console_version = crate::commands::upgrade::current_version_tag();
+            let profile = self.profile;
             rt.block_on(async move {
                 let config_service =
                     temps_config::ConfigService::new(serve_config_for_version, db_for_version);
+                if let Err(e) = config_service.record_serve_profile(profile.as_str()).await {
+                    if !profile.local_workloads_enabled() {
+                        return Err(anyhow::anyhow!(
+                            "Failed to record the serve profile '{}': {}. A separate `temps proxy` \
+                             could still start application containers on this machine. Check the \
+                             database and start again.",
+                            profile.as_str(),
+                            e
+                        ));
+                    }
+                    tracing::warn!(
+                        "Failed to record the serve profile: {}. A separate `temps proxy` keeps \
+                         following the last recorded profile",
+                        e
+                    );
+                }
                 if let Err(e) = config_service
                     .update_setting_field(|settings| {
                         settings.console_version = Some(console_version);
                     })
                     .await
                 {
-                    tracing::warn!("Failed to record console version for skew detection: {}", e);
+                    tracing::warn!(
+                        "Failed to record the console version: {}. A separate `temps proxy` \
+                         cannot warn about a version difference",
+                        e
+                    );
                 }
-            });
+                Ok(())
+            })?;
         }
 
         info!(
@@ -1183,6 +1322,18 @@ impl ServeCommand {
             ));
 
             rt.spawn(access_foundation_backfill(&handoff_gates, db.clone()));
+            rt.spawn(env_var_encryption::encrypt_plain_text_env_vars(
+                &handoff_gates,
+                db.clone(),
+                encryption_service.clone(),
+            ));
+            rt.spawn(
+                git_credential_encryption::encrypt_plain_text_git_credentials(
+                    &handoff_gates,
+                    db.clone(),
+                    encryption_service.clone(),
+                ),
+            );
 
             let backfill_db = db.clone();
             rt.spawn(self_update::handoff::scoped(
@@ -1236,12 +1387,10 @@ impl ServeCommand {
         // sibling `temps proxy` keeps serving :80/:443 on the binary it already
         // exec'd, so the operator has to restart it separately to converge —
         // stated up front rather than discovered as version skew later.
-        let self_update_caveat = (self.role == ServeRole::Console).then(|| {
-            "This process runs the console only (ADR-017 split topology). The separate \
-             `temps proxy` service keeps serving traffic on the binary it started with — \
-             restart it too once the console is back to finish the upgrade."
-                .to_string()
-        });
+        let self_update_caveat = (self.role == ServeRole::Console)
+            .then(|| split_restart::caveat(&topology::console_listener_addresses(&serve_config)));
+        // What ends this process, shared by everything in it that serves.
+        let exit = exit_signal::ExitSignal::new();
         // Turns true once this process's proxy holds its public listeners;
         // the self-updater waits for it (issue #2251).
         let listeners_bound = temps_proxy::fatal_service::ListenersBound::new();
@@ -1283,6 +1432,7 @@ impl ServeCommand {
         let self_updater = Arc::new(self_update::BinarySelfUpdater::new(
             serve_config.data_dir.clone(),
             self.disable_self_update,
+            temps_host_policy::LocalHostPolicy::control_plane(host_policy.clone()),
             self_update_caveat,
             update_status.clone(),
             database_url.clone(),
@@ -1299,6 +1449,7 @@ impl ServeCommand {
                 bound: listeners_bound.clone(),
             },
             handoff_support,
+            exit.clone(),
         ));
         // Kept for the handoff driver below, which reads the attempt record
         // the previous process writes on its way out; `params` takes the
@@ -1600,7 +1751,10 @@ impl ServeCommand {
         {
             let listener_service = Arc::new(admin_gate_service.clone());
             let database_url = database_url.clone();
-            rt.block_on(async { listener_service.start_settings_listener(database_url) });
+            rt.block_on(async {
+                listener_service.start_settings_listener(database_url);
+                listener_service.start_open_reminder();
+            });
         }
 
         // Shared retention-resolver slot: constructed ONCE here (before either
@@ -1768,6 +1922,7 @@ impl ServeCommand {
             config: serve_config.clone(),
             cookie_crypto: cookie_crypto.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys: Arc::new(data_keys.clone()),
             route_table: route_table.clone(),
             runtime_context: runtime_context.clone(),
             queue: queue.clone(),
@@ -1788,12 +1943,18 @@ impl ServeCommand {
             dns_policy_slot: dns_policy_slot.clone(),
             update_status,
             self_updater,
+            host_policy: host_policy.clone(),
             traefik_discovery: traefik_discovery_handle,
             external_plugin_registry,
             profile: self.profile,
+            control_plane_process: Arc::new(topology::control_plane_process(
+                self.role,
+                &serve_config,
+            )),
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),
+            exit: exit.clone(),
             // ADR-130: the console's own listeners, the node API on the mesh
             // and the plugins' background work are all sequenced through
             // these, rather than having the console's future dropped
@@ -1847,13 +2008,14 @@ impl ServeCommand {
                     .await;
                 });
             }
-            return rt.block_on(async move {
+            let result = rt.block_on(async move {
                 start_console_api(params).await.map_err(|e| {
                     tracing::error!("❌ Console API failed: {}", e);
                     tracing::error!("Error details: {:?}", e);
                     e
                 })
             });
+            return exit.leave(rt, result);
         }
 
         // Single-binary mode (`--role=all`, the default): start the console in
@@ -1954,6 +2116,7 @@ impl ServeCommand {
             .as_ref()
             .map(self_update::handoff::InheritedListeners::read)
             .unwrap_or_default();
+        crate::inherited_sockets::adopt_handed_over(&inherited_listeners.console_sockets);
         if let Some(paths) = handoff_attempt.clone() {
             let gates = handoff_gates.clone();
             let at_the_socket = at_the_socket.clone();
@@ -1974,8 +2137,16 @@ impl ServeCommand {
                         }
                     }
                 };
-                match self_update::handoff::run_successor(&paths, &gates, at_the_socket, serving)
-                    .await
+                let first_writes =
+                    server_keys.ensure_derivation_key_after_handoff(keys_after_handoff);
+                match self_update::handoff::run_successor(
+                    &paths,
+                    &gates,
+                    at_the_socket,
+                    first_writes,
+                    serving,
+                )
+                .await
                 {
                     Ok(()) => {
                         // The previous process wrote the attempt record on its
@@ -2000,7 +2171,7 @@ impl ServeCommand {
         info!("Starting proxy server...");
 
         // Start proxy server (this will block until shutdown)
-        start_proxy_server(
+        let result = start_proxy_server(
             db,
             self.address.clone(),
             self.tls_address.clone(),
@@ -2041,8 +2212,10 @@ impl ServeCommand {
                     }),
                     inherited_tunnel_origin: inherited_listeners.tunnel_origin,
                 }),
+                exit: exit.clone(),
             },
-        )
+        );
+        exit.leave(rt, result)
     }
 }
 
@@ -2623,6 +2796,67 @@ mod serve_profile_tests {
             ServeProfile::ControlPlane.as_str(),
             temps_core::PROFILE_CONTROL_PLANE
         );
+    }
+}
+
+#[cfg(test)]
+mod multi_node_flag_tests {
+    use super::*;
+    use crate::host_audit::tests::{host_rows, test_db};
+
+    /// The start's own view of the settings is cached; what is recorded is
+    /// what its write changed in the row.
+    #[tokio::test]
+    async fn a_flag_is_recorded_when_it_changes_what_is_stored_by_then() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            test_db.database_url.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        config.data_dir = directory.path().to_path_buf();
+        let config = Arc::new(config);
+        let service = || temps_config::ConfigService::new(config.clone(), test_db.db.clone());
+        let (start, admin) = (service(), service());
+        let save = |service, address: &str| {
+            save_multi_node_flag(
+                service,
+                test_db.db.as_ref(),
+                "multi_node.private_address",
+                |multi_node| &mut multi_node.private_address,
+                Some(address.to_string()),
+            )
+        };
+
+        save(&start, "10.0.0.1").await.unwrap();
+        save(&start, "10.0.0.1").await.unwrap();
+        start.get_settings().await.unwrap();
+        admin
+            .update_multi_node_settings(|multi_node| {
+                multi_node.private_address = Some("10.0.0.2".to_string());
+                multi_node.join_token_hash = Some("saved-meanwhile".to_string());
+            })
+            .await
+            .unwrap();
+        save(&start, "10.0.0.1").await.unwrap();
+
+        let stored = service().get_settings().await.unwrap().multi_node;
+        assert_eq!(stored.private_address.as_deref(), Some("10.0.0.1"));
+        assert_eq!(stored.join_token_hash.as_deref(), Some("saved-meanwhile"));
+        let rows = host_rows(test_db.db.as_ref(), "temps serve").await;
+        assert_eq!(rows.len(), 2, "the first save and the overwrite: {rows:?}");
+        for (operation, data) in &rows {
+            assert_eq!(operation, "SETTINGS_UPDATED");
+            assert_eq!(
+                data["changed_settings"],
+                serde_json::json!(["multi_node.private_address"])
+            );
+        }
     }
 }
 

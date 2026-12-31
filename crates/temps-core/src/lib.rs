@@ -22,10 +22,13 @@ pub mod client_ip;
 /// The seam the purchase-triggered Cloud telemetry activation crosses
 /// (ADR-042 P3).
 pub mod cloud_telemetry_activation;
+pub mod completed_writes;
 pub mod config;
 pub mod console_startup;
+pub mod credential_limits;
 pub mod crypto;
 pub mod deployment;
+pub mod detached_write;
 pub mod dns_automation;
 pub mod env_vars_provider;
 pub mod environment_address;
@@ -39,6 +42,7 @@ pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
 pub mod handoff;
+pub mod host_actor;
 pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
@@ -61,6 +65,7 @@ pub mod notifications;
 pub mod nullable;
 pub mod on_demand;
 pub mod openapi;
+pub mod outbound;
 pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
@@ -81,7 +86,9 @@ pub mod registry_prefix;
 #[cfg(test)]
 mod release_manifest;
 pub mod request_policy_gate;
+pub mod source_networks;
 pub mod tls_provider;
+pub mod topology;
 pub mod trusted_proxies;
 pub mod tunnel_origin;
 pub mod workflow_ingress;
@@ -90,6 +97,8 @@ pub mod release_images {
     pub const LOCAL_PREVIEW_GATEWAY_IMAGE: &str = "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a";
     include!(concat!(env!("OUT_DIR"), "/release_images.rs"));
 }
+pub mod change_approval;
+pub mod clearance;
 pub mod docker_handle;
 /// Host-level grant of `/var/run/docker.sock` to named projects (ADR 045).
 pub mod docker_socket_grant;
@@ -107,10 +116,12 @@ pub mod sandbox_runtime;
 pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
+pub mod security_events;
 pub mod self_update;
 pub mod sensitive_action;
 pub mod serve_profile;
 pub mod server_public_address;
+pub mod settings_refusal;
 pub mod source_control;
 pub mod source_drop;
 pub mod static_files;
@@ -129,6 +140,7 @@ pub mod worker_shield;
 pub mod worker_sync;
 pub mod workflow_control;
 pub mod workflow_journal;
+pub mod workload_source;
 pub use docker_handle::{
     worker_node_required_problem, DockerHandle, DockerUnavailable, CONTROL_PLANE_DOCKER_REASON,
     WORKER_NODE_REQUIRED_ERROR_CODE, WORKER_NODE_REQUIRED_REMEDY, WORKER_NODE_REQUIRED_TITLE,
@@ -169,14 +181,24 @@ pub mod utils;
 pub mod workload_api_address;
 // Re-export commonly used types
 pub use audit::*;
+pub use change_approval::{
+    state_fingerprint, ApprovalDetail, ApprovedChange, ChangeApprovalError, ChangeApprovals,
+    ChangeRequestTicket, ChangeRequester, ChangeRequesterKind, IssuedCredential, NewChangeRequest,
+    NoChangeApprovals, ReplayableRequest, RequesterRights, MAX_HELD_REQUEST_BYTES,
+};
+pub use clearance::{Clearance, ClearanceRefused, QueuedClearance};
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
-pub use client_ip::resolve_client_ip;
+pub use client_ip::{resolve_client_ip, resolve_client_ip_addr};
 pub use cloud_telemetry_activation::{
     CloudTelemetryActivationTrigger, StartedTelemetryActivation, TelemetryActivationOutcome,
     TelemetryActivationSkipped,
 };
 pub use config::*;
 pub use constants::*;
+pub use credential_limits::{
+    CredentialLimits, CredentialLimitsError, CredentialLimitsProvider, CredentialLimitsSlot,
+    CREDENTIAL_LIMIT_MAX_DAYS, DEFAULT_UNUSED_WARNING_DAYS, ROTATED_WITHOUT_EXPIRY_DAYS,
+};
 pub use deployment::*;
 pub use dns_automation::{
     DnsAutomationDecision, DnsAutomationError, DnsAutomationGate, DnsAutomationGateSlot,
@@ -264,12 +286,20 @@ pub use workflow_control::{
     ActiveWorkflowRuns, StartedWorkflowRun, WorkflowControl, WorkflowControlError, WorkflowDrain,
     WorkflowRunPhase, WorkflowRunState, WorkflowStart,
 };
+pub use workload_source::{
+    FollowedImage, ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceGate,
+    WorkloadSourceScope, WorkloadSources,
+};
 
 // Re-export external dependencies
 pub use anyhow;
 pub use async_trait;
 pub use chrono;
 pub use cookie_crypto::{CookieCrypto, CryptoError};
+pub use encryption::keys as data_keys;
+pub use encryption::provider as key_provider;
+pub use encryption::saves;
+pub use encryption::stored as stored_encryption;
 pub use encryption::{EncryptionError, EncryptionService, PasswordEncryptionError};
 pub use preview_grant::{
     encode_preview_session_grant, sanitize_preview_next, sanitize_preview_next_ref,

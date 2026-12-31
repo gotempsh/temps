@@ -15,6 +15,7 @@ import {
   getComposeSecurity,
   getEnvironment,
   getEnvironmentDomains,
+  getEnvironmentPostgresLogin,
   getEnvironmentVariable,
   getProjectIngestSetup,
   getProjectPostgresLogin,
@@ -22,8 +23,11 @@ import {
   getProjectStatistics,
   getResolvedEnvironmentVariableValue,
   getResolvedEnvironmentVariables,
+  previewEnvironmentPostgresLogin,
+  previewProjectPostgresLogin,
   reinstallGithubWebhook,
   reinstallGitlabWebhook,
+  setEnvironmentPostgresLogin,
   setProjectPostgresLogin,
   teardownEnvironment,
   updateAutomaticDeploy,
@@ -47,6 +51,10 @@ export function registerProjectsEndpoints(program: Command): void {
       cpu_limit: { kind: 'int', help: "CPU limit override in microcores" },
       cpu_request: { kind: 'int', help: "CPU request override in microcores (1_000_000 = one CPU core)" },
       delivery_provider: 'string',
+      deployment_api_access: {
+        kind: 'json',
+        help: 'What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, full unless changed)',
+      },
       environment_variables: { kind: 'json', help: "Environment variables to set (key-value pairs)" },
       exposed_port: { kind: 'int', help: "Public container port override" },
       git_provider_connection_id: { kind: 'int', help: "Git provider connection ID" },
@@ -101,12 +109,39 @@ export function registerProjectsEndpoints(program: Command): void {
     path: { project_id: 'project' },
   })
 
+  endpoint(group, previewProjectPostgresLogin, {
+    name: 'preview-postgres-login',
+    description: 'Show what using the project PostgreSQL login would change, without changing it',
+    path: { project_id: 'project' },
+  })
+
   endpoint(group, setProjectPostgresLogin, {
     name: 'set-postgres-login',
     description: 'Change which PostgreSQL login the project will use on its next deployment',
     path: { project_id: 'project' },
     body: {
       enabled: { kind: 'bool!', help: 'Use a login scoped to this project' },
+    },
+  })
+
+  endpoint(group, getEnvironmentPostgresLogin, {
+    name: 'get-environment-postgres-login',
+    description: 'Show which PostgreSQL login an environment will use on its next deployment',
+    path: { project_id: 'project', environment_id: 'int' },
+  })
+
+  endpoint(group, previewEnvironmentPostgresLogin, {
+    name: 'preview-environment-postgres-login',
+    description: "Show what an environment's own PostgreSQL login would change, without changing it",
+    path: { project_id: 'project', environment_id: 'int' },
+  })
+
+  endpoint(group, setEnvironmentPostgresLogin, {
+    name: 'set-environment-postgres-login',
+    description: 'Give an environment its own PostgreSQL login, or make it follow the project again',
+    path: { project_id: 'project', environment_id: 'int' },
+    body: {
+      enabled: { kind: 'bool!', help: "Use a login that opens only this environment's databases" },
     },
   })
 

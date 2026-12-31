@@ -11,6 +11,7 @@ export const sections = [
   { title: 'Available service types', id: 'available-service-types' },
   { title: 'Create a service', id: 'create-a-service' },
   { title: 'Link a service to a project', id: 'link-a-service-to-a-project' },
+  { title: 'Limit what an app can reach', id: 'limit-database-access' },
   { title: 'Import an existing container', id: 'import-an-existing-container' },
   { title: 'Manage service lifecycle', id: 'manage-service-lifecycle' },
   { title: 'Upgrade a service', id: 'upgrade-a-service' },
@@ -193,6 +194,70 @@ Unlinking does not delete the database or data inside the service — it only st
 
 ---
 
+## Limit what an app can reach {{ anchor: true, id: 'limit-database-access' }}
+
+A project can connect to its PostgreSQL databases with the service's administrator login, which can read every database on that server, or with a login of its own, which can open only the project's databases. New projects use their own login. Projects created before this existed keep the administrator login until an instance administrator switches them under **Project → Settings → PostgreSQL login**.
+
+Project logins need PostgreSQL 16 or newer. Services on an older version keep the administrator login.
+
+### Before you switch
+
+Click **Check databases**, or run:
+
+```bash
+bunx @temps-sdk/cli projects preview-postgres-login --project my-app
+```
+
+The check changes nothing. For each database it reports one of these:
+
+| Result | What the next deployment does |
+|---|---|
+| Ready | Makes the project's login the owner of the database and of the listed number of objects |
+| New database | Creates the database with the project's login as its owner |
+| In use | Nothing. The database already belongs to the project's login |
+| Not supported | Nothing. The administrator login stays in use |
+| Blocked | Fails, for the reason shown. A database linked to a second project is the usual one: give each project its own database first. A database linked after the setting was turned on stays with the administrator: turn the setting off and on again to include it |
+| Not checked | Unknown. Temps could not read the database server |
+
+### What changes for the app
+
+- **Migrations** keep working. The login owns the database, so the app can create, alter and drop its own tables and schemas.
+- **Extensions** that are already installed keep working, and the app can still install the ones PostgreSQL marks as trusted, and update those it installed. Installing any other extension, or updating one the administrator installed, needs the administrator login. The check lists the installed ones this applies to.
+- **Other logins** that could read the app's tables keep that access. They reach tables the app creates later only if the administrator's default privileges already granted them that.
+- **Server-wide commands**, such as creating a database or a role, stop working.
+
+### Switch and switch back
+
+The switch applies at the next deployment, one transaction per database: either everything in a database changes owner or nothing in it does. If one database fails, the deployment fails, and the databases already switched stay switched. Containers that are already running keep the administrator login until they are replaced.
+
+A database can have changed owner in a deployment that then fails for another reason. Nothing is lost: the administrator login the running containers use still reaches it. Fix the reason and deploy again, or turn the setting off.
+
+To go back, turn the setting off and redeploy. The app connects as the administrator again, which can reach everything the project's login owns. Temps leaves the ownership as it is, drops nothing, and picks up from there if you turn the setting on again.
+
+### Keep environments apart
+
+A project's login opens the databases of all its environments, so a preview deployment can read production's data. To prevent that, give an environment a login of its own under **Environment → Settings → PostgreSQL login**, or run:
+
+```bash
+# See what would change
+bunx @temps-sdk/cli projects preview-environment-postgres-login 20 --project my-app
+
+# Switch, then redeploy the environment
+bunx @temps-sdk/cli projects set-environment-postgres-login 20 --project my-app --enabled
+```
+
+The environment needs a database of its own on every linked PostgreSQL service. Temps refuses the switch when a database is shared with another environment or project, or when a service is older than PostgreSQL 16.
+
+The running version keeps its access while the new one starts, so the switch causes no downtime. Do not start a migration in the running version while the new one deploys: a table it adds at the moment of the switch may be missing for the new version until the old containers are gone. Once the new version serves and the old containers are gone, Temps ends the access of the previous login, within about a minute. Until then the environment's settings say that the previous login still has access. A workspace, or anything else that asks Temps for the environment's credentials, gets the new login from the moment you switch; one that still has the previous login must ask again once its access ends. If you changed which database the project uses, Temps also waits until the project's other environments are redeployed, because their containers still use the database they started with.
+
+Turning the setting off works the same way in the other direction: the next deployment uses the project's setting again, and no data is dropped. If that is the administrator login, the databases go back to the administrator once the old containers are gone.
+
+Before you downgrade Temps to a version without this setting, turn it off for every environment and redeploy. Then wait until no login is being handed over: `bunx @temps-sdk/cli projects get-environment-postgres-login 20 --project my-app --json` shows an empty `handing_over_service_ids` for each environment. An older version does not finish a handover. It also does not know these logins, and its deployments fail with a message that the database belongs to a different owner. The same goes for a database the project linked earlier and an environment's login still owns. If you still need it, link it again and complete the steps above before you downgrade. If that environment was deleted, turn on the project's login instead and redeploy, so that it takes the database over. An older version knows that login. Temps refuses it while another project links the same database, so remove that link first.
+
+If you restore a backup of the PostgreSQL service that was made during a switch, redeploy the project's environments. That ends the access of the previous logins to the databases the environments use now, within about a minute. A database that an environment no longer uses is not checked. To find what is left there, connect as the administrator with `psql` and run `\drg`: once no login is being handed over, no `temps_project_…` role should be a member of another one. End a leftover with `REVOKE "<group role>" FROM "<member role>"`.
+
+---
+
 ## Import an existing container {{ anchor: true, id: 'import-an-existing-container' }}
 
 If you already have a PostgreSQL, MariaDB/MySQL-compatible, Redis, MongoDB, or S3-compatible container running on your server, you can import it into Temps instead of creating a new one.
@@ -318,5 +383,5 @@ curl -X POST "https://your-temps-instance/api/external-services/{id}/upgrade" \
 Or from the dashboard, go to the service details page and click **Upgrade**.
 
 <Note>
-**Major version upgrades** (e.g. PostgreSQL 16 to 17) may require data migration. Always back up the service before upgrading. For PostgreSQL, major version upgrades typically require a dump and restore — the Docker image swap alone may not be sufficient. The guided PostgreSQL major upgrade first takes a full backup of the service being upgraded to the default S3 source, so it is refused up front when no default S3 source is configured. If that backup fails, nothing is migrated and the error names the backup's cause.
+**Major version upgrades** (e.g. PostgreSQL 16 to 17) may require data migration. Always back up the service before upgrading. For PostgreSQL, major version upgrades typically require a dump and restore — the Docker image swap alone may not be sufficient. The guided PostgreSQL major upgrade first takes a full backup of the service being upgraded to the default S3 source, so it is refused up front when no default S3 source is configured. If that backup fails, nothing is migrated and the error names the backup's cause. It is for standalone services only: see [Major versions of a cluster](/docs/features/managed-services#cluster-major-version).
 </Note>

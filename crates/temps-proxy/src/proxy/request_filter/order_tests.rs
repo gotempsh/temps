@@ -224,6 +224,8 @@ pub(in crate::proxy) fn project(id: i32) -> projects::Model {
         log_ingest_kib_per_sec: None,
         instantiation_token: None,
         allowed_capabilities: Vec::new(),
+        read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
@@ -257,6 +259,7 @@ pub(in crate::proxy) fn environment(id: i32, project_id: i32) -> environments::M
         last_activity_at: None,
         ingress_mode: IngressMode::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }
@@ -297,6 +300,7 @@ pub(in crate::proxy) fn deployment(
         docker_socket_mounted: false,
         runs_as_root: false,
         image_user: None,
+        resolved_image: None,
     }
 }
 
@@ -729,6 +733,102 @@ async fn a_signed_probe_reaches_the_app_where_a_visitor_is_redirected_to_https()
     // A signature for another host is no probe of this one.
     let forged = send(&f.lb, &signed("other.example.test"), CLEAN_IP).await;
     forged.assert_answered("http_to_https_redirect", "301");
+
+    // A probe that asks for the route a visitor takes is redirected too,
+    // and told that Temps is what redirected it.
+    let as_visitor = signed(HOST).replacen(
+        "\r\n\r\n",
+        &format!(
+            "\r\n{}: 1\r\n\r\n",
+            temps_core::probe_auth::AS_VISITOR_HEADER
+        ),
+        1,
+    );
+    let redirected = send(&f.lb, &as_visitor, CLEAN_IP).await;
+    redirected.assert_answered("http_to_https_redirect", "301");
+    assert!(redirected
+        .head
+        .to_ascii_lowercase()
+        .contains("x-temps-proxy-probe-capable"));
+}
+
+/// Temps looks every minute whether an address opens from its own server.
+/// That is not a visitor: it must not keep an on-demand environment awake.
+/// The mark alone, which anyone can send, changes nothing.
+#[tokio::test]
+async fn looking_whether_an_address_opens_is_not_activity() {
+    let lifecycle = Arc::new(CountingLifecycle::default());
+    let (f, manager) = fixture().with_on_demand(lifecycle);
+    f.route_host(|_, _| {});
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let with = |headers: String| format!("HEAD / HTTP/1.1\r\nHost: {HOST}\r\n{headers}\r\n");
+    let mark = format!("{}: 1\r\n", temps_core::probe_auth::AS_VISITOR_HEADER);
+    let signature = format!(
+        "{}: {}\r\n",
+        temps_core::probe_auth::HEADER,
+        temps_core::probe_auth::sign(&key, HOST, temps_core::probe_auth::now()),
+    );
+
+    send(&f.lb, &with(format!("{mark}{signature}")), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    assert!(!manager.has_recorded_activity(ENVIRONMENT));
+
+    send(&f.lb, &with(mark), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    assert!(manager.has_recorded_activity(ENVIRONMENT));
+}
+
+/// An environment that falls asleep between Temps deciding to look at its
+/// address and the look itself stays asleep, behind its own host and behind
+/// a path of another. Anyone else still wakes it: without the signature the
+/// mark is only a header.
+#[tokio::test]
+async fn looking_whether_an_address_opens_does_not_wake_its_environment() {
+    let request = |f: &Fixture, look: bool| {
+        let mark = format!(
+            "HEAD /api/users HTTP/1.1\r\nHost: {HOST}\r\n{}: 1\r\n\r\n",
+            temps_core::probe_auth::AS_VISITOR_HEADER
+        );
+        if look {
+            signed(f, HOST, &mark)
+        } else {
+            mark
+        }
+    };
+    let host = |manager: &OnDemandManager, _: &Fixture| {
+        manager.register_sleeping_domain(HOST.to_string(), sleeping(ENVIRONMENT));
+    };
+    let path = |manager: &OnDemandManager, f: &Fixture| {
+        f.route_host(|_, _| {});
+        f.routes.insert_path_routes_for_test(
+            ENVIRONMENT,
+            vec![path_route(None, Some(OTHER_ENVIRONMENT))],
+        );
+        manager.register_sleeping_domain(
+            "sleeping-target.example.test".to_string(),
+            sleeping(OTHER_ENVIRONMENT),
+        );
+    };
+    type Setup = dyn Fn(&OnDemandManager, &Fixture);
+    for setup in [&host as &Setup, &path as &Setup] {
+        let (f, manager) = fixture().with_on_demand(Arc::new(CountingLifecycle::default()));
+        setup(&manager, &f);
+
+        let look = send(&f.lb, &request(&f, true), CLEAN_IP).await;
+        look.assert_answered("asleep", "503");
+        assert_eq!(source_in(&look.head), Some(ResponseSource::Asleep));
+
+        // The mock database has no such environment, so the wake fails.
+        let visitor = send(&f.lb, &request(&f, false), CLEAN_IP).await;
+        visitor.assert_answered("wake_failed", "503");
+        assert_eq!(source_in(&visitor.head), None);
+    }
 }
 
 /// The header the status-host branch tags a request with cannot be supplied
@@ -813,6 +913,30 @@ async fn preview_host_answers_before_the_gate_and_project_routing() {
     reply.assert_answered("preview_not_found", "404");
     assert!(!reply.ctx.gated_host, "the gate must not run");
     assert!(reply.ctx.project.is_none(), "project routing must not run");
+}
+
+/// Let's Encrypt never signs in to a preview: the challenge stored for its
+/// hostname is answered before the preview's own check. Any other token meets
+/// that check, so the path is no way past it.
+#[tokio::test]
+async fn a_stored_challenge_is_answered_before_the_previews_sign_in() {
+    let mut f = fixture();
+    let preview = "ws-7702c56bfb804b49-3000.localho.st";
+    f.lb.acme_challenges = Arc::new(AcmeChallengeCache::with_pending_for_tests(vec![
+        PendingChallenge {
+            domain: preview.to_string(),
+            token: ACME_TOKEN.to_string(),
+            key_authorization: "stored-token.thumbprint".to_string(),
+        },
+    ]));
+    let reply = send(&f.lb, &get_on(preview, ACME_PATH), CLEAN_IP).await;
+    reply.assert_answered("acme_challenge", "200");
+    assert_eq!(reply.body, "stored-token.thumbprint");
+
+    let other = "/.well-known/acme-challenge/other-token";
+    send(&f.lb, &get_on(preview, other), CLEAN_IP)
+        .await
+        .assert_answered("preview_not_found", "404");
 }
 
 /// A running proxy takes the local gateway address and credential from the

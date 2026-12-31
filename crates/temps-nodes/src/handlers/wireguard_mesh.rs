@@ -496,14 +496,21 @@ pub mod admin_test_support {
 
     /// A config service whose settings are `settings`.
     pub fn config_service(settings: temps_config::AppSettings) -> Arc<temps_config::ConfigService> {
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![temps_entities::settings::Model {
-                id: 1,
-                data: settings.to_json(),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            }]])
-            .into_connection();
+        config_service_on(
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results(vec![vec![
+                temps_entities::settings::Model {
+                    id: 1,
+                    data: settings.to_json(),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                },
+            ]]),
+        )
+    }
+
+    /// A config service over `db`: what it reads is whatever `db` answers.
+    pub fn config_service_on(db: MockDatabase) -> Arc<temps_config::ConfigService> {
+        let db = db.into_connection();
         let server_config = Arc::new(temps_config::ServerConfig {
             address: "127.0.0.1:3000".to_string(),
             database_url: "postgres://test".to_string(),
@@ -641,6 +648,7 @@ pub mod admin_test_support {
                 dns_encryption_service,
             )),
             lost_node_members: Arc::new(RecordingLostNodeMembers::default()),
+            host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         })
     }
 
@@ -654,6 +662,7 @@ pub mod admin_test_support {
         pub retired: Vec<crate::services::hosted_services::RetiredMember>,
         pub fail: bool,
         pub kept: bool,
+        pub refusal: Option<temps_core::problemdetails::Problem>,
     }
 
     #[async_trait::async_trait]
@@ -679,6 +688,7 @@ pub mod admin_test_support {
                         "monitor lookup failed".to_string()
                     },
                     member_kept: self.kept,
+                    refusal: self.refusal.clone().map(Box::new),
                     retired: self.retired.clone(),
                 });
             }

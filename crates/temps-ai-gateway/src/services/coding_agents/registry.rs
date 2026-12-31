@@ -11,6 +11,7 @@
 //! package is accepted.
 
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 
 use serde::Deserialize;
 use url::Url;
@@ -68,6 +69,7 @@ pub(crate) async fn fetch_latest(
     registry: &Url,
     package: &str,
 ) -> Result<String, CodingAgentError> {
+    temps_core::outbound::permit(OutboundCall::CodingAgentVersions)?;
     let url = latest_url(registry, package)?;
     let request = async {
         let mut response = client

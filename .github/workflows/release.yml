@@ -379,6 +379,8 @@ jobs:
       group: sdk-registry-publication
       cancel-in-progress: false
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: write
       id-token: write
     env:
@@ -406,6 +408,12 @@ jobs:
           for kind in npm pypi crate; do
             python3 scripts/sdk_release.py check --tag "$RELEASE_TAG" --kind "$kind"
           done
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
       # Staged, never published directly: each version becomes installable
       # only when a maintainer approves it with 2FA on npm. Approve them, then
       # rerun this job to verify them and create the package tags.
@@ -426,7 +434,7 @@ jobs:
       - name: Verify published Python artifacts
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'pypi')
         run: python3 scripts/sdk_release.py verify --tag "$RELEASE_TAG" --kind pypi
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
         if: steps.registries.outputs.crate_pending == 'true'
         with:
           toolchain: 1.99.1
@@ -622,6 +630,14 @@ jobs:
       # insert range-extension stubs; on 2026-11-05 GNU ld stopped managing it
       # ("relocation truncated to fit" against `memcpy`), and lld places its
       # thunks reliably. The `.comment` check fails the step if lld was not used.
+      #
+      # `--no-relax` keeps lld from rewriting half of a GOT load that GCC shares
+      # between two paths, which made AWS-LC misread the CPU's features and run
+      # SHA-512 instructions on CPUs without them (SIGILL on Neoverse N1). lld 14,
+      # 15 and 19 all do it; the fix is in lld 23.1:
+      # https://github.com/llvm/llvm-project/issues/138254. The script reads the
+      # linked binary and fails the step if any such path is left; running the
+      # binary here proves nothing, as this runner's CPU has those instructions.
       - name: Build release binary
         run: |
           while :; do
@@ -636,9 +652,10 @@ jobs:
           cargo build --release --bin temps
           readelf -p .comment target/release/temps | grep -q 'LLD' \
             || { echo "::error::target/release/temps was not linked with lld"; exit 1; }
+          python3 .github/scripts/check_arm64_got_relaxation.py target/release/temps
         env:
           CARGO_BUILD_JOBS: 2
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--no-relax
           TEMPS_RELEASE_IMAGE_MANIFEST: ${{ github.workspace }}/release-inputs/runtime-images.json
           SKIP_WEB_BUILD: 1
           CARGO_INCREMENTAL: 0
@@ -917,6 +934,8 @@ jobs:
     needs: [require-tests, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, runtime-image-manifest, prepare-sandbox-context]
     runs-on: ubuntu-latest
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: read
       packages: write
     steps:
@@ -935,8 +954,26 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # An automatic retry (release-retry.yml) publishes an hour or more after
+      # it was decided. The three steps that move something shared ask again,
+      # right before: a release that starts after that needs far longer to
+      # publish than the ten minutes each of those steps may take. publish-sdks
+      # asks before its first upload, and never moves an npm tag backwards.
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
+
+      # sandbox-images-beta.yml moves the beta aliases too, for every change on
+      # `main`, so a late prerelease could take them back. An automatic retry
+      # leaves them alone; the binaries embed digests and do not read them.
       - name: Promote only after every binary build succeeds
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run != true
+        if: >-
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) &&
+          !(contains(github.ref_name, '-') && github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]')
+        timeout-minutes: 10
         env:
           IMAGE_REVISION: ${{ github.sha }}
           IMAGE_CHANNEL: ${{ contains(github.ref_name, '-') && 'beta' || 'stable' }}
@@ -954,6 +991,8 @@ jobs:
     needs: [require-tests, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, runtime-image-manifest, promote-runtime-images, database-images]
     runs-on: ubuntu-latest
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: write
       # Keyless signing of the provenance/SBOM attestations (no secrets).
       id-token: write
@@ -1141,11 +1180,13 @@ jobs:
             # A beta/RC/stable lists everything since the previous non-nightly
             # release; the nightlies in between are folded into this section,
             # and so are libraries-only releases (libraries/v*) and package
-            # tags (sdk/*), which `v[0-9]*` does not match.
-            previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-nightly.*' "$RELEASE_TAG^" 2>/dev/null || true)"
+            # tags (sdk/*), which `v[0-9]*` does not match. v0.1.0-beta.69 was
+            # tagged but never published, so the next release lists its changes
+            # (cliff.toml ignores the tag too; `--ignore-tags` replaces that).
+            previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-nightly.*' --exclude 'v0.1.0-beta.69' "$RELEASE_TAG^" 2>/dev/null || true)"
             # Quoted so the pattern survives the action's unquoted expansion
             # of `args`; git-cliff matches it against the whole tag name.
-            ignore="--ignore-tags '.*-nightly\\..*'"
+            ignore="--ignore-tags '.*-nightly\\..*|^v0\\.1\\.0-beta\\.69\$'"
           fi
           range="$RELEASE_TAG"
           if [[ -n "$previous" ]]; then
@@ -1338,7 +1379,15 @@ jobs:
           fi
           cat release/release-notes.md
 
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
+
       - name: Create GitHub Release
+        timeout-minutes: 10
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
@@ -1415,6 +1464,32 @@ jobs:
           echo "✓ Release $RELEASE_TAG published successfully!"
           echo ""
           echo "View release at: https://github.com/${{ github.repository }}/releases/tag/$RELEASE_TAG"
+
+  # Tests the ARM64 binary users just got, in a separate run, so its result
+  # cannot reach this one. An explicit dispatch because it is an event
+  # GITHUB_TOKEN may start a workflow with; `on: release` is not.
+  # `continue-on-error`: nightly-release.yml publishes a tag again when its
+  # release run failed, and a missed test run is no reason for that.
+  test-nightly-linux-arm64:
+    name: Start Linux ARM64 nightly tests
+    needs: create-release
+    if: inputs.dry_run != true && contains(github.ref_name, '-nightly.')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the tests for the published nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh workflow run linux-arm64-nightly.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" \
+            --field tag="$RELEASE_TAG"
 
   build-and-push-docker:
     name: Build and Push Docker Image (${{ matrix.platform }})
@@ -1563,6 +1638,8 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
     runs-on: ubuntu-latest
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: read
       # Push the cosign signature and the attestation to the registry.
       packages: write
@@ -1621,12 +1698,20 @@ jobs:
             printf '%s_ref=%s@%s\n' "$arch" "$IMAGE_REPOSITORY" "$digest" >> "$GITHUB_OUTPUT"
           done
 
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
+
       # Merge scanned digests into a multi-arch manifest under the channel
       # ref (`:latest` for stable, `:beta` for betas/RCs, `:nightly` for
       # nightlies). Operators that pin to `:latest` never receive a
       # prerelease, and `:beta` never receives a nightly.
       - name: Create and push manifest for channel
         if: needs.create-release.outputs.channel_tag != ''
+        timeout-minutes: 10
         env:
           CHANNEL: ${{ needs.create-release.outputs.channel_tag }}
           AMD64_IMAGE: ${{ steps.scanned_images.outputs.amd64_ref }}
@@ -1708,6 +1793,35 @@ jobs:
           subject-digest: ${{ steps.image.outputs.channel_digest }}
           push-to-registry: true
           create-storage-record: false
+
+  # GitHub cancels a job that no hosted runner picks up, which happens to the
+  # macOS builds. release-retry.yml decides whether that was all that went
+  # wrong. Started here, not by `on: workflow_run`, for the reason given there.
+  # `always()`, because the jobs it waits for did not succeed.
+  request-retry:
+    name: Ask for a retry if a job got no runner
+    needs: [validate-release-ref, require-tests, database-images, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, promote-runtime-images, create-release, build-and-push-docker, create-docker-manifest, publish-sdks]
+    if: >-
+      always() && inputs.dry_run != true &&
+      needs.validate-release-ref.outputs.server == 'true' &&
+      (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the retry workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          gh workflow run release-retry.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" \
+            --field run_id="$RUN_ID" \
+            --field run_attempt="$RUN_ATTEMPT"
 
   # ─────────────────────────────────────────────────────────────────────────
   # Sandbox images and preview gateway

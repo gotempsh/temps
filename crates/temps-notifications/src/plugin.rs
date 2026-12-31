@@ -23,6 +23,11 @@ use utoipa::OpenApi as OpenApiTrait;
 use crate::{
     digest::{DigestScheduler, DigestService},
     handlers::{configure_routes, NotificationProvidersApiDoc, NotificationState},
+    security_events::{
+        self, security_event_queue, SecurityEventDispatcher, SecurityEventWorker,
+        SecurityNotificationSettingsService, SecurityNotificationState,
+        SecurityNotificationsApiDoc, SECURITY_EVENT_QUEUE_CAPACITY,
+    },
     services::{NotificationPreferencesService, NotificationService},
     NotificationRoutingService,
 };
@@ -64,16 +69,22 @@ impl TempsPlugin for NotificationsPlugin {
                 cloud_service,
             ));
             context.register_service(notification_service.clone());
+            // Linking Temps Cloud and switching its notifications decides who
+            // receives security notifications, like editing a provider.
+            let cloud_security_destination: Arc<
+                dyn temps_core::security_events::CloudSecurityDestination,
+            > = notification_service.clone();
+            context.register_service(cloud_security_destination);
 
             let notification_routing_service =
                 Arc::new(NotificationRoutingService::new(db.clone()));
-            context.register_service(notification_routing_service.clone());
+            context.register_service(notification_routing_service);
 
             // Register the notification service as the trait object directly
             // This avoids double-wrapping since the plugin system will wrap it in Arc
             let dyn_notification_service: Arc<dyn temps_core::notifications::NotificationService> =
                 notification_service.clone();
-            context.register_service(dyn_notification_service);
+            context.register_service(dyn_notification_service.clone());
 
             // Create NotificationPreferencesService
             let notification_preferences_service =
@@ -85,18 +96,40 @@ impl TempsPlugin for NotificationsPlugin {
                 Arc::new(DigestService::new(db.clone(), notification_service.clone()));
             context.register_service(digest_service.clone());
 
-            // Get audit service for logging write operations
-            let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
-
-            // Create NotificationState for handlers
-            let notification_state = Arc::new(NotificationState::new(
+            // Security event notifications: the audit writer offers stored
+            // rows to this queue, and one background task turns them into
+            // notifications. Installed before any request can be audited.
+            let audit_event_tap = context.require_service::<temps_core::AuditEventTap>();
+            let (security_event_sink, security_event_receiver, security_event_stats) =
+                security_event_queue(SECURITY_EVENT_QUEUE_CAPACITY);
+            audit_event_tap
+                .install(security_event_sink)
+                .map_err(|error| PluginError::PluginRegistrationFailed {
+                    plugin_name: "notifications".to_string(),
+                    error: error.to_string(),
+                })?;
+            let security_notification_settings =
+                Arc::new(SecurityNotificationSettingsService::new(db.clone()));
+            let security_event_worker = SecurityEventWorker::spawn(
+                SecurityEventDispatcher::new(
+                    db.clone(),
+                    security_notification_settings.clone(),
+                    notification_service.clone(),
+                    security_event_stats.clone(),
+                ),
+                security_event_receiver,
+            );
+            // Held by the registry for the life of the process; dropping it
+            // stops the task.
+            context.register_service(Arc::new(security_event_worker));
+            context.register_service(Arc::new(SecurityNotificationState::new(
+                security_notification_settings,
                 notification_service.clone(),
-                notification_routing_service,
-                notification_preferences_service.clone(),
-                digest_service.clone(),
-                audit_service,
-            ));
-            context.register_service(notification_state);
+                security_event_stats,
+                // The writer itself: a settings change writes its record
+                // inside the settings transaction.
+                context.require_service::<temps_audit::AuditService>(),
+            )));
 
             // Start the weekly digest scheduler
             let mut scheduler = DigestScheduler::new(
@@ -112,17 +145,33 @@ impl TempsPlugin for NotificationsPlugin {
     }
 
     fn configure_routes(&self, context: &PluginContext) -> Option<PluginRoutes> {
-        // Get the notification state
-        let notification_state = context.require_service::<NotificationState>();
+        // Built here, not while services register: the sensitive-action
+        // policy comes from the auth plugin, which registers after this one.
+        let notification_state = NotificationState::new(
+            context.require_service::<NotificationService>(),
+            context.require_service::<NotificationRoutingService>(),
+            context.require_service::<NotificationPreferencesService>(),
+            context.require_service::<DigestService>(),
+            context.require_service::<dyn temps_core::AuditLogger>(),
+            context.require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
+        );
+        let notification_state = Arc::new(notification_state.with_project_access_checker(
+            context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+        ));
 
         // Build notification routes using the existing configure_routes function
-        let routes = configure_routes().with_state(notification_state);
+        let routes = configure_routes().with_state(notification_state).merge(
+            security_events::handlers::configure_routes()
+                .with_state(context.require_service::<SecurityNotificationState>()),
+        );
 
         Some(PluginRoutes::new(routes))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {
-        Some(<NotificationProvidersApiDoc as OpenApiTrait>::openapi())
+        let mut schema = <NotificationProvidersApiDoc as OpenApiTrait>::openapi();
+        schema.merge(<SecurityNotificationsApiDoc as OpenApiTrait>::openapi());
+        Some(schema)
     }
 }
 

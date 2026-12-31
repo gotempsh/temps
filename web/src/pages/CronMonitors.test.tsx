@@ -15,7 +15,7 @@ import { installBrowserWindow } from '@/test/dom'
 import { client as apiClient } from '@/api/client/client.gen'
 import { restoreApiClient } from '@/test/api-client'
 import { getEnvironmentsOptions } from '@/api/client/@tanstack/react-query.gen'
-import type { ProjectResponse } from '@/api/client'
+import type { MonitorConfig, ProjectResponse } from '@/api/client'
 import {
   ProjectEnvironmentContext,
   type ProjectEnvironmentContextValue,
@@ -112,6 +112,7 @@ test('cron limits validate before transport; a native API error preserves inputs
       max_runtime: 30,
       failure_issue_threshold: 2,
       recovery_threshold: 1,
+      severity: 'warning',
     },
   })
   expect((view.getByLabelText('Monitor slug') as HTMLInputElement).value).toBe(
@@ -122,6 +123,338 @@ test('cron limits validate before transport; a native API error preserves inputs
   })
   await waitFor(() => expect(requests.length).toBe(2))
   query.clear()
+})
+
+/** Serves one existing monitor and records every create or update body,
+ * and every requested URL when `urls` is given. An unconfigured one is what
+ * a check-in without a schedule creates. With `configuredMeanwhile`, a
+ * check-in configures it with that once it was read: a write expecting it
+ * unconfigured is refused, as the server does. */
+function serveMonitorWrites(
+  bodies: Record<string, unknown>[],
+  urls?: URL[],
+  {
+    configured = true,
+    configuredMeanwhile,
+  }: { configured?: boolean; configuredMeanwhile?: MonitorConfig } = {}
+) {
+  let reads = 0
+  const monitor = {
+    id: 4,
+    slug: 'nightly-export',
+    status: 'ok',
+    environment_id: null,
+    last_check_in_at: null,
+    next_expected_at: null,
+    config: configured
+      ? {
+          schedule: { type: 'crontab', value: '0 * * * *' },
+          timezone: 'UTC',
+          checkin_margin: 1,
+          max_runtime: 30,
+          failure_issue_threshold: 1,
+          recovery_threshold: 1,
+          severity: 'critical',
+        }
+      : null,
+  }
+  apiClient.setConfig({
+    baseUrl: 'https://console.example.test/api',
+    fetch: Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        urls?.push(new URL(request.url))
+        const path = new URL(request.url).pathname.replace(/^\/api/, '')
+        if (request.method === 'POST' || request.method === 'PATCH') {
+          const body = (await request.json()) as Record<string, unknown>
+          bodies.push(body)
+          if (configuredMeanwhile && body.expect_unconfigured)
+            return Response.json(
+              {
+                title: 'Cron monitor operation failed',
+                status: 409,
+                detail: 'Cron monitor 4 was configured since it was read',
+              },
+              { status: 409 }
+            )
+          return Response.json({ ...monitor, ...body })
+        }
+        if (path === '/projects/17/cron-monitors/4') {
+          reads += 1
+          return Response.json(
+            configuredMeanwhile && reads > 1
+              ? { ...monitor, config: configuredMeanwhile }
+              : monitor
+          )
+        }
+        if (path === '/projects/17/cron-monitors/4/runs')
+          return Response.json({ items: [], total: 0, page: 1, page_size: 20 })
+        return Response.json([])
+      },
+      { preconnect: fetch.preconnect }
+    ),
+  })
+}
+
+function renderCronForm(url: string) {
+  const query = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Infinity },
+      mutations: { retry: false },
+    },
+  })
+  query.setQueryData(
+    getEnvironmentsOptions({ path: { project_id: 17 } }).queryKey,
+    []
+  )
+  const project = {
+    id: 17,
+    slug: 'synthetic',
+    name: 'Synthetic',
+  } as ProjectResponse
+  return render(
+    <QueryClientProvider client={query}>
+      <MemoryRouter initialEntries={[url]}>
+        <Routes>
+          <Route
+            path="/check-ins/*"
+            element={<CronMonitors project={project} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+test('a severity chosen in the form is sent on create', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/new')
+  fireEvent.change(view.getByLabelText('Monitor slug'), {
+    target: { value: 'synthetic-job' },
+  })
+  fireEvent.keyDown(view.getByLabelText('Alarm severity'), {
+    key: 'ArrowDown',
+  })
+  fireEvent.click(await view.findByRole('option', { name: 'Critical' }))
+  expect(view.getByLabelText('Alarm severity').textContent).toBe('Critical')
+  await act(async () => {
+    fireEvent.submit(view.getByLabelText('Monitor slug').closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect((bodies[0].config as Record<string, unknown>).severity).toBe(
+    'critical'
+  )
+})
+
+test('an edit that changes only the runtime sends only the runtime', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  expect(severity.textContent).toBe('Critical')
+  fireEvent.change(view.getByLabelText('Maximum runtime (minutes)'), {
+    target: { value: '45' },
+  })
+  await act(async () => {
+    fireEvent.submit(severity.closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  // A severity loaded earlier could undo a change made since in another tab.
+  expect(bodies[0].config).toEqual({ max_runtime: 45 })
+})
+
+test('an edit that changes only the severity sends only the severity', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  expect(severity.textContent).toBe('Critical')
+  expect(view.container.textContent).toContain(
+    'Applies from the next failure. An alarm that is already open keeps its severity.'
+  )
+  fireEvent.keyDown(severity, { key: 'ArrowDown' })
+  fireEvent.click(await view.findByRole('option', { name: 'Info' }))
+  await act(async () => {
+    fireEvent.submit(severity.closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  // The runtime and schedule this tab loaded may be stale: a newer value
+  // saved elsewhere is kept, and the monitor's health is not reset.
+  expect(bodies[0].config).toEqual({ severity: 'info' })
+})
+
+test('an edit that changes the schedule sends the whole schedule', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  fireEvent.change(view.getByLabelText('Crontab expression'), {
+    target: { value: '15 3 * * *' },
+  })
+  await act(async () => {
+    fireEvent.submit(severity.closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect(bodies[0].config).toEqual({
+    schedule: { type: 'crontab', value: '15 3 * * *' },
+  })
+})
+
+// The server has nothing to merge a partial configuration into: without the
+// schedule the form shows, it refuses the save.
+for (const severity of [undefined, 'Critical']) {
+  test(`the first configuration of a monitor sends everything shown (${severity ? 'severity changed' : 'unchanged'})`, async () => {
+    const bodies: Record<string, unknown>[] = []
+    serveMonitorWrites(bodies, undefined, { configured: false })
+    const view = renderCronForm('/check-ins/4/edit')
+    const field = await view.findByLabelText('Alarm severity')
+    if (severity) {
+      fireEvent.keyDown(field, { key: 'ArrowDown' })
+      fireEvent.click(await view.findByRole('option', { name: severity }))
+    }
+    await act(async () => {
+      fireEvent.submit(field.closest('form')!)
+    })
+    await waitFor(() => expect(bodies.length).toBe(1))
+    expect(bodies[0].config).toEqual({
+      schedule: { type: 'crontab', value: '0 * * * *' },
+      timezone: 'UTC',
+      checkin_margin: 1,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+      severity: severity?.toLowerCase() ?? 'warning',
+    })
+    expect(bodies[0].expect_unconfigured).toBe(true)
+  })
+}
+
+test('a first configuration does not replace one a check-in saved meanwhile', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies, undefined, {
+    configured: false,
+    configuredMeanwhile: {
+      schedule: { type: 'interval', value: 6, unit: 'hour' },
+      timezone: 'UTC',
+      checkin_margin: 5,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+      severity: 'critical',
+    },
+  })
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  fireEvent.change(view.getByLabelText('Crontab expression'), {
+    target: { value: '15 3 * * *' },
+  })
+  fireEvent.change(view.getByLabelText('Maximum runtime (minutes)'), {
+    target: { value: '45' },
+  })
+  const form = severity.closest('form')!
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await view.findByText('This monitor was configured while you were editing')
+  expect(bodies.length).toBe(1)
+  // What the check-in set is shown, and the edits made here are kept.
+  const value = (label: string) =>
+    (view.getByLabelText(label) as HTMLInputElement).value
+  expect(view.getByLabelText('Alarm severity').textContent).toBe('Critical')
+  expect(value('Crontab expression')).toBe('15 3 * * *')
+  expect(value('Maximum runtime (minutes)')).toBe('45')
+
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await waitFor(() => expect(bodies.length).toBe(2))
+  expect(bodies[1]).toEqual({
+    config: {
+      schedule: { type: 'crontab', value: '15 3 * * *' },
+      max_runtime: 45,
+    },
+  })
+})
+
+async function choose(
+  view: ReturnType<typeof renderCronForm>,
+  field: string,
+  option: string
+) {
+  fireEvent.keyDown(view.getByLabelText(field), { key: 'ArrowDown' })
+  fireEvent.click(await view.findByRole('option', { name: option }))
+}
+
+/** Tries an interval, then returns to the crontab the form was loaded with. */
+async function toggleSchedule(view: ReturnType<typeof renderCronForm>) {
+  await choose(view, 'Schedule type', 'Interval')
+  fireEvent.change(view.getByLabelText('Interval'), { target: { value: '3' } })
+  await choose(view, 'Schedule type', 'Crontab')
+}
+
+test('a schedule tried and undone is not an edit when a check-in configured the monitor meanwhile', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies, undefined, {
+    configured: false,
+    configuredMeanwhile: {
+      schedule: { type: 'crontab', value: '0 0 * * *' },
+      timezone: 'UTC',
+      checkin_margin: 1,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+    },
+  })
+  const view = renderCronForm('/check-ins/4/edit')
+  const form = (await view.findByLabelText('Alarm severity')).closest('form')!
+  await toggleSchedule(view)
+  await choose(view, 'Alarm severity', 'Critical')
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await view.findByText('This monitor was configured while you were editing')
+  expect(
+    (view.getByLabelText('Crontab expression') as HTMLInputElement).value
+  ).toBe('0 0 * * *')
+  expect(view.getByLabelText('Alarm severity').textContent).toBe('Critical')
+
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await waitFor(() => expect(bodies.length).toBe(2))
+  expect(bodies[1]).toEqual({ config: { severity: 'critical' } })
+})
+
+test('a schedule tried and undone is not sent with an edit', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const form = (await view.findByLabelText('Alarm severity')).closest('form')!
+  await toggleSchedule(view)
+  await choose(view, 'Alarm severity', 'Info')
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect(bodies[0]).toEqual({ config: { severity: 'info' } })
+})
+
+test('a monitor page checks notification delivery at the monitor severity', async () => {
+  const urls: URL[] = []
+  serveMonitorWrites([], urls)
+  const view = renderCronForm('/check-ins/4')
+  await view.findByLabelText('Check-in setup')
+  await waitFor(() =>
+    expect(
+      urls.some((url) => url.pathname.endsWith('/notification-routes/coverage'))
+    ).toBe(true)
+  )
+  const severities = urls
+    .filter((url) => url.pathname.endsWith('/notification-routes/coverage'))
+    .map((url) => url.searchParams.get('severity'))
+  expect(severities).toEqual(['critical'])
 })
 
 /** Serves the cron pages' reads; records every path requested. */

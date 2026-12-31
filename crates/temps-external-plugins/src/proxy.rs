@@ -663,7 +663,10 @@ fn actor_principal(auth: &AuthContext) -> Option<ActorPrincipal> {
         } => Some(ActorPrincipal::Session {
             session_id: *session_id,
         }),
-        AuthSource::ApiKey { key_id, .. } => Some(ActorPrincipal::ApiKey { key_id: *key_id }),
+        AuthSource::ApiKey { key_id, .. } => Some(ActorPrincipal::ApiKey {
+            key_id: *key_id,
+            source: auth.api_key_source(),
+        }),
         AuthSource::Session {
             session_id: None, ..
         }

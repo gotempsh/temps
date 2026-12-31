@@ -506,6 +506,7 @@ mod tests {
             labels: BTreeMap::new(),
             security: temps_workload::SecurityProfile::Trusted,
             capabilities: Vec::new(),
+            read_only_root: None,
         }
     }
 

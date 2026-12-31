@@ -50,6 +50,7 @@
 //! This lives in `temps-core` because both sides need it: the proxy mints,
 //! the channel verifies, and neither should depend on the other.
 
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -95,28 +96,52 @@ pub enum ActorPrincipal {
     /// An API key. Redemption must confirm the key is still active and
     /// re-read its role/permissions from the row — never trust the ones the
     /// token was minted with, since the key may have been narrowed since.
-    ApiKey { key_id: i32 },
+    ///
+    /// `source` is the address the key was presented from, so redemption
+    /// also holds the key to the networks it may be used from *now*
+    /// (ADR-137). `None` when it was not recorded: a key with a list is then
+    /// refused.
+    ApiKey { key_id: i32, source: Option<IpAddr> },
 }
 
 impl ActorPrincipal {
     const SESSION_TAG: char = 's';
     const API_KEY_TAG: char = 'k';
+    /// Between a key's id and its source address (`k9@203.0.113.7`).
+    const SOURCE_MARK: char = '@';
 
     fn encode(self) -> String {
         match self {
             ActorPrincipal::Session { session_id } => {
                 format!("{}{session_id}", Self::SESSION_TAG)
             }
-            ActorPrincipal::ApiKey { key_id } => format!("{}{key_id}", Self::API_KEY_TAG),
+            ActorPrincipal::ApiKey {
+                key_id,
+                source: None,
+            } => format!("{}{key_id}", Self::API_KEY_TAG),
+            ActorPrincipal::ApiKey {
+                key_id,
+                source: Some(source),
+            } => format!("{}{key_id}{}{source}", Self::API_KEY_TAG, Self::SOURCE_MARK),
         }
     }
 
     fn decode(field: &str) -> Option<Self> {
         let (tag, rest) = field.split_at_checked(1)?;
-        let id: i32 = rest.parse().ok()?;
         match tag.chars().next()? {
-            c if c == Self::SESSION_TAG => Some(ActorPrincipal::Session { session_id: id }),
-            c if c == Self::API_KEY_TAG => Some(ActorPrincipal::ApiKey { key_id: id }),
+            c if c == Self::SESSION_TAG => Some(ActorPrincipal::Session {
+                session_id: rest.parse().ok()?,
+            }),
+            c if c == Self::API_KEY_TAG => {
+                let (key_id, source) = match rest.split_once(Self::SOURCE_MARK) {
+                    Some((key_id, source)) => (key_id, Some(source.parse().ok()?)),
+                    None => (rest, None),
+                };
+                Some(ActorPrincipal::ApiKey {
+                    key_id: key_id.parse().ok()?,
+                    source,
+                })
+            }
             _ => None,
         }
     }
@@ -191,7 +216,7 @@ pub enum PluginActorError {
 
     #[error(
         "Plugin '{plugin}' presented an actor token with an unreadable principal: '{found}' \
-         (expected 's<session_id>' or 'k<api_key_id>')"
+         (expected 's<session_id>' or 'k<api_key_id>[@<address>]')"
     )]
     UnreadablePrincipal { plugin: String, found: String },
 
@@ -343,7 +368,10 @@ mod tests {
     }
 
     const SESSION: ActorPrincipal = ActorPrincipal::Session { session_id: 7 };
-    const API_KEY: ActorPrincipal = ActorPrincipal::ApiKey { key_id: 9 };
+    const API_KEY: ActorPrincipal = ActorPrincipal::ApiKey {
+        key_id: 9,
+        source: None,
+    };
 
     #[test]
     fn a_minted_token_authorises_its_user_and_principal() {
@@ -523,5 +551,23 @@ mod tests {
         assert_eq!(ActorPrincipal::decode("x7"), None);
         assert_eq!(ActorPrincipal::decode("s"), None);
         assert_eq!(ActorPrincipal::decode(""), None);
+    }
+
+    #[test]
+    fn an_api_key_s_source_address_travels_with_its_id() {
+        for source in ["203.0.113.7", "2001:db8::7"] {
+            let principal = ActorPrincipal::ApiKey {
+                key_id: 9,
+                source: Some(source.parse().expect("address")),
+            };
+            assert_eq!(principal.encode(), format!("k9@{source}"));
+            assert_eq!(ActorPrincipal::decode(&principal.encode()), Some(principal));
+        }
+        assert_eq!(ActorPrincipal::decode("k9"), Some(API_KEY));
+        // An address that does not parse is no address: the token is refused
+        // rather than redeemed as one whose source is merely unknown.
+        for malformed in ["k9@", "k9@office", "k@203.0.113.7", "k9@203.0.113.7@x"] {
+            assert_eq!(ActorPrincipal::decode(malformed), None, "{malformed}");
+        }
     }
 }

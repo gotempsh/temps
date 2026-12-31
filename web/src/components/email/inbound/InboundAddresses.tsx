@@ -4,7 +4,6 @@
 import {
   getProjects,
   type InboundAddressResponse,
-  type InboundDomainResponse,
   type ProjectResponse,
 } from '@/api/client'
 import { ServiceIcon } from '@/components/project/ServiceIcon'
@@ -61,6 +60,7 @@ import {
   inboundKeys,
   removeAddress,
 } from './inbound-queries'
+import type { AddressDomain, useAddressDomains } from './useAddressDomains'
 
 export interface AddressDraft {
   inboundDomainId: number
@@ -68,7 +68,8 @@ export interface AddressDraft {
 }
 
 interface InboundAddressesProps {
-  domains: InboundDomainResponse[]
+  /** Receiving domains the viewer may add addresses on. */
+  domains: ReturnType<typeof useAddressDomains>
   /** Open "Add address" prefilled (from the unrouted log); null = closed. */
   draft: AddressDraft | null
   onDraftChange: (draft: AddressDraft | null) => void
@@ -110,7 +111,7 @@ export function InboundAddresses({
   const projectById = new Map<number, ProjectResponse>(
     (projects.data ?? []).map((project) => [project.id, project])
   )
-  const firstDomain = domains[0]
+  const firstDomain = domains.available[0]?.domain
   const data = addresses.data
 
   return (
@@ -129,6 +130,18 @@ export function InboundAddresses({
           Add address
         </Button>
       </div>
+
+      {domains.error ? (
+        <p className="text-sm text-destructive">{domains.error.message}</p>
+      ) : (
+        !domains.isPending &&
+        !firstDomain && (
+          <p className="text-sm text-muted-foreground">
+            To add an address, ask an administrator to link a receiving domain
+            to your service.
+          </p>
+        )
+      )}
 
       {addresses.isPending && (
         <div className="space-y-2">
@@ -221,7 +234,7 @@ export function InboundAddresses({
       )}
 
       <AddAddressDialog
-        domains={domains}
+        domains={domains.available}
         draft={draft}
         onOpenChange={(open) => !open && onDraftChange(null)}
       />
@@ -286,7 +299,7 @@ function AddAddressDialog({
   draft,
   onOpenChange,
 }: {
-  domains: InboundDomainResponse[]
+  domains: AddressDomain[]
   draft: AddressDraft | null
   onOpenChange: (open: boolean) => void
 }) {
@@ -294,7 +307,7 @@ function AddAddressDialog({
   const form = useForm<z.input<typeof addressSchema>, unknown, AddressForm>({
     resolver: zodResolver(addressSchema),
     values: {
-      inbound_domain_id: draft?.inboundDomainId ?? domains[0]?.id ?? 0,
+      inbound_domain_id: draft?.inboundDomainId ?? domains[0]?.domain.id ?? 0,
       project_id: undefined as unknown as number,
       local_part: draft?.localPart ?? '',
       name: '',
@@ -323,7 +336,16 @@ function AddAddressDialog({
     control: form.control,
     name: 'inbound_domain_id',
   })
-  const selectedDomain = domains.find((d) => d.id === selectedDomainId)
+  const selected = domains.find((d) => d.domain.id === selectedDomainId)
+  const selectedDomain = selected?.domain
+  const chooseDomain = (id: number) => {
+    form.setValue('inbound_domain_id', id)
+    const allowed = domains.find((d) => d.domain.id === id)?.projectIds
+    const project = form.getValues('project_id') as number | undefined
+    if (allowed && project !== undefined && !allowed.includes(project)) {
+      form.setValue('project_id', undefined as unknown as number)
+    }
+  }
 
   return (
     <Dialog open={draft !== null} onOpenChange={onOpenChange}>
@@ -365,7 +387,7 @@ function AddAddressDialog({
                     <FormLabel>Domain</FormLabel>
                     <Select
                       value={String(field.value)}
-                      onValueChange={(value) => field.onChange(Number(value))}
+                      onValueChange={(value) => chooseDomain(Number(value))}
                     >
                       <FormControl>
                         <SelectTrigger className="w-full">
@@ -373,7 +395,7 @@ function AddAddressDialog({
                         </SelectTrigger>
                       </FormControl>
                       <SelectContent>
-                        {domains.map((domain) => (
+                        {domains.map(({ domain }) => (
                           <SelectItem key={domain.id} value={String(domain.id)}>
                             {domain.domain}
                           </SelectItem>
@@ -395,6 +417,7 @@ function AddAddressDialog({
                     <ProjectSelect
                       ariaLabel="Project that owns this mail"
                       allowAll={false}
+                      onlyIds={selected?.projectIds}
                       value={(field.value as number | undefined) ?? null}
                       onValueChange={(id) => field.onChange(id ?? undefined)}
                       placeholder="Select project…"

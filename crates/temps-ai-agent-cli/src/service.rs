@@ -223,6 +223,16 @@ struct HarnessUpdateState {
     /// the version from before the install and is not published.
     discarded_at: Option<Instant>,
     updating: bool,
+    /// The check behind `status` did not ask for the latest release because
+    /// the server was private. Once it no longer is, the check is out of date.
+    latest_not_asked: bool,
+}
+
+/// One read of the versions in a workspace.
+struct HarnessReading {
+    status: temps_ai::HarnessUpdateStatus,
+    /// See [`HarnessUpdateState::latest_not_asked`].
+    latest_not_asked: bool,
 }
 
 /// What became of a finished workspace check, see
@@ -240,6 +250,17 @@ enum SettledCheck {
 }
 
 impl HarnessUpdateState {
+    /// Whether `status` still answers a read that did not ask for a new check.
+    fn is_fresh(&self) -> bool {
+        self.checked_at
+            .is_some_and(|at| at.elapsed() < crate::harness_update::CHECK_INTERVAL)
+            && !(self.latest_not_asked
+                && temps_core::outbound::permit(
+                    temps_core::outbound::OutboundCall::CodingAgentVersions,
+                )
+                .is_ok())
+    }
+
     /// Record a check that started reading the workspace at `started`, unless
     /// a check that started later has already published: an earlier check can
     /// finish last (its registry lookup stalled) and must not replace, say,
@@ -2036,12 +2057,30 @@ impl AgentCliAiService {
         }
     }
 
+    /// The principal's persistent workspace, ready to run commands in.
+    async fn resolve_workspace(
+        &self,
+        principal_id: i32,
+    ) -> Result<ResolvedSandboxWorkspace, AiError> {
+        let resolved = self
+            .sandbox_workspace_resolver
+            .as_ref()
+            .ok_or_else(|| AiError::Provider {
+                purpose: "provider.harness.update".to_string(),
+                reason: "the persistent global workspace resolver is not configured".to_string(),
+            })?
+            .resolve(principal_id)
+            .await?;
+        self.validate_sandbox_workspace(&resolved.workspace)?;
+        Ok(resolved)
+    }
+
     /// Resolve the principal's persistent workspace and run `command` in it,
     /// bounded by `timeout`. `as_root` is for the update only, and only for
     /// images that installed the harness as root.
     async fn run_in_workspace(
         &self,
-        principal_id: i32,
+        resolved: &ResolvedSandboxWorkspace,
         command: Vec<String>,
         timeout: Duration,
         as_root: bool,
@@ -2054,16 +2093,6 @@ impl AgentCliAiService {
                 purpose: purpose.to_string(),
                 reason: "Temps sandbox execution is not configured".to_string(),
             })?;
-        let resolved = self
-            .sandbox_workspace_resolver
-            .as_ref()
-            .ok_or_else(|| AiError::Provider {
-                purpose: purpose.to_string(),
-                reason: "the persistent global workspace resolver is not configured".to_string(),
-            })?
-            .resolve(principal_id)
-            .await?;
-        self.validate_sandbox_workspace(&resolved.workspace)?;
         let execution = async {
             if as_root {
                 sandbox_provider
@@ -2095,6 +2124,7 @@ impl AgentCliAiService {
         &self,
         principal_id: i32,
         package: crate::harness_update::HarnessPackage,
+        trigger: temps_ai::HarnessUpdateTrigger,
         mut guard: HarnessUpdateGuard,
     ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
         use crate::harness_update as hu;
@@ -2108,16 +2138,7 @@ impl AgentCliAiService {
                     purpose: purpose.to_string(),
                     reason: "Temps sandbox execution is not configured".to_string(),
                 })?;
-        let resolved = self
-            .sandbox_workspace_resolver
-            .as_ref()
-            .ok_or_else(|| AiError::Provider {
-                purpose: purpose.to_string(),
-                reason: "the persistent global workspace resolver is not configured".to_string(),
-            })?
-            .resolve(principal_id)
-            .await?;
-        self.validate_sandbox_workspace(&resolved.workspace)?;
+        let resolved = self.resolve_workspace(principal_id).await?;
         let slot = self
             .sandbox_slot(&resolved.workspace.sandbox_label)
             .try_acquire_owned()
@@ -2182,6 +2203,15 @@ impl AgentCliAiService {
         // the caller keeps both through the version check below: nothing may
         // run in the workspace, or start another update, until the installed
         // version has been read.
+        // Resolving the workspace and probing the install can take a while.
+        // One an administrator asked for is their own request and goes on.
+        if trigger == temps_ai::HarnessUpdateTrigger::Automatic {
+            temps_core::outbound::permit(temps_core::outbound::OutboundCall::CodingAgentVersions)
+                .map_err(|blocked| AiError::Provider {
+                purpose: temps_ai::HARNESS_UPDATE_PRIVATE_SERVER.to_string(),
+                reason: blocked.to_string(),
+            })?;
+        }
         // From here on the binary may change, confirmed or not.
         guard.installer_started = true;
         let task = tokio::spawn(async move {
@@ -2260,17 +2290,17 @@ impl AgentCliAiService {
     ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
         for attempt in 1..=HARNESS_CHECK_ATTEMPTS {
             let started = Instant::now();
-            let status = self.read_workspace_harness(principal_id, package).await?;
+            let reading = self.read_workspace_harness(principal_id, package).await?;
             let mut states = self
                 .harness_updates
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match states
-                .entry(principal_id)
-                .or_default()
-                .settle_check(started, status)
-            {
-                SettledCheck::Published(status) => return Ok(status),
+            let state = states.entry(principal_id).or_default();
+            match state.settle_check(started, reading.status) {
+                SettledCheck::Published(status) => {
+                    state.latest_not_asked = reading.latest_not_asked;
+                    return Ok(status);
+                }
                 SettledCheck::Superseded(newer) => {
                     tracing::debug!(
                         provider = self.provider.name(),
@@ -2304,12 +2334,13 @@ impl AgentCliAiService {
         &self,
         principal_id: i32,
         package: crate::harness_update::HarnessPackage,
-    ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
+    ) -> Result<HarnessReading, AiError> {
         use crate::harness_update as hu;
 
+        let resolved = self.resolve_workspace(principal_id).await?;
         let installed = self
             .run_in_workspace(
-                principal_id,
+                &resolved,
                 hu::version_command(package),
                 hu::VERSION_COMMAND_TIMEOUT,
                 false,
@@ -2318,29 +2349,39 @@ impl AgentCliAiService {
         let installed_version = (installed.0 == 0)
             .then(|| hu::parse_version(&installed.1))
             .flatten();
-        let latest = self
-            .run_in_workspace(
-                principal_id,
-                hu::latest_version_command(package),
-                hu::LATEST_COMMAND_TIMEOUT,
-                false,
-            )
-            .await;
-        let (latest_version, latest_detail) = match latest {
-            Ok((0, stdout, _)) => (hu::parse_version(&stdout), None),
-            Ok((code, _, stderr)) => (
-                None,
-                Some(format!(
-                    "the latest version could not be looked up (exit {code}): {}",
-                    scrub_and_bound(&stderr)
-                )),
-            ),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "the latest version could not be looked up: {error}"
-                )),
-            ),
+        // Asked with the workspace ready, so nothing waits between the answer
+        // and the request.
+        let permit =
+            temps_core::outbound::permit(temps_core::outbound::OutboundCall::CodingAgentVersions);
+        let latest_not_asked = permit.is_err();
+        let (latest_version, latest_detail) = match permit {
+            Err(blocked) => (None, Some(blocked.to_string())),
+            Ok(()) => {
+                let latest = self
+                    .run_in_workspace(
+                        &resolved,
+                        hu::latest_version_command(package),
+                        hu::LATEST_COMMAND_TIMEOUT,
+                        false,
+                    )
+                    .await;
+                match latest {
+                    Ok((0, stdout, _)) => (hu::parse_version(&stdout), None),
+                    Ok((code, _, stderr)) => (
+                        None,
+                        Some(format!(
+                            "the latest version could not be looked up (exit {code}): {}",
+                            scrub_and_bound(&stderr)
+                        )),
+                    ),
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "the latest version could not be looked up: {error}"
+                        )),
+                    ),
+                }
+            }
         };
         let detail = match (&installed_version, &latest_version) {
             (None, _) => {
@@ -2353,7 +2394,7 @@ impl AgentCliAiService {
             (Some(installed), Some(latest)) => hu::is_newer(latest, installed),
             _ => false,
         };
-        Ok(temps_ai::HarnessUpdateStatus {
+        let status = temps_ai::HarnessUpdateStatus {
             provider_id: self.provider.name().to_string(),
             installed_version,
             latest_version,
@@ -2363,6 +2404,10 @@ impl AgentCliAiService {
                 chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             ),
             detail,
+        };
+        Ok(HarnessReading {
+            status,
+            latest_not_asked,
         })
     }
 
@@ -5494,10 +5539,7 @@ impl AiService for AgentCliAiService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(state) = states.get(&principal_id) {
-                let fresh = state
-                    .checked_at
-                    .is_some_and(|at| at.elapsed() < hu::CHECK_INTERVAL);
-                if let (true, Some(status)) = (fresh, state.status.as_ref()) {
+                if let (true, Some(status)) = (state.is_fresh(), state.status.as_ref()) {
                     return Ok(temps_ai::HarnessUpdateStatus {
                         updating: state.updating,
                         ..status.clone()
@@ -5560,6 +5602,7 @@ impl AiService for AgentCliAiService {
         &self,
         provider: &str,
         principal_id: i32,
+        trigger: temps_ai::HarnessUpdateTrigger,
     ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
         use crate::harness_update as hu;
 
@@ -5591,7 +5634,7 @@ impl AiService for AgentCliAiService {
                 keep_checked_status: false,
             }
         };
-        self.run_workspace_harness_update(principal_id, package, guard)
+        self.run_workspace_harness_update(principal_id, package, trigger, guard)
             .await
             .map(|status| temps_ai::HarnessUpdateStatus {
                 updating: false,
@@ -8215,7 +8258,7 @@ mod tests {
         let harness = harness_update_service(probe_exit_code, probe_fails_to_run);
         let result = harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await;
         (
             result,
@@ -8331,6 +8374,72 @@ mod tests {
         }));
     }
 
+    /// Checked where the installer starts, so becoming private while the
+    /// workspace was being prepared stops it too. A person's own request
+    /// still goes through.
+    #[tokio::test]
+    async fn a_private_server_starts_no_automatic_install() {
+        let harness = harness_update_service(0, false);
+        let _private = temps_core::outbound::testing::private_server(true);
+        let update = |trigger| {
+            harness
+                .service
+                .update_workspace_harness("claude_cli", 42, trigger)
+        };
+        let error = update(temps_ai::HarnessUpdateTrigger::Automatic)
+            .await
+            .expect_err("stopped");
+        assert!(
+            error.to_string().contains("Outgoing connections"),
+            "{error}"
+        );
+        assert_eq!(harness.user_updates.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.root_updates.load(Ordering::SeqCst), 0);
+
+        // The refused one left the workspace free for the next.
+        update(temps_ai::HarnessUpdateTrigger::Requested)
+            .await
+            .expect("installed");
+        assert_eq!(harness.user_updates.load(Ordering::SeqCst), 1);
+    }
+
+    /// A private server reads the installed version and asks nobody for the
+    /// latest one, and says so.
+    #[tokio::test]
+    async fn a_private_server_does_not_look_up_the_latest_version() {
+        let harness = harness_update_service(0, false);
+        let looked_up = Arc::new(AtomicUsize::new(0));
+        let seen = looked_up.clone();
+        *harness.on_latest_lookup.lock().expect("hook lock") = Some(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let _private = temps_core::outbound::testing::private_server(true);
+        let status = harness
+            .service
+            .workspace_harness_update_status("claude_cli", 42, true)
+            .await
+            .expect("the workspace is read");
+        assert_eq!(status.installed_version.as_deref(), Some("2.1.296"));
+        assert_eq!(status.latest_version, None);
+        assert!(!status.update_available);
+        let detail = status.detail.expect("says why");
+        assert!(detail.contains("Outgoing connections"), "{detail}");
+        assert_eq!(looked_up.load(Ordering::SeqCst), 0);
+
+        // Read again from the cache while the server stays private; once it
+        // is not, an ordinary read asks for the latest version.
+        let read = || {
+            harness
+                .service
+                .workspace_harness_update_status("claude_cli", 42, false)
+        };
+        assert_eq!(read().await.expect("cached").latest_version, None);
+        assert_eq!(looked_up.load(Ordering::SeqCst), 0);
+        let _open = temps_core::outbound::testing::private_server(false);
+        assert!(read().await.expect("asked").latest_version.is_some());
+        assert_eq!(looked_up.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn an_update_refused_before_the_installer_ran_keeps_the_cached_check() {
         // The owner probe cannot tell (exit 5): nothing is installed.
@@ -8342,7 +8451,7 @@ mod tests {
             .expect("the workspace is read");
         harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await
             .expect_err("an inconclusive probe refuses the update");
         assert_eq!(harness.user_updates.load(Ordering::SeqCst), 0);
@@ -8369,7 +8478,7 @@ mod tests {
         *harness.installed.lock().expect("installed lock") = String::new();
         let status = harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await
             .expect("the install itself succeeded");
         assert!(status.installed_version.is_none());
@@ -8493,7 +8602,7 @@ mod tests {
 
         harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await
             .expect("update succeeds");
         let resolved_by_update = harness.resolutions.load(Ordering::SeqCst);
@@ -10997,6 +11106,7 @@ mod tests {
                 checked_at: Some(started),
                 discarded_at: None,
                 updating: true,
+                latest_not_asked: false,
             },
         );
         // Refused as busy before anything ran in the workspace.
@@ -11031,6 +11141,7 @@ mod tests {
                 checked_at: Some(Instant::now()),
                 discarded_at: None,
                 updating: true,
+                latest_not_asked: false,
             },
         );
 

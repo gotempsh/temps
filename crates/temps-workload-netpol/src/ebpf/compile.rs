@@ -107,7 +107,7 @@ pub struct DatapathInput<'a> {
     /// Workloads in trial mode: evaluated and reported, never blocked.
     pub trial: &'a BTreeSet<WorkloadRef>,
     /// Addresses every workload may reach (the node resolver, the egress
-    /// proxy), whatever its rules.
+    /// proxy), whatever its rules, unless its egress profile is `none`.
     pub system_egress: &'a [SystemPeer],
     /// Sources every workload accepts (the host and its proxy), whatever its
     /// ingress rules.

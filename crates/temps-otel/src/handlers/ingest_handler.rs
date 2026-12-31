@@ -9,12 +9,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Bytes;
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::{request::Parts, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use axum::Extension;
 use prost::Message;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, warn};
@@ -141,6 +143,17 @@ impl From<OtelError> for Problem {
                     .with_title("Metric Alert Rule Not Found")
                     .with_detail(error.to_string())
             }
+            // Also what every read answers while its store cannot be reached.
+            OtelError::Storage { .. } | OtelError::Database(_) if error.is_unavailable() => {
+                // OTLP exporters send the batch again after a 503 and drop it
+                // after a 500. The cause stays in the server log, as below.
+                error!(error = %error, "OTel storage unavailable");
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("OTel Storage Unavailable")
+                    .with_detail(
+                        "The telemetry store is unavailable right now. Try again in a moment.",
+                    )
+            }
             OtelError::Storage { .. }
             | OtelError::Database(_)
             | OtelError::S3 { .. }
@@ -226,6 +239,20 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
 /// Extract optional project ID from `X-Temps-Project-Id` header.
 ///
 /// Required for `tk_` (API key) tokens; ignored for `dt_` tokens.
+/// The client address a key's allowed source networks are checked against
+/// (ADR-137): the connection's peer, or the client a trusted proxy forwarded
+/// for. `None` when the listener recorded no peer, which a key with a list
+/// is refused for.
+fn client_source(
+    headers: &HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Option<IpAddr> {
+    temps_core::client_ip::resolve_client_ip_addr(
+        headers,
+        connect_info.map(|Extension(ConnectInfo(peer))| peer),
+    )
+}
+
 fn extract_project_id_header(headers: &HeaderMap) -> Option<i32> {
     headers
         .get("x-temps-project-id")
@@ -487,6 +514,7 @@ async fn resolve_ingest_context(
     token: &str,
     path_ids: Option<(i32, i32, i32)>,
     headers: &HeaderMap,
+    source: Option<IpAddr>,
 ) -> Result<IngestContext, OtelError> {
     let header_project_id = extract_project_id_header(headers);
 
@@ -496,7 +524,7 @@ async fn resolve_ingest_context(
 
     let auth = state
         .otel_service
-        .authenticate(token, effective_project_id)
+        .authenticate(token, effective_project_id, source)
         .await?;
 
     resolve_scoped_ingest_context(state, auth, path_ids).await
@@ -719,6 +747,7 @@ async fn do_ingest_metrics(
     token: &str,
     path_ids: Option<(i32, i32, i32)>,
     headers: &HeaderMap,
+    source: Option<IpAddr>,
     body: &Bytes,
 ) -> Result<(StatusCode, [(&'static str, &'static str); 1], Vec<u8>), Problem> {
     // When path IDs are provided, use the path project_id for header resolution.
@@ -728,7 +757,7 @@ async fn do_ingest_metrics(
 
     let auth_result = state
         .otel_service
-        .authenticate_any(token, header_project_id)
+        .authenticate_any(token, header_project_id, source)
         .await?;
 
     let project_auth = match auth_result {
@@ -845,9 +874,10 @@ async fn do_ingest_traces(
     token: &str,
     path_ids: Option<(i32, i32, i32)>,
     headers: &HeaderMap,
+    source: Option<IpAddr>,
     body: &Bytes,
 ) -> Result<(StatusCode, [(&'static str, &'static str); 1], Vec<u8>), Problem> {
-    let ctx = resolve_ingest_context(state, token, path_ids, headers).await?;
+    let ctx = resolve_ingest_context(state, token, path_ids, headers, source).await?;
     state.otel_service.check_quota(ctx.project_id).await?;
     // A span without a deployment is filed under an environment by its
     // `deployment.environment` label. When the request authenticated for an
@@ -979,9 +1009,10 @@ async fn do_ingest_logs(
     token: &str,
     path_ids: Option<(i32, i32, i32)>,
     headers: &HeaderMap,
+    source: Option<IpAddr>,
     body: &Bytes,
 ) -> Result<(StatusCode, [(&'static str, &'static str); 1], Vec<u8>), Problem> {
-    let ctx = resolve_ingest_context(state, token, path_ids, headers).await?;
+    let ctx = resolve_ingest_context(state, token, path_ids, headers, source).await?;
     state.otel_service.check_quota(ctx.project_id).await?;
 
     let data = decode::decompress(body, content_encoding(headers))?;
@@ -1063,6 +1094,7 @@ async fn do_ingest_logs(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1070,10 +1102,12 @@ pub async fn ingest_metrics(
     State(state): State<OtelAppState>,
     _permit: IngestPermit,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_token(&headers).ok_or_else(|| missing_auth_token_error(&headers))?;
-    let result = do_ingest_metrics(&state, &token, None, &headers, &body).await;
+    let source = client_source(&headers, connect_info);
+    let result = do_ingest_metrics(&state, &token, None, &headers, source, &body).await;
     if let Err(ref e) = result {
         error!(error = ?e, "Failed to ingest metrics (header auth)");
     }
@@ -1096,6 +1130,7 @@ pub async fn ingest_metrics(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1103,10 +1138,12 @@ pub async fn ingest_traces(
     State(state): State<OtelAppState>,
     _permit: IngestPermit,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_token(&headers).ok_or_else(|| missing_auth_token_error(&headers))?;
-    let result = do_ingest_traces(&state, &token, None, &headers, &body).await;
+    let source = client_source(&headers, connect_info);
+    let result = do_ingest_traces(&state, &token, None, &headers, source, &body).await;
     if let Err(ref e) = result {
         error!(error = ?e, "Failed to ingest traces (header auth)");
     }
@@ -1130,6 +1167,7 @@ pub async fn ingest_traces(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1137,10 +1175,12 @@ pub async fn ingest_logs(
     State(state): State<OtelAppState>,
     _permit: IngestPermit,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_token(&headers).ok_or_else(|| missing_auth_token_error(&headers))?;
-    let result = do_ingest_logs(&state, &token, None, &headers, &body).await;
+    let source = client_source(&headers, connect_info);
+    let result = do_ingest_logs(&state, &token, None, &headers, source, &body).await;
     if let Err(ref e) = result {
         error!(error = ?e, "Failed to ingest logs (header auth)");
     }
@@ -1179,6 +1219,7 @@ type IngestPathParams = (i32, i32, i32);
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1187,10 +1228,12 @@ pub async fn ingest_metrics_by_path(
     Path(path_ids): Path<IngestPathParams>,
     _permit: IngestPermit,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_token(&headers).ok_or_else(|| missing_auth_token_error(&headers))?;
-    let result = do_ingest_metrics(&state, &token, Some(path_ids), &headers, &body).await;
+    let source = client_source(&headers, connect_info);
+    let result = do_ingest_metrics(&state, &token, Some(path_ids), &headers, source, &body).await;
     if let Err(ref e) = result {
         error!(error = ?e, "Failed to ingest metrics (path auth)");
     }
@@ -1216,6 +1259,7 @@ pub async fn ingest_metrics_by_path(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1224,10 +1268,12 @@ pub async fn ingest_traces_by_path(
     Path(path_ids): Path<IngestPathParams>,
     _permit: IngestPermit,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_token(&headers).ok_or_else(|| missing_auth_token_error(&headers))?;
-    let result = do_ingest_traces(&state, &token, Some(path_ids), &headers, &body).await;
+    let source = client_source(&headers, connect_info);
+    let result = do_ingest_traces(&state, &token, Some(path_ids), &headers, source, &body).await;
     if let Err(ref e) = result {
         error!(error = ?e, "Failed to ingest traces (path auth)");
     }
@@ -1253,6 +1299,7 @@ pub async fn ingest_traces_by_path(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1261,15 +1308,20 @@ pub async fn ingest_logs_by_path(
     Path(path_ids): Path<IngestPathParams>,
     _permit: IngestPermit,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_token(&headers).ok_or_else(|| missing_auth_token_error(&headers))?;
-    let result = do_ingest_logs(&state, &token, Some(path_ids), &headers, &body).await;
+    let source = client_source(&headers, connect_info);
+    let result = do_ingest_logs(&state, &token, Some(path_ids), &headers, source, &body).await;
     if let Err(ref e) = result {
         error!(error = ?e, "Failed to ingest logs (path auth)");
     }
     result
 }
+
+#[cfg(test)]
+mod storage_failure_tests;
 
 #[cfg(test)]
 mod tests {

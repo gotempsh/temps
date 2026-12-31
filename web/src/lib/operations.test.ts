@@ -272,6 +272,16 @@ describe('operationsPageNav', () => {
   test('no response yet is an empty first page', () => {
     expect(operationsPageNav(undefined)).toEqual(EMPTY_OPERATIONS_PAGE_NAV)
   })
+
+  test('an answer with no list of operations is an empty page', () => {
+    // The tray is in the header of every page: it must not throw on one.
+    const malformed = {} as OperationsListResponse
+    expect(operationsPageNav(malformed)).toEqual(EMPTY_OPERATIONS_PAGE_NAV)
+    expect(operationsClampPage(3, malformed)).toBe(3)
+    // With its totals, it steps back as an empty page does.
+    const { operations: _, ...totals } = page([], { page: 3, total: 30 })
+    expect(operationsClampPage(3, totals as OperationsListResponse)).toBe(2)
+  })
 })
 
 describe('operationsLastPage / operationsClampPage', () => {

@@ -10,7 +10,7 @@ pub mod project;
 pub mod scoped_routes;
 pub mod types;
 
-pub use custom_domains::{CustomDomainError, CustomDomainService};
+pub use custom_domains::{CustomDomainError, CustomDomainService, OwnedDomainDelete};
 pub use data_purge::{
     PassOutcome, ProjectDataPurgeConfig, ProjectDataPurgeError, ProjectDataPurger,
 };

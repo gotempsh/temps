@@ -37,6 +37,40 @@ impl AuditOperation for EnvironmentVariableValueRevealedAudit {
     }
 }
 
+/// One bulk reveal of a project's regular variable values. It names every
+/// key whose value was returned (and the row IDs, since a key can repeat
+/// across environments), never a value.
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentVariableValuesRevealedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub environment_id: Option<i32>,
+    pub keys: Vec<String>,
+    pub var_ids: Vec<i32>,
+}
+
+impl AuditOperation for EnvironmentVariableValuesRevealedAudit {
+    fn operation_type(&self) -> String {
+        "ENVIRONMENT_VARIABLE_VALUES_REVEALED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvironmentSettingsUpdatedFields {
     pub cpu_request: Option<i32>,

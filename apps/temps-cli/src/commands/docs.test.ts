@@ -116,6 +116,24 @@ describe('generateDocs', () => {
     expect(page).not.toContain('a secret: agents use')
   })
 
+  // MDX reads a bare `<project_id>` in a table cell as an unclosed JSX tag.
+  test('escapes placeholders in option descriptions of the MDX page', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'temps-cli-docs-'))
+    tempDirs.push(directory)
+    const mdx = join(directory, 'page.mdx')
+    await generateDocs({ format: 'mdx', output: mdx })
+    const page = await readFile(mdx, 'utf8')
+    const projects = page
+      .split('\n')
+      .filter((line) => line.startsWith('| `--projects <projects>`'))
+    expect(projects.length).toBeGreaterThan(0)
+    for (const line of projects) {
+      const description = line.split(' | ')[1]
+      expect(description).toContain('\\<project_id>:\\<environment_id>')
+      expect(description).not.toMatch(/(^|[^\\])<project_id>/)
+    }
+  })
+
   test('pins examples to the dist-tag that publishes the CLI version', async () => {
     const { npmChannel } = await import('./docs.js')
     expect(npmChannel('0.1.38')).toBe('latest')

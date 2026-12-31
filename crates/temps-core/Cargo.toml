@@ -14,6 +14,10 @@ keywords = ["platform", "utilities", "deployment"]
 categories = ["development-tools"]
 readme = "README.md"
 
+[features]
+# Lets tests of other crates make this server private for their own thread.
+test-support = []
+
 [dependencies]
 # Core utilities - no dependencies on other crates
 serde = { workspace = true }
@@ -85,7 +89,7 @@ x509-parser = { workspace = true }
 # Signs test Access JWTs.
 rsa = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true }
 
 [build-dependencies]

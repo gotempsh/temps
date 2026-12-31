@@ -12,6 +12,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+temps-authz = { path = "../temps-authz" }
 temps-core = { path = "../temps-core" }
 temps-entities = { path = "../temps-entities" }
 temps-network-policy = { path = "../temps-network-policy" }

@@ -28,6 +28,8 @@
     reason = "integration-test helpers: panicking is how a test fails"
 )]
 
+mod both_stores;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

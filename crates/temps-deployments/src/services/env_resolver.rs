@@ -25,22 +25,16 @@ use temps_entities::{
 use thiserror::Error;
 use tracing::{debug, info};
 
-use super::deployment_token_service::DeploymentTokenService;
+use super::credential_delivery::SecretVariables;
+use super::deployment_token_service::{
+    DeploymentTokenForDeploy, DeploymentTokenService, DeploymentTokenServiceError,
+    WithheldDeploymentTokenReason,
+};
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
 use super::workflow_planner::SecretsResolverSlot;
 
 #[derive(Debug, Error)]
 pub enum DeploymentEnvResolutionError {
-    #[error(
-        "Failed to query environment-variable bindings for project {project_id}, environment {environment_id}: {source}"
-    )]
-    EnvironmentVariableBindingsQuery {
-        project_id: i32,
-        environment_id: i32,
-        #[source]
-        source: DbErr,
-    },
-
     #[error(
         "Failed to query environment variables for project {project_id}, environment {environment_id}: {source}"
     )]
@@ -139,6 +133,7 @@ pub enum DeploymentEnvResolutionError {
 
 async fn apply_secrets_manager_layer(
     resolved: &mut HashMap<String, String>,
+    secrets: &mut SecretVariables,
     resolver: Option<Arc<dyn SecretsManagerResolver>>,
     project_id: i32,
     environment_id: i32,
@@ -177,7 +172,10 @@ async fn apply_secrets_manager_layer(
             );
         }
     }
-    resolved.extend(secret_bindings);
+    for (key, value) in secret_bindings {
+        secrets.mark(key.clone(), value.clone());
+        resolved.insert(key, value);
+    }
     Ok(())
 }
 
@@ -202,12 +200,264 @@ pub(super) async fn otlp_endpoint(
     }
 }
 
+/// What [`insert_deployment_token`] left for the rest of the plan.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct InjectedDeploymentToken {
+    /// The credential the OTLP exporter may authenticate with.
+    pub otel_token: Option<String>,
+    /// Whether `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`: source-map
+    /// uploads require `source_maps:write`.
+    pub uploads_source_maps: bool,
+    /// The project has an injected token and its owner stopped it.
+    pub withheld: bool,
+    /// Why Temps gives the deployment no token although its project did not ask
+    /// for that. For the deployment's log.
+    pub notice: Option<&'static str>,
+}
+
+/// For the log of a deployment whose injected token cannot be read.
+pub(super) const UNREADABLE_TOKEN_NOTICE: &str =
+    "Temps gives this deployment no TEMPS_API_TOKEN: the project's token was stored with another \
+     encryption key than this server's, and it is not clear which of them is the right one. An \
+     instance administrator settles that in the notice at the top of the console. Deploy again \
+     after that: Temps then uses the token, or makes a new one";
+
+/// For the log of a deployment for which no token was made.
+pub(super) const REFUSED_TOKEN_NOTICE: &str =
+    "Temps gives this deployment no TEMPS_API_TOKEN: this server's encryption key does not fit the \
+     secrets that are stored, so a token made now could not be read later. An instance \
+     administrator settles that in the notice at the top of the console. Deploy again after that";
+
+/// For the log of a deployment whose telemetry has no credential, while its
+/// project gives it no API token or that one may not send telemetry.
+pub(super) const REFUSED_TELEMETRY_NOTICE: &str =
+    "This deployment's telemetry is not accepted: this server's encryption key does not fit the \
+     secrets that are stored, so a telemetry token made now could not be read later. An instance \
+     administrator settles that in the notice at the top of the console. Deploy again after that";
+
+/// What the rest of the plan may use when Temps injects no deployment token
+/// (it was withheld, could not be provided, or the API address could not be
+/// read): a `TEMPS_API_TOKEN` the project set itself still serves the OTLP
+/// exporter, as it did before, and never the source-map upload.
+pub(super) fn without_deployment_token(
+    env_vars: &HashMap<String, String>,
+) -> InjectedDeploymentToken {
+    InjectedDeploymentToken {
+        otel_token: env_vars.get("TEMPS_API_TOKEN").cloned(),
+        uploads_source_maps: false,
+        withheld: false,
+        notice: None,
+    }
+}
+
+/// Say `notices` in the log of a deployment. The deployment goes on without that.
+pub(super) async fn log_notices(
+    logs: &temps_deployment_logs::LogService,
+    log_id: &str,
+    notices: impl IntoIterator<Item = &'static str>,
+) {
+    for notice in notices {
+        if let Err(error) = logs.log_warning(log_id, notice).await {
+            tracing::warn!(log_id, %error, notice, "Could not write to the deployment's log");
+        }
+    }
+}
+
+/// `injected` with `notice`, unless the project set a token of its own.
+fn with_notice(injected: InjectedDeploymentToken, notice: &'static str) -> InjectedDeploymentToken {
+    InjectedDeploymentToken {
+        notice: injected.otel_token.is_none().then_some(notice),
+        ..injected
+    }
+}
+
+/// Puts the deployment's Temps API token in `env_vars` as `TEMPS_API_TOKEN`,
+/// and says what the OTLP exporter and the source-map upload may use.
+///
+/// A token withheld by its owner (deactivated, revoked or expired) or one
+/// that could not be provided leaves the variable as the project set it;
+/// a `TEMPS_API_TOKEN` the project set itself then still serves the OTLP
+/// exporter, as it did before. A token narrowed below `events:write` is
+/// injected but kept from the exporter, whose exports ingest would refuse,
+/// and one without `source_maps:write` is kept from the source-map upload.
+pub(super) fn insert_deployment_token(
+    env_vars: &mut HashMap<String, String>,
+    outcome: Result<DeploymentTokenForDeploy, DeploymentTokenServiceError>,
+    project_id: i32,
+    environment_id: i32,
+) -> InjectedDeploymentToken {
+    let project_token = || without_deployment_token(env_vars);
+    match outcome {
+        Ok(DeploymentTokenForDeploy::Issued(issued)) => {
+            debug!(
+                project_id,
+                environment_id,
+                token_id = issued.token_id,
+                "Injecting the project's deployment token"
+            );
+            env_vars.insert("TEMPS_API_TOKEN".to_string(), issued.token.clone());
+            if !issued.can_write_telemetry {
+                info!(
+                    project_id,
+                    environment_id,
+                    token_id = issued.token_id,
+                    "The project's deployment token lacks events:write, so it is never used \
+                     to send telemetry"
+                );
+            }
+            if !issued.can_upload_source_maps {
+                info!(
+                    project_id,
+                    environment_id,
+                    token_id = issued.token_id,
+                    "The project's deployment token lacks source_maps:write, so it does not \
+                     default SENTRY_AUTH_TOKEN: allow source maps in the project's deployment \
+                     tokens, or set SENTRY_AUTH_TOKEN, to upload them"
+                );
+            }
+            InjectedDeploymentToken {
+                uploads_source_maps: issued.can_upload_source_maps,
+                otel_token: issued.can_write_telemetry.then_some(issued.token),
+                withheld: false,
+                notice: None,
+            }
+        }
+        Ok(DeploymentTokenForDeploy::Withheld {
+            token_id,
+            reason: reason @ WithheldDeploymentTokenReason::Unreadable,
+        }) => {
+            tracing::warn!(
+                project_id,
+                environment_id,
+                token_id,
+                %reason,
+                "The project's deployment token is not injected because {reason}"
+            );
+            with_notice(project_token(), UNREADABLE_TOKEN_NOTICE)
+        }
+        Ok(DeploymentTokenForDeploy::Withheld { token_id, reason }) => {
+            info!(
+                project_id,
+                environment_id,
+                token_id,
+                %reason,
+                "The project's deployment token is not injected because {reason}; \
+                 TEMPS_API_TOKEN is left as the project set it. Reactivate the token, or \
+                 delete it to have a new one minted on the next deploy"
+            );
+            InjectedDeploymentToken {
+                withheld: true,
+                ..project_token()
+            }
+        }
+        Ok(DeploymentTokenForDeploy::TurnedOff) => {
+            debug!(
+                project_id,
+                environment_id,
+                "The project gives its deployments no API token; TEMPS_API_TOKEN is left as the \
+                 project set it"
+            );
+            project_token()
+        }
+        Err(error) => {
+            tracing::warn!(
+                project_id,
+                environment_id,
+                %error,
+                "Failed to get or create the deployment token; TEMPS_API_TOKEN will NOT \
+                 be included"
+            );
+            if error.is_refused_by_key() {
+                with_notice(project_token(), REFUSED_TOKEN_NOTICE)
+            } else {
+                project_token()
+            }
+        }
+    }
+}
+
+/// The environment's telemetry token for a deploy, minted when it has none.
+/// A project whose API token was stopped before there were telemetry tokens
+/// gets none either: its exporter keeps the headers the project set, which
+/// platform credentials would replace.
+pub(super) async fn telemetry_token_for_deploy(
+    tokens: &DeploymentTokenService,
+    injected: &InjectedDeploymentToken,
+    project_id: i32,
+    environment_id: i32,
+) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
+    if injected.withheld {
+        tokens
+            .find_telemetry_token(project_id, environment_id)
+            .await
+    } else {
+        tokens
+            .get_or_create_telemetry_token(project_id, environment_id)
+            .await
+            .map(Some)
+    }
+}
+
+/// What [`telemetry_credential`] left for the OTLP exporter.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TelemetryCredential {
+    pub token: Option<String>,
+    /// Why there is none, when nobody asked for that. For the deployment's log.
+    pub notice: Option<&'static str>,
+}
+
+/// The credential for the OTLP exporter: the environment's send-only telemetry
+/// token. `fallback`, what the API token's plan would have used, serves only
+/// when there is no telemetry token to speak of: none exists for a plan that
+/// may not mint one, or it could not be provided. One its owner deactivated is
+/// a decision, and no other credential takes its place.
+pub(super) fn telemetry_credential(
+    outcome: Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError>,
+    fallback: Option<String>,
+    project_id: i32,
+    environment_id: i32,
+) -> TelemetryCredential {
+    let mut notice = None;
+    let token = match outcome {
+        Ok(Some(DeploymentTokenForDeploy::Issued(issued))) => {
+            issued.can_write_telemetry.then_some(issued.token)
+        }
+        Ok(Some(DeploymentTokenForDeploy::Withheld { token_id, reason })) => {
+            info!(
+                project_id,
+                environment_id,
+                token_id,
+                %reason,
+                "The environment's telemetry token is not used because {reason}, so the \
+                 deployment's telemetry is not accepted. Reactivate the token, or delete it to \
+                 have a new one minted on the next deploy"
+            );
+            None
+        }
+        Ok(Some(DeploymentTokenForDeploy::TurnedOff) | None) => fallback,
+        Err(error) => {
+            tracing::warn!(
+                project_id,
+                environment_id,
+                %error,
+                "Failed to get the environment's telemetry token; the OTLP exporter uses the \
+                 deployment's API token if that may send telemetry"
+            );
+            if fallback.is_none() && error.is_refused_by_key() {
+                notice = Some(REFUSED_TELEMETRY_NOTICE);
+            }
+            fallback
+        }
+    };
+    TelemetryCredential { token, notice }
+}
+
 /// Header values in `OTEL_EXPORTER_OTLP_HEADERS` use URL encoding, so the
 /// space in the Bearer scheme must be encoded. The diagnostic slug uses an
 /// explicit hex transport header so Unicode and delimiter characters cannot
 /// corrupt the header-list grammar. Authentication still relies only on the
 /// token.
-pub(super) fn otel_exporter_headers(
+fn otel_exporter_headers(
     token: Option<&str>,
     existing_headers: Option<&str>,
     project_slug: &str,
@@ -230,6 +480,26 @@ pub(super) fn otel_exporter_headers(
     }
 }
 
+/// Puts the exporter's headers in `env_vars`: [`otel_exporter_headers`] over
+/// what the project set there. Extending the project's own headers changes the
+/// value it marked secret, so the mark moves to the new value. Headers built
+/// from a token are always secret: the token is percent-encoded in them, so
+/// looking for its value would not find it.
+pub(super) fn apply_otel_exporter_headers(
+    env_vars: &mut HashMap<String, String>,
+    secrets: &mut SecretVariables,
+    token: Option<&str>,
+    project_slug: &str,
+) {
+    const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    let existing = env_vars.get(HEADERS).map(String::as_str);
+    let headers = otel_exporter_headers(token, existing, project_slug);
+    if token.is_some() || existing.is_some_and(|value| secrets.is_marked(HEADERS, value)) {
+        secrets.mark(HEADERS, headers.clone());
+    }
+    env_vars.insert(HEADERS.to_string(), headers);
+}
+
 /// Applies environment-variable layers in increasing precedence order.
 ///
 /// Linked services provide convenient defaults such as `POSTGRES_URL`, while
@@ -249,6 +519,42 @@ pub(super) fn merge_environment_variable_layers(
 /// supplied by linked Temps-managed services. Explicit project variables are
 /// merged afterwards and can override these defaults.
 type LinkedServiceVariables = BTreeMap<String, Vec<HashMap<String, String>>>;
+
+/// The project's variables a container in `environment` receives, still
+/// encrypted, by key. Deploys, scheduled jobs, promotions and rollbacks all
+/// select through here, with the precedence the service-template upgrade path
+/// uses: an environment-scoped row overrides an unlinked project-wide one, and
+/// the newest ID wins within a scope. Both the junction-table model and the
+/// older direct environment column remain deployable.
+pub(super) async fn load_effective_environment_variables(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment: &environments::Model,
+) -> Result<BTreeMap<String, env_vars::Model>, DeploymentEnvResolutionError> {
+    // One query, so a variable is never seen without its links: one deleted
+    // or moved between two reads would look project-wide.
+    let (variables, links): (Vec<_>, Vec<_>) = env_vars::Entity::find()
+        .filter(env_vars::Column::ProjectId.eq(project_id))
+        .find_with_related(env_var_environments::Entity)
+        .all(db)
+        .await
+        .map_err(
+            |source| DeploymentEnvResolutionError::EnvironmentVariablesQuery {
+                project_id,
+                environment_id: environment.id,
+                source,
+            },
+        )?
+        .into_iter()
+        .unzip();
+    let links = links.into_iter().flatten().collect::<Vec<_>>();
+    Ok(select_effective_environment_variables(
+        variables,
+        &links,
+        environment.id,
+        environment.is_preview,
+    ))
+}
 
 pub(super) fn select_effective_environment_variables(
     variables: Vec<env_vars::Model>,
@@ -430,6 +736,49 @@ pub(super) fn apply_plugin_secret(
     );
 }
 
+/// What [`DeploymentEnvResolver::resolve`] gives a container. Carries secret
+/// values: never log them.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedVariables {
+    pub values: HashMap<String, String>,
+    /// Which of them were marked secret.
+    pub secrets: SecretVariables,
+    /// What the deployment's log says about its Temps API token.
+    pub token_notice: Option<&'static str>,
+}
+
+/// The variable a deployed app compares a cron call's `Authorization`
+/// header with.
+pub(crate) const CRON_SECRET_ENV: &str = "CRON_SECRET";
+
+/// The secret the cron scheduler sends deployment `deployment_id`, as
+/// lowercase hex.
+///
+/// Derived from this instance's encryption key and the deployment's id, like
+/// the plugin secret but under a label of its own, so nothing is stored and
+/// no other deployment can compute it. It is not a Temps API credential and
+/// grants nothing on the API, and it does not depend on the project's
+/// deployment token: deactivating, narrowing or deleting that token leaves
+/// the app's crons authenticated. The scheduler sends the value recorded with
+/// the variables the deployment was started with, so deployments made when
+/// this was the deployment token keep getting theirs.
+pub(crate) fn cron_secret(encryption: &EncryptionService, deployment_id: i32) -> String {
+    hex::encode(encryption.derive_subkey(&format!("temps-cron-auth-v1:deployment:{deployment_id}")))
+}
+
+/// Give a deployment the secret its cron calls carry ([`cron_secret`]). Temps
+/// sets it, so a value a tenant set under the same name is replaced.
+pub(super) fn apply_cron_secret(
+    resolved: &mut HashMap<String, String>,
+    encryption: &EncryptionService,
+    deployment_id: i32,
+) {
+    resolved.insert(
+        CRON_SECRET_ENV.to_string(),
+        cron_secret(encryption, deployment_id),
+    );
+}
+
 /// Resolves the full environment-variable map for a `(project, environment,
 /// deployment)`. Holds the six services the resolution needs; cheap to clone
 /// (every field is an `Arc`).
@@ -459,11 +808,12 @@ impl DeploymentEnvResolver {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> Result<HashMap<String, String>, DeploymentEnvResolutionError> {
+    ) -> Result<ResolvedVariables, DeploymentEnvResolutionError> {
         use temps_entities::project_services;
 
         let mut env_vars_map = HashMap::new();
         let mut explicit_project_vars = HashMap::new();
+        let mut secrets = SecretVariables::default();
 
         // Add default HOST environment variable
         // This ensures containers bind to all network interfaces (0.0.0.0)
@@ -471,47 +821,9 @@ impl DeploymentEnvResolver {
         // Can be overridden by user-defined environment variables
         env_vars_map.insert("HOST".to_string(), "0.0.0.0".to_string());
 
-        // 1. Resolve project variables with the same precedence used by the
-        // service-template upgrade path: an environment-scoped row overrides
-        // an unlinked global row, and the newest ID wins within a scope. Both
-        // the current junction-table model and the legacy direct environment
-        // column remain deployable.
-        let env_vars_list = env_vars::Entity::find()
-            .filter(env_vars::Column::ProjectId.eq(project.id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(
-                |source| DeploymentEnvResolutionError::EnvironmentVariablesQuery {
-                    project_id: project.id,
-                    environment_id: environment.id,
-                    source,
-                },
-            )?;
-        let env_var_ids = env_vars_list
-            .iter()
-            .map(|variable| variable.id)
-            .collect::<Vec<_>>();
-        let variable_links = if env_var_ids.is_empty() {
-            Vec::new()
-        } else {
-            env_var_environments::Entity::find()
-                .filter(env_var_environments::Column::EnvVarId.is_in(env_var_ids))
-                .all(self.db.as_ref())
-                .await
-                .map_err(|source| {
-                    DeploymentEnvResolutionError::EnvironmentVariableBindingsQuery {
-                        project_id: project.id,
-                        environment_id: environment.id,
-                        source,
-                    }
-                })?
-        };
-        let effective_variables = select_effective_environment_variables(
-            env_vars_list,
-            &variable_links,
-            environment.id,
-            environment.is_preview,
-        );
+        // 1. The project's own variables for this environment.
+        let effective_variables =
+            load_effective_environment_variables(self.db.as_ref(), project.id, environment).await?;
 
         for env_var in effective_variables.into_values() {
             let value = if env_var.is_encrypted {
@@ -529,6 +841,9 @@ impl DeploymentEnvResolver {
             } else {
                 env_var.value
             };
+            if env_var.is_secret {
+                secrets.mark(env_var.key.clone(), value.clone());
+            }
             explicit_project_vars.insert(env_var.key, value);
         }
 
@@ -546,6 +861,7 @@ impl DeploymentEnvResolver {
             environment,
         )
         .await?;
+        secrets.mark_inherited(&explicit_project_vars, &inherited);
         // Promotion and rollback run no build, so which values are public
         // is of no use here.
         crate::services::group_env::merge_inherited_beneath(&mut explicit_project_vars, inherited);
@@ -662,6 +978,7 @@ impl DeploymentEnvResolver {
         };
         apply_secrets_manager_layer(
             &mut env_vars_map,
+            &mut secrets,
             maybe_secrets_resolver,
             project.id,
             environment.id,
@@ -760,6 +1077,7 @@ impl DeploymentEnvResolver {
         }
 
         apply_plugin_secret(&mut env_vars_map, &self.encryption_service, deployment.id);
+        apply_cron_secret(&mut env_vars_map, &self.encryption_service, deployment.id);
 
         // 4. Get or create deployment token for API access
         // This provides TEMPS_API_URL and TEMPS_API_TOKEN environment variables
@@ -774,46 +1092,36 @@ impl DeploymentEnvResolver {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
-        match self.config_service.workload_api_base_url().await {
+        let injected = match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
 
-                // Get or create the deployment token
-                match self
+                let outcome = self
                     .deployment_token_service
                     .get_or_create_deployment_token(
                         project.id,
                         Some(environment.id),
                         Some(deployment.id),
                     )
-                    .await
-                {
-                    Ok(token) => {
-                        debug!(
-                            "Got deployment token for project {} environment {} (prefix: {}...)",
-                            project.id,
-                            environment.id,
-                            &token[..8.min(token.len())]
-                        );
-                        env_vars_map.insert("TEMPS_API_TOKEN".to_string(), token.clone());
-
-                        // 5. CRON_SECRET - same token so the cron scheduler can send
-                        // Authorization: Bearer <CRON_SECRET> and the deployed app can verify it
-                        env_vars_map.insert("CRON_SECRET".to_string(), token);
-                    }
-                    Err(e) => {
-                        // Warn about deployment token failure but don't fail the deployment
-                        // Deployment tokens are optional for API access
-                        tracing::warn!(
-                            "Failed to get or create deployment token for project {} environment {}: {}. \
-                            TEMPS_API_TOKEN environment variable will NOT be included.",
-                            project.id,
-                            environment.id,
-                            e
-                        );
-                    }
-                }
+                    .await;
+                let mut injected =
+                    insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id);
+                let telemetry = telemetry_credential(
+                    telemetry_token_for_deploy(
+                        &self.deployment_token_service,
+                        &injected,
+                        project.id,
+                        environment.id,
+                    )
+                    .await,
+                    injected.otel_token.take(),
+                    project.id,
+                    environment.id,
+                );
+                injected.otel_token = telemetry.token;
+                injected.notice = injected.notice.or(telemetry.notice);
+                injected
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -822,12 +1130,14 @@ impl DeploymentEnvResolver {
                     TEMPS_API_URL and TEMPS_API_TOKEN environment variables will NOT be included.",
                     e
                 );
+                without_deployment_token(&env_vars_map)
             }
-        }
+        };
 
         // 5. OpenTelemetry environment variables for automatic instrumentation
         // Standard OTel SDK env vars so deployed apps can send traces/metrics/logs
-        // without any manual configuration. Uses the same deployment token for auth.
+        // without any manual configuration. Authenticates with the environment's
+        // telemetry token, which can do nothing else.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
             env_vars_map.insert(
@@ -840,14 +1150,14 @@ impl DeploymentEnvResolver {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when token provisioning
-            // succeeded (the token is already in TEMPS_API_TOKEN).
-            let token = env_vars_map.get("TEMPS_API_TOKEN").map(String::as_str);
-            let existing_headers = env_vars_map
-                .get("OTEL_EXPORTER_OTLP_HEADERS")
-                .map(String::as_str);
-            let otel_headers = otel_exporter_headers(token, existing_headers, &project.slug);
-            env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
+            // project context. Authorization is added when there is a
+            // credential that may write telemetry.
+            apply_otel_exporter_headers(
+                &mut env_vars_map,
+                &mut secrets,
+                injected.otel_token.as_deref(),
+                &project.slug,
+            );
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());
 
@@ -878,7 +1188,11 @@ impl DeploymentEnvResolver {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok(env_vars_map)
+        Ok(ResolvedVariables {
+            values: env_vars_map,
+            secrets,
+            token_notice: injected.notice,
+        })
     }
 }
 
@@ -891,12 +1205,282 @@ mod tests {
     use temps_core::SecretsManagerResolver;
     use temps_entities::preset::Preset;
 
+    use super::super::credential_delivery::SecretVariables;
     use super::{
-        apply_deployment_owned_variables, apply_managed_service_bindings,
-        apply_secrets_manager_layer, merge_environment_variable_layers,
-        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
-        select_effective_environment_variables, DeploymentEnvResolutionError,
+        apply_cron_secret, apply_deployment_owned_variables, apply_managed_service_bindings,
+        apply_otel_exporter_headers, apply_secrets_manager_layer, cron_secret,
+        insert_deployment_token, load_effective_environment_variables,
+        merge_environment_variable_layers, merge_managed_service_environment,
+        otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
+        telemetry_credential, without_deployment_token, DeploymentEnvResolutionError,
+        InjectedDeploymentToken, TelemetryCredential, CRON_SECRET_ENV, REFUSED_TELEMETRY_NOTICE,
+        REFUSED_TOKEN_NOTICE, UNREADABLE_TOKEN_NOTICE,
     };
+    use crate::services::deployment_token_service::{
+        DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
+        WithheldDeploymentTokenReason,
+    };
+    use temps_core::{EncryptionError, EncryptionService};
+
+    fn issued(can_write_telemetry: bool, can_upload_source_maps: bool) -> DeploymentTokenForDeploy {
+        DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+            token: "dt_issued".to_string(),
+            token_id: 3,
+            can_write_telemetry,
+            can_upload_source_maps,
+        })
+    }
+
+    /// The issued token becomes TEMPS_API_TOKEN, never CRON_SECRET, the OTLP
+    /// exporter's credential only when it may write telemetry, and the
+    /// source-map upload's only with the permission for it.
+    #[test]
+    fn an_issued_deployment_token_is_injected_and_shared_only_as_its_grants_allow() {
+        let mut env = HashMap::new();
+        let injected = insert_deployment_token(&mut env, Ok(issued(true, true)), 1, 2);
+        assert_eq!(injected.otel_token.as_deref(), Some("dt_issued"));
+        assert!(injected.uploads_source_maps);
+        assert_eq!(
+            env.get("TEMPS_API_TOKEN").map(String::as_str),
+            Some("dt_issued")
+        );
+        assert!(
+            !env.contains_key("CRON_SECRET"),
+            "the API token does not double as the cron secret"
+        );
+
+        let mut env = HashMap::new();
+        let injected = insert_deployment_token(&mut env, Ok(issued(false, false)), 1, 2);
+        assert_eq!(
+            injected.otel_token, None,
+            "a narrowed token is not handed to the exporter"
+        );
+        assert!(!injected.uploads_source_maps);
+        assert_eq!(
+            env.get("TEMPS_API_TOKEN").map(String::as_str),
+            Some("dt_issued")
+        );
+        assert!(
+            !otel_exporter_headers(injected.otel_token.as_deref(), None, "app")
+                .contains("Authorization")
+        );
+
+        let injected = insert_deployment_token(&mut HashMap::new(), Ok(issued(true, false)), 1, 2);
+        assert_eq!(injected.otel_token.as_deref(), Some("dt_issued"));
+        assert!(!injected.uploads_source_maps);
+    }
+
+    fn not_issued() -> Vec<Result<DeploymentTokenForDeploy, DeploymentTokenServiceError>> {
+        vec![
+            Ok(DeploymentTokenForDeploy::Withheld {
+                token_id: 3,
+                reason: WithheldDeploymentTokenReason::Deactivated,
+            }),
+            Ok(DeploymentTokenForDeploy::Withheld {
+                token_id: 3,
+                reason: WithheldDeploymentTokenReason::Expired {
+                    expires_at: chrono::Utc::now(),
+                },
+            }),
+            Ok(DeploymentTokenForDeploy::TurnedOff),
+            Err(DeploymentTokenServiceError::InternalServerError(
+                "decrypt failed".to_string(),
+            )),
+        ]
+    }
+
+    /// The exporter sends with the telemetry token, not the API token. A
+    /// telemetry token its owner deactivated is not replaced by the API token;
+    /// one that is missing or could not be read is.
+    #[test]
+    fn the_exporter_uses_the_telemetry_token_and_respects_its_state() {
+        let api = || Some("dt_api".to_string());
+        assert_eq!(
+            telemetry_credential(Ok(Some(issued(true, false))), api(), 1, 2)
+                .token
+                .as_deref(),
+            Some("dt_issued")
+        );
+        assert_eq!(
+            telemetry_credential(Ok(Some(issued(false, false))), api(), 1, 2).token,
+            None
+        );
+        assert_eq!(
+            telemetry_credential(
+                Ok(Some(DeploymentTokenForDeploy::Withheld {
+                    token_id: 3,
+                    reason: WithheldDeploymentTokenReason::Deactivated,
+                })),
+                api(),
+                1,
+                2,
+            ),
+            TelemetryCredential {
+                token: None,
+                notice: None
+            }
+        );
+        assert_eq!(telemetry_credential(Ok(None), api(), 1, 2).token, api());
+        assert_eq!(
+            telemetry_credential(
+                Err(DeploymentTokenServiceError::InternalServerError(
+                    "decrypt failed".to_string(),
+                )),
+                api(),
+                1,
+                2,
+            )
+            .token,
+            api()
+        );
+    }
+
+    /// An encryption key that does not fit leaves a deployment without telemetry
+    /// when its project gives it no API token, and its log says so.
+    #[test]
+    fn telemetry_missing_for_the_encryption_key_is_said_in_the_deployments_log() {
+        let refused = |fallback| {
+            telemetry_credential(
+                Err(DeploymentTokenServiceError::NotStored {
+                    project_id: 1,
+                    source: EncryptionError::KeyDoesNotFit,
+                }),
+                fallback,
+                1,
+                2,
+            )
+        };
+        assert_eq!(
+            refused(None),
+            TelemetryCredential {
+                token: None,
+                notice: Some(REFUSED_TELEMETRY_NOTICE)
+            }
+        );
+        let own = refused(Some("dt_own".to_string()));
+        assert_eq!(own.token.as_deref(), Some("dt_own"));
+        assert_eq!(own.notice, None);
+    }
+
+    /// #2410: a withheld token, or a failure, injects nothing.
+    #[test]
+    fn a_withheld_or_failed_deployment_token_injects_nothing() {
+        for outcome in not_issued() {
+            let mut env = HashMap::new();
+            let withheld = matches!(outcome, Ok(DeploymentTokenForDeploy::Withheld { .. }));
+            assert_eq!(
+                insert_deployment_token(&mut env, outcome, 1, 2),
+                InjectedDeploymentToken {
+                    withheld,
+                    ..InjectedDeploymentToken::default()
+                }
+            );
+            assert!(env.is_empty(), "{env:?}");
+        }
+    }
+
+    /// The deployment's log says why there is no token when nobody asked for that:
+    /// the encryption key does not fit. A token of the project's own is no gap.
+    #[test]
+    fn a_token_missing_for_the_encryption_key_is_said_in_the_deployments_log() {
+        let unreadable = || {
+            Ok(DeploymentTokenForDeploy::Withheld {
+                token_id: 3,
+                reason: WithheldDeploymentTokenReason::Unreadable,
+            })
+        };
+        let refused = |source| {
+            Err(DeploymentTokenServiceError::NotStored {
+                project_id: 1,
+                source,
+            })
+        };
+        let notice = |outcome| {
+            let mut env = HashMap::new();
+            let injected = insert_deployment_token(&mut env, outcome, 1, 2);
+            assert!(env.is_empty(), "{env:?}");
+            injected.notice
+        };
+        assert_eq!(notice(unreadable()), Some(UNREADABLE_TOKEN_NOTICE));
+        for source in [
+            EncryptionError::KeyDoesNotFit,
+            EncryptionError::AnotherKeyIsOnRecord,
+        ] {
+            assert_eq!(notice(refused(source)), Some(REFUSED_TOKEN_NOTICE));
+        }
+
+        let mut env = HashMap::from([("TEMPS_API_TOKEN".to_string(), "dt_own".to_string())]);
+        let injected = insert_deployment_token(&mut env, unreadable(), 1, 2);
+        assert_eq!(injected.notice, None);
+        assert_eq!(injected.otel_token.as_deref(), Some("dt_own"));
+    }
+
+    /// When the API address cannot be read, no token is injected, and a
+    /// TEMPS_API_TOKEN the project set still authenticates the OTLP exporter.
+    #[test]
+    fn without_an_injected_token_the_projects_own_serves_otlp() {
+        let env = HashMap::from([("TEMPS_API_TOKEN".to_string(), "dt_project_set".to_string())]);
+        let fallback = without_deployment_token(&env);
+        assert_eq!(fallback.otel_token.as_deref(), Some("dt_project_set"));
+        assert!(!fallback.uploads_source_maps);
+        assert!(
+            otel_exporter_headers(fallback.otel_token.as_deref(), None, "app")
+                .contains("Authorization=Bearer%20dt_project_set")
+        );
+        assert_eq!(
+            without_deployment_token(&HashMap::new()),
+            InjectedDeploymentToken::default()
+        );
+    }
+
+    /// A TEMPS_API_TOKEN the project set itself is left in place and still
+    /// authenticates the OTLP exporter when Temps provides none.
+    #[test]
+    fn a_projects_own_api_token_still_serves_otlp_when_none_is_injected() {
+        for outcome in not_issued() {
+            let mut env =
+                HashMap::from([("TEMPS_API_TOKEN".to_string(), "dt_project_set".to_string())]);
+            let injected = insert_deployment_token(&mut env, outcome, 1, 2);
+            assert_eq!(injected.otel_token.as_deref(), Some("dt_project_set"));
+            assert!(!injected.uploads_source_maps);
+            assert_eq!(
+                env.get("TEMPS_API_TOKEN").map(String::as_str),
+                Some("dt_project_set")
+            );
+            assert!(!env.contains_key("CRON_SECRET"));
+        }
+    }
+
+    /// #2585: a deployment's cron secret is its own, whatever happened to the
+    /// project's deployment token, and replaces a value the project set.
+    #[test]
+    fn the_cron_secret_is_the_deployments_own_whatever_the_token() {
+        let instance = EncryptionService::new(&"7a".repeat(32)).expect("a key");
+        let mut outcomes = not_issued();
+        outcomes.push(Ok(issued(true, true)));
+        for outcome in outcomes {
+            let mut env = HashMap::from([(
+                CRON_SECRET_ENV.to_string(),
+                "set by the project".to_string(),
+            )]);
+            insert_deployment_token(&mut env, outcome, 1, 2);
+            apply_cron_secret(&mut env, &instance, 41);
+            let secret = env.get(CRON_SECRET_ENV).expect("a cron secret");
+            assert_eq!(secret, &cron_secret(&instance, 41));
+            assert_eq!(secret.len(), 64);
+            assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_ne!(env.get("TEMPS_API_TOKEN"), Some(secret));
+        }
+        // Another deployment, or another instance, derives another one, and
+        // it is not the plugin secret.
+        assert_ne!(cron_secret(&instance, 41), cron_secret(&instance, 42));
+        let other = EncryptionService::new(&"3c".repeat(32)).expect("a key");
+        assert_ne!(cron_secret(&instance, 41), cron_secret(&other, 41));
+        assert_ne!(
+            cron_secret(&instance, 41),
+            temps_core::plugin_service_secret(&instance, 41)
+        );
+    }
 
     fn keycloak_release_json() -> serde_json::Value {
         serde_json::to_value(temps_presets::templates::ServiceTemplateInstance::new(
@@ -1002,6 +1586,43 @@ mod tests {
         assert_eq!(selected["SHARED"].value, "production");
         assert_eq!(selected["LEGACY_DIRECT"].value, "legacy");
         assert!(!selected.contains_key("PREVIEW_ONLY"));
+    }
+
+    /// Read in two queries, a staging-only secret deleted between them would
+    /// come back without its link, and so look project-wide.
+    #[tokio::test]
+    async fn variables_and_their_links_are_read_in_one_query() {
+        let now = chrono::Utc::now();
+        let staging_secret = temps_entities::env_vars::Model {
+            id: 1,
+            project_id: 7,
+            environment_id: None,
+            key: "STAGING_SECRET".to_string(),
+            value: "secret".to_string(),
+            created_at: now,
+            updated_at: now,
+            include_in_preview: false,
+            is_encrypted: false,
+            is_secret: true,
+            secret_suggestion_dismissed_at: None,
+        };
+        let staging_link = temps_entities::env_var_environments::Model {
+            id: 1,
+            env_var_id: 1,
+            environment_id: 21,
+            created_at: now,
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![(staging_secret, staging_link)]])
+            .into_connection();
+        let production = crate::test_utils::environment_row(20, 7, "production");
+
+        let selected = load_effective_environment_variables(&db, 7, &production)
+            .await
+            .expect("one query is enough");
+
+        assert!(selected.is_empty(), "{:?}", selected.keys());
+        assert_eq!(db.into_transaction_log().len(), 1);
     }
 
     #[test]
@@ -1363,9 +1984,15 @@ services:
             ])),
         });
 
-        apply_secrets_manager_layer(&mut resolved, Some(resolver), 41, 52)
+        let mut secrets = SecretVariables::default();
+        apply_secrets_manager_layer(&mut resolved, &mut secrets, Some(resolver), 41, 52)
             .await
             .expect("the test secrets resolver should succeed");
+        // Everything a secrets manager supplies is a secret, whatever its name.
+        assert_eq!(
+            secrets.names_in(&resolved),
+            ["API_KEY".to_string(), "DATABASE_URL".to_string()].into()
+        );
 
         assert_eq!(
             resolved.get("DATABASE_URL").map(String::as_str),
@@ -1380,9 +2007,15 @@ services:
             result: Err("provider unavailable".to_string()),
         });
 
-        let error = apply_secrets_manager_layer(&mut HashMap::new(), Some(resolver), 41, 52)
-            .await
-            .expect_err("secret resolution must fail closed");
+        let error = apply_secrets_manager_layer(
+            &mut HashMap::new(),
+            &mut SecretVariables::default(),
+            Some(resolver),
+            41,
+            52,
+        )
+        .await
+        .expect_err("secret resolution must fail closed");
 
         assert!(matches!(
             error,
@@ -1399,7 +2032,7 @@ services:
     async fn missing_secrets_manager_is_a_no_op() {
         let mut resolved = HashMap::from([("DATABASE_URL".to_string(), "tenant".to_string())]);
 
-        apply_secrets_manager_layer(&mut resolved, None, 41, 52)
+        apply_secrets_manager_layer(&mut resolved, &mut SecretVariables::default(), None, 41, 52)
             .await
             .expect("an unconfigured optional secrets manager should be a no-op");
 
@@ -1542,6 +2175,78 @@ services:
             ),
             "Authorization=Bearer%20manual-token,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
         );
+    }
+
+    /// The headers a container gets when the project set `headers`, marked
+    /// secret or not, delivered as `file` delivery does.
+    fn delivered_headers(
+        headers: Option<(&str, bool)>,
+        token: Option<&str>,
+    ) -> temps_workload_env::Delivered {
+        let mut values = HashMap::new();
+        let mut secrets = SecretVariables::default();
+        if let Some((headers, is_secret)) = headers {
+            values.insert(
+                "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+                headers.to_string(),
+            );
+            if is_secret {
+                secrets.mark("OTEL_EXPORTER_OTLP_HEADERS", headers);
+            }
+        }
+        if let Some(token) = token {
+            values.insert("TEMPS_API_TOKEN".to_string(), token.to_string());
+        }
+        apply_otel_exporter_headers(&mut values, &mut secrets, token, "example-project");
+        let secret_names = secrets.names_in(&values);
+        super::super::credential_delivery::deliver(
+            temps_workload_env::CredentialDelivery::File,
+            values,
+            HashMap::new(),
+            &secret_names,
+        )
+        .expect("file delivery")
+    }
+
+    #[test]
+    fn marked_otel_headers_stay_secret_once_the_project_header_is_added() {
+        let delivered =
+            delivered_headers(Some(("Authorization=Bearer%20manual-token", true)), None);
+        assert_eq!(
+            delivered.secret_files["OTEL_EXPORTER_OTLP_HEADERS"],
+            "Authorization=Bearer%20manual-token,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        assert!(!delivered.env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        assert!(!delivered.env.values().any(|v| v.contains("manual-token")));
+    }
+
+    #[test]
+    fn otel_headers_built_from_a_token_are_secret_however_it_is_encoded() {
+        // A token the project set itself may need percent-encoding.
+        for token in ["dt_0123456789abcdef", "own+token/0123456789==", "short"] {
+            let delivered = delivered_headers(None, Some(token));
+            assert!(
+                delivered.secret_files["OTEL_EXPORTER_OTLP_HEADERS"]
+                    .contains(&*urlencoding::encode(token)),
+                "{token}"
+            );
+            assert!(!delivered.env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        }
+    }
+
+    #[test]
+    fn otel_headers_nobody_marked_and_the_project_header_alone_stay_variables() {
+        let unmarked = delivered_headers(Some(("x-tenant=example", false)), None);
+        assert_eq!(
+            unmarked.env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "x-tenant=example,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        let alone = delivered_headers(None, None);
+        assert_eq!(
+            alone.env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        assert!(unmarked.secret_files.is_empty() && alone.secret_files.is_empty());
     }
 
     // ── Group-layer merge-precedence tests (ADR 050) ───────────────────────

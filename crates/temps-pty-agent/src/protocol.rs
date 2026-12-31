@@ -63,10 +63,12 @@ pub struct OpenRequest {
     /// have to set it.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Environment pairs to hand to the child. When absent the agent hands
-    /// the shell its own (the sandbox container's) environment with TERM and
-    /// PATH pinned and HOME defaulted. Tests override this to supply a
-    /// minimal env that works on the test host.
+    /// Environment pairs for the child, layered over the agent's own (the
+    /// sandbox container's) environment with TERM and PATH pinned and HOME
+    /// defaulted; a pair here replaces an inherited variable of the same
+    /// name. Agents built before this replaced the whole environment with
+    /// these pairs, so callers still send a complete base (HOME, TERM, PATH)
+    /// along with what they add.
     #[serde(default)]
     pub env: Option<Vec<(String, String)>>,
 }

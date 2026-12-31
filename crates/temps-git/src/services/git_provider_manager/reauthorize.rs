@@ -16,6 +16,7 @@ impl GitProviderManager {
         let connection = self
             .reauthorizable_connection(connection_id, user_id)
             .await?;
+        self.ensure_may_become_active(&connection).await?;
         // Use the configured public origin, never a client-supplied callback URL.
         let external_url = self
             .config_service
@@ -138,6 +139,7 @@ impl GitProviderManager {
         if connection.provider_id != state.provider_id {
             return Err(invalid_oauth_state());
         }
+        self.ensure_may_become_active(&connection).await?;
         if code.is_empty() {
             return Err(GitProviderManagerError::InvalidConfiguration(format!(
                 "Authorization for connection {connection_id} was cancelled or the provider returned no code. Try Reauthorize again.")));

@@ -24,6 +24,10 @@ pub enum ImportServiceError {
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 
+    /// The caller may not use the selected repository's git connection.
+    #[error(transparent)]
+    ConnectionAccess(#[from] temps_git::ConnectionAccessError),
+
     #[error("Session not found: {0}")]
     SessionNotFound(String),
 
@@ -42,6 +46,17 @@ pub enum ImportServiceError {
     #[error("Execution failed: {0}")]
     ExecutionFailed(String),
 
+    /// The import failed after creating managed services, and some of them are
+    /// still there: `services` names each with why it was not removed.
+    #[error(
+        "Importing '{project_name}' failed: {cause}. These managed services were created for it and are still there: {services}. Delete them from Services if you do not need them"
+    )]
+    ExecutionFailedLeavingServices {
+        project_name: String,
+        cause: String,
+        services: String,
+    },
+
     #[error("Internal error: {0}")]
     Internal(String),
 
@@ -56,6 +71,7 @@ pub type ImportServiceResult<T> = Result<T, ImportServiceError>;
 impl From<ImportServiceError> for Problem {
     fn from(error: ImportServiceError) -> Self {
         match error {
+            ImportServiceError::ConnectionAccess(error) => Problem::from(error),
             ImportServiceError::SessionNotFound(msg) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Session Not Found")
                 .with_detail(msg),
@@ -79,6 +95,11 @@ impl From<ImportServiceError> for Problem {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Execution Failed")
                     .with_detail(msg)
+            }
+            error @ ImportServiceError::ExecutionFailedLeavingServices { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Execution Failed, Services Left Behind")
+                    .with_detail(error.to_string())
             }
             ImportServiceError::Database(e) => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

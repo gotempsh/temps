@@ -44,6 +44,7 @@ uuid = { workspace = true }
 utoipa = { workspace = true, features = ["chrono", "uuid"] }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 temps-test-utils = { path = "../temps-test-utils" }

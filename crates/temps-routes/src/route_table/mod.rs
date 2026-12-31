@@ -41,6 +41,7 @@ use temps_entities::preset::ComposePublicPort;
 use temps_entities::{deployments, environments, nodes, project_custom_domains, projects};
 use tracing::{debug, error, info, warn};
 
+mod cert_hosts;
 mod load;
 mod node_liveness;
 mod pinned_upstream;
@@ -927,6 +928,7 @@ async fn load_status_page_hosts(
                    AND d.certificate IS NOT NULL
                    AND d.private_key IS NOT NULL
                    AND (d.expiration_time IS NULL OR d.expiration_time > now())
+                   AND d.superseded_at IS NULL
                    AND lower(d.domain) = spd.hostname,
                    FALSE
                ) AS serving
@@ -1203,6 +1205,10 @@ struct RouteTableSnapshot {
     /// reader sees an app either routed or sleeping, never neither, while it
     /// wakes or falls asleep.
     sleeping_public_hosts: Arc<[String]>,
+    /// Sandbox preview hostnames someone with access asked for, lower-cased.
+    /// They route through the preview gateway, never through this table, and
+    /// are here only because they may get a certificate (ADR-018).
+    preview_cert_hosts: HashSet<String>,
 }
 
 impl RouteTableSnapshot {
@@ -2154,21 +2160,6 @@ impl CachedPeerTable {
     /// deployments get a cert before the first HTTPS request arrives.
     pub fn set_on_cert_eligible_callback(&self, callback: OnCertEligibleCallback) {
         *self.on_cert_eligible_callback.lock() = Some(callback);
-    }
-
-    /// Return all currently-loaded hostnames with `cert_eligible = true`.
-    ///
-    /// Used for an immediate one-time provisioning pass after the cert manager
-    /// is wired up (covers domains already in the table from the initial load).
-    pub fn cert_eligible_hosts(&self) -> Vec<String> {
-        self.route_snapshot
-            .load()
-            .legacy
-            .exact
-            .iter()
-            .filter(|(host, r)| r.cert_eligible && !host.starts_with("*."))
-            .map(|(host, _)| host.clone())
-            .collect()
     }
 
     /// Get route by HTTP Host header
@@ -3638,6 +3629,7 @@ mod tests {
                 docker_socket_mounted: false,
                 runs_as_root: false,
                 image_user: None,
+                resolved_image: None,
             }
         }
 
@@ -4116,6 +4108,8 @@ mod tests {
                 log_ingest_lines_per_sec: None,
                 log_ingest_kib_per_sec: None,
                 allowed_capabilities: Vec::new(),
+                read_only_root_paths: None,
+                refuse_root_images: false,
                 identical_build_mode: Default::default(),
                 identical_build_scope: Default::default(),
             })

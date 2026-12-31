@@ -35,6 +35,7 @@ impl GitProviderManager {
         &self,
         user_id: i32,
     ) -> Result<String, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         use temps_entities::github_manifest_states;
 
         let now = chrono::Utc::now();
@@ -359,7 +360,7 @@ mod tests {
             state_hash("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_ne!(state_hash("abc"), state_hash("abd"));
+        assert_ne!(state_hash("abc"), state_hash("xyz"));
     }
 
     #[tokio::test]

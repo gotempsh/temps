@@ -7,11 +7,13 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 ## Contents
 
 - [`nodes capability`](#nodes-capability)
+- [`nodes transport`](#nodes-transport)
 - [`nodes mesh`](#nodes-mesh)
 - [`nodes pair`](#nodes-pair)
 - [`nodes ssh`](#nodes-ssh)
 - [`nodes resources`](#nodes-resources)
 - [`nodes state-status`](#nodes-state-status)
+- [`nodes host-policy`](#nodes-host-policy)
 - [`nodes list`](#nodes-list-alias-ls)
 - [`nodes show`](#nodes-show)
 - [`nodes approve-labels`](#nodes-approve-labels)
@@ -30,11 +32,13 @@ Worker nodes and workload placement
 **Subcommands:**
 
 - `capability` - Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+- `transport` - Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 - `mesh` - WireGuard mesh: lets nodes that only share the internet with the control plane join it, encrypted. Shows whether it is on and how each node is connected
 - `pair` - Pair nodes this control plane dials: for a control plane nodes cannot reach (a laptop, a server behind NAT). Lists recent pairings and their progress
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+- `host-policy` - Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
 - `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
@@ -49,6 +53,16 @@ Worker nodes and workload placement
 ### `nodes capability`
 
 Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes transport`
+
+Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 
 **Options:**
 
@@ -292,6 +306,16 @@ Change a node's resource policy or reservation. Giving only one of --reserve-cpu
 ### `nodes state-status`
 
 Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes host-policy`
+
+Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
 
 **Options:**
 

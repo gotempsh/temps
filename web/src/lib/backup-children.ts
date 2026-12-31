@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { listBackupChildren as readBackupChildren } from '@/api/client'
+import { dataOrThrow } from './api-problem'
+
 /**
- * Hand-written helpers for the child-backup listing endpoint.
- *
- * TODO(sdk-regen): replace with generated SDK helpers for
- *   GET /backups/{id}/children
- * once `bun run openapi-ts` is re-run against a server that exposes this
- * endpoint.
+ * Types and query options for the child-backup listing endpoint.
  *
  * Pattern mirrors `external-service-backups.ts` and `schedule-runs.ts`.
  */
@@ -45,23 +43,6 @@ export interface ChildBackupListResponse {
   children: ChildBackupEntry[]
 }
 
-async function readJsonOrThrow<T>(response: Response): Promise<T> {
-  if (!response.ok) {
-    let detail = response.statusText
-    try {
-      const body = (await response.json()) as {
-        detail?: string
-        title?: string
-      }
-      detail = body.detail ?? body.title ?? detail
-    } catch {
-      // fall through with statusText
-    }
-    throw new Error(detail)
-  }
-  return (await response.json()) as T
-}
-
 /**
  * Fetch the list of external-service child backups for a parent backup row.
  *
@@ -71,10 +52,10 @@ async function readJsonOrThrow<T>(response: Response): Promise<T> {
 export async function listBackupChildren(
   parentBackupId: number
 ): Promise<ChildBackupListResponse> {
-  const response = await fetch(`/api/backups/${parentBackupId}/children`, {
-    credentials: 'include',
-  })
-  return readJsonOrThrow<ChildBackupListResponse>(response)
+  return (await dataOrThrow(
+    readBackupChildren({ path: { id: parentBackupId } }),
+    'Could not load the backups of the services'
+  )) as ChildBackupListResponse
 }
 
 /**

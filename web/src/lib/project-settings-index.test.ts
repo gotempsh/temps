@@ -69,6 +69,17 @@ describe('settings indexes', () => {
     )
   })
 
+  test('the image an environment follows can be found by what it does and deep-linked', () => {
+    const entry = PROJECT_SETTINGS_INDEX.find((entry) =>
+      entry.keywords.includes('follow an image')
+    )
+    expect(entry?.title).toBe('Image source')
+    expect(entry?.keywords).toContain('registry')
+    expect(entry && projectSettingUrl(entry)).toBe(
+      'environments?view=settings#setting-environment-image-source'
+    )
+  })
+
   test('every anchor is rendered by some component', async () => {
     const sources = await componentSources()
     const missing = ALL_SETTINGS.filter(({ anchor, page }) => {

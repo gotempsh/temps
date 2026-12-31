@@ -66,6 +66,7 @@ interface RoleOptions {
   id: string
   add?: string
   remove?: string
+  set?: string
 }
 
 type RolesInputResult = { roles: string[] } | { error: string }
@@ -179,6 +180,7 @@ export function registerUsersCommands(program: Command): void {
     .requiredOption('--id <id>', 'User ID')
     .option('--add <role>', 'Add a role to user')
     .option('--remove <role>', 'Remove a role from user')
+    .option('--set <role>', 'Make this the only role of the user, in one step')
     .action(manageRoles)
 }
 
@@ -515,6 +517,36 @@ async function manageRoles(options: RoleOptions): Promise<void> {
     return
   }
 
+  if (options.set) {
+    if (options.add || options.remove) {
+      failure('--set replaces every role, so it cannot be combined with --add or --remove.')
+      process.exitCode = 1
+      return
+    }
+    if (!AVAILABLE_ROLES.includes(options.set)) {
+      failure(`Invalid role: ${options.set}. Available roles: ${AVAILABLE_ROLES.join(', ')}`)
+      process.exitCode = 1
+      return
+    }
+
+    await withSpinner(`Setting role "${options.set}"...`, async () => {
+      const { error } = await assignRole({
+        client,
+        path: { user_id: id },
+        body: {
+          role_type: options.set!,
+          replace_other_roles: true,
+        },
+      })
+      if (error) {
+        throw new Error(getErrorMessage(error))
+      }
+    })
+
+    success(`"${options.set}" is now the only role of user ${id}`)
+    return
+  }
+
   if (options.add) {
     if (!AVAILABLE_ROLES.includes(options.add)) {
       failure(`Invalid role: ${options.add}. Available roles: ${AVAILABLE_ROLES.join(', ')}`)
@@ -562,7 +594,7 @@ async function manageRoles(options: RoleOptions): Promise<void> {
   }
 
   if (!options.add && !options.remove) {
-    info('Usage: temps users role --id <user_id> --add <role> or --remove <role>')
+    info('Usage: temps users role --id <user_id> --set <role>, --add <role> or --remove <role>')
     info(`Available roles: ${AVAILABLE_ROLES.join(', ')}`)
   }
 }

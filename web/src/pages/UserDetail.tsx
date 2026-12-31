@@ -521,17 +521,17 @@ export function UserDetail() {
           </div>
 
           <Card>
-            <div className="overflow-x-auto">
+            <div className="@container">
               <Table>
                 <TableHeader>
                   <TableRow>
                     <TableHead className="w-8" />
                     <TableHead className="w-[110px]">Type</TableHead>
                     <TableHead>Operation</TableHead>
-                    <TableHead className="hidden md:table-cell">
+                    <TableHead className="hidden @2xl:table-cell">
                       Actor
                     </TableHead>
-                    <TableHead className="hidden lg:table-cell">
+                    <TableHead className="hidden @4xl:table-cell">
                       Origin
                     </TableHead>
                     <TableHead className="text-right">When</TableHead>
@@ -549,10 +549,10 @@ export function UserDetail() {
                         <TableCell>
                           <Skeleton className="h-4 w-64" />
                         </TableCell>
-                        <TableCell className="hidden md:table-cell">
+                        <TableCell className="hidden @2xl:table-cell">
                           <Skeleton className="h-4 w-24" />
                         </TableCell>
-                        <TableCell className="hidden lg:table-cell">
+                        <TableCell className="hidden @4xl:table-cell">
                           <Skeleton className="h-4 w-32" />
                         </TableCell>
                         <TableCell className="text-right">

@@ -226,6 +226,14 @@ is a new dependency to justify against the 2 GB target.
   `status_change` alert rules are evaluated for the changed groups with one
   query per rule, and at most 50 notifications are delivered per request;
   the groups beyond that are not recorded as fired.
+- The environment filter, here and in the list, selects the groups seen in
+  that environment, not only first seen there. `error_group_environments`
+  holds one row per group and environment, added with the pair's first
+  event, so no filter scans `error_events` for it. The same new row is what
+  fires a `new_issue` rule limited to that environment, once. An upgrade
+  runs migrations before it restarts the server, so the earlier release
+  still stores events without that row. For a week after the migration, the
+  server looks for those events and records their environments as known.
 
 ### D1.2 Merge and split
 
@@ -249,6 +257,13 @@ is a new dependency to justify against the 2 GB target.
 - Split moves named fingerprints to a new group that starts at zero
   events; stored events stay where they are. A fingerprint that arrived
   through a merge belongs to that merge and cannot be split out.
+- A merge does not rewrite the environments either: a survivor counts as
+  seen wherever it or a group merged into it was. A split copies
+  them, those of the merged groups included, so the new group is not
+  announced again where the error already happened.
+  Events count the same way: in a time range, and for an alert rule limited
+  to an environment, the survivor's include those of the groups merged into
+  it.
 
 ### D1.3 Ignore until
 

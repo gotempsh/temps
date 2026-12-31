@@ -14,9 +14,9 @@ use temps_entities::{
     service_member_postgres_login_guards as member_guards,
 };
 use temps_providers_postgres::postgres::project_login::{
-    cluster_start_guard_installer, project_login_identity_command, project_login_supported_by_tag,
-    ProjectLoginAccess, ProjectLoginServer,
+    project_login_supported_by_tag, ProjectLoginAccess, ProjectLoginServer,
 };
+use temps_service_protocol::ServiceOperation;
 use uuid::Uuid;
 
 pub(super) struct ProjectPostgresLogin {
@@ -24,13 +24,14 @@ pub(super) struct ProjectPostgresLogin {
     pub password: String,
 }
 
+/// `recorded` holds the databases by service that the administrator agreed to
+/// transfer when a scoped login was switched on.
 pub(super) fn can_adopt_database(
-    settings: &project_postgres_login_settings::Model,
+    recorded: &serde_json::Value,
     service_id: i32,
     database: &str,
 ) -> bool {
-    settings
-        .legacy_databases
+    recorded
         .get(service_id.to_string())
         .and_then(serde_json::Value::as_array)
         .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(database)))
@@ -67,6 +68,37 @@ fn first_unavailable_member<'a>(
         .find(|member| !reachable_ids.contains(&member.id))
 }
 
+fn unavailable_member_reason(service_id: i32, member: &ServiceMemberInfo) -> String {
+    format!(
+        "PostgreSQL cluster {service_id} cannot refresh login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
+        member.container_name
+    )
+}
+
+/// Why a deployment could not give a cluster's members the login rules now:
+/// it needs every data member, the writer among them.
+fn cluster_login_blocker(
+    service_id: i32,
+    members: &[ServiceMemberInfo],
+    lost: &HashMap<i32, super::node_loss::LostNode>,
+) -> Option<String> {
+    let data_members: Vec<_> = members
+        .iter()
+        .filter(|member| member.is_data_member())
+        .collect();
+    if data_members.is_empty() {
+        return Some(format!(
+            "PostgreSQL cluster {service_id} has no data members for project login provisioning"
+        ));
+    }
+    let reachable_ids = super::env_vars::reachable_data_members(members, lost)
+        .into_iter()
+        .map(|member| member.id)
+        .collect();
+    first_unavailable_member(&data_members, &reachable_ids)
+        .map(|member| unavailable_member_reason(service_id, member))
+}
+
 fn bind_member_container(
     member: &ServiceMemberInfo,
     guards: &BTreeMap<i32, member_guards::Model>,
@@ -91,33 +123,52 @@ impl ExternalServiceManager {
             .await
     }
 
-    /// Project-scoped previews describe the login without exposing a stored
+    /// Previews of a project, or of one environment that may have a login of
+    /// its own, describe the login without exposing a stored
     /// password. Runtime provisioning supplies the credential to deployments.
+    /// A service the deployment refuses is refused here too.
     pub(super) async fn project_postgres_environment_parameters(
         &self,
         mut parameters: HashMap<String, serde_json::Value>,
         service: &external_services::Model,
         project_id: i32,
+        environment_id: Option<i32>,
     ) -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
-        if !project_login_applies_to_service(service, &parameters)
-            || self
-                .enabled_postgres_login_settings(project_id)
+        let scope = match environment_id {
+            Some(environment_id) => {
+                self.scoped_postgres_login_on(service, &parameters, project_id, environment_id)
+                    .await?
+                    .scope
+            }
+            None if project_login_applies_to_service(service, &parameters)
+                && self
+                    .enabled_postgres_login_settings(project_id)
+                    .await?
+                    .is_some() =>
+            {
+                PostgresLoginScope::Project
+            }
+            None => PostgresLoginScope::Administrator,
+        };
+        let username = match (scope, environment_id) {
+            (PostgresLoginScope::Administrator, _) => return Ok(parameters),
+            (PostgresLoginScope::Environment, Some(environment_id)) => self
+                .environment_postgres_role(environment_id, service.id)
                 .await?
-                .is_none()
-        {
-            return Ok(parameters);
-        }
-        let login = project_postgres_logins::Entity::find()
-            .select_only()
-            .column(project_postgres_logins::Column::Id)
-            .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
-            .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
-            .into_tuple::<Uuid>()
-            .one(self.db.as_ref())
-            .await?;
-        let username = login
-            .map(ProjectLoginAccess::role_name)
-            .unwrap_or_else(|| "project_login_pending".into());
+                .unwrap_or_else(|| "environment_login_pending".into()),
+            (PostgresLoginScope::Project | PostgresLoginScope::Environment, _) => {
+                project_postgres_logins::Entity::find()
+                    .select_only()
+                    .column(project_postgres_logins::Column::Id)
+                    .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
+                    .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
+                    .into_tuple::<Uuid>()
+                    .one(self.db.as_ref())
+                    .await?
+                    .map(ProjectLoginAccess::role_name)
+                    .unwrap_or_else(|| "project_login_pending".into())
+            }
+        };
         parameters.insert("username".into(), serde_json::Value::String(username));
         parameters.insert("password".into(), serde_json::Value::String("***".into()));
         Ok(parameters)
@@ -164,10 +215,7 @@ impl ExternalServiceManager {
         // A standby may become primary as soon as it rejoins. Require all
         // members to load the rules before publishing the new credential.
         if let Some(member) = first_unavailable_member(&data_members, &reachable_ids) {
-            return Err(failed(format!(
-                "PostgreSQL cluster {} cannot refresh login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
-                service.id, member.container_name
-            )));
+            return Err(failed(unavailable_member_reason(service.id, member)));
         }
         let writer = self
             .get_cluster_primary_member(service.id)
@@ -186,9 +234,15 @@ impl ExternalServiceManager {
         }
         let writer_container = bind_member_container(&writer, &guards);
         let (host, port) = self.stored_member_endpoint(service.id, &writer).await?;
-        let (command, environment) = project_login_identity_command(user, password, port);
         let (exit, identity, stderr) = self
-            .exec_in_member_with_env(&writer_container, command, Some("postgres"), environment)
+            .run_operation_in_member(
+                &writer_container,
+                &ServiceOperation::ReadPostgresIdentity {
+                    admin_user: user.to_string(),
+                    admin_password: password.to_string(),
+                    port,
+                },
+            )
             .await?;
         if exit != 0 {
             return Err(failed(format!(
@@ -203,7 +257,6 @@ impl ExternalServiceManager {
                 writer.container_name
             ))
         })?;
-        let installer = cluster_start_guard_installer();
         let targets: Vec<_> = reachable
             .iter()
             .map(|&member| (member, bind_member_container(member, &guards)))
@@ -216,12 +269,7 @@ impl ExternalServiceManager {
                 continue;
             }
             let (exit, _, stderr) = self
-                .exec_in_member_with_env(
-                    target,
-                    vec!["sh".into(), "-c".into(), installer.clone()],
-                    Some("0"),
-                    HashMap::new(),
-                )
+                .run_operation_in_member(target, &ServiceOperation::InstallProjectLoginGuard {})
                 .await?;
             if exit != 0 {
                 return Err(failed(format!(
@@ -260,16 +308,21 @@ impl ExternalServiceManager {
                         member.container_name
                     ))
                 })?;
-            let (command, mut environment) = prepared.access.install_command(user, password, port);
-            environment.insert("TEMPS_KEEP_PROJECT_HBA".into(), "1".into());
             let expected = if member.id == writer.id {
                 identity
             } else {
                 system_identifier
             };
-            environment.insert("TEMPS_PROJECT_POSTGRES_IDENTITY".into(), expected.into());
+            let install = ServiceOperation::InstallProjectLoginAccess {
+                login_id: prepared.access.login_id().to_string(),
+                databases: prepared.access.databases().to_vec(),
+                admin_user: user.to_string(),
+                admin_password: password.to_string(),
+                port,
+                server_identity: expected.to_string(),
+            };
             self
-                .exec_in_member_with_env(&target, command, Some("postgres"), environment)
+                .run_operation_in_member(&target, &install)
                 .await
                 .and_then(|(exit, _, stderr)| {
                     if exit == 0 {
@@ -380,6 +433,24 @@ impl ExternalServiceManager {
                 .await?
                 .is_some_and(|settings| settings.enabled),
         )
+    }
+
+    /// Why this cluster cannot take project logins now, read as the
+    /// deployment reads it.
+    pub(super) async fn postgres_cluster_login_blocker(
+        &self,
+        service_id: i32,
+    ) -> Result<Option<String>, ExternalServiceError> {
+        let members = self.get_service_members(service_id).await?;
+        let lost = self
+            .lost_nodes(
+                members
+                    .iter()
+                    .filter(|member| member.is_data_member())
+                    .filter_map(|member| member.node_id),
+            )
+            .await?;
+        Ok(cluster_login_blocker(service_id, &members, &lost))
     }
 
     pub(super) async fn enabled_postgres_login_settings(
@@ -572,11 +643,7 @@ mod tests {
 
     #[test]
     fn opt_in_only_authorizes_the_recorded_database_on_its_service() {
-        let settings = project_postgres_login_settings::Model {
-            project_id: 7,
-            enabled: true,
-            legacy_databases: serde_json::json!({"10": ["application", "application_preview"]}),
-        };
+        let settings = serde_json::json!({"10": ["application", "application_preview"]});
         assert!(can_adopt_database(&settings, 10, "application_preview"));
         assert!(!can_adopt_database(&settings, 11, "application_preview"));
         assert!(!can_adopt_database(&settings, 10, "neighbor"));
@@ -600,6 +667,32 @@ mod tests {
         assert!(
             first_unavailable_member(&members, &BTreeSet::from([primary.id, standby.id])).is_none()
         );
+    }
+
+    #[test]
+    fn a_cluster_takes_project_logins_only_with_every_data_member() {
+        let primary = service_member_info(1, "primary", "primary", "running");
+        let running = service_member_info(2, "standby", "replica", "running");
+        let stopped = service_member_info(2, "standby", "replica", "stopped");
+        let mut elsewhere = service_member_info(3, "far-standby", "replica", "running");
+        elsewhere.node_id = Some(9);
+        let lost = HashMap::from([(
+            9,
+            crate::services::manager::node_loss::LostNode {
+                node_id: 9,
+                node_name: "worker-9".into(),
+            },
+        )]);
+        let none = HashMap::new();
+
+        assert_eq!(
+            cluster_login_blocker(4, &[primary.clone(), running, elsewhere.clone()], &none),
+            None
+        );
+        let reason = cluster_login_blocker(4, &[primary.clone(), stopped], &none).unwrap();
+        assert!(reason.contains("unavailable member"), "{reason}");
+        assert!(cluster_login_blocker(4, &[primary, elsewhere], &lost).is_some());
+        assert!(cluster_login_blocker(4, &[], &none).is_some());
     }
 
     #[tokio::test]

@@ -148,6 +148,10 @@ impl ComposeCheckReport {
 /// deployment uses.
 #[derive(Debug, Clone, Default)]
 pub struct ComposeCheckRequest {
+    /// The project and environment the stack is for, when there is one: rules
+    /// can differ between them.
+    pub project_id: Option<i32>,
+    pub environment_id: Option<i32>,
     /// Compose project name used for the `-p` option.
     pub project_name: String,
     /// Compose file path relative to the project directory.

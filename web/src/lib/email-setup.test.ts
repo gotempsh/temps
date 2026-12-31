@@ -43,6 +43,7 @@ const step = (
     providers: [],
     domains: [],
     stats: stats(),
+    isAdmin: true,
     ...input,
   }).find((candidate) => candidate.id === id)!
 
@@ -95,6 +96,19 @@ test('an SMTP domain is enabled rather than verified', () => {
   })
   expect(waiting.action?.label).toBe('Enable sending')
   expect(waiting.detail).toContain('paused')
+})
+
+test('only an administrator is asked to enable an SMTP domain', () => {
+  const waiting = step('domain', {
+    providers: [{ ...provider, provider_type: 'smtp' }],
+    domains: [domain('pending')],
+    isAdmin: false,
+  })
+  expect(waiting.action).toEqual({
+    label: 'Open domain',
+    to: '/email/domains/7',
+  })
+  expect(waiting.detail).toContain('instance administrator')
 })
 
 test('one verified domain among several completes the step', () => {

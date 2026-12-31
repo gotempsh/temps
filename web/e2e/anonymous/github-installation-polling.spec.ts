@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 const provider = {
   id: 7,
@@ -43,8 +44,9 @@ async function mockGitApi(page: Page, alreadyInstalled = false) {
     account_name: 'Existing example account',
   }
   await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname.replace(/^\/api/, '')
-    let body: unknown = []
+    const url = new URL(route.request().url())
+    const path = url.pathname.replace(/^\/api/, '')
+    let body: unknown = emptyShellBody(url) ?? []
     const connections = [
       ...(alreadyInstalled ? [previous] : []),
       ...(webhookReceived ? [installation] : []),

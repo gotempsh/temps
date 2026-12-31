@@ -19,9 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ActiveValue::Set, ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, Value,
-};
+use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use temps_core::CronConcurrencyPolicy;
 use temps_entities::{cron_executions, crons};
 use temps_workload::{
@@ -29,7 +27,7 @@ use temps_workload::{
     WorkloadKind, WorkloadPhase, WorkloadRef, WorkloadSpec,
 };
 use temps_workload_env::SecretResolver;
-use temps_workload_plane::{EnvSource, Finalizer, WorkloadView};
+use temps_workload_plane::{EnvSource, Finalizer, ImportedEnv, WorkloadView};
 
 use crate::jobs::configure_crons::{CronConfig, JobCronConfig};
 use crate::services::DeploymentService;
@@ -212,6 +210,15 @@ pub fn run_name(cron_id: i32, due_at: DateTime<Utc>) -> String {
     format!("cron-{cron_id}-{}", due_at.timestamp())
 }
 
+/// Whether the run with this [`run_name`] was due after `due_at`.
+pub(crate) fn is_due_after(run_name: &str, due_at: DateTime<Utc>) -> bool {
+    run_name
+        .rsplit('-')
+        .next()
+        .and_then(|due| due.parse::<i64>().ok())
+        .is_some_and(|due| due > due_at.timestamp())
+}
+
 /// The import a run takes its variables from.
 pub fn deployment_container_import(
     project_id: i32,
@@ -390,9 +397,9 @@ impl RunRecord {
     }
 }
 
-/// Insert or complete the `cron_executions` row of a run. Keyed by
-/// `workload_id`, so the dispatcher's `running` row and this one are the
-/// same row whichever lands first.
+/// Complete the `cron_executions` row of a run. Keyed by `workload_id`:
+/// the row is the one the dispatcher gave the run's workload to when it
+/// stored it, and is inserted only if there is none.
 pub(crate) async fn upsert_run<C: ConnectionTrait>(
     db: &C,
     record: &RunRecord,
@@ -431,31 +438,38 @@ pub(crate) async fn upsert_run<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Record a just-applied run as `running`. Does nothing if the run already
-/// has a row (its finalizer was faster).
-pub(crate) async fn insert_running<C: ConnectionTrait>(
-    db: &C,
-    cron: &crons::Model,
-    workload_id: i64,
-    executed_at: DateTime<Utc>,
-) -> Result<(), sea_orm::DbErr> {
-    db.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "INSERT INTO cron_executions \
-             (cron_id, executed_at, url, status_code, headers, response_time_ms, workload_id, \
-              state) \
-         VALUES ($1, $2, $3, 0, '{}', 0, $4, $5) \
-         ON CONFLICT (workload_id) WHERE workload_id IS NOT NULL DO NOTHING",
-        vec![
-            cron.id.into(),
-            executed_at.into(),
-            cron.path.clone().into(),
-            workload_id.into(),
-            Value::from(cron_executions::STATE_RUNNING),
-        ],
-    ))
-    .await?;
-    Ok(())
+/// What the `headers` of a `job` occurrence's row hold from its claim until
+/// it is decided: when the occurrence was due.
+///
+/// The row is inserted by the claim, before anything is known about the run
+/// except that it is owed, and `headers` is the one free-form column a run
+/// that calls nothing leaves empty. The due time is what a server needs to
+/// decide the occurrence again after the one that claimed it stopped
+/// (`executed_at` is when it was claimed), and its presence is what tells
+/// such a row from an `http` call waiting for its answer, whose headers are
+/// `{}`. Once the occurrence is decided the column is `{}` again.
+#[derive(serde::Deserialize)]
+struct PendingRun {
+    pending_run_due_at: DateTime<Utc>,
+}
+
+/// The `headers` of the row of a claimed occurrence due at `due_at`.
+pub(crate) fn pending_run_headers(due_at: DateTime<Utc>) -> String {
+    format!(
+        r#"{{"pending_run_due_at":"{}"}}"#,
+        due_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    )
+}
+
+/// The `LIKE` pattern of [`pending_run_headers`].
+pub(crate) const PENDING_RUN_HEADERS_LIKE: &str = r#"{"pending_run_due_at":%"#;
+
+/// When the occurrence whose row holds `headers` was due, if that row is of
+/// an occurrence that is claimed and not decided.
+pub(crate) fn pending_run_due_at(headers: &str) -> Option<DateTime<Utc>> {
+    serde_json::from_str::<PendingRun>(headers)
+        .ok()
+        .map(|pending| pending.pending_run_due_at)
 }
 
 /// Writes a finished (or deleted) run into `cron_executions`.
@@ -498,7 +512,8 @@ impl Finalizer for CronRunFinalizer {
 
 /// A run's variables: those of a running container of the deployment it
 /// runs beside, read from that container on this host and recomputed from
-/// its deployment on a worker (see
+/// its deployment on a worker, or when that container was created with its
+/// credentials as files, which then reach the run as files too (see
 /// [`DeploymentService::job_import_env_variables`]).
 pub struct DeploymentEnvSource {
     deployment_service: Arc<DeploymentService>,
@@ -523,14 +538,14 @@ impl SecretResolver for DeploymentEnvSource {
 
 #[async_trait]
 impl EnvSource for DeploymentEnvSource {
-    async fn import(&self, source: &str) -> Result<Vec<(String, String)>, String> {
+    async fn import(&self, source: &str) -> Result<ImportedEnv, String> {
         let (project_id, environment_id, container_id) = parse_import(source).ok_or_else(|| {
             format!(
                 "unsupported import '{source}'; expected \
                  {DEPLOYMENT_CONTAINER_IMPORT}:<project_id>:<environment_id>:<container_id>"
             )
         })?;
-        let vars = self
+        let mut imported = self
             .deployment_service
             .job_import_env_variables(project_id, environment_id, container_id.to_string())
             .await
@@ -540,10 +555,10 @@ impl EnvSource for DeploymentEnvSource {
                      environment {environment_id}) failed: {e}"
                 )
             })?;
-        Ok(vars
-            .into_iter()
-            .filter(|(name, _)| !NOT_IMPORTED.contains(&name.as_str()))
-            .collect())
+        imported
+            .vars
+            .retain(|(name, _)| !NOT_IMPORTED.contains(&name.as_str()));
+        Ok(imported)
     }
 }
 
@@ -555,6 +570,22 @@ mod tests {
 
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000 + secs, 0).expect("valid time")
+    }
+
+    /// The row of a claimed occurrence says when it was due, and only such
+    /// a row does: an `http` call's headers are not taken for it.
+    #[test]
+    fn the_headers_of_a_claimed_occurrence_hold_when_it_was_due() {
+        let due = at(60);
+        let headers = pending_run_headers(due);
+        assert_eq!(pending_run_due_at(&headers), Some(due));
+        assert!(
+            headers.starts_with(PENDING_RUN_HEADERS_LIKE.trim_end_matches('%')),
+            "{headers}"
+        );
+        for other in ["{}", r#"{"content-type":"text/plain"}"#, "", "not json"] {
+            assert_eq!(pending_run_due_at(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -678,6 +709,10 @@ mod tests {
         assert_eq!(spec.labels["sh.temps.service"], "cron-12");
         assert_eq!(spec.labels["sh.temps.environment"], "5");
         assert_eq!(run_name(12, at(0)), "cron-12-1700000000");
+        assert!(is_due_after(&run_name(12, at(1)), at(0)));
+        assert!(!is_due_after(&run_name(12, at(0)), at(0)));
+        assert!(!is_due_after(&run_name(12, at(0)), at(1)));
+        assert!(!is_due_after("something-else", at(0)));
     }
 
     /// The import resolves variables for the node of the container it reads

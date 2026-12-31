@@ -6,6 +6,9 @@
 use super::*;
 use crate::services::types::{NewManagedService, NewManagedServices};
 use temps_config::deployment_config::DeploymentConfigExt;
+use temps_entities::project_deployment_api_access::{
+    self, DeploymentApiAccess, DeploymentApiFeature,
+};
 
 pub(super) fn initial_deployment_config(
     request: &CreateProjectRequest,
@@ -61,6 +64,58 @@ fn validate_storage_aliases(request: &CreateProjectRequest) -> Result<(), Projec
     Ok(())
 }
 
+/// What a new project's deployments may do in the Temps API, when its request
+/// says so.
+struct ChosenApiAccess {
+    mode: DeploymentApiAccess,
+    features: Vec<DeploymentApiFeature>,
+}
+
+fn chosen_api_access(
+    request: &CreateProjectRequest,
+) -> Result<Option<ChosenApiAccess>, ProjectError> {
+    request
+        .deployment_api_access
+        .as_ref()
+        .map(|access| {
+            access
+                .checked_features()
+                .map(|features| ChosenApiAccess {
+                    mode: access.mode,
+                    features,
+                })
+                .map_err(|invalid| {
+                    ProjectError::InvalidInput(format!("Project '{}': {invalid}", request.name))
+                })
+        })
+        .transpose()
+}
+
+/// What a creation adds to its request: everything the caller of
+/// [`ProjectService::create_project_with_identity`] decides rather than the
+/// person asking for the project.
+struct ProjectCreation {
+    service_template: Option<temps_presets::templates::ServiceTemplateInstance>,
+    defer_initial_deployment: bool,
+    instantiation_token: Option<String>,
+    managed_services: NewManagedServices,
+    git_source: GitSourceGrant,
+}
+
+impl ProjectCreation {
+    /// A plain creation, deployed at once, on a git source `git_source`
+    /// covers.
+    fn on(git_source: GitSourceGrant) -> Self {
+        Self {
+            service_template: None,
+            defer_initial_deployment: false,
+            instantiation_token: None,
+            managed_services: NewManagedServices::default(),
+            git_source,
+        }
+    }
+}
+
 impl ProjectService {
     pub async fn create_project(
         &self,
@@ -80,9 +135,14 @@ impl ProjectService {
         request: CreateProjectRequest,
         caller: &SlugClaimCaller<'_>,
     ) -> Result<Project, ProjectError> {
-        self.create_project_with_services_as(request, NewManagedServices::default(), caller)
-            .await
-            .map(|(project, _)| project)
+        self.create_project_with_services_as(
+            request,
+            NewManagedServices::default(),
+            caller,
+            GitSourceGrant::trusted(),
+        )
+        .await
+        .map(|(project, _)| project)
     }
 
     /// [`Self::create_project_as`] that also creates managed services and
@@ -105,9 +165,17 @@ impl ProjectService {
         request: CreateProjectRequest,
         managed_services: NewManagedServices,
         caller: &SlugClaimCaller<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
-        self.create_project_with_identity(request, None, caller, false, None, managed_services)
-            .await
+        self.create_project_with_identity(
+            request,
+            caller,
+            ProjectCreation {
+                managed_services,
+                ..ProjectCreation::on(git_source)
+            },
+        )
+        .await
     }
 
     /// Create the project of a platform import.
@@ -116,21 +184,31 @@ impl ProjectService {
     /// deployed: the initial deployment is not queued, and automatic deploys
     /// are off, so a later Git push does not start the application either
     /// until someone turns them on or deploys it by hand.
+    ///
+    /// `user_id` is who runs the import, whose permission to read
+    /// repositories the import has checked: a connection they can no longer
+    /// use when the project is written is refused.
     pub async fn create_imported_project(
         &self,
         mut request: CreateProjectRequest,
         start: bool,
+        user_id: i32,
     ) -> Result<Project, ProjectError> {
         if !start {
             request.automatic_deploy = false;
         }
         self.create_project_with_identity(
             request,
-            None,
             &SlugClaimCaller::project_writer(),
-            !start,
-            None,
-            NewManagedServices::default(),
+            ProjectCreation {
+                defer_initial_deployment: !start,
+                ..ProjectCreation::on(GitSourceGrant::reader(
+                    temps_git::ConnectionCaller::with_checked_permission(
+                        user_id,
+                        temps_git::ConnectionAccess::Read,
+                    ),
+                ))
+            },
         )
         .await
         .map(|(project, _)| project)
@@ -163,11 +241,11 @@ impl ProjectService {
         Self::check_service_release(&request, &service_template)?;
         self.create_project_with_identity(
             request,
-            Some(service_template),
             caller,
-            false,
-            None,
-            NewManagedServices::default(),
+            ProjectCreation {
+                service_template: Some(service_template),
+                ..ProjectCreation::on(GitSourceGrant::trusted())
+            },
         )
         .await
         .map(|(project, _)| project)
@@ -189,6 +267,10 @@ impl ProjectService {
     /// environment, variables and service links exist, so it proves a
     /// complete project. `None` for every creation that is not part of an
     /// instantiation.
+    ///
+    /// `git_source` covers the connection of a source-built service. Creating
+    /// a fork's repository and pushing the template to it takes a while, and
+    /// its connection may be taken back meanwhile.
     pub async fn create_template_service_as(
         &self,
         request: CreateProjectRequest,
@@ -196,17 +278,20 @@ impl ProjectService {
         caller: &SlugClaimCaller<'_>,
         defer_initial_deployment: bool,
         instantiation_token: Option<String>,
+        git_source: GitSourceGrant,
     ) -> Result<Project, ProjectError> {
         if let Some(release) = release.as_ref() {
             Self::check_service_release(&request, release)?;
         }
         self.create_project_with_identity(
             request,
-            release,
             caller,
-            defer_initial_deployment,
-            instantiation_token,
-            NewManagedServices::default(),
+            ProjectCreation {
+                service_template: release,
+                defer_initial_deployment,
+                instantiation_token,
+                ..ProjectCreation::on(git_source)
+            },
         )
         .await
         .map(|(project, _)| project)
@@ -256,13 +341,32 @@ impl ProjectService {
     async fn create_project_with_identity(
         &self,
         request: CreateProjectRequest,
-        service_template: Option<temps_presets::templates::ServiceTemplateInstance>,
         caller: &SlugClaimCaller<'_>,
-        defer_initial_deployment: bool,
-        instantiation_token: Option<String>,
-        managed_services: NewManagedServices,
+        creation: ProjectCreation,
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
+        let ProjectCreation {
+            service_template,
+            defer_initial_deployment,
+            instantiation_token,
+            managed_services,
+            git_source,
+        } = creation;
+        // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        let api_access = chosen_api_access(&request)?;
+        self.check_new_git_project(
+            &request.source_type,
+            request.hosting,
+            &request.preset,
+            request.preset_config.as_ref(),
+        )
+        .await?;
+        super::creation_clearance::require_creation_clearance(
+            self.db.as_ref(),
+            &request.name,
+            caller,
+        )
+        .await?;
         let mut request = request;
         if request.source_type == temps_entities::source_type::SourceType::External {
             if request.repo_name.is_some()
@@ -554,7 +658,14 @@ impl ProjectService {
         // Insert the project. The slug column has a UNIQUE index — if a
         // concurrent request raced us to the same slug, surface a typed
         // SlugConflict (HTTP 409) instead of a generic 500.
-        let project_found_db = match self.persist_named_project(project, true).await {
+        let project_found_db = match self
+            .persist_named_project(
+                project,
+                super::naming::NamedWrite::Create(caller),
+                git_source,
+            )
+            .await
+        {
             Ok(model) => model,
             Err(ProjectError::SlugConflict { slug }) => {
                 // The token has its own unique index: say so when it is the
@@ -648,6 +759,15 @@ impl ProjectService {
                 .await
                 .map(|()| env),
             Err(err) => Err(err),
+        };
+        // The insert gave the project the instance's default. Stored before
+        // the first deployment is queued, which reads it.
+        let finalized = match (finalized, api_access) {
+            (Ok(env), Some(access)) => self
+                .store_api_access(project_id, access)
+                .await
+                .map(|()| env),
+            (finalized, _) => finalized,
         };
         let initialized = match finalized {
             Ok(env) => match (
@@ -1050,7 +1170,13 @@ impl ProjectService {
                 .map_err(|error| invalid(error.to_string()))?;
             self.external_service_manager
                 .validate_create_request(request)
-                .map_err(|error| invalid(error.to_string()))?;
+                .await
+                .map_err(|error| match error {
+                    temps_providers::ExternalServiceError::SourceRefused(refusal) => {
+                        ProjectError::SourceRefused(refusal)
+                    }
+                    error => invalid(error.to_string()),
+                })?;
             match self
                 .external_service_manager
                 .get_service_by_name(&request.name)
@@ -1297,6 +1423,27 @@ impl ProjectService {
         Ok(result.rows_affected > 0)
     }
 
+    async fn store_api_access(
+        &self,
+        project_id: i32,
+        access: ChosenApiAccess,
+    ) -> Result<(), ProjectError> {
+        project_deployment_api_access::store(
+            self.db.as_ref(),
+            project_id,
+            access.mode,
+            &access.features,
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(|error| ProjectError::DatabaseError {
+            reason: format!(
+                "Failed to store what the deployments of project {project_id} may do in the \
+                 Temps API: {error}"
+            ),
+        })
+    }
+
     /// Records `creator_user_id` as the creator of `project_id`; nothing when
     /// the creator is unknown.
     async fn record_project_creator(
@@ -1515,7 +1662,9 @@ impl ProjectService {
             // environment tracks main_branch).
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         };
 
         self.queue_service
@@ -1539,7 +1688,9 @@ impl ProjectService {
 /// The project error for a managed service that could not be created for
 /// project `project_id`. A name another request took after the check made
 /// before the project was created is the same 409 conflict that check
-/// reports; anything else is a failed creation.
+/// reports, a container name another service has is one too, and an image that
+/// may not run is refused as it is anywhere else; anything else is a failed
+/// creation.
 pub(super) fn managed_service_creation_error(
     project_id: i32,
     project_name: &str,
@@ -1555,6 +1706,15 @@ pub(super) fn managed_service_creation_error(
             service_name: service_name.to_string(),
             existing_service_id,
         },
+        error @ temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. } => {
+            ProjectError::ManagedServiceContainerNameTaken {
+                project_name: project_name.to_string(),
+                reason: error.to_string(),
+            }
+        }
+        temps_providers::ExternalServiceError::SourceRefused(refusal) => {
+            ProjectError::SourceRefused(refusal)
+        }
         error => ProjectError::ManagedServiceCreationFailed {
             project_id,
             service_name: service_name.to_string(),

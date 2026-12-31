@@ -1015,7 +1015,7 @@ import { createClient } from '@temps-sdk/blob';
 const client = createClient({
   apiUrl: 'https://your-temps-instance.com',
   token: 'your-deployment-token',
-  projectId: 1 // Required for API keys
+  projectId: 1 // Required for API keys, and to head() or download() by pathname instead of URL
 });
 
 await client.put('path/to/file.txt', 'content');

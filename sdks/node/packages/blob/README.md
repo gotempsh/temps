@@ -49,7 +49,7 @@ const { blobs } = await blob.list({ prefix: 'avatars/' });
 await blob.del(url);
 ```
 
-That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both. The older `TEMPS_TOKEN` name is still read.
+That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both unless its project leaves Blob out of what its apps may use (Project settings → Deployment tokens). The older `TEMPS_TOKEN` name is still read.
 
 ## Configuration
 
@@ -58,7 +58,7 @@ That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from
 ```bash
 TEMPS_API_URL=https://your-instance.temps.dev   # Your Temps API URL
 TEMPS_API_TOKEN=your-token                           # API key or deployment token
-TEMPS_PROJECT_ID=42                              # Required for API keys, optional for deployment tokens
+TEMPS_PROJECT_ID=42                              # Required for API keys, mostly optional for deployment tokens (see below)
 ```
 
 ### Explicit Configuration
@@ -73,7 +73,7 @@ const storage = createClient({
 });
 ```
 
-> **Deployment tokens** embed the project ID, so `projectId` is optional. **API keys** require `projectId` to be set explicitly.
+> **Deployment tokens** embed the project ID, so `projectId` is optional, with one exception: `head()` and `download()` need it when you give them a pathname (`images/a.png`) instead of the `url` that `put()` and `list()` return. **API keys** require `projectId` to be set explicitly.
 
 ## API Reference
 
@@ -195,6 +195,8 @@ import { writeFile } from 'fs/promises';
 const data = Buffer.from(await response.arrayBuffer());
 await writeFile('./downloaded.png', data);
 ```
+
+`head()` and `download()` refuse a pathname with a `.` or `..` segment, so a file name from a user cannot lead out of the folder you put in front of it.
 
 ### `copy(fromUrl, toPathname): Promise<BlobInfo>`
 

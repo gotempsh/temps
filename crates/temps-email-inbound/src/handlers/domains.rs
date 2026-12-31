@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Receiving domains: capability, guided setup, health and round trip.
-//! Instance-level administration: deployment tokens are refused.
+//! Instance-level administration: deployment tokens are refused, and what
+//! reads or changes the AWS account to set receiving up, or sends from it, is
+//! for instance administrators.
 
 use std::sync::Arc;
 
@@ -22,7 +24,7 @@ use super::audit::{
     InboundRoundTripStartedAudit,
 };
 use super::types::*;
-use super::{audit_context, record_audit, total_pages, webhook_url};
+use super::{audit_context, record_audit, require_instance_admin, total_pages, webhook_url};
 use crate::services::{is_active, normalize_pagination, SetupOutcome};
 
 /// Whether receiving is set up
@@ -78,6 +80,8 @@ pub async fn get_inbound_capability(
 /// receipt rule set and rule) and the MX record to add, plus anything that
 /// blocks setup with its fix. Temps never modifies a rule set it did not
 /// create; when the account already has an active one, the plan says so.
+/// Only for instance administrators; API keys with their own permission list
+/// are refused.
 #[utoipa::path(
     tag = "Email Inbound",
     post,
@@ -86,7 +90,7 @@ pub async fn get_inbound_capability(
     responses(
         (status = 200, description = "What setup would do", body = InboundSetupPlanResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Email domain or provider not found"),
         (status = 502, description = "The provider's credentials could not be used")
     ),
@@ -99,6 +103,7 @@ pub async fn plan_inbound_setup(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsCreate);
     deny_deployment_token!(auth);
+    require_instance_admin(&auth, "plan receiving setup")?;
     let url = webhook_url(&state).await?;
     let plan = state
         .setup_service
@@ -135,13 +140,12 @@ async fn audit_setup(
 /// Set up receiving for a domain
 ///
 /// Makes the changes the plan lists. Refused (400) while the plan has
-/// blockers. Running it again on a domain that already has a receiving
-/// record, including one a failed first attempt left, edits that record, so
-/// it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
-/// the failing step (502, with `step` and `access_denied`) and can be
-/// retried. When the account's active rule set belongs to the user, the
-/// domain stays `awaiting_rule` and `manual_rule` holds the rule to add;
-/// run `recheck` after adding it.
+/// blockers. Only for instance administrators; API keys with their own
+/// permission list are refused. Each step is persisted before the next, so a
+/// failed run shows the failing step (502, with `step` and `access_denied`)
+/// and can be retried. When the account's active rule set belongs to the
+/// user, the domain stays `awaiting_rule` and `manual_rule` holds the rule to
+/// add; run `recheck` after adding it.
 #[utoipa::path(
     tag = "Email Inbound",
     post,
@@ -151,7 +155,7 @@ async fn audit_setup(
         (status = 200, description = "Setup ran; see status", body = InboundDomainResponse),
         (status = 400, description = "Blocked: the detail lists each blocker and its fix"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Email domain or provider not found"),
         (status = 409, description = "Another receiving domain has this name"),
         (status = 502, description = "An AWS step failed; the detail names it")
@@ -166,6 +170,7 @@ pub async fn apply_inbound_setup(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsCreate);
     deny_deployment_token!(auth);
+    require_instance_admin(&auth, "set up receiving")?;
     // Setup on a domain that already receives edits it: it can shorten the
     // retention of mail already stored (deleting it early) and repoints its
     // AWS resources, which `PATCH` and `recheck` gate on `EmailDomainsWrite`.
@@ -197,7 +202,7 @@ pub async fn apply_inbound_setup(
 ///
 /// Idempotent: re-creates anything missing, resubscribes the current public
 /// URL and, for a domain awaiting the user's rule, completes once the rule
-/// is found in the active rule set.
+/// is found in the active rule set. Only for instance administrators.
 #[utoipa::path(
     tag = "Email Inbound",
     post,
@@ -207,7 +212,7 @@ pub async fn apply_inbound_setup(
         (status = 200, description = "Setup ran; see status", body = InboundDomainResponse),
         (status = 400, description = "Blocked: the detail lists each blocker and its fix"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Receiving domain not found"),
         (status = 502, description = "An AWS step failed; the detail names it")
     ),
@@ -221,6 +226,7 @@ pub async fn recheck_inbound_domain(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
     deny_deployment_token!(auth);
+    require_instance_admin(&auth, "run receiving setup again")?;
     let row = state.setup_service.get(id).await?;
     let url = webhook_url(&state).await?;
     let outcome = state.setup_service.apply(row.domain_id, None, &url).await?;
@@ -285,6 +291,7 @@ pub async fn get_inbound_domain(
 /// Change how long received mail is kept
 ///
 /// Updates the S3 bucket's expiration rule first, then the stored setting.
+/// Only for instance administrators.
 #[utoipa::path(
     tag = "Email Inbound",
     patch,
@@ -295,7 +302,7 @@ pub async fn get_inbound_domain(
         (status = 200, description = "Updated", body = InboundDomainResponse),
         (status = 400, description = "retention_days outside 1-365"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Receiving domain not found"),
         (status = 502, description = "The bucket's expiration rule could not be changed")
     ),
@@ -310,6 +317,7 @@ pub async fn update_inbound_domain(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
     deny_deployment_token!(auth);
+    require_instance_admin(&auth, "change how long received mail is kept")?;
     let before = state.setup_service.get(id).await?;
     let row = state
         .setup_service
@@ -408,7 +416,7 @@ pub async fn get_inbound_health(
 /// Sends a probe from the domain's SES provider to a throwaway address on
 /// the domain. Poll the returned test until it is `received` (with the
 /// latency) or `timed_out` (with where it stopped). Probes are never stored
-/// as mail, logged or announced.
+/// as mail, logged or announced. Only for instance administrators.
 #[utoipa::path(
     tag = "Email Inbound",
     post,
@@ -418,7 +426,7 @@ pub async fn get_inbound_health(
         (status = 202, description = "Probe sent (or refused by SES; see state)", body = RoundTripResponse),
         (status = 400, description = "Receiving is not set up yet"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token"),
+        (status = 403, description = "Insufficient permissions, or the caller is not an instance administrator"),
         (status = 404, description = "Receiving domain not found")
     ),
     security(("bearer_auth" = []))
@@ -431,6 +439,7 @@ pub async fn start_round_trip(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
     deny_deployment_token!(auth);
+    require_instance_admin(&auth, "send a round-trip test")?;
     let status = state.probe_service.start(id).await?;
     record_audit(
         &state,

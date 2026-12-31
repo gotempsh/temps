@@ -33,6 +33,29 @@ pub struct EnvVarWithEnvironments {
     pub secret_suggestion: Option<super::secret_suggestion::SecretSuggestionReason>,
 }
 
+/// The regular variables of one listing with their plaintext, for a single
+/// audited bulk reveal, and the keys it left out.
+#[derive(Debug)]
+pub struct EnvVarValues {
+    /// Regular variables, in the list's order.
+    pub variables: Vec<RevealedEnvVar>,
+    /// Keys in the same listing whose value is not returned: the marked
+    /// secrets, which are write-only.
+    pub omitted_secret_keys: Vec<String>,
+}
+
+/// A regular variable with its plaintext value.
+#[derive(Debug)]
+pub struct RevealedEnvVar {
+    pub id: i32,
+    pub key: String,
+    pub value: String,
+    pub created_at: UtcDateTime,
+    pub updated_at: UtcDateTime,
+    pub environments: Vec<EnvVarEnvironment>,
+    pub include_in_preview: bool,
+}
+
 /// Result of an env-var update. Carries the updated row plus whether this
 /// particular write flipped the variable from regular to secret, so the handler
 /// can audit that one-way transition without re-reading the row.

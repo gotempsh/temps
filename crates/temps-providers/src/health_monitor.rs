@@ -50,6 +50,45 @@ pub(crate) const CONSECUTIVE_FAILURES_BEFORE_ALERT: i32 = 3;
 /// Severity of the alarm raised when that streak is reached.
 pub(crate) const DOWN_ALERT_SEVERITY: AlarmSeverity = AlarmSeverity::Critical;
 
+/// The project a service's health alarms are scoped to: its first linked
+/// project. External services have no `project_id` column of their own; it
+/// is only known through `project_services`. Ordered, so firing, resolving
+/// and reporting the alarm's destinations always pick the same one.
+pub(crate) async fn alarm_project_id(
+    db: &sea_orm::DatabaseConnection,
+    service_id: i32,
+) -> Result<Option<i32>, sea_orm::DbErr> {
+    project_services::Entity::find()
+        .filter(project_services::Column::ServiceId.eq(service_id))
+        .order_by_asc(project_services::Column::ProjectId)
+        .one(db)
+        .await
+        .map(|link| link.map(|link| link.project_id))
+}
+
+/// [`alarm_project_id`] for a down alert about to be raised. The alert is
+/// raised once, when the failure streak reaches the threshold, and a route
+/// filtered to the service's project delivers it only when it carries that
+/// project: a read that fails is tried again before the alert goes out
+/// without one, which is logged, because no later probe raises it again.
+async fn alarm_project_id_for_alert(
+    db: &sea_orm::DatabaseConnection,
+    service_id: i32,
+    retry: &temps_core::retry::RetryConfig,
+) -> Option<i32> {
+    match retry.retry(|| alarm_project_id(db, service_id)).await {
+        Ok(project_id) => project_id,
+        Err(error) => {
+            error!(
+                service_id,
+                error = %error,
+                "Could not read the project of a service for its down alert; routes filtered to that project will not deliver it"
+            );
+            None
+        }
+    }
+}
+
 /// Configuration for `ExternalServiceHealthMonitor`.
 #[derive(Debug, Clone)]
 pub struct ExternalServiceHealthConfig {
@@ -317,6 +356,76 @@ fn binlog_archive_outcome(
             .with("engine", "mariadb_binlog")
             .with_duration(elapsed),
     )
+}
+
+#[cfg(test)]
+mod alarm_project_tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    fn link(service_id: i32, project_id: i32) -> project_services::Model {
+        project_services::Model {
+            id: 1,
+            project_id,
+            service_id,
+            database_provisioning_mode: "isolated".to_string(),
+            custom_database_name: None,
+            env_aliases: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn quick_retry(attempts: u32) -> temps_core::retry::RetryConfig {
+        temps_core::retry::RetryConfig::new(attempts)
+            .with_base_delay(std::time::Duration::from_millis(1))
+            .with_max_delay(std::time::Duration::from_millis(1))
+    }
+
+    /// The read of the service's project fails once while the alert is being
+    /// raised: the alert must still carry the project, or the only route that
+    /// forwards it (one filtered to that project) skips it for good.
+    #[tokio::test]
+    async fn a_failed_project_read_is_tried_again_before_the_down_alert() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal(
+                "connection reset".to_string(),
+            ))])
+            .append_query_results([vec![link(7, 12)]])
+            .into_connection();
+        assert_eq!(
+            alarm_project_id_for_alert(&db, 7, &quick_retry(3)).await,
+            Some(12)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_read_that_keeps_failing_leaves_the_alert_without_one() {
+        let failure = || {
+            sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal(
+                "connection reset".to_string(),
+            ))
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([failure(), failure()])
+            .append_query_results([vec![link(7, 12)]])
+            .into_connection();
+        assert_eq!(
+            alarm_project_id_for_alert(&db, 7, &quick_retry(2)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_service_has_no_alarm_project() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<project_services::Model>::new()])
+            .into_connection();
+        assert_eq!(
+            alarm_project_id_for_alert(&db, 7, &quick_retry(3)).await,
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1485,14 +1594,14 @@ impl ExternalServiceHealthMonitor {
     /// project. Ordered, so firing and resolving always pick the same one,
     /// here and for the alarm a lost node raises.
     async fn resolve_project_id(&self, service_id: i32) -> Option<i32> {
-        project_services::Entity::find()
-            .filter(project_services::Column::ServiceId.eq(service_id))
-            .order_by_asc(project_services::Column::ProjectId)
-            .one(self.db.as_ref())
-            .await
-            .ok()
-            .flatten()
-            .map(|ps| ps.project_id)
+        alarm_project_id_for_alert(
+            self.db.as_ref(),
+            service_id,
+            &temps_core::retry::RetryConfig::new(3)
+                .with_base_delay(std::time::Duration::from_millis(200))
+                .with_max_delay(std::time::Duration::from_secs(1)),
+        )
+        .await
     }
 
     async fn send_down_alert(

@@ -1384,6 +1384,7 @@ mod tests {
                         check_interval_seconds: Some(60),
                         check_path: None,
                         accepted_statuses: None,
+                        failure_threshold: None,
                     },
                 )
                 .await
@@ -1460,20 +1461,25 @@ mod tests {
             "nothing recorded about its addresses"
         );
 
-        let transition =
-            |address: &'static str, from: Option<&'static str>, state: &'static str| {
-                sql(
-                    "INSERT INTO reachability_transitions \
-                 (environment_id, address, from_state, state, reason, at) \
-                 VALUES ($1, $2, $3, $4, 'test', clock_timestamp())",
-                    vec![
-                        environment_id.into(),
-                        address.into(),
-                        from.map(str::to_string).into(),
-                        state.into(),
-                    ],
-                )
-            };
+        let transition_open_to = |address: &'static str,
+                                  from: Option<&'static str>,
+                                  state: &'static str,
+                                  extent: Option<&'static str>| {
+            sql(
+                "INSERT INTO reachability_transitions \
+                 (environment_id, address, from_state, state, reason, extent, at) \
+                 VALUES ($1, $2, $3, $4, 'test', $5, clock_timestamp())",
+                vec![
+                    environment_id.into(),
+                    address.into(),
+                    from.map(str::to_string).into(),
+                    state.into(),
+                    extent.map(str::to_string).into(),
+                ],
+            )
+        };
+        // Rows from before `extent` was recorded.
+        let transition = |address, from, state| transition_open_to(address, from, state, None);
         transition("shop.example.com", None, "reachable").await;
         assert_eq!(
             shown(cache.clone(), slug.clone(), page.id).await,
@@ -1499,6 +1505,63 @@ mod tests {
             shown(cache.clone(), slug.clone(), page.id).await[0],
             PublicComponentStatus::Outage
         );
+
+        // Who each address is open to. Every step adds one row to the ones
+        // before it, and says what visitors then see.
+        const PUBLIC: &str = "shop.example.com";
+        const WWW: &str = "www.shop.example.com";
+        const PRIVATE: &str = "shop.internal.example";
+        const OTHER_PRIVATE: &str = "admin.internal.example";
+        let (up, down) = ("reachable", "not_reachable");
+        let (internet, network) = (Some("internet"), Some("network"));
+        let works = PublicComponentStatus::Operational;
+        let outage = PublicComponentStatus::Outage;
+        for (address, from, state, extent, expected) in [
+            // The two above broke before `extent` was recorded, so nothing
+            // says that visitors lost them.
+            (PRIVATE, None, up, network, works),
+            (PUBLIC, Some(down), up, internet, works),
+            // Only the private one is left.
+            (PUBLIC, Some(up), down, internet, outage),
+            (PRIVATE, Some(up), down, network, outage),
+            (PRIVATE, Some(down), up, network, outage),
+            // Not known who it is open to: it may be visitors.
+            (WWW, Some(down), up, None, works),
+            (WWW, Some(up), down, None, outage),
+            (PUBLIC, Some(down), up, internet, works),
+        ] {
+            transition_open_to(address, from, state, extent).await;
+            assert_eq!(
+                shown(cache.clone(), slug.clone(), page.id).await[0],
+                expected,
+                "{address} is {state}, open to {extent:?}"
+            );
+        }
+        // Every address is private: one that breaks beside one that works is
+        // no outage, and none working is.
+        sql(
+            "DELETE FROM reachability_transitions WHERE address <> $1",
+            vec![PRIVATE.into()],
+        )
+        .await;
+        for (address, from, state, expected) in [
+            (OTHER_PRIVATE, None, up, works),
+            (OTHER_PRIVATE, Some(up), down, works),
+            (PRIVATE, Some(up), down, outage),
+        ] {
+            transition_open_to(address, from, state, network).await;
+            assert_eq!(
+                shown(cache.clone(), slug.clone(), page.id).await[0],
+                expected,
+                "{address} is {state}, and every address is private"
+            );
+        }
+        // Visitors are told about the outage, never which addresses exist.
+        let public = cache.get(&slug).expect("published snapshot");
+        for body in [&public.json, &public.html] {
+            let body = String::from_utf8_lossy(body);
+            assert!(!body.contains("internal.example"), "{body}");
+        }
 
         // An edit that does not mention it keeps it on.
         let renamed = pages

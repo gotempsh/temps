@@ -8,8 +8,9 @@
  * set lives in memory and is refreshed in the background. That is the point —
  * a per-check HTTP round trip (~200-500ms) is unusable in a request handler.
  *
- * Zero configuration on Temps: `TEMPS_API_URL` and `TEMPS_API_TOKEN` are
- * injected into every deployment, and the token pins the project (and usually
+ * No configuration in the code on Temps: `TEMPS_API_URL` is injected into every
+ * deployment, and `TEMPS_API_TOKEN` once the project allows feature flags (its
+ * Settings, under Deployment tokens). The token pins the project (and usually
  * the environment), so `new FlagsClient()` already knows what to fetch.
  */
 
@@ -123,7 +124,7 @@ export class FlagsClient {
     if (!this.apiUrl || !this.apiToken) {
       this.fail(
         new Error(
-          'TEMPS_API_URL and TEMPS_API_TOKEN are required (both are injected automatically for apps deployed on Temps). Flags will serve fallbacks.',
+          'TEMPS_API_URL and TEMPS_API_TOKEN are required. On Temps, a project\'s apps get the token when feature flags are allowed in its Settings, under Deployment tokens, and the token there is active; then deploy again. Flags will serve fallbacks.',
         ),
       );
     } else {

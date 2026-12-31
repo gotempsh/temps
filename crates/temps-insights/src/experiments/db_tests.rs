@@ -14,7 +14,7 @@ use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, Anal
 use temps_analytics_funnels::services::FunnelService;
 use temps_core::flag_exposure::{FlagExposure, FlagExposureSink};
 use temps_core::notifications::{
-    EmailMessage, NotificationData, NotificationError, NotificationService,
+    EmailMessage, NotificationData, NotificationError, NotificationService, NotificationSource,
 };
 use temps_core::NoopAuditLogger;
 use temps_entities::{error_events, error_groups, events};
@@ -32,7 +32,7 @@ use crate::common::StorageProfile;
 use crate::persons::db_tests::{create_project, create_visitor, test_db};
 
 #[derive(Default)]
-struct Notifications(Mutex<Vec<String>>);
+struct Notifications(Mutex<Vec<NotificationData>>);
 
 #[async_trait]
 impl NotificationService for Notifications {
@@ -44,7 +44,7 @@ impl NotificationService for Notifications {
         &self,
         notification: NotificationData,
     ) -> Result<(), NotificationError> {
-        self.0.lock().unwrap().push(notification.title);
+        self.0.lock().unwrap().push(notification);
         Ok(())
     }
 
@@ -379,7 +379,15 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .expect("check");
     assert_eq!(first.notified, vec![draft.id]);
     assert!(second.notified.is_empty());
-    assert_eq!(notifications.0.lock().unwrap().len(), 1);
+    {
+        let sent = notifications.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        // What a route filtered by project or source matches on.
+        assert_eq!(sent[0].project_id, Some(project_id));
+        assert_eq!(sent[0].environment_id, None);
+        assert_eq!(sent[0].source, Some(NotificationSource::MetricAlert));
+        assert!(sent[0].extra_sources.is_empty());
+    }
     let outcome = checker.tick(now).await.expect("tick");
     assert!(outcome.notified.is_empty());
     // Checked again on the next tick, but notified only the once.

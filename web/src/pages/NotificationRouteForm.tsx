@@ -8,14 +8,40 @@ import {
   listNotificationRoutesQueryKey,
   updateNotificationRouteMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import { RouteTestButton } from '@/components/monitoring/RouteTestButton'
-import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import {
+  ROUTE_PROJECT_LIMIT_ERROR_ID,
+  RouteFilterFields,
+} from '@/components/monitoring/RouteFilterFields'
+import { RouteTestButton } from '@/components/monitoring/RouteTestButton'
+import type {
+  NotificationProviderResponse,
+  NotificationRouteProject,
+} from '@/api/client/types.gen'
+import {
+  acceptRouteProjectEdits,
+  applyDraftEdit,
+  applyProviderToggles,
+  applyRouteProjectEdits,
+  applySourceToggles,
   configuredSlackChannel,
+  MAX_ROUTE_PROJECT_ROWS,
+  noRouteProjectEdits,
+  recordProviderToggle,
+  recordRouteProjectChange,
+  recordSourceChange,
+  routeFilterLifted,
+  routeProjectConflicts,
+  routeProjectFilter,
+  routeProjectsEdited,
+  routeProjectsLeftEmpty,
+  type RouteProjectEdits,
+  routeCreateBody,
+  routeUpdateBody,
   severities,
   severityLabels,
   severityRangeLabel,
 } from '@/components/monitoring/notificationRouteUtils'
+import { Callout } from '@temps-sdk/ds'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -58,6 +84,7 @@ import {
   withReturnTo,
 } from '@/lib/safe-return-to'
 import { toast } from 'sonner'
+import { scrollToElementId } from '@/lib/scroll-to-element'
 
 type RouteDraft = {
   name: string
@@ -65,7 +92,42 @@ type RouteDraft = {
   min_severity: string
   max_severity: string
   provider_ids: number[]
+  project_filter: boolean
+  projects: NotificationRouteProject[]
+  sources: string[]
 }
+
+// The user's own edits to one route: changed fields, and destinations,
+// notification types and projects ticked (true) or unticked (false). Kept
+// with the id of the route they were made on, so they never carry over to
+// another route the page moves to, and with the `updated_at` of the route
+// their changes were started on, or last confirmed on (`editedFrom`): a route
+// saved by someone else since is a different one from the route their changes
+// were made on.
+type RouteDraftEdits = {
+  routeId: number
+  editedFrom?: string
+  changes: Partial<
+    Omit<RouteDraft, 'provider_ids' | 'projects' | 'project_filter' | 'sources'>
+  >
+  providerToggles: Record<number, boolean>
+  sourceToggles: Record<string, boolean>
+  projectEdits: RouteProjectEdits
+}
+
+const noRouteEdits = (routeId: number): RouteDraftEdits => ({
+  routeId,
+  changes: {},
+  providerToggles: {},
+  sourceToggles: {},
+  projectEdits: noRouteProjectEdits(),
+})
+
+const routeEdited = (edits: RouteDraftEdits) =>
+  Object.keys(edits.changes).length > 0 ||
+  Object.keys(edits.providerToggles).length > 0 ||
+  Object.keys(edits.sourceToggles).length > 0 ||
+  routeProjectsEdited(edits.projectEdits)
 
 type RouteFieldErrors = {
   name?: string
@@ -86,6 +148,9 @@ const emptyDraft = (): RouteDraft => ({
   min_severity: 'debug',
   max_severity: 'emergency',
   provider_ids: [],
+  project_filter: false,
+  projects: [],
+  sources: [],
 })
 
 export function NotificationRouteForm() {
@@ -125,8 +190,29 @@ export function NotificationRouteForm() {
     ...getNotificationRouteOptions({ path: { id: routeId } }),
     enabled: isEditing && Number.isInteger(routeId) && routeId > 0,
   })
-  const [draftChanges, setDraftChanges] = useState<Partial<RouteDraft>>({})
+  const [draftEdits, setDraftEdits] = useState<RouteDraftEdits>(() =>
+    noRouteEdits(routeId)
+  )
   const [fieldErrors, setFieldErrors] = useState<RouteFieldErrors>({})
+  const editsOf = (edits: RouteDraftEdits): RouteDraftEdits =>
+    edits.routeId === routeId ? edits : noRouteEdits(routeId)
+  // Changes start on the route as the page shows it when the first one is
+  // made. A later change keeps that start: while someone else's save is
+  // unconfirmed, typing in another field must not confirm it. Only "Keep my
+  // changes" moves it (`confirmEdits`), and discarding drops the changes.
+  const editedOn = (
+    previous: RouteDraftEdits,
+    next: RouteDraftEdits
+  ): RouteDraftEdits => ({
+    ...next,
+    editedFrom:
+      routeEdited(previous) && previous.editedFrom !== undefined
+        ? previous.editedFrom
+        : route?.updated_at,
+  })
+  // Edits made on another route (the page moved from one route to the next)
+  // do not apply to this one.
+  const currentEdits = editsOf(draftEdits)
   const baseDraft = useMemo<RouteDraft>(
     () =>
       route
@@ -136,16 +222,137 @@ export function NotificationRouteForm() {
             min_severity: route.min_severity,
             max_severity: route.max_severity,
             provider_ids: route.provider_ids,
+            project_filter: route.project_filter,
+            projects: route.projects,
+            sources: route.sources,
           }
         : emptyDraft(),
     [route]
   )
-  const draft = useMemo(
-    () => ({ ...baseDraft, ...draftChanges }),
-    [baseDraft, draftChanges]
+  const draftProjects = applyRouteProjectEdits(
+    baseDraft.projects,
+    currentEdits.projectEdits
   )
+  const draft: RouteDraft = {
+    ...baseDraft,
+    ...currentEdits.changes,
+    provider_ids: applyProviderToggles(
+      baseDraft.provider_ids,
+      currentEdits.providerToggles
+    ),
+    projects: draftProjects,
+    project_filter: routeProjectFilter(
+      baseDraft.project_filter,
+      currentEdits.projectEdits,
+      draftProjects
+    ),
+    sources: applySourceToggles(baseDraft.sources, currentEdits.sourceToggles),
+  }
+  // The route also forwards projects this user cannot access: the server
+  // refuses their save, so the form says so instead of offering one.
+  const partial = Boolean(route?.has_hidden_projects)
+  // Someone else saved the route after this user started changing the form.
+  // Their changes are shown on top of the route as it is now; when that
+  // would forward every project or every type where the saved route does
+  // not, they are asked first, because they never saw that outcome.
+  const stale =
+    isEditing &&
+    routeEdited(currentEdits) &&
+    route !== undefined &&
+    currentEdits.editedFrom !== route.updated_at
+  const filterLifted = routeFilterLifted(stale, baseDraft, draft)
+  // No project is left although the user never chose "All projects".
+  const projectsLeftEmpty = routeProjectsLeftEmpty(baseDraft, draft)
+  // Projects whose saved rows changed under the user's change where one names
+  // the whole project and the other single environments: shown as the user
+  // chose, and not saved until they confirm.
+  const projectConflicts = routeProjectConflicts(
+    baseDraft.projects,
+    currentEdits.projectEdits
+  )
+  // Saving waits for "Keep my changes" or "Discard changes".
+  const held = filterLifted || projectConflicts.length > 0
+  // What the user is told above the form while their changes sit on a route
+  // that is no longer the one they were made on.
+  const heldNotice = [
+    stale
+      ? 'The form shows the route as it is saved now, with your changes on top.'
+      : 'The form shows the projects it still has, with your changes on top.',
+    ...(projectsLeftEmpty
+      ? [
+          'No project you kept is still on the route, so saving would forward every project, which the saved route does not.',
+        ]
+      : filterLifted
+        ? [
+            'Together they would forward every project or every notification type, which the saved route does not. Check the filters before you save.',
+          ]
+        : []),
+    ...(projectConflicts.length > 0
+      ? [
+          `For ${
+            projectConflicts.length === 1
+              ? 'one project'
+              : `${projectConflicts.length} projects`
+          }, the saved route and your choice differ on forwarding the whole project or single environments. The form shows your choice.`,
+        ]
+      : []),
+    ...(held ? [] : ['Check it before you save.']),
+  ]
+  // The user confirms the form as it shows their changes now.
+  const confirmEdits = () =>
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      return {
+        ...edits,
+        editedFrom: route?.updated_at,
+        projectEdits: acceptRouteProjectEdits(
+          baseDraft.projects,
+          edits.projectEdits
+        ),
+      }
+    })
+  const tooManyProjects = draft.projects.length > MAX_ROUTE_PROJECT_ROWS
   const setDraft = (update: (current: RouteDraft) => RouteDraft) => {
-    setDraftChanges((current) => update({ ...baseDraft, ...current }))
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      // Destinations, types and projects change only through their own ticks, below.
+      const {
+        provider_ids: _providerIds,
+        projects: _projects,
+        project_filter: _projectFilter,
+        sources: _sources,
+        ...changes
+      } = applyDraftEdit(baseDraft, edits.changes, update)
+      return editedOn(edits, { ...edits, changes })
+    })
+  }
+  const changeSources = (next: string[]) => {
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      return editedOn(edits, {
+        ...edits,
+        sourceToggles: recordSourceChange(
+          baseDraft.sources,
+          edits.sourceToggles,
+          applySourceToggles(baseDraft.sources, edits.sourceToggles),
+          next
+        ),
+      })
+    })
+  }
+  const changeProjects = (next: NotificationRouteProject[]) => {
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      return editedOn(edits, {
+        ...edits,
+        projectEdits: recordRouteProjectChange(
+          baseDraft.projects,
+          edits.projectEdits,
+          applyRouteProjectEdits(baseDraft.projects, edits.projectEdits),
+          next
+        ),
+      })
+    })
   }
 
   useEffect(() => {
@@ -191,20 +398,38 @@ export function NotificationRouteForm() {
     ...updateNotificationRouteMutation(),
     meta: { errorTitle: 'Failed to update notification route' },
     onSuccess: () => onSaved('Notification route updated'),
+    // A refused save may mean someone else saved the route meanwhile (409):
+    // read it again, so the form shows it with this user's changes on top.
+    // In `onSettled`, not `onError`: an `onError` here would replace the
+    // app's own, which is what tells the user the save failed and why.
+    onSettled: (_saved, error) => {
+      if (error) void refetchRoute()
+    },
   })
 
   const toggleProvider = (providerId: number, checked: boolean) => {
     setFieldErrors((current) => ({ ...current, providers: undefined }))
-    setDraft((current) => ({
-      ...current,
-      provider_ids: checked
-        ? [...current.provider_ids, providerId]
-        : current.provider_ids.filter((candidate) => candidate !== providerId),
-    }))
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      return editedOn(edits, {
+        ...edits,
+        providerToggles: recordProviderToggle(
+          baseDraft.provider_ids,
+          edits.providerToggles,
+          providerId,
+          checked
+        ),
+      })
+    })
   }
 
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (partial || held) return
+    if (tooManyProjects) {
+      scrollToElementId(ROUTE_PROJECT_LIMIT_ERROR_ID)
+      return
+    }
     // Report every missing field at once, each next to its own control.
     const errors: RouteFieldErrors = {}
     if (!draft.name.trim()) {
@@ -237,10 +462,16 @@ export function NotificationRouteForm() {
     if (isEditing) {
       updateMutation.mutate({
         path: { id: routeId },
-        body: draft,
+        // The body is what differs from the route the form shows the
+        // changes on top of; the server refuses it when that route was saved
+        // by someone else since.
+        body: {
+          ...routeUpdateBody(baseDraft, draft),
+          expected_updated_at: route?.updated_at,
+        },
       })
     } else {
-      createMutation.mutate({ body: draft })
+      createMutation.mutate({ body: routeCreateBody(draft) })
     }
   }
 
@@ -296,13 +527,59 @@ export function NotificationRouteForm() {
                 ? 'Edit notification route'
                 : 'Create notification route'
             }
-            description="Match a severity range to one or more notification destinations. Routes apply to all projects."
+            description="Match a severity range, and optionally projects and notification types, to one or more destinations."
             actions={
               isEditing && route ? (
                 <RouteTestButton routeId={route.id} routeName={route.name} />
               ) : undefined
             }
           />
+          {partial && (
+            <Callout
+              tone="warning"
+              title={
+                route?.project_filter
+                  ? 'Only part of this route is shown'
+                  : 'You cannot save this route'
+              }
+            >
+              {route?.project_filter
+                ? 'It also forwards projects you cannot access, so you cannot save it.'
+                : 'It forwards every project, and your access is limited to some of them.'}
+            </Callout>
+          )}
+          {(stale || held) && (
+            <Callout
+              tone="warning"
+              title={
+                stale
+                  ? 'This route was changed while you were editing'
+                  : 'The projects of this route changed while you were editing'
+              }
+            >
+              <p>{heldNotice.join(' ')}</p>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Save the route as the form shows it now"
+                  onClick={confirmEdits}
+                >
+                  Keep my changes
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Drop your changes and show the saved route"
+                  onClick={() => setDraftEdits(noRouteEdits(routeId))}
+                >
+                  Discard changes
+                </Button>
+              </div>
+            </Callout>
+          )}
           {routeError && route && (
             <ReadFailure
               resource="Notification route"
@@ -422,6 +699,17 @@ export function NotificationRouteForm() {
                     {severityRangeLabel(draft.min_severity, draft.max_severity)}
                   </Badge>
                 </div>
+
+                <RouteFilterFields
+                  projects={draft.projects}
+                  sources={draft.sources}
+                  projectsDeleted={
+                    draft.project_filter && draft.projects.length === 0
+                  }
+                  disabled={isLoading}
+                  onProjectsChange={changeProjects}
+                  onSourcesChange={changeSources}
+                />
 
                 <div className="order-first space-y-3">
                   <div>
@@ -583,7 +871,9 @@ export function NotificationRouteForm() {
                 <Button
                   type="submit"
                   className="sm:min-w-36"
-                  disabled={isLoading || isSaving}
+                  disabled={
+                    isLoading || isSaving || partial || held || tooManyProjects
+                  }
                 >
                   {isSaving ? 'Saving…' : isEditing ? 'Save' : 'Create route'}
                 </Button>

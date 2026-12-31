@@ -4,11 +4,11 @@
 //! The `external_url` Temps Cloud supplies to a control plane it hosts
 //! (ADR-045 Amendment 3): when it is written, and how a settings save treats it.
 
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, QuerySelect, Set, TransactionTrait};
+use sea_orm::{EntityTrait, QuerySelect, TransactionTrait};
 use temps_entities::settings;
 
 use super::{ConfigService, ConfigServiceError};
+use crate::settings_guard::store_settings_document;
 use crate::AppSettings;
 
 /// What Temps Cloud supplied is recorded by
@@ -155,22 +155,7 @@ impl ConfigService {
             "external_url".to_string(),
             serde_json::Value::String(url.to_string()),
         );
-        let now = Utc::now();
-        if let Some(model) = existing {
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(document),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        store_settings_document(&transaction, existing, document).await?;
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(CloudExternalUrl::Applied { previous: current })
@@ -263,7 +248,7 @@ mod tests {
     /// Every kind of hostname claim is checked, under the lock claims take.
     #[tokio::test]
     async fn a_cloud_external_url_never_takes_a_hostname_in_use() {
-        let now = Utc::now();
+        let now = chrono::Utc::now();
         let free = Vec::<temps_entities::status_page_domains::Model>::new;
         let route = temps_entities::custom_routes::Model {
             id: 1,

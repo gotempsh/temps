@@ -142,7 +142,7 @@ export class KV {
    */
   async expire(key: string, seconds: number): Promise<number> {
     const response = await this.request<ExpireResponse>('expire', { key, seconds });
-    return response.result;
+    return response.success ? 1 : 0;
   }
 
   /**

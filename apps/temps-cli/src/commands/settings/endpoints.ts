@@ -62,6 +62,7 @@ export function registerSettingsEndpoints(program: Command): void {
       role_claim: 'string',
       scopes: 'string',
       template: 'string',
+      confirm_privileged_roles: { kind: 'bool', help: "A sign-in never gains admin access by itself: a privileged role from its claims waits for an administrator, and it links to an existing admin account only once that account allows it (defaults true)" },
       trust_idp_email: { kind: 'bool', help: "Defaults false" },
     },
   })
@@ -81,7 +82,7 @@ export function registerSettingsEndpoints(program: Command): void {
 
   endpoint(group, updateOidcProvider, {
     name: "oidc update-provider",
-    description: "Update oidc provider",
+    description: "Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users",
     path: { provider_id: 'int' },
     body: {
       client_id: 'string',
@@ -95,7 +96,9 @@ export function registerSettingsEndpoints(program: Command): void {
       role_claim: 'string',
       scopes: 'string',
       template: 'string',
+      confirm_privileged_roles: 'bool',
       trust_idp_email: 'bool',
+      unlink_users: { kind: 'bool', help: "Accept that this change unlinks and signs out every linked user, who link again at their next sign-in. Administrators of a provider that confirms admin access link again only once they or another administrator allow it" },
     },
   })
 

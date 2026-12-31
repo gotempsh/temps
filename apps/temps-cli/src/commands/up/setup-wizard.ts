@@ -44,7 +44,9 @@ import {
 } from '../../api/sdk.gen.js'
 import type { RepositoryResponse } from '../../api/types.gen.js'
 import { config } from '../../config/store.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
 import { deployLocalImage } from '../deploy/deploy-local-image.js'
 import { deployStatic } from '../deploy/deploy-static.js'
 import { existsSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -61,6 +63,8 @@ interface SetupWizardOptions {
   /** Directory to upload as the static bundle (defaults to auto-detected). */
   staticDir?: string
   noServices?: boolean
+  /** False to return once the first deployment is started. */
+  wait?: boolean
   yes?: boolean
 }
 
@@ -261,7 +265,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
       if (switchToManual) {
         isGitBased = false
       } else {
-        info('Setup cancelled. Set up a git provider first:')
+        cancelled('Setup cancelled. Set up a git provider first:')
         info(`  ${colors.muted('temps providers add')}`)
         return null
       }
@@ -408,6 +412,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
       await deployStatic({
         path: staticDir,
         project: project.slug,
+        wait: options.wait,
         yes: true,
       })
     } catch {
@@ -437,36 +442,42 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         info(pipelineData.message ?? 'Pipeline started')
         newline()
 
-        // Wait for deployment to start and get the deployment ID
-        let deploymentId: number | null = null
-        for (let attempt = 0; attempt < 30; attempt++) {
-          const { data: lastDeployment } = await getLastDeployment({
-            client,
-            path: { id: project.id },
-          })
-          const deployment = lastDeployment?.deployment
-
-          if (deployment?.id) {
-            deploymentId = deployment.id
-            break
-          }
-
-          await new Promise((resolve) => setTimeout(resolve, 2000))
+        if (options.wait === false) {
+          info('Deployment running in background')
+          info(`Check status: ${colors.muted('bunx @temps-sdk/cli status')}`)
+          return { projectSlug: project.slug, projectId: project.id, isGitBased }
         }
 
-        if (deploymentId) {
+        // The project is new, so its first deployment is the one just triggered.
+        const started = await waitForTriggeredDeployment(
+          async () => {
+            const { data: last, error, response } = await getLastDeployment({
+              client,
+              path: { id: project.id },
+            })
+            return { deployments: last?.deployment ? [last.deployment] : [], error, status: response?.status }
+          },
+          { afterId: 0, maxAttempts: 30 },
+        )
+
+        if (started.ok) {
           // Use the rich deployment watcher TUI
           const result = await watchDeployment({
             projectId: project.id,
-            deploymentId,
+            deploymentId: started.deploymentId,
             timeoutSecs: 600,
             projectName: project.slug,
           })
 
-          if (!result.success) {
-            process.exitCode = 1
-          }
+          markDeploymentResult(result)
         } else {
+          if (started.error === 'fetch_failed') {
+            markFailed(EXIT_OUTCOME_UNKNOWN)
+            warning('The deployment was started, but its status could not be read')
+            info(`Error: ${getErrorMessage(started.cause)}`)
+          } else {
+            failure('Could not locate the deployment to track')
+          }
           info(`Watch progress: ${colors.muted(`temps logs -p ${project.slug}`)}`)
           info(`Check status:   ${colors.muted(`temps status`)}`)
         }
@@ -502,7 +513,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         })
 
         if (dockerfileError || !dockerfileData) {
-          warning('Could not generate Dockerfile from preset')
+          failure('Could not generate Dockerfile from preset')
           info('Create a Dockerfile manually or run:')
           info(`  ${colors.muted(`temps deploy:local-image -p ${project.slug}`)}`)
           newline()
@@ -536,11 +547,12 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         project: project.slug,
         dockerfile: dockerfilePath,
         buildArg: buildArgsList,
+        wait: options.wait,
         yes: true,
       })
     } catch {
       newline()
-      warning('Automatic build failed. You can deploy manually:')
+      failure('Automatic build failed. You can deploy manually:')
       info(`  ${colors.muted(`temps deploy:local-image -p ${project.slug}`)}`)
       newline()
       info('For automatic deploys, connect a git repository:')

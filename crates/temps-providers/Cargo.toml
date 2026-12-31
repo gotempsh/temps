@@ -13,11 +13,13 @@ homepage.workspace = true
 
 [dependencies]
 temps-docker-util = { path = "../temps-docker-util" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-auth = { path = "../temps-auth" }
 temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
 temps-service-protocol = { path = "../temps-service-protocol" }
 temps-entities = { path = "../temps-entities" }
+temps-host-policy = { path = "../temps-host-policy" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }
 temps-providers-core = { path = "../temps-providers-core" }
 temps-providers-postgres = { path = "../temps-providers-postgres" }
@@ -30,6 +32,7 @@ temps-node-dns = { path = "../temps-node-dns" }
 temps-network = { path = "../temps-network" }
 temps-metrics = { path = "../temps-metrics" }
 temps-alarms = { path = "../temps-alarms" }
+temps-workload = { path = "../temps-workload" }
 temps-workload-docker = { path = "../temps-workload-docker" }
 serde = { workspace = true }
 tokio = { workspace = true }
@@ -69,6 +72,8 @@ temps-test-containers = { path = "../temps-test-containers" }
 anyhow = { workspace = true }
 temps-providers-core = { path = "../temps-providers-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
+# The permissions of the fixed project roles, for the access tests.
+temps-teams = { path = "../temps-teams" }
 tracing-subscriber = { workspace = true }
 # Paused-clock tests (`start_paused`, `time::advance`).
 tokio = { workspace = true, features = ["test-util"] }
@@ -82,6 +87,9 @@ temps-migrations = { path = "../temps-migrations" }
 temps-nodes = { path = "../temps-nodes" }
 # Router-level 401 tests (`ServiceExt::oneshot`).
 tower = { workspace = true }
+# A fake worker the manager reaches as it does a real one: over mTLS.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

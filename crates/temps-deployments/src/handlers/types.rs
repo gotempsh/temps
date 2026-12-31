@@ -83,6 +83,9 @@ pub struct AppState {
     /// node) -- challenges with MFA step-up when the acting user has one
     /// enrolled. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// Holds a deployment to a protected environment for a second person's
+    /// approval while approvals are on (ADR-136).
+    pub approval_gate: temps_auth::ApprovalGate,
 }
 
 use crate::services::types::Deployment;
@@ -312,6 +315,16 @@ pub struct DeploymentResponse {
     /// was not checked.
     #[serde(default)]
     pub image_user: Option<String>,
+    /// The registry image this deployment runs, by digest
+    /// (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+    /// was looked up once; restarts, replicas, other nodes, rollbacks and
+    /// promotions all use this. `null` for an image built or uploaded here,
+    /// until the image is pulled, and for deployments older than the field.
+    #[serde(default)]
+    pub resolved_image: Option<String>,
+    /// The digest part of `resolved_image` (`sha256:…`).
+    #[serde(default)]
+    pub image_digest: Option<String>,
 }
 
 // Add new struct for environment info in response
@@ -323,9 +336,17 @@ pub struct DeploymentEnvironmentResponse {
     /// Best first: the primary address (ADR 068 D4) leads when it is known.
     pub domains: Vec<String>,
     /// The environment's primary address as a URL. `null` while it is not
-    /// known, or when nobody can reach the environment.
+    /// known, or when nobody can reach the environment. One that opens only
+    /// on this server's network, or on the computer Temps runs on, is given
+    /// too: `primary_extent` says so.
     #[serde(default)]
     pub primary_url: Option<String>,
+    /// Who can open `primary_url`: `internet`, `network` (this server's
+    /// network, or a private one) or `this_computer` (the computer Temps
+    /// runs on, so a link to it works in no other). `null` without a
+    /// `primary_url`.
+    #[serde(default)]
+    pub primary_extent: Option<temps_core::environment_address::ReachExtent>,
     /// Why nobody can reach the environment; set only when Temps is sure.
     #[serde(default)]
     pub no_address_reason: Option<String>,
@@ -363,6 +384,7 @@ impl DeploymentResponse {
                 slug: deployment.environment.slug,
                 domains: deployment.environment.domains,
                 primary_url: deployment.environment.primary_url,
+                primary_extent: deployment.environment.primary_extent,
                 no_address_reason: deployment.environment.no_address_reason,
                 service_urls: Vec::new(),
             },
@@ -385,6 +407,12 @@ impl DeploymentResponse {
             metadata: deployment.metadata,
             runs_as_root: deployment.runs_as_root,
             image_user: deployment.image_user,
+            image_digest: deployment
+                .resolved_image
+                .as_deref()
+                .and_then(|image| image.rsplit_once('@'))
+                .map(|(_, digest)| digest.to_string()),
+            resolved_image: deployment.resolved_image,
         }
     }
 }
@@ -713,6 +741,8 @@ pub struct DeploymentJobResponse {
     /// Internal workflow configuration is intentionally redacted. It can
     /// contain legacy plaintext secrets or encrypted secret envelopes.
     pub job_config: Option<serde_json::Value>,
+    // `None` for an API key scoped to one environment, see
+    // `for_one_environment`.
     pub outputs: Option<serde_json::Value>,
     pub dependencies: Option<serde_json::Value>,
     pub execution_order: Option<i32>,
@@ -774,6 +804,22 @@ impl From<temps_entities::deployment_jobs::Model> for DeploymentJobResponse {
             outputs: job.outputs,
             dependencies: job.dependencies,
             execution_order: job.execution_order,
+        }
+    }
+}
+
+impl DeploymentJobResponse {
+    /// The job for a caller confined to one environment. A job's outputs
+    /// describe where the image came from (the deployment that built it, the
+    /// nodes that hold it), which can be another environment's, so they are
+    /// left out as a whole rather than by a list of names that can go stale.
+    /// Its texts can name the image, and with it that deployment.
+    pub(crate) fn for_one_environment(self, others: &crate::jobs::OtherDeployments) -> Self {
+        Self {
+            outputs: None,
+            description: self.description.map(|text| others.unnamed_in(&text)),
+            error_message: self.error_message.map(|text| others.unnamed_in(&text)),
+            ..self
         }
     }
 }
@@ -1246,6 +1292,7 @@ mod deployment_response_tests {
                 slug: "production".to_string(),
                 domains: vec!["my-app.example.com".to_string()],
                 primary_url: None,
+                primary_extent: None,
                 no_address_reason: None,
                 reachability_warning: None,
             },
@@ -1267,6 +1314,7 @@ mod deployment_response_tests {
             metadata: None,
             runs_as_root,
             image_user: image_user.map(str::to_string),
+            resolved_image: None,
         }
     }
 
@@ -1282,6 +1330,22 @@ mod deployment_response_tests {
         let json = serde_json::to_value(&non_root).unwrap();
         assert_eq!(json["runs_as_root"], serde_json::json!(false));
         assert_eq!(json["image_user"], serde_json::json!("nodejs"));
+    }
+
+    #[test]
+    fn the_response_names_the_image_and_the_digest_a_deployment_runs() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let pinned = format!("registry.example.com:5000/team/app@{digest}");
+        let mut resolved = deployment(false, None);
+        resolved.resolved_image = Some(pinned.clone());
+        let json =
+            serde_json::to_value(DeploymentResponse::from_service_deployment(resolved)).unwrap();
+        assert_eq!(json["resolved_image"], serde_json::json!(pinned));
+        assert_eq!(json["image_digest"], serde_json::json!(digest));
+
+        let unresolved = DeploymentResponse::from_service_deployment(deployment(false, None));
+        assert_eq!(unresolved.resolved_image, None);
+        assert_eq!(unresolved.image_digest, None);
     }
 
     #[test]

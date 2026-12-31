@@ -49,13 +49,15 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{new as problem_new, Problem};
+use temps_core::retry::RetryConfig;
 use temps_core::{AuditContext, RequestMetadata};
-use thiserror::Error;
 use tracing::{debug, error, warn};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::apikey_service::{ApiKeyServiceError, CreateApiKeyRequest};
-use crate::audit::LoginAudit;
+use crate::audit::{ApiKeyCreatedAudit, ApiKeyDeletedAudit, CliDeviceLoginDeniedAudit, LoginAudit};
+pub use crate::cli_device_service::CliDeviceFlowError;
+use crate::cli_device_service::{load_by_user_code, status, DeviceApproval};
 use crate::permission_guard;
 use crate::permissions::Role;
 use crate::rate_limit::{AuthRateLimitConfig, AuthRateLimiter};
@@ -72,17 +74,9 @@ const MIN_POLL_SPACING_MS: i64 = 750;
 /// several machines behind one NAT) before `/auth/cli/device/poll` answers
 /// `slow_down` without looking the session up.
 const POLL_SESSIONS_PER_IP: u32 = 4;
-/// Lifetime for the API key minted by an approved device-code session.
-const CLI_KEY_TTL_DAYS: i64 = 90;
-/// Audit `login_method` value for device-code approvals.
-const CLI_DEVICE_LOGIN_METHOD: &str = "cli_device";
-
-/// Status strings persisted on the `cli_login_sessions.status` column.
-mod status {
-    pub const PENDING: &str = "pending";
-    pub const APPROVED: &str = "approved";
-    pub const DENIED: &str = "denied";
-}
+/// Audit `login_method` value for device-code approvals. Security
+/// notifications know it, so as not to take an approval for a sign-in.
+const CLI_DEVICE_LOGIN_METHOD: &str = temps_core::security_events::DEVICE_APPROVAL_METHOD;
 
 // ─── Request / response DTOs ────────────────────────────────────────────────
 
@@ -173,34 +167,6 @@ pub struct CliDeviceApproveResponse {
 }
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Error)]
-pub enum CliDeviceFlowError {
-    #[error("Device session for user_code {user_code} not found")]
-    NotFound { user_code: String },
-    #[error("Device session for device_code prefix {device_code_prefix} not found")]
-    NotFoundByDeviceCode { device_code_prefix: String },
-    #[error("Device session {user_code} has already been resolved ({status}); cannot {action}")]
-    AlreadyResolved {
-        user_code: String,
-        status: String,
-        action: String,
-    },
-    #[error("Device session {user_code} has expired")]
-    Expired { user_code: String },
-    #[error("User {user_id} has no role assigned; cannot mint a CLI API key")]
-    NoRoleAssigned { user_id: i32 },
-    #[error("Failed to mint CLI API key for user {user_id}: {reason}")]
-    ApiKeyMintFailed { user_id: i32, reason: String },
-    #[error("Failed to load user {user_id}: {reason}")]
-    UserLoadFailed { user_id: i32, reason: String },
-    #[error("Failed to encrypt CLI session API key for user {user_id}: {reason}")]
-    EncryptionFailed { user_id: i32, reason: String },
-    #[error("Failed to decrypt CLI session API key for session {session_id}: {reason}")]
-    DecryptionFailed { session_id: i32, reason: String },
-    #[error("Database error: {0}")]
-    Database(#[from] sea_orm::DbErr),
-}
 
 impl From<CliDeviceFlowError> for Problem {
     fn from(err: CliDeviceFlowError) -> Self {
@@ -548,75 +514,156 @@ pub async fn cli_device_approve(
         device_label,
         now.timestamp()
     );
-    let expires_at = Some(now + Duration::days(CLI_KEY_TTL_DAYS));
+    let user_id = user.id;
+    // On its own task: dropped between minting the key and resolving the login,
+    // the key would stay active with nobody to use it.
+    let user_code = temps_core::detached_write::run_to_completion(
+        format!("approve device login {}", session.id),
+        async move {
+            let created = state
+                .api_key_service
+                .create_api_key(
+                    user_id,
+                    CreateApiKeyRequest {
+                        allowed_cidrs: None,
+                        project_id: None,
+                        environment_id: None,
+                        name: key_name,
+                        role_type: role_name.clone(),
+                        permissions: None,
+                        // Temps picks this lifetime, not the person signing in: the
+                        // default one, which a lower server-wide maximum shortens
+                        // instead of refusing the sign-in.
+                        expires_at: None,
+                    },
+                )
+                .await
+                .map_err(
+                    |e: ApiKeyServiceError| CliDeviceFlowError::ApiKeyMintFailed {
+                        user_id,
+                        reason: e.to_string(),
+                    },
+                )?;
 
-    let created = state
-        .api_key_service
-        .create_api_key(
-            user.id,
-            CreateApiKeyRequest {
-                project_id: None,
-                environment_id: None,
-                name: key_name,
+            let context = AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.to_string()),
+                user_agent: metadata.user_agent.as_str().to_string(),
+            };
+            // The approval minted an API key carrying the approver's role, so it is
+            // recorded as a key creation too: under the login row alone an
+            // administrator key would appear in the trail as a sign-in. It is
+            // recorded as soon as the key exists, before the steps below that can
+            // still fail and leave the key behind.
+            let key_audit = ApiKeyCreatedAudit {
+                context: context.clone(),
+                owner_user_id: user_id,
+                api_key_id: created.id,
+                api_key_name: created.name.clone(),
+                project_id: created.project_id,
+                environment_id: created.environment_id,
                 role_type: role_name.clone(),
                 permissions: None,
-                expires_at,
-            },
-        )
-        .await
-        .map_err(
-            |e: ApiKeyServiceError| CliDeviceFlowError::ApiKeyMintFailed {
-                user_id: user.id,
-                reason: e.to_string(),
-            },
-        )?;
+                allowed_cidrs: created.allowed_cidrs.clone(),
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
+                error!(
+                    api_key_id = created.id,
+                    "Failed to create CLI device API key audit log: {}", e
+                );
+            }
 
-    // Encrypt the minted API key before persisting it. The column name
-    // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
-    // ciphertext via EncryptionService. A DB read alone (leaked backup,
-    // future SQLi, nosy DBA) no longer yields a usable token.
-    let encrypted_api_key = state
-        .encryption_service
-        .encrypt_string(&created.api_key)
-        .map_err(|e| CliDeviceFlowError::EncryptionFailed {
-            user_id: user.id,
-            reason: e.to_string(),
-        })?;
+            let approved = async {
+                // Encrypt the minted API key before persisting it. The column name
+                // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
+                // ciphertext via EncryptionService. A DB read alone (leaked backup,
+                // future SQLi, nosy DBA) no longer yields a usable token.
+                let encrypted_api_key = state
+                    .encryption_service
+                    .made_by_temps()
+                    .encrypt_string(&created.api_key)
+                    .map_err(|e| CliDeviceFlowError::EncryptionFailed {
+                        user_id,
+                        reason: e.to_string(),
+                    })?;
 
-    // Flip the row to approved and stash the (encrypted) key for the next poll.
-    let session_id = session.id;
-    let update = temps_entities::cli_login_sessions::ActiveModel {
-        id: Set(session_id),
-        status: Set(status::APPROVED.to_string()),
-        user_id: Set(Some(user.id)),
-        api_key_id: Set(Some(created.id)),
-        api_key_plaintext: Set(Some(encrypted_api_key)),
-        approved_at: Set(Some(now)),
-        ..Default::default()
-    };
-    update
-        .update(state.db.as_ref())
-        .await
-        .map_err(CliDeviceFlowError::Database)?;
+                // Flip the row to approved and stash the (encrypted) key for the next poll.
+                let approval = DeviceApproval {
+                    user_id,
+                    api_key_id: created.id,
+                    encrypted_api_key,
+                };
+                state.cli_device_service.approve(&session, approval).await?;
+                Ok::<_, Problem>(())
+            }
+            .await;
+            if let Err(problem) = approved {
+                // Not stored, or the login was refused, approved by another
+                // request or expired since it was read: this key is for nobody.
+                withdraw_minted_key(&state, context, created.id, session.id).await;
+                return Err(problem);
+            }
 
-    // Audit the approval as a login event — same shape as cli_login does.
-    let audit = LoginAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
+            // Audit the approval as a login event — same shape as cli_login does.
+            let audit = LoginAudit {
+                context,
+                success: true,
+                login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
+                pending_step: None,
+                administrator: state.is_administrator_for_audit(user_id).await,
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!("Failed to create CLI device approve audit log: {}", e);
+            }
+
+            Ok::<_, Problem>(session.user_code)
         },
-        success: true,
-        login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create CLI device approve audit log: {}", e);
-    }
+    )
+    .await?;
 
     Ok(Json(CliDeviceApproveResponse {
-        user_code: session.user_code,
+        user_code,
         status: status::APPROVED.to_string(),
     }))
+}
+
+/// Delete the key minted for a login that was not approved after all, and
+/// record it: its creation is in the audit trail already. A database error is
+/// tried again, because nothing else removes the key before it expires or its
+/// owner deletes it.
+async fn withdraw_minted_key(
+    state: &AuthState,
+    context: AuditContext,
+    api_key_id: i32,
+    login_session_id: i32,
+) {
+    let deleted = RetryConfig::default()
+        .with_base_delay(std::time::Duration::from_millis(200))
+        .retry_if(
+            || {
+                state
+                    .api_key_service
+                    .delete_api_key(context.user_id, api_key_id)
+            },
+            |error| matches!(error, ApiKeyServiceError::DatabaseError(_)),
+        )
+        .await;
+    let deleted = match deleted {
+        Ok(deleted) => deleted,
+        Err(e) => {
+            error!(api_key_id, login_session_id, error = %e, "Failed to delete the API key of a CLI login that was not approved; its owner can delete it in their API keys");
+            return;
+        }
+    };
+    let audit = ApiKeyDeletedAudit {
+        context,
+        api_key_id: deleted.id,
+        api_key_name: deleted.name,
+        key_prefix: deleted.key_prefix,
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(api_key_id, login_session_id, error = %e, "Failed to create audit log for a withdrawn CLI login key");
+    }
 }
 
 /// Device-login approval is an interactive consent action. Machine
@@ -663,65 +710,45 @@ async fn require_cli_device_approval(
 pub async fn cli_device_deny(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CliDeviceApproveRequest>,
 ) -> Result<Json<CliDeviceApproveResponse>, Problem> {
-    let _ = auth.require_user().map_err(|msg| {
+    let user = auth.require_user().map_err(|msg| {
         problem_new(StatusCode::FORBIDDEN)
             .with_title("User Required")
             .with_detail(msg)
     })?;
 
-    let session = load_by_user_code(&state.db, &request.user_code).await?;
-    let now = Utc::now();
-
-    if session.expires_at < now {
-        return Err(CliDeviceFlowError::Expired {
-            user_code: session.user_code,
-        }
-        .into());
-    }
-    if session.status != status::PENDING {
-        return Err(CliDeviceFlowError::AlreadyResolved {
-            user_code: session.user_code,
-            status: session.status,
-            action: "deny".to_string(),
-        }
-        .into());
-    }
-
-    let session_id = session.id;
-    let update = temps_entities::cli_login_sessions::ActiveModel {
-        id: Set(session_id),
-        status: Set(status::DENIED.to_string()),
-        denied_at: Set(Some(now)),
-        ..Default::default()
-    };
-    update
-        .update(state.db.as_ref())
-        .await
-        .map_err(CliDeviceFlowError::Database)?;
+    let user_id = user.id;
+    let user_code = temps_core::detached_write::run_to_completion(
+        format!("deny a device login as user {user_id}"),
+        async move {
+            let denied = state.cli_device_service.deny(&request.user_code).await?;
+            let audit = CliDeviceLoginDeniedAudit {
+                context: AuditContext {
+                    user_id,
+                    ip_address: Some(metadata.ip_address.to_string()),
+                    user_agent: metadata.user_agent.as_str().to_string(),
+                },
+                login_session_id: denied.id,
+                client_name: denied.client_name,
+                requested_ip: denied.requested_ip,
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!(login_session_id = denied.id, error = %e, "Failed to create audit log for a denied device login");
+            }
+            Ok::<_, Problem>(denied.user_code)
+        },
+    )
+    .await?;
 
     Ok(Json(CliDeviceApproveResponse {
-        user_code: session.user_code,
+        user_code,
         status: status::DENIED.to_string(),
     }))
 }
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
-
-/// Load a session by `user_code`. Returns NotFound if missing.
-async fn load_by_user_code(
-    db: &Arc<DatabaseConnection>,
-    user_code: &str,
-) -> Result<temps_entities::cli_login_sessions::Model, CliDeviceFlowError> {
-    temps_entities::cli_login_sessions::Entity::find()
-        .filter(temps_entities::cli_login_sessions::Column::UserCode.eq(user_code))
-        .one(db.as_ref())
-        .await?
-        .ok_or_else(|| CliDeviceFlowError::NotFound {
-            user_code: user_code.to_string(),
-        })
-}
 
 /// Deliver the minted key to the CLI exactly once. Reads the ciphertext from
 /// the session row, clears it, decrypts it via EncryptionService, and returns
@@ -923,517 +950,7 @@ fn sanitize_device_label(raw: &str) -> String {
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Duration;
-    use sea_orm::{DatabaseBackend, MockDatabase};
-    use temps_entities::users;
+mod abandoned_poll_tests;
 
-    fn test_user() -> users::Model {
-        let now = Utc::now();
-        users::Model {
-            id: 7,
-            name: "CLI Approver".to_string(),
-            email: "approver@example.com".to_string(),
-            password_hash: None,
-            email_verified: true,
-            email_verification_token: None,
-            email_verification_expires: None,
-            password_reset_token: None,
-            password_reset_expires: None,
-            must_change_password: false,
-            deleted_at: None,
-            mfa_secret: None,
-            mfa_enabled: false,
-            mfa_recovery_codes: None,
-            oidc_subject: None,
-            oidc_provider_id: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    #[test]
-    fn browser_session_required_rejects_machine_credentials() {
-        // require_browser_session is the endpoint's own authorization check,
-        // independent of step-up policy — it must reject every non-session
-        // principal even though require_cli_device_approval (the step-up
-        // layer) now allows machine credentials through by policy.
-        let api_key_auth = crate::AuthContext::new_api_key(
-            test_user(),
-            Some(Role::Admin),
-            None,
-            "automation".to_string(),
-            9,
-        );
-        require_browser_session(&api_key_auth)
-            .expect_err("API keys must not approve device logins");
-
-        let cli_token_auth = crate::AuthContext::new_cli_token(test_user(), Role::Admin);
-        require_browser_session(&cli_token_auth)
-            .expect_err("CLI tokens must not approve device logins");
-
-        let deployment_token_auth = crate::AuthContext::new_deployment_token(
-            1,
-            None,
-            None,
-            2,
-            "deploy-token".to_string(),
-            vec![],
-        );
-        require_browser_session(&deployment_token_auth)
-            .expect_err("deployment tokens must not approve device logins");
-    }
-
-    #[test]
-    fn browser_session_required_allows_session() {
-        let session_auth = crate::AuthContext::new_persisted_session(test_user(), Role::Admin, 11);
-        require_browser_session(&session_auth).expect("browser sessions may approve");
-    }
-
-    #[tokio::test]
-    async fn api_key_bypasses_step_up_for_device_session_approval() {
-        // Machine credentials (API keys, CLI tokens, deployment tokens) skip
-        // step-up entirely rather than being denied — see the doc comment on
-        // DefaultSensitiveActionAuthorizer for the full rationale. This test
-        // verifies that an API key is allowed through (not blocked with
-        // FORBIDDEN) so that automation workflows are not silently broken when
-        // new gated endpoints are added.
-        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
-        let authorizer = crate::DefaultSensitiveActionAuthorizer::new(db);
-        let auth = crate::AuthContext::new_api_key(
-            test_user(),
-            Some(Role::Admin),
-            None,
-            "automation".to_string(),
-            9,
-        );
-
-        require_cli_device_approval(&authorizer, &auth)
-            .await
-            .expect("machine credentials must bypass step-up, not be denied");
-    }
-
-    #[test]
-    fn user_code_is_dashed_eight_plus_dash() {
-        for _ in 0..200 {
-            let c = generate_user_code();
-            assert_eq!(c.len(), 9, "got {:?}", c);
-            assert_eq!(&c[4..5], "-");
-            // No ambiguous characters.
-            for ch in c.chars() {
-                if ch == '-' {
-                    continue;
-                }
-                assert!(
-                    !matches!(ch, '0' | 'O' | '1' | 'I' | 'L'),
-                    "ambiguous char {ch} in {c}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn device_code_is_64_hex_chars() {
-        let c = generate_device_code();
-        assert_eq!(c.len(), 64);
-        assert!(c.chars().all(|ch| ch.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn effective_status_folds_in_expiry() {
-        let past = Utc::now() - Duration::seconds(1);
-        let future = Utc::now() + Duration::hours(1);
-        assert_eq!(effective_status(status::PENDING, past), "expired");
-        assert_eq!(effective_status(status::PENDING, future), status::PENDING);
-        // Already-resolved statuses pass through regardless of expiry.
-        assert_eq!(effective_status(status::APPROVED, past), status::APPROVED);
-        assert_eq!(effective_status(status::DENIED, past), status::DENIED);
-    }
-
-    #[test]
-    fn sanitize_client_name_trims_control_chars_and_bounds_length() {
-        assert_eq!(
-            sanitize_client_name(Some("dviejo-mac.local")).as_deref(),
-            Some("dviejo-mac.local")
-        );
-        assert_eq!(sanitize_client_name(Some("")), None);
-        assert_eq!(sanitize_client_name(None), None);
-        // Control characters are stripped.
-        assert_eq!(
-            sanitize_client_name(Some("host\u{0007}name\u{0000}")).as_deref(),
-            Some("hostname")
-        );
-        // Length is clamped.
-        let long = "x".repeat(500);
-        let cleaned = sanitize_client_name(Some(&long)).unwrap();
-        assert!(cleaned.len() <= 128);
-    }
-
-    #[test]
-    fn cli_device_flow_error_status_codes() {
-        let p: Problem = CliDeviceFlowError::NotFound {
-            user_code: "ABCD-1234".into(),
-        }
-        .into();
-        assert_eq!(p.status_code, StatusCode::NOT_FOUND);
-        assert_eq!(
-            p.body.get("error_code"),
-            Some(&serde_json::json!("CLI_DEVICE_SESSION_NOT_FOUND"))
-        );
-
-        let p: Problem = CliDeviceFlowError::AlreadyResolved {
-            user_code: "ABCD-1234".into(),
-            status: "approved".into(),
-            action: "approve".into(),
-        }
-        .into();
-        assert_eq!(p.status_code, StatusCode::CONFLICT);
-
-        let p: Problem = CliDeviceFlowError::Expired {
-            user_code: "ABCD-1234".into(),
-        }
-        .into();
-        assert_eq!(p.status_code, StatusCode::GONE);
-        assert_eq!(
-            p.body.get("error_code"),
-            Some(&serde_json::json!("CLI_DEVICE_SESSION_EXPIRED"))
-        );
-
-        let p: Problem = CliDeviceFlowError::NoRoleAssigned { user_id: 7 }.into();
-        assert_eq!(p.status_code, StatusCode::FORBIDDEN);
-
-        // Encryption/decryption failures from the 0.1.0 hardening pass —
-        // both must be 500. Returning anything more specific would leak
-        // crypto state to the CLI/browser.
-        let p: Problem = CliDeviceFlowError::EncryptionFailed {
-            user_id: 7,
-            reason: "ciphertext too large".into(),
-        }
-        .into();
-        assert_eq!(p.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-
-        let p: Problem = CliDeviceFlowError::DecryptionFailed {
-            session_id: 42,
-            reason: "tag mismatch".into(),
-        }
-        .into();
-        assert_eq!(p.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[tokio::test]
-    async fn approved_credential_is_claimed_under_an_exclusive_row_lock() {
-        let now = Utc::now();
-        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
-            "test-master-key-for-cli-device-delivery",
-        ));
-        let plaintext = "tk_abcdefghijklmnopqrstuvwxyz0123456789abcd";
-        let ciphertext = encryption_service
-            .encrypt_string(plaintext)
-            .expect("encrypt test credential");
-        let session = temps_entities::cli_login_sessions::Model {
-            id: 42,
-            device_code: "device-code".to_string(),
-            user_code: "ABCD-1234".to_string(),
-            status: status::APPROVED.to_string(),
-            user_id: Some(7),
-            api_key_id: Some(9),
-            api_key_plaintext: Some(ciphertext),
-            client_name: Some("test-client".to_string()),
-            requested_ip: Some("127.0.0.1".to_string()),
-            expires_at: now + Duration::minutes(5),
-            last_polled_at: None,
-            approved_at: Some(now),
-            denied_at: None,
-            created_at: now,
-            updated_at: now,
-        };
-        let api_key = temps_entities::api_keys::Model {
-            project_id: None,
-            environment_id: None,
-            bundle_id: None,
-            id: 9,
-            name: "CLI login".to_string(),
-            key_hash: "hash".to_string(),
-            key_prefix: "tk_abcde".to_string(),
-            user_id: 7,
-            created_by_user_id: None,
-            role_type: "admin".to_string(),
-            permissions: None,
-            is_active: true,
-            expires_at: Some(now + Duration::days(90)),
-            last_used_at: None,
-            created_at: now,
-            updated_at: now,
-            service_id: None,
-        };
-        let mut consumed_session = session.clone();
-        consumed_session.api_key_plaintext = None;
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![session.clone()]])
-                .append_query_results([vec![consumed_session]])
-                .append_query_results([vec![test_user()]])
-                .append_query_results([vec![api_key]])
-                .into_connection(),
-        );
-
-        let Json(response) = deliver_approved(&db, &encryption_service, session)
-            .await
-            .expect("deliver approved credential");
-        assert!(matches!(
-            response,
-            CliDevicePollResponse::Approved { api_key, .. } if api_key == plaintext
-        ));
-
-        let db = Arc::try_unwrap(db).expect("release mock database");
-        let log = db.into_transaction_log();
-        assert_eq!(log.len(), 1, "credential claim must use one transaction");
-        let statements = log[0].statements();
-        assert!(
-            statements
-                .iter()
-                .any(|statement| statement.sql.contains("FOR UPDATE")),
-            "credential claim must lock the device session row"
-        );
-        assert!(statements.iter().any(|statement| {
-            statement.sql.starts_with("UPDATE \"cli_login_sessions\"")
-                && statement.sql.contains("api_key_plaintext")
-        }));
-    }
-
-    /// Regression test for the 0.1.0 hardening pass.
-    ///
-    /// Before the fix, the CLI device flow stored the freshly-minted API
-    /// key as plaintext in `cli_login_sessions.api_key_plaintext`. A
-    /// snapshot of the DB (leaked backup, future SQLi, nosy DBA) would
-    /// yield directly-usable API tokens.
-    ///
-    /// The fix is: encrypt with `EncryptionService` before persisting,
-    /// decrypt only when delivering to the polling CLI. This test pins
-    /// the round-trip invariant AND asserts that the ciphertext does NOT
-    /// contain the plaintext token — so a future refactor can't
-    /// accidentally regress to plaintext storage.
-    #[test]
-    fn api_key_encryption_round_trips_and_hides_plaintext() {
-        let svc = temps_core::EncryptionService::new_from_password(
-            "test-master-key-for-cli-device-blocker-tests",
-        );
-        // Realistic-shaped API key (40-char `tk_` prefix is the production
-        // format — see apikey_service.rs).
-        let plaintext = "tk_abcdefghijklmnopqrstuvwxyz0123456789abcd";
-
-        let ciphertext = svc.encrypt_string(plaintext).expect("encrypt");
-        assert_ne!(
-            ciphertext, plaintext,
-            "ciphertext must differ from plaintext"
-        );
-        assert!(
-            !ciphertext.contains(plaintext),
-            "ciphertext must not contain the plaintext substring; got {ciphertext:?}"
-        );
-        // Crude entropy check: AES-256-GCM + base64 produces a
-        // non-trivially longer output. If somebody silently swaps
-        // EncryptionService for a no-op shim, the length collapses.
-        assert!(
-            ciphertext.len() >= plaintext.len() + 16,
-            "ciphertext suspiciously short: {} vs {}",
-            ciphertext.len(),
-            plaintext.len()
-        );
-
-        let decrypted = svc.decrypt_string(&ciphertext).expect("decrypt");
-        assert_eq!(decrypted, plaintext, "round-trip must be lossless");
-    }
-
-    /// Pins the AES-GCM authentication property: a tampered ciphertext
-    /// must NOT decrypt to anything. Important because the CLI flow
-    /// trusts whatever it reads back from the DB — if a DBA flipped a
-    /// byte, we must fail closed rather than hand the CLI a corrupted
-    /// "token".
-    #[test]
-    fn api_key_ciphertext_is_aead_authenticated() {
-        let svc = temps_core::EncryptionService::new_from_password(
-            "test-master-key-for-cli-device-blocker-tests",
-        );
-        let plaintext = "tk_abcdefghijklmnopqrstuvwxyz0123456789abcd";
-        let mut ciphertext = svc.encrypt_string(plaintext).expect("encrypt");
-        // Flip a character somewhere past the IV/nonce prefix.
-        let mid = ciphertext.len() / 2;
-        let orig = ciphertext.chars().nth(mid).unwrap();
-        let replacement = if orig == 'A' { 'B' } else { 'A' };
-        ciphertext.replace_range(mid..mid + 1, &replacement.to_string());
-
-        let result = svc.decrypt_string(&ciphertext);
-        assert!(
-            result.is_err(),
-            "tampered ciphertext must NOT decrypt, got Ok({:?})",
-            result.ok()
-        );
-    }
-
-    /// End-to-end over the production auth middleware and routes: an admin's
-    /// `temps login` (device flow) key and a hand-minted admin key must both
-    /// stop working as admin once the owner is demoted, while a key that
-    /// never exceeded the owner keeps working and CLI logout still revokes.
-    mod owner_demotion_http {
-        use super::*;
-        use crate::http_test_support::{auth_state, insert_user, router, send, session_cookie};
-        use temps_entities::types::RoleType;
-        use temps_test_utils::TestDatabase;
-
-        #[tokio::test]
-        async fn admin_and_cli_device_keys_lose_admin_access_after_demotion() {
-            let test_db = match TestDatabase::with_migrations().await {
-                Ok(db) => db,
-                Err(error)
-                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-                {
-                    println!("Docker not available, skipping test: {error}");
-                    return;
-                }
-                Err(error) => panic!("test database setup failed: {error}"),
-            };
-            let db = test_db.db.clone();
-            let state = auth_state(db.clone());
-            let app = router(state.clone(), db.clone());
-
-            state.user_service.initialize_roles().await.unwrap();
-            let actor =
-                insert_user(&db, &format!("actor-{}@example.com", uuid::Uuid::new_v4())).await;
-            let owner =
-                insert_user(&db, &format!("owner-{}@example.com", uuid::Uuid::new_v4())).await;
-            for (user_id, role) in [
-                (actor.id, RoleType::Admin),
-                (owner.id, RoleType::Admin),
-                (owner.id, RoleType::User),
-            ] {
-                state
-                    .user_service
-                    .assign_role_by_type(user_id, role)
-                    .await
-                    .unwrap();
-            }
-            let actor_cookie = session_cookie(&state, actor.id).await;
-            let owner_cookie = session_cookie(&state, owner.id).await;
-
-            // `temps login`: start, approve in the browser session, poll.
-            let (status, started) = send(
-                &app,
-                "POST",
-                "/auth/cli/device/start",
-                None,
-                Some(serde_json::json!({ "client_name": "test-host" })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "device start: {started}");
-            let (status, approved) = send(
-                &app,
-                "POST",
-                "/auth/cli/device/approve",
-                Some(("cookie", &owner_cookie)),
-                Some(serde_json::json!({ "user_code": started["user_code"] })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "device approve: {approved}");
-            let (status, polled) = send(
-                &app,
-                "POST",
-                "/auth/cli/device/poll",
-                None,
-                Some(serde_json::json!({ "device_code": started["device_code"] })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "device poll: {polled}");
-            assert_eq!(polled["status"], "approved");
-            assert_eq!(polled["role"], "admin");
-            let cli_key = format!("Bearer {}", polled["api_key"].as_str().unwrap());
-
-            let mint = |name: &str, role: &str| CreateApiKeyRequest {
-                project_id: None,
-                environment_id: None,
-                name: name.to_string(),
-                role_type: role.to_string(),
-                permissions: None,
-                expires_at: None,
-            };
-            let admin_key = format!(
-                "Bearer {}",
-                state
-                    .api_key_service
-                    .create_api_key(owner.id, mint("admin-key", "admin"))
-                    .await
-                    .unwrap()
-                    .api_key
-            );
-            let user_key = format!(
-                "Bearer {}",
-                state
-                    .api_key_service
-                    .create_api_key(owner.id, mint("user-key", "user"))
-                    .await
-                    .unwrap()
-                    .api_key
-            );
-
-            // Admin-only listing works for both admin-role keys before demotion.
-            for key in [&cli_key, &admin_key] {
-                let (status, body) =
-                    send(&app, "GET", "/users", Some(("authorization", key)), None).await;
-                assert_eq!(status, StatusCode::OK, "before demotion: {body}");
-            }
-
-            let (status, body) = send(
-                &app,
-                "DELETE",
-                &format!("/users/{}/roles/admin", owner.id),
-                Some(("cookie", &actor_cookie)),
-                None,
-            )
-            .await;
-            assert!(status.is_success(), "demotion failed: {status} {body}");
-
-            for key in [&cli_key, &admin_key] {
-                let (status, body) =
-                    send(&app, "GET", "/users", Some(("authorization", key)), None).await;
-                assert_eq!(
-                    status,
-                    StatusCode::FORBIDDEN,
-                    "a demoted owner's admin key must lose admin access: {body}"
-                );
-            }
-
-            // The key that never exceeded the owner is unaffected, and every
-            // key still authenticates as the owner.
-            for key in [&user_key, &cli_key, &admin_key] {
-                let (status, body) =
-                    send(&app, "GET", "/user/me", Some(("authorization", key)), None).await;
-                assert_eq!(
-                    status,
-                    StatusCode::OK,
-                    "key must still authenticate: {body}"
-                );
-            }
-
-            // `temps logout` still revokes the (now capped) CLI key.
-            let (status, body) = send(
-                &app,
-                "POST",
-                "/auth/cli/logout",
-                Some(("authorization", &cli_key)),
-                None,
-            )
-            .await;
-            assert!(status.is_success(), "cli logout: {status} {body}");
-            let (status, _) = send(
-                &app,
-                "GET",
-                "/user/me",
-                Some(("authorization", &cli_key)),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED);
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

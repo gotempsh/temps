@@ -56,6 +56,18 @@ pub enum NetworkPolicyError {
     #[error("Stored network policy profile for {subject} is invalid: {reason}")]
     InvalidStoredProfile { subject: String, reason: String },
 
+    #[error("Environment {environment_id} not found in project {project_id}")]
+    EnvironmentNotFound {
+        project_id: i32,
+        environment_id: i32,
+    },
+
+    #[error("Stored network policy setting '{column}' is invalid: {reason}")]
+    InvalidStoredSettings {
+        column: &'static str,
+        reason: String,
+    },
+
     #[error("Network policy database operation '{operation}' failed: {source}")]
     Database {
         operation: &'static str,

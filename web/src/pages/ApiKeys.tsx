@@ -22,7 +22,10 @@ import {
   type ApiKeyListResponse,
   type ApiKeyResponse,
 } from '@/api/client'
-import { listApiKeysOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getCredentialLimitsOptions,
+  listApiKeysOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import {
   invalidateApiKeyQueries,
   keyChangeWasSaved,
@@ -119,6 +122,9 @@ export default function ApiKeys() {
     placeholderData: keepPreviousData,
   })
   const { data: apiKeysData, isLoading } = apiKeysQuery
+  // Only for the wording of the "not used" note; the list marks the keys
+  // itself, so the table reads the same when this cannot be read.
+  const { data: limits } = useQuery(getCredentialLimitsOptions())
 
   // The last page that loaded. When a request for another page fails, react-
   // query drops the placeholder, so the cards and pager keep this response
@@ -231,6 +237,7 @@ export default function ApiKeys() {
             apiKeys={apiKeys}
             total={listData?.total}
             expiringSoonDays={listData?.summary.expiring_soon_days}
+            unusedWarningDays={limits?.unused_warning_days}
             pagination={
               total > API_KEYS_PAGE_SIZE_OPTIONS[0]
                 ? {

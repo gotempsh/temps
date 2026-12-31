@@ -60,6 +60,7 @@ function SetupStep({
  */
 export function EmailGetStarted() {
   const { providers, domains, stats } = useEmailSetupInput()
+  const isAdmin = useIsInstanceAdmin()
 
   if (!providers.data || !domains.data || !stats.data) return null
 
@@ -67,6 +68,7 @@ export function EmailGetStarted() {
     providers: providers.data,
     domains: domains.data,
     stats: stats.data,
+    isAdmin,
   })
   const current = steps.findIndex((step) => !step.done)
   if (current === -1) return null

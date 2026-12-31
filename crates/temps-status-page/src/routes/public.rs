@@ -10,7 +10,9 @@
 //! - read only the in-memory [`StatusSnapshotCache`]: no database access, no
 //!   probes, no work proportional to anything a caller controls;
 //! - answer every slug that is not a published page — unknown, malformed,
-//!   unpublished, deleted, rotated — with byte-identical 404s;
+//!   unpublished, deleted, rotated — with byte-identical 404s, and all of
+//!   them, published ones included, with the same 503 while a process that
+//!   just started has not read the pages yet;
 //! - are rate-limited per client IP with a global ceiling.
 
 use std::collections::HashMap;
@@ -34,7 +36,7 @@ use crate::services::page_access::{PageAccessService, UnlockOutcome};
 use crate::services::public_pages::feed::ATOM_CONTENT_TYPE;
 use crate::services::public_pages::render::render_unlock_page;
 use crate::services::public_pages::{
-    is_well_formed_slug, render::NOT_FOUND_HTML, PublicStatusPageResponse, StatusSnapshotCache,
+    render::NOT_FOUND_HTML, PageMiss, PublicStatusPageResponse, StatusSnapshotCache,
 };
 
 /// Requests per client IP per window.
@@ -238,6 +240,49 @@ impl PublicStatusState {
 /// cookie (`application/problem+json`).
 pub const LOCKED_JSON: &str = r#"{"type":"about:blank","title":"Status Page Protected","status":401,"detail":"This status page needs a password. Open it in a browser and enter the password to read it."}"#;
 
+/// Body of the HTML answer while the pages have not been read yet.
+const NOT_LOADED_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"robots\" content=\"noindex,nofollow\"><title>Status page is starting</title></head>\
+<body style=\"font-family:system-ui,sans-serif;max-width:640px;margin:80px auto;padding:0 20px\">\
+<h1>Status page is starting</h1><p>This server has just started and is still loading its status \
+pages. Try again in a few seconds.</p></body></html>";
+
+/// The same for the JSON routes (`application/problem+json`).
+const NOT_LOADED_JSON: &str = r#"{"type":"about:blank","title":"Status Page Not Loaded","status":503,"detail":"This server has just started and is still loading its status pages. Try again in a few seconds."}"#;
+
+/// `Retry-After` of both, in seconds.
+const NOT_LOADED_RETRY_AFTER: &str = "3";
+
+/// The answer for a page that is not served, without the security headers.
+pub(super) fn missing(miss: PageMiss, json: bool) -> Response {
+    let content_type = if json {
+        "application/problem+json"
+    } else {
+        "text/html; charset=utf-8"
+    };
+    match miss {
+        PageMiss::NotFound => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, content_type)],
+            if json { NOT_FOUND_JSON } else { NOT_FOUND_HTML },
+        )
+            .into_response(),
+        PageMiss::NotLoaded => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::RETRY_AFTER, NOT_LOADED_RETRY_AFTER),
+            ],
+            if json {
+                NOT_LOADED_JSON
+            } else {
+                NOT_LOADED_HTML
+            },
+        )
+            .into_response(),
+    }
+}
+
 /// Largest unlock form body.
 pub const MAX_UNLOCK_FORM_BYTES: usize = 4 * 1024;
 
@@ -323,6 +368,7 @@ async fn rate_limit(
         (status = 401, description = "The page is password-protected: the password form", content_type = "text/html"),
         (status = 404, description = "No published status page at this URL"),
         (status = 429, description = "Rate limited"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -334,26 +380,17 @@ pub async fn get_public_status_page(
     // A slug that does not even decode gets the same 404 as any other miss.
     let slug = slug.map(|Path(slug)| slug).unwrap_or_default();
     let host = custom_host(&headers);
-    let snapshot = is_well_formed_slug(&slug)
-        .then(|| state.cache.get(&slug))
-        .flatten()
-        .filter(|snapshot| snapshot.serves_host(host.as_deref()));
-    let mut response = match snapshot {
-        Some(snapshot) if !state.access.allows(&snapshot, &headers) => {
+    let mut response = match state.cache.find(&slug, host.as_deref()).await {
+        Ok(snapshot) if !state.access.allows(&snapshot, &headers) => {
             return locked_page(snapshot.locked_html_for(host.as_deref()));
         }
-        Some(snapshot) => (
+        Ok(snapshot) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             snapshot.html_for(host.as_deref()),
         )
             .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            NOT_FOUND_HTML,
-        )
-            .into_response(),
+        Err(miss) => missing(miss, false),
     };
     harden(&mut response);
     response
@@ -369,6 +406,7 @@ pub async fn get_public_status_page(
         (status = 401, description = "The page is password-protected and not unlocked"),
         (status = 404, description = "No published status page at this URL"),
         (status = 429, description = "Rate limited"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -378,12 +416,9 @@ pub async fn get_public_status_page_json(
     slug: Result<Path<String>, PathRejection>,
 ) -> Response {
     let slug = slug.map(|Path(slug)| slug).unwrap_or_default();
-    let snapshot = is_well_formed_slug(&slug)
-        .then(|| state.cache.get(&slug))
-        .flatten()
-        .filter(|snapshot| snapshot.serves_host(custom_host(&headers).as_deref()));
-    let mut response = match snapshot {
-        Some(snapshot) if !state.access.allows(&snapshot, &headers) => {
+    let host = custom_host(&headers);
+    let mut response = match state.cache.find(&slug, host.as_deref()).await {
+        Ok(snapshot) if !state.access.allows(&snapshot, &headers) => {
             let mut response = (
                 StatusCode::UNAUTHORIZED,
                 [(header::CONTENT_TYPE, "application/problem+json")],
@@ -394,7 +429,7 @@ pub async fn get_public_status_page_json(
             return response;
         }
         // A protected page's data is not offered to other origins.
-        Some(snapshot) if snapshot.gate().is_some() => {
+        Ok(snapshot) if snapshot.gate().is_some() => {
             let mut response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -404,18 +439,13 @@ pub async fn get_public_status_page_json(
             harden(&mut response);
             return response;
         }
-        Some(snapshot) => (
+        Ok(snapshot) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             snapshot.json.clone(),
         )
             .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/problem+json")],
-            NOT_FOUND_JSON,
-        )
-            .into_response(),
+        Err(miss) => missing(miss, true),
     };
     harden(&mut response);
     // Public, credential-free data: any origin may read it (status widgets).
@@ -440,6 +470,7 @@ pub async fn get_public_status_page_json(
         (status = 200, description = "Atom feed of the page's public updates", content_type = "application/atom+xml"),
         (status = 404, description = "No published status page at this URL"),
         (status = 429, description = "Rate limited"),
+        (status = 503, description = "The server has just started and has not loaded its status pages yet; retry"),
     ),
     tag = "Status Page"
 )]
@@ -450,24 +481,23 @@ pub async fn get_public_status_page_feed(
 ) -> Response {
     let slug = slug.map(|Path(slug)| slug).unwrap_or_default();
     let host = custom_host(&headers);
-    let snapshot = is_well_formed_slug(&slug)
-        .then(|| state.cache.get(&slug))
-        .flatten()
-        .filter(|snapshot| snapshot.serves_host(host.as_deref()))
-        .filter(|snapshot| snapshot.gate().is_none());
+    let snapshot =
+        state
+            .cache
+            .find(&slug, host.as_deref())
+            .await
+            .and_then(|snapshot| match snapshot.gate() {
+                None => Ok(snapshot),
+                Some(_) => Err(PageMiss::NotFound),
+            });
     let mut response = match snapshot {
-        Some(snapshot) => (
+        Ok(snapshot) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, ATOM_CONTENT_TYPE)],
             snapshot.feed_for(host.as_deref()),
         )
             .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            NOT_FOUND_HTML,
-        )
-            .into_response(),
+        Err(miss) => missing(miss, false),
     };
     harden(&mut response);
     response
@@ -489,7 +519,7 @@ pub async fn get_public_status_page_feed(
         (status = 401, description = "Wrong password: the form again", content_type = "text/html"),
         (status = 404, description = "No published status page at this URL"),
         (status = 429, description = "Too many wrong passwords from this client", content_type = "text/html"),
-        (status = 503, description = "Too many unlocks at once; retry", content_type = "text/html"),
+        (status = 503, description = "Too many unlocks at once, or the status pages are not loaded yet; retry", content_type = "text/html"),
     ),
     tag = "Status Page"
 )]
@@ -507,19 +537,13 @@ pub async fn unlock_public_status_page(
         .map(|info| info.0);
     let form = axum::Form::<UnlockForm>::from_request(request, &()).await;
     let host = custom_host(&headers);
-    let Some(snapshot) = is_well_formed_slug(&slug)
-        .then(|| state.cache.get(&slug))
-        .flatten()
-        .filter(|snapshot| snapshot.serves_host(host.as_deref()))
-    else {
-        let mut response = (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            NOT_FOUND_HTML,
-        )
-            .into_response();
-        harden(&mut response);
-        return response;
+    let snapshot = match state.cache.find(&slug, host.as_deref()).await {
+        Ok(snapshot) => snapshot,
+        Err(miss) => {
+            let mut response = missing(miss, false);
+            harden(&mut response);
+            return response;
+        }
     };
     let (home, unlock_action) = match host {
         Some(_) => ("/".to_string(), "/unlock".to_string()),
@@ -717,5 +741,149 @@ mod tests {
             .map(|s| s.lock().map(|shard| shard.clients.len()).unwrap_or(0))
             .sum();
         assert!(tracked <= SHARDS * MAX_CLIENTS_PER_SHARD);
+    }
+
+    /// The public routes over a cache whose database gives `results`, one per
+    /// refresh: the published pages, or an error.
+    fn starting(
+        results: Vec<Result<Vec<temps_entities::status_pages::Model>, sea_orm::DbErr>>,
+    ) -> (Router, Arc<StatusSnapshotCache>) {
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        for result in results {
+            db = match result {
+                Ok(pages) => db.append_query_results([pages]),
+                Err(error) => db.append_query_errors([error]),
+            };
+        }
+        let db = Arc::new(db.into_connection());
+        let cache = Arc::new(StatusSnapshotCache::new(db.clone()));
+        let access = Arc::new(PageAccessService::new(
+            db,
+            cache.clone(),
+            &temps_core::EncryptionService::new_from_password("starting-pages"),
+        ));
+        let router = create_public_router(Arc::new(PublicStatusState::new(cache.clone(), access)));
+        (router, cache)
+    }
+
+    /// Status, `Retry-After` and content type of `method uri`.
+    async fn ask(
+        router: &Router,
+        method: &str,
+        uri: &str,
+    ) -> (StatusCode, Option<String>, Option<String>) {
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("password=x"))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.headers()["cache-control"],
+            "no-store",
+            "every answer is hardened"
+        );
+        let text = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        (
+            response.status(),
+            text(header::RETRY_AFTER),
+            text(header::CONTENT_TYPE),
+        )
+    }
+
+    fn slug() -> String {
+        "a".repeat(crate::services::public_pages::SLUG_LEN)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_cannot_be_decided_yet_is_503_after_a_bounded_wait() {
+        let (router, _cache) = starting(Vec::new());
+        let slug = slug();
+        for (method, path, content_type) in [
+            ("GET", "", "text/html; charset=utf-8"),
+            ("GET", "/summary.json", "application/problem+json"),
+            ("GET", "/feed.atom", "text/html; charset=utf-8"),
+            ("POST", "/unlock", "text/html; charset=utf-8"),
+        ] {
+            let started = tokio::time::Instant::now();
+            let answer = ask(&router, method, &format!("/status/{slug}{path}")).await;
+            assert_eq!(
+                answer,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("3".to_string()),
+                    Some(content_type.to_string())
+                ),
+                "{method} {path}"
+            );
+            assert_eq!(
+                started.elapsed(),
+                crate::services::public_pages::snapshot::FIRST_LOAD_WAIT,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_slug_is_404_at_once_even_before_the_pages_are_loaded() {
+        let (router, _cache) = starting(Vec::new());
+        let started = tokio::time::Instant::now();
+        for uri in ["/status/nope", "/status/%FF", "/status/nope/summary.json"] {
+            assert_eq!(
+                ask(&router, "GET", uri).await.0,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_page_is_404_as_soon_as_the_pages_are_loaded() {
+        let (router, cache) = starting(vec![Ok(Vec::new())]);
+        let uri = format!("/status/{}", slug());
+        let waiting = tokio::spawn({
+            let (router, uri) = (router.clone(), uri.clone());
+            async move { ask(&router, "GET", &uri).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished(), "it waits for the first load");
+
+        let loaded_at = tokio::time::Instant::now();
+        cache.refresh_all().await.unwrap();
+
+        assert_eq!(
+            waiting.await.unwrap(),
+            (
+                StatusCode::NOT_FOUND,
+                None,
+                Some("text/html; charset=utf-8".to_string())
+            )
+        );
+        assert_eq!(ask(&router, "GET", &uri).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(loaded_at.elapsed(), Duration::ZERO, "no further wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_load_is_retried_soon() {
+        let (router, cache) = starting(vec![
+            Err(sea_orm::DbErr::Custom("connection reset".to_string())),
+            Ok(Vec::new()),
+        ]);
+        let refreshing = tokio::spawn(cache.run_refresh_loop());
+        let answer = ask(&router, "GET", &format!("/status/{}", slug())).await;
+        assert_eq!(
+            answer.0,
+            StatusCode::NOT_FOUND,
+            "the retry must succeed within the time a request waits"
+        );
+        refreshing.abort();
     }
 }

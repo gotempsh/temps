@@ -76,6 +76,8 @@ impl TempsPlugin for SurveysPlugin {
             // in-memory sets; the flags plugin registers before this one.
             flag_service: context.require_service::<FlagService>(),
             route_table: context.require_service::<temps_routes::CachedPeerTable>(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
             geoip: context.get_service::<temps_geo::GeoIpService>(),
             project_limiter: SlotRateLimiter::new(),
             address_limiter: SlotRateLimiter::new(),

@@ -387,17 +387,23 @@ impl DockerRuntime {
     /// user reads it: an `ERROR:` line when the failure looks like an
     /// out-of-memory kill, and one when the build's output (watched by `dns`)
     /// shows the build container could not resolve host names.
+    ///
+    /// `use_buildkit` is whether this build ran in BuildKit, which does not
+    /// apply the memory cap. The runtime's own setting is only an assumption
+    /// on a worker node.
     pub(super) fn classify_build_failure(
         &self,
         error_text: String,
         start: &BuildStartSample,
         requested_cap_bytes: i64,
+        use_buildkit: bool,
         dns: &BuildDnsWatch,
     ) -> (BuilderError, Option<String>) {
         let dns_line = dns.failure_hint(&error_text);
         let (error, memory_line) =
             match self.diagnose_out_of_memory(&error_text, start, requested_cap_bytes) {
-                MemoryVerdict::OutOfMemory(diagnosis) => {
+                MemoryVerdict::OutOfMemory(mut diagnosis) => {
+                    diagnosis.cap_enforced = !use_buildkit;
                     let line = format!("ERROR: {}\n", diagnosis);
                     (
                         BuilderError::BuildOutOfMemory {
@@ -819,7 +825,8 @@ mod tests {
             "process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1".to_string();
 
         let quiet = BuildDnsWatch::default();
-        let (error, notes) = rt.classify_build_failure(failed_step.clone(), &start, CAP, &quiet);
+        let (error, notes) =
+            rt.classify_build_failure(failed_step.clone(), &start, CAP, true, &quiet);
         assert!(matches!(error, BuilderError::BuildFailed(_)));
         assert!(
             notes.as_deref().is_none_or(|n| !n.contains("DNS")),
@@ -828,11 +835,38 @@ mod tests {
 
         let mut dns = BuildDnsWatch::default();
         dns.observe_stream("npm error code EAI_AGAIN\n");
-        let (error, notes) = rt.classify_build_failure(failed_step.clone(), &start, CAP, &dns);
+        let (error, notes) =
+            rt.classify_build_failure(failed_step.clone(), &start, CAP, true, &dns);
         // The error itself is unchanged; the explanation goes to the log.
         assert_eq!(error.to_string(), format!("Build failed: {failed_step}"));
         let notes = notes.expect("a DNS line");
         assert!(notes.contains("ERROR: DNS resolution failed inside the build container"));
+    }
+
+    /// A worker node's runtime assumes BuildKit; the engine that ran the build
+    /// may not have it, and then the memory cap was applied.
+    #[test]
+    fn a_memory_failure_reports_the_cap_of_the_builder_that_ran() {
+        let rt = runtime_for_diagnosis(true);
+        let start = BuildStartSample {
+            oom_kills: None,
+            uptime_us: None,
+            others_at_start: None,
+            builds_started: 0,
+        };
+        for use_buildkit in [true, false] {
+            let (error, _) = rt.classify_build_failure(
+                KILLED.to_string(),
+                &start,
+                CAP,
+                use_buildkit,
+                &BuildDnsWatch::default(),
+            );
+            let BuilderError::BuildOutOfMemory { diagnosis, .. } = error else {
+                panic!("exit code 137 is a memory failure: {error}");
+            };
+            assert_eq!(diagnosis.cap_enforced, !use_buildkit);
+        }
     }
 
     #[test]

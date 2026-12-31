@@ -440,9 +440,12 @@ Every command exits non-zero when it fails, so a CI step or script can stop on i
 |------|---------|
 | `0` | The command did what was asked. Also `--help` and `--version`. |
 | `1` | It failed: an API or network error, an invalid flag, a missing project, environment or other resource, a prompt that could not be answered because stdin is not a terminal, or a declined confirmation (nothing was changed). |
+| `3` | A deployment was started, but the server refused to say how it is going, or never did before the timeout, so its outcome is unknown: it may still succeed or fail. Check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment. |
 | `130` | Interrupted with Ctrl+C at an interactive prompt. |
 
-The deploy commands (`deploy`, `deploy:static`, `deploy:image`, `deploy:local-image`, `up`) exit `1` when the deployment ends `failed`, `cancelled` or `stopped` (superseded), or does not finish before the wait times out (`--timeout` where the command has it). With `--no-wait` they exit `0` once the deployment is started and do not report how it ends.
+The deploy commands (`deploy`, `deploy:static`, `deploy:image`, `deploy:local-image`, `up`) exit `1` when the deployment ends `failed`, `cancelled` or `stopped` (superseded), or when the wait times out (`--timeout` where the command has it) and the last status they could read was not a final one. When not one status could be read before that, they exit `3`. A Git deployment (`deploy`, `up`) also exits `1` when it was triggered but did not appear in the deployment list in time: it may still start, so check the list before you deploy again. With `--no-wait` they exit `0` once the deployment is started and do not report how it ends.
+
+With an API key limited to one environment, name the project and the environment by numeric ID, because such a key may not look them up by name: `--project 7 --environment-id 9` (`deploy:image`, `deploy:static`, `deploy:local-image`).
 
 In CI, pass `--yes` and the flags a command would otherwise prompt for.
 
@@ -595,7 +598,7 @@ steps:
 
 ## Requirements
 
-- Node.js 18+ or Bun
+- Node.js 20 or newer. The `temps` command runs on it, also when you install it with Bun
 - A running Temps instance (self-hosted or Temps Cloud)
 
 ## Related

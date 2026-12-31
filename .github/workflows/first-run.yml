@@ -9,11 +9,17 @@ name: First Run and Quiet Logs
 #               deploy a public image, a git Dockerfile app, a Node preset
 #               app, a compose stack, a static site and managed Postgres +
 #               Redis linked to an app (apps/temps-e2e first-run-scenario),
-#               plus the console's Flexible Docker-image flow in Playwright.
+#               plus the console's one-click sample app and Flexible
+#               Docker-image flows in Playwright.
 #               Every step reports its time to first response.
 #   quiet-logs  the same fresh install with one app, one managed service, one
 #               alert rule and one uptime monitor, left idle; fails on any
 #               ERROR line or a module over its WARN-per-hour budget.
+#
+# Linux ARM64: linux-arm64-nightly.yml calls this workflow with `arch: arm64`
+# and the nightly just published as `release-tag`. With a release tag the
+# first-run job tests that release's published binary, using the suite from
+# the same tag, and nothing is compiled; the other jobs are skipped.
 #
 # How to run either locally (including on macOS with Colima) and the 24 h
 # soak: scripts/first-run/README.md.
@@ -22,8 +28,31 @@ on:
     # After the 03:00 UTC nightly release cut, so a regression it shipped
     # shows up the same morning.
     - cron: "15 4 * * *"
+  workflow_call:
+    inputs:
+      arch:
+        description: "Linux architecture to test: amd64 or arm64 (arm64 needs release-tag)"
+        required: false
+        default: amd64
+        type: string
+      release-tag:
+        description: "Test this release's published binary instead of building one"
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
+      arch:
+        description: Linux architecture to test (arm64 needs release-tag)
+        required: false
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
+      release-tag:
+        description: Test this release's published binary instead of building one (first-run suite only)
+        required: false
+        type: string
       soak_minutes:
         description: Quiet-logs idle period in minutes (1440 = 24 h; jobs are capped at 6 h on hosted runners)
         required: false
@@ -42,13 +71,17 @@ on:
       - apps/temps-e2e/src/commands/first-run-scenario.ts
       - apps/temps-e2e/src/commands/quiet-logs-fixture.ts
       - apps/temps-e2e/src/lib/first-run.ts
+      - web/e2e/first-run.ts
       - web/e2e/authenticated/first-run-flexible-image.spec.ts
+      - web/e2e/authenticated/first-run-sample-app.spec.ts
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A run against a published release never queues behind, or replaces, a run
+  # that builds from the branch.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.release-tag && format('-{0}-{1}', inputs.arch, inputs.release-tag) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -65,11 +98,12 @@ env:
 jobs:
   checks:
     name: Suite self-checks
+    if: ${{ !inputs.release-tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Test the quiet-logs analyzer
         run: python3 scripts/first-run/test_check_quiet_logs.py
@@ -88,6 +122,8 @@ jobs:
   # build-binary, restoring main's cache read-only so it adds no entries.
   build-binary:
     name: Build temps Binary (musl)
+    # amd64 only; arm64 always tests a published binary.
+    if: ${{ !inputs.release-tag && inputs.arch != 'arm64' }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     permissions:
@@ -96,7 +132,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # find-reusable-binary.py walks main's first-parent history.
           fetch-depth: 20
@@ -114,7 +150,7 @@ jobs:
         id: reuse-download
         if: steps.reuse.outputs.sha == github.sha && steps.reuse.outputs.run-id != ''
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ steps.reuse.outputs.artifact-name }}
           path: ci-prebuilt
@@ -148,11 +184,11 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.binary-source.outputs.reused != 'true'
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build toolchain image (GHA layer cache, read-only)
         if: steps.binary-source.outputs.reused != 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: toolchain
@@ -164,7 +200,7 @@ jobs:
 
       - name: Restore cargo target dir (musl, fast profile)
         if: steps.binary-source.outputs.reused != 'true'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
@@ -203,7 +239,7 @@ jobs:
           file ci-prebuilt/temps
 
       - name: Upload temps binary
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: first-run-temps-binary
           path: ci-prebuilt/temps
@@ -213,7 +249,9 @@ jobs:
   first-run:
     name: First-run suite
     needs: build-binary
-    runs-on: ubuntu-latest
+    # The build is skipped only when a published binary is tested instead.
+    if: ${{ !cancelled() && (needs.build-binary.result == 'success' || needs.build-binary.result == 'skipped') }}
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 75
     services:
       timescaledb:
@@ -236,16 +274,42 @@ jobs:
           sudo docker image prune --all --force
 
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The suite a release was built with is the one that matches it.
+          # Empty (no release tag) is the default: the commit of this run.
+          ref: ${{ inputs.release-tag && format('refs/tags/{0}', inputs.release-tag) || '' }}
+
+      - name: Download the published temps binary
+        if: needs.build-binary.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          ASSET: temps-linux-${{ inputs.arch }}.tar.gz
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::Set release-tag: $ASSET is only tested from a published release, never built here."
+            exit 1
+          fi
+          mkdir -p ci-prebuilt
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ASSET" --pattern "$ASSET.sha256" --dir ci-prebuilt
+          (cd ci-prebuilt && sha256sum --strict --check "$ASSET.sha256")
+          tar -xzf "ci-prebuilt/$ASSET" -C ci-prebuilt
+          echo "Runner: $(uname -m); release: $RELEASE_TAG; suite: $(git rev-parse HEAD)"
+          file ci-prebuilt/temps
+          ci-prebuilt/temps --version
 
       - name: Download temps binary
-        uses: actions/download-artifact@v8
+        if: needs.build-binary.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: first-run-temps-binary
           path: ci-prebuilt
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -278,9 +342,10 @@ jobs:
           E2E_EMAIL: ${{ env.ADMIN_EMAIL }}
           E2E_BASE_URL: http://127.0.0.1:8761
           # The git step clones the Dockerfile sample app from this very
-          # commit's branch (the fork's, for a fork PR).
-          FIRST_RUN_GIT_URL: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git
-          FIRST_RUN_GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
+          # commit's branch (the fork's, for a fork PR), or a release's tag,
+          # which only this repository is sure to have.
+          FIRST_RUN_GIT_URL: https://github.com/${{ !inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository }}.git
+          FIRST_RUN_GIT_BRANCH: ${{ inputs.release-tag || github.head_ref || github.ref_name }}
         run: scripts/first-run/run-first-run.sh
 
       - name: Publish timings
@@ -294,7 +359,7 @@ jobs:
 
       - name: Upload reports and server log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: first-run-reports
           path: |
@@ -346,16 +411,16 @@ jobs:
       WARN_PER_HOUR: ${{ inputs.warn_per_hour || '12' }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download temps binary
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: first-run-temps-binary
           path: ci-prebuilt
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -393,7 +458,7 @@ jobs:
 
       - name: Upload reports and server log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quiet-logs-reports
           path: |

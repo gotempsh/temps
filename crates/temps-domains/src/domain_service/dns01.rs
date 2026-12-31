@@ -30,11 +30,15 @@ use temps_entities::dns_providers;
 use tracing::{error, info, warn};
 
 use super::dns01_provider::BoundedDnsProvider;
-use super::{cleanup_receipt_of, DomainLookup, DomainService, DomainServiceError};
+use super::{
+    cleanup_receipt_of, CertificateVersion, ChallengeRequest, DomainLookup, DomainService,
+    DomainServiceError,
+};
 use crate::dns_provider::DnsPropagationChecker;
 use crate::handlers::domain_handler::{
-    authorize_dns_automation_request, clean_up_dns01_challenge, publish_dns01_challenge,
-    redact_txt_values, supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization,
+    authorize_dns_automation_request, clean_up_dns01_challenge,
+    clean_up_dns01_challenge_without_order, publish_dns01_challenge, redact_txt_values,
+    supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization, DnsCleanupPlan,
 };
 use crate::tls::ChallengeType;
 
@@ -337,7 +341,9 @@ impl DomainService {
                 domain.id,
                 user_email,
                 &automation,
-                Start::NewOrder,
+                Start::NewOrder {
+                    replacing: CertificateVersion::from(&domain),
+                },
             )
             .await?
         {
@@ -353,22 +359,24 @@ impl DomainService {
         }
     }
 
-    /// Renew `domain_name`'s certificate over DNS-01 through its zone's DNS
-    /// provider, unattended (the renewal scheduler). Without a provider no
-    /// order is created.
+    /// Renew `cert`, as the renewal scheduler read it, over DNS-01 through
+    /// its zone's DNS provider, unattended. Without a provider, or once
+    /// another certificate took its place, no order is created.
     pub async fn renew_dns01_through_provider(
         &self,
-        domain_name: &str,
+        cert: &crate::tls::models::Certificate,
         user_email: &str,
         automation: &Dns01Automation<'_>,
     ) -> Result<Dns01Outcome, DomainServiceError> {
-        let domain = self.find_domain(DomainLookup::Name(domain_name)).await?;
+        let domain = self.find_domain(DomainLookup::Id(cert.id)).await?;
         self.run_dns01(
             &domain.domain,
             domain.id,
             user_email,
             automation,
-            Start::NewOrder,
+            Start::NewOrder {
+                replacing: cert.into(),
+            },
         )
         .await
     }
@@ -506,12 +514,14 @@ impl DomainService {
         let steps = LiveSteps {
             service: self,
             domain: domain_name,
+            domain_id,
             email: user_email,
             provider: &provider,
             zone: &zone,
             automation,
             start,
             client: OnceLock::new(),
+            published: OnceLock::new(),
         };
         match issue(&steps).await {
             Ok(Dns01Outcome::Manual(reason)) => Ok(self.fall_back(domain_id, reason).await),
@@ -564,8 +574,8 @@ impl DomainService {
 
 /// Which order the attempt works on.
 enum Start {
-    /// Create one.
-    NewOrder,
+    /// Create one, for the certificate that is to replace this one.
+    NewOrder { replacing: CertificateVersion },
     /// The pending order at `order_url`, already created.
     Existing {
         order_url: String,
@@ -632,6 +642,9 @@ async fn issue(steps: &dyn Dns01Steps) -> Result<Dns01Outcome, DomainServiceErro
 struct LiveSteps<'a> {
     service: &'a DomainService,
     domain: &'a str,
+    /// The row this is for: one of the same name created since is another
+    /// domain, with its own certificate and orders.
+    domain_id: i32,
     email: &'a str,
     provider: &'a dns_providers::Model,
     zone: &'a str,
@@ -639,18 +652,17 @@ struct LiveSteps<'a> {
     start: Start,
     /// Built by `prepare`, once the change is allowed.
     client: OnceLock<BoundedDnsProvider>,
+    /// What `publish` left in the zone: cancelling the order takes its receipt
+    /// along.
+    published: OnceLock<DnsCleanupPlan>,
 }
 
 impl LiveSteps<'_> {
     async fn order(&self) -> Result<Option<crate::tls::models::AcmeOrder>, DomainServiceError> {
-        let domain = self
-            .service
-            .find_domain(DomainLookup::Name(self.domain))
-            .await?;
         Ok(self
             .service
             .repository
-            .find_acme_order_by_domain(domain.id)
+            .find_acme_order_by_domain(self.domain_id)
             .await?)
     }
 
@@ -662,12 +674,80 @@ impl LiveSteps<'_> {
         Ok(still_this_order(self.order().await?, order_url))
     }
 
+    /// The order at `order_url` was replaced or cancelled `before` something:
+    /// what was asked for since is left alone.
     fn replaced(&self, order_url: &str, before: &str) -> DomainServiceError {
-        DomainServiceError::Challenge(format!(
-            "The ACME order {order_url} for {} was replaced by a newer one before {before}, so \
-             Temps left the newer order alone. Try again once it has finished.",
-            self.domain
-        ))
+        info!(
+            "The ACME order {} for {} (domain ID {}) was replaced or cancelled before {}",
+            order_url, self.domain, self.domain_id, before
+        );
+        DomainServiceError::OrderReplaced {
+            domain: self.domain.to_string(),
+            domain_id: self.domain_id,
+            order_url: order_url.to_string(),
+        }
+    }
+
+    /// Remove what `publish` left when the order at `order_url` is gone. A
+    /// newer order that took over its cleanup receipt (`request_challenge`
+    /// moves it) removes the records once it is finalized, and touching them
+    /// here would break its challenge. A cancelled order leaves nobody else.
+    async fn clean_up_without_order(&self, client: &BoundedDnsProvider, order_url: &str) {
+        let Some(published) = self.published.get() else {
+            return;
+        };
+        match clean_up_dns01_challenge_without_order(
+            self.domain,
+            client,
+            self.service.repository.as_ref(),
+            order_url,
+            self.domain_id,
+            published.clone(),
+        )
+        .await
+        {
+            Ok(Dns01Cleanup::Nothing) => info!(
+                "The ACME order {} for {} was replaced; its DNS-01 records are left to the newer \
+                 order's cleanup",
+                order_url, self.domain
+            ),
+            Ok(Dns01Cleanup::Removed(count)) => info!(
+                "The ACME order {} for {} was cancelled; removed its {} DNS-01 challenge \
+                 record(s) from {}",
+                order_url, self.domain, count, self.provider.name
+            ),
+            Ok(Dns01Cleanup::Incomplete(errors)) => {
+                self.report_records_left(order_url, &errors.join("; "))
+                    .await
+            }
+            Ok(Dns01Cleanup::Manual(reason)) => self.report_records_left(order_url, &reason).await,
+            Err(e) => self.report_records_left(order_url, &e.to_string()).await,
+        }
+    }
+
+    /// Nobody follows an unattended run: the renewal history is where the
+    /// operator learns a TXT record may remain, whether the certificate was
+    /// issued or not.
+    async fn report_records_left(&self, order_url: &str, reason: &str) {
+        warn!(
+            "The DNS-01 challenge records for {} at {} need removing by hand: {}",
+            self.domain, self.provider.name, reason
+        );
+        self.service
+            .record_renewal_attempt(
+                self.domain_id,
+                DNS_AUTOMATION_STAGE,
+                "dns-01",
+                "manual",
+                Some(manual_cleanup_message(
+                    &self.provider.name,
+                    order_url,
+                    reason,
+                )),
+                Some(MANUAL_DNS_CLEANUP_KIND.to_string()),
+                false,
+            )
+            .await;
     }
 
     fn client(&self) -> Result<&BoundedDnsProvider, DomainServiceError> {
@@ -746,23 +826,29 @@ fn still_this_order(
 #[async_trait]
 impl Dns01Steps for LiveSteps<'_> {
     async fn request(&self) -> Result<Requested, DomainServiceError> {
-        if let Start::Existing { order_url, records } = &self.start {
-            if self.this_order(order_url).await?.is_none() {
-                return Err(self.replaced(order_url, "Temps could publish its DNS-01 records"));
+        let replacing = match &self.start {
+            Start::Existing { order_url, records } => {
+                if self.this_order(order_url).await?.is_none() {
+                    return Err(self.replaced(order_url, "Temps could publish its DNS-01 records"));
+                }
+                return Ok(Requested::Publish {
+                    order_url: order_url.clone(),
+                    records: records.clone(),
+                });
             }
-            return Ok(Requested::Publish {
-                order_url: order_url.clone(),
-                records: records.clone(),
-            });
-        }
+            Start::NewOrder { replacing } => replacing,
+        };
         let challenge = self
             .service
             .request_challenge_with(
-                DomainLookup::Name(self.domain),
+                DomainLookup::Id(self.domain_id),
                 self.email,
-                self.automation.report_telemetry,
-                Some(ChallengeType::Dns01),
-                None,
+                ChallengeRequest {
+                    unreported: !self.automation.report_telemetry,
+                    challenge: Some(ChallengeType::Dns01),
+                    decided: Some(replacing),
+                    order_going_out: None,
+                },
             )
             .await?;
         if challenge.status == "completed" {
@@ -774,19 +860,14 @@ impl Dns01Steps for LiveSteps<'_> {
                 self.domain
             )));
         }
-        // The order this request stored: the one carrying its challenge.
-        let order_url = self
-            .order()
-            .await?
-            .filter(|order| order.token.as_deref() == Some(challenge.token.as_str()))
-            .map(|order| order.order_url)
-            .ok_or_else(|| {
-                DomainServiceError::Challenge(format!(
-                    "The ACME order for {} was replaced while Temps was creating it, so Temps \
-                     published nothing. Try again once the other request has finished.",
-                    self.domain
-                ))
-            })?;
+        // The order this request stored.
+        let order_url = challenge.order_url.ok_or_else(|| {
+            DomainServiceError::Challenge(format!(
+                "Let's Encrypt returned a DNS-01 challenge without an order for {}, so Temps \
+                 published nothing",
+                self.domain
+            ))
+        })?;
         Ok(Requested::Publish {
             order_url,
             records: challenge
@@ -896,6 +977,7 @@ impl Dns01Steps for LiveSteps<'_> {
                 return Err(e);
             }
         };
+        let _ = self.published.set(published.receipt);
         if published.created < published.total {
             let error = DomainServiceError::Dns01Provider {
                 domain: self.domain.to_string(),
@@ -944,7 +1026,7 @@ impl Dns01Steps for LiveSteps<'_> {
         // replacement saved in between must not be validated in its place.
         self.service
             .complete_challenge_with(
-                DomainLookup::Name(self.domain),
+                DomainLookup::Id(self.domain_id),
                 self.email,
                 self.automation.report_telemetry,
                 Some(order_url),
@@ -959,17 +1041,7 @@ impl Dns01Steps for LiveSteps<'_> {
         };
         let order = match self.this_order(order_url).await {
             Ok(Some(order)) => order,
-            // Replaced: the newer order took over this one's cleanup receipt
-            // (`request_challenge` moves it), so finalizing that order removes
-            // these records. Touching them here would break its challenge.
-            Ok(None) => {
-                info!(
-                    "The ACME order {} for {} was replaced; its DNS-01 records are left to the \
-                     newer order's cleanup",
-                    order_url, self.domain
-                );
-                return;
-            }
+            Ok(None) => return self.clean_up_without_order(client, order_url).await,
             Err(e) => {
                 warn!(
                     "Could not read the ACME order for {} to remove its DNS-01 records: {}",
@@ -978,7 +1050,6 @@ impl Dns01Steps for LiveSteps<'_> {
                 return;
             }
         };
-        let domain_id = order.domain_id;
         match clean_up_dns01_challenge(
             self.domain,
             client,
@@ -1000,30 +1071,7 @@ impl Dns01Steps for LiveSteps<'_> {
                 self.provider.name,
                 errors.join("; ")
             ),
-            Ok(Dns01Cleanup::Manual(reason)) => {
-                warn!(
-                    "The DNS-01 challenge records for {} at {} need removing by hand: {}",
-                    self.domain, self.provider.name, reason
-                );
-                // Nobody follows an unattended run: the renewal history is
-                // where the operator learns a TXT record may remain, whether
-                // the certificate was issued or not.
-                self.service
-                    .record_renewal_attempt(
-                        domain_id,
-                        DNS_AUTOMATION_STAGE,
-                        "dns-01",
-                        "manual",
-                        Some(manual_cleanup_message(
-                            &self.provider.name,
-                            order_url,
-                            &reason,
-                        )),
-                        Some(MANUAL_DNS_CLEANUP_KIND.to_string()),
-                        false,
-                    )
-                    .await;
-            }
+            Ok(Dns01Cleanup::Manual(reason)) => self.report_records_left(order_url, &reason).await,
             Err(e) => warn!(
                 "Could not remove the DNS-01 challenge records for {}: {}",
                 self.domain, e

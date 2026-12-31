@@ -11,9 +11,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::Serialize;
-use temps_entities::{nodes, projects};
+use temps_entities::{egress_recording_changes, nodes, projects};
 use temps_network_policy::NodeRecordingStatus;
-use temps_otel::types::{LogQuery, LogRecord};
+use temps_otel::types::{LogDestination, LogDestinationQuery, LogQuery, LogRecord};
 use temps_otel::OtelError;
 use temps_workload::WorkloadKind;
 use utoipa::ToSchema;
@@ -51,6 +51,12 @@ pub trait EgressLogStore: Send + Sync {
     }
     async fn query(&self, query: LogQuery) -> Result<Vec<LogRecord>, OtelError>;
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError>;
+    /// Where a workload's recorded, allowed connections went, grouped by the
+    /// store.
+    async fn destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> Result<Vec<LogDestination>, OtelError>;
     /// A slot of the process-wide telemetry ingest limit, held while a
     /// node's batch is read and stored, as OTLP ingest holds one: a burst
     /// of batches is refused rather than buffered. None when the store has
@@ -85,6 +91,13 @@ impl EgressLogStore for temps_otel::OtelService {
 
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError> {
         self.count_logs(query).await
+    }
+
+    async fn destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> Result<Vec<LogDestination>, OtelError> {
+        self.log_destinations(query).await
     }
 }
 
@@ -483,6 +496,32 @@ impl EgressRecordingService {
             "egress recording updated"
         );
         Ok((previous, status))
+    }
+}
+
+impl EgressRecordingService {
+    /// Since when `workload` has been recording, or `None` when it is not or
+    /// nothing says: it was turned on before changes were kept. The database
+    /// keeps them itself, in the write that changes the switch.
+    pub(crate) async fn recording_since(
+        &self,
+        workload: &RecordedWorkload,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, EgressRecordingError> {
+        if !workload.enabled {
+            return Ok(None);
+        }
+        let change = egress_recording_changes::Entity::find_by_id((
+            workload.workload.kind.as_str().to_string(),
+            workload.workload.id,
+        ))
+        .one(self.db.as_ref())
+        .await
+        .map_err(EgressRecordingError::db(
+            "reading when a workload started recording",
+        ))?;
+        Ok(change
+            .filter(|change| change.enabled)
+            .map(|change| change.changed_at))
     }
 }
 

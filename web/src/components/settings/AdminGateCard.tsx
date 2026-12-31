@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Label } from '@/components/ui/label'
 import { ReadFailure } from '@/components/ui/read-failure'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { isForbiddenRead } from '@/lib/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -53,6 +54,9 @@ export function AdminGateCard() {
     setDirty(false)
   }
 
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
+
   const updateMutation = useMutation({
     ...patchAdminGateMutation(),
     onSuccess: (next) => {
@@ -60,7 +64,12 @@ export function AdminGateCard() {
       setDirty(false)
       toast.success('Admin gate updated')
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (
+        handleSensitiveActionError(err, () => updateMutation.mutate(variables))
+      ) {
+        return
+      }
       const maybeDetail =
         err && typeof err === 'object' && 'detail' in err
           ? (err as { detail?: unknown }).detail
@@ -280,6 +289,7 @@ export function AdminGateCard() {
           </div>
         )}
       </CardContent>
+      {verificationDialog}
     </Card>
   )
 }

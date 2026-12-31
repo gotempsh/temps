@@ -89,6 +89,13 @@ export function summarizeTelemetryState(
         label,
         reason: `Forced off by the ${status.env_var} environment variable on this server. It overrides the setting below.`,
       }
+    case 'private_server':
+      return {
+        tone,
+        label,
+        reason:
+          'Off because this is a private server, under Settings > Outgoing connections. It overrides the setting below.',
+      }
     case 'admin_setting':
       return {
         tone,

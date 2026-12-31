@@ -71,7 +71,7 @@ Treat public browser analytics as untrusted input:
 
 Since there's no per-language SDK, the pattern is a plain HTTP POST — the same shape regardless of language:
 
-**From a backend already deployed on Temps** (has `TEMPS_API_URL` and `TEMPS_API_TOKEN` auto-injected — see the top-level [SKILL.md](../SKILL.md) quickstart), record a custom server-side event with any HTTP client:
+**From a backend already deployed on Temps** (`TEMPS_API_URL` is auto-injected, and `TEMPS_API_TOKEN` once the project allows the `visitors` feature under **Project settings → Deployment tokens** or with `temps projects deployment-access --features visitors`; a new project allows nothing — see the top-level [SKILL.md](../SKILL.md) quickstart), record a custom server-side event with any HTTP client:
 
 ```bash
 curl -X POST "$TEMPS_API_URL/projects/$TEMPS_PROJECT_ID/events/ingest" \
@@ -85,7 +85,7 @@ curl -X POST "$TEMPS_API_URL/projects/$TEMPS_PROJECT_ID/events/ingest" \
   }'
 ```
 
-`TEMPS_API_TOKEN` is currently a non-expiring deployment token with broad permissions, not an analytics-only key. Keep it server-side, never log or forward it, and never reuse it in browser code. Prefer a separately managed, purpose-scoped credential when the endpoint and deployment workflow support one; otherwise limit this call site and rotate the deployment credential after suspected exposure.
+`TEMPS_API_TOKEN` is a non-expiring deployment token that can do everything the project allows its apps, so allow only the features they use. Keep it server-side, never log or forward it, and never reuse it in browser code. Prefer a separately managed, purpose-scoped credential when the endpoint and deployment workflow support one; otherwise limit this call site and rotate the deployment credential after suspected exposure.
 
 The equivalent in any language is just an authenticated JSON POST — Python (`requests.post(...)`), Go (`net/http` + `encoding/json`), Ruby (`Net::HTTP` or `httparty`), PHP (`curl_init`/Guzzle), Java (`HttpClient`), .NET (`HttpClient`), Rust (`reqwest`): no client library is needed because this is a plain REST call, not a protocol requiring a purpose-built SDK.
 

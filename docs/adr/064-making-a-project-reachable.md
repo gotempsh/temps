@@ -118,7 +118,63 @@ say "Deployed on `master`, but nobody can reach it yet" with one button.
 The header shows one line: **Public at `myapp.example.com`**, **Private at
 `myapp.internal.example.com` (Tailscale)**, or **Not reachable yet**, with
 the reason. A preview domain that only resolves locally (`localho.st`) is
-never shown as reachable.
+never shown as reachable for a network; D3a says when it is shown as
+reachable on the computer Temps runs on.
+
+#### D3a. Reachable does not have to mean public (amended 2026-12-25)
+
+`state` answers "do the people this address is for get to it?", and for an
+address meant for everyone those people are the internet. An app on a company
+network, a home server or a laptop serves its people perfectly well and was
+still called not reachable. So each address also carries what Temps found when
+it opened the address itself, and the two facts are never merged:
+
+| Field | Meaning |
+|---|---|
+| `extent` | who can open it, as far as Temps checked: `internet`, `network` (this server's network) or `this_computer`; absent when it is not known to open for anyone |
+| `internal` | the check from this server: `reachable`, `not_reachable` or `not_checked`, the URL that opened, the reason and the next step |
+| `lost_internet_at` | since when an address that was open from the internet, and that DNS now points inside, no longer is |
+
+`state` keeps its values and their meaning, so an older client reads what it
+always read, with one difference: an address whose DNS gives only addresses of
+this server, and that does not open there either, is `not_reachable` with the
+reason, where it was `unknown` for lack of a check.
+
+- **What is checked.** The route a visitor on that network takes: the DNS
+  answer this server gets, the listener, the certificate where HTTPS is used,
+  and that the answer is this app's (a signed probe, ADR 068). An address
+  that is merely private is not reachable; one that answered is.
+- **What is not claimed.** The check runs on the server. It does not show that
+  a VPN client or another subnet gets through, and the reason says so. An
+  address of another machine is `not_checked`, and so is a name that also
+  resolves to another machine when it does not open on this one. A worker's
+  private listener is still checked by the worker (D7).
+- **`localhost` and `localho.st`** open only on the computer they are typed
+  on. They are `this_computer`, never `network`, and the console offers such a
+  link only to a browser that is itself on that computer.
+- **The words** are the same everywhere: "Reachable on your network",
+  "Reachable on this computer" (or "Reachable on the server only", read from
+  another one; the CLI says "the computer Temps runs on", because an API at
+  `localhost` can be the end of an SSH tunnel), "Not reachable from the internet" for an address that lost it.
+  Making such an address public is an offer, not a warning.
+- **Alarms and status pages** are about the internet. An address that was open
+  from there (`reachability_transitions.extent`) and that DNS moved inside is
+  a break, even while it opens on the network. One that was only ever internal
+  is not recorded: it raises nothing and is no outage on a status page.
+- **The check cannot be aimed.** It asks only for hostnames already attached
+  to the environment, connects only to this server's own loopback, private and
+  CGNAT addresses, with the name pinned to the address that was judged. What
+  the edge target and the external URL resolve to counts as this server's own:
+  behind a NAT or in a container its interfaces do not list that address. An
+  administrator sets both, and when one names a load balancer in front of this
+  server, that is the machine asked, as a visitor would. The ports are a fixed list: the ones Temps serves, the external URL's, which an
+  administrator set, and 80 and 443. It sends `HEAD`, follows no redirect (one
+  to HTTPS on the same host only defers to that URL when it is on the list),
+  and reports a fixed reason, never what answered. A project member cannot
+  point it at a machine an administrator did not name.
+- **The check only looks.** It is not activity, so it does not keep an
+  on-demand environment awake, and it does not wake one that is asleep: the
+  proxy answers the signed probe `asleep`, and the last answer stands.
 
 ### D4. The plan is computed by the server and applied as one run
 
@@ -206,6 +262,13 @@ never shown as reachable.
 - **Undo** walks the journal newest first:
   - a resource the run **created** is removed, found by the same key; a
     resource the run found already there is never removed;
+  - **the DNS account the run connected, and the zones it lets Temps manage,
+    stay**, with automatic DNS as the run left it. From the moment they exist
+    other tunnels, records of other projects and certificate renewals can rely
+    on them, Temps cannot list everything that does, and deleting an account
+    takes its zones and its token with it. The result says so and points to
+    DNS providers, where a person removes them; it names nothing that uses
+    them, which a reader of the run may not be allowed to see;
   - a record the run **changed** is put back to its *before* state, but only
     if it still holds exactly the run's *after* state. If it was changed
     again since, undo writes nothing to it, pauses, and reports the conflict
@@ -439,7 +502,8 @@ the move is refused with the same message, naming the rule.
   would bring back a public hostname the user just took down.
 - Undo deletes only what the run recorded as created. Credentials pasted into
   a run are handled as in ADR 058: `EncryptionService`, never returned,
-  audited.
+  audited. A Cloudflare token saved by a run stays saved after undo (D4), until
+  someone removes its account under DNS providers.
 - A token is checked before anything is created, with calls that cannot
   create anything (D8), and one that reaches zones beyond the chosen one is
   not stored by this flow. That limits its **DNS** reach to the zone it
@@ -505,7 +569,11 @@ Where the build differs from the text above, and why.
   off (D4, ADR 058 D9).
 - **Resume** continues a waiting or interrupted run from its journal. It
   does not recompute the fingerprint: the steps already done are recorded,
-  and each remaining step re-checks its own preconditions.
+  and each remaining step re-checks its own preconditions. Who the address
+  is for, and its HTTPS choice, are compared with what they were when the
+  run started, under a lock on the address: one chosen since, by a later
+  setup or in the domain's settings, is never replaced. The run stops on a
+  changed audience, and leaves a changed HTTPS choice as it is.
 - **Plans are rows.** `plan` stores a row under the project read permission
   so `apply` can bind to it; rows expire after 15 minutes and the
   reconciler purges them every minute.
@@ -581,9 +649,8 @@ Where the build differs from the text above, and why.
 - **A tunnel serving more than the run set up.** Before marking, undo asks
   the connector service what the tunnel publishes now (its publications and
   what the D9 plan sends through it). Hostnames the run never journaled
-  pause undo as a conflict naming them. `keep` keeps the tunnel and, since
-  it runs on them, the DNS provider and managed zone the run created for it;
-  `overwrite` removes it anyway.
+  pause undo as a conflict naming them. `keep` keeps the tunnel; `overwrite`
+  removes it anyway.
 - **A tunnel that could not be removed** stops undo there (it stays
   `deleting` and the reconciler keeps removing it): the older steps, its DNS
   provider above all, are what removing it needs. Other failed removals are

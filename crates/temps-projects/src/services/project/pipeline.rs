@@ -177,8 +177,126 @@ impl ProjectService {
             commit,
             DeployCaller::default(),
             None,
+            &temps_core::Clearance::NotAsked {
+                action: "deploy_to_protected_environment",
+            },
         )
         .await
+    }
+
+    /// May `project` be deployed from its repository to `environment_id`?
+    async fn check_git_sources(
+        &self,
+        project: &temps_entities::projects::Model,
+        environment_id: i32,
+    ) -> Result<(), ProjectError> {
+        let scope = temps_core::WorkloadSourceScope {
+            project_id: Some(project.id),
+            environment_id: Some(environment_id),
+        };
+        Ok(self
+            .workload_sources
+            .check(scope, &temps_git::sources_of_git_deployment(project))
+            .await?)
+    }
+
+    /// May a new project be deployed from its repository? Asked before a
+    /// second person is, and before anything is created: the first deployment
+    /// starts with the project, where nobody would see it refused. Settings
+    /// that are not valid are left to the creation to report.
+    pub async fn check_new_git_project(
+        &self,
+        source_type: &temps_entities::source_type::SourceType,
+        hosting: temps_entities::types::Hosting,
+        preset: &str,
+        preset_config: Option<&serde_json::Value>,
+    ) -> Result<(), ProjectError> {
+        if !self.workload_sources.has_gate()
+            || !source_type.requires_git_info()
+            || hosting == temps_entities::types::Hosting::External
+        {
+            return Ok(());
+        }
+        let builds = super::presets::resolve_preset_selection(preset, preset_config, None)
+            .is_ok_and(|resolved| {
+                temps_presets::builds_an_image(resolved.preset, resolved.config.as_ref())
+            });
+        Ok(self
+            .workload_sources
+            .check_for_server(&temps_git::sources_of_git(builds))
+            .await?)
+    }
+
+    /// [`Self::check_new_git_project`] for a service of a template, which
+    /// deploys an image or builds from a repository. An image reference that
+    /// is not valid is left to the creation to report.
+    pub async fn check_new_template_service(
+        &self,
+        service: &temps_presets::templates::TemplateServiceSpec,
+        overrides: &crate::template_creation::TemplateRuntimeOverrides,
+    ) -> Result<(), ProjectError> {
+        if !self.workload_sources.has_gate() {
+            return Ok(());
+        }
+        if !service.is_image() {
+            return self
+                .check_new_git_project(
+                    &temps_entities::source_type::SourceType::Git,
+                    temps_entities::types::Hosting::Hosted,
+                    &service.preset,
+                    service.preset_config.as_ref(),
+                )
+                .await;
+        }
+        let Ok(Some(runtime)) =
+            crate::template_creation::resolve_image_template_runtime(service, overrides)
+        else {
+            return Ok(());
+        };
+        Ok(self
+            .workload_sources
+            .check_for_server(&[temps_core::WorkloadSource::Image {
+                reference: runtime.image_ref,
+                role: temps_core::ImageRole::Application,
+            }])
+            .await?)
+    }
+
+    /// May the managed services a new project asks for run their images?
+    /// Asked before a second person is. What else is wrong with a request is
+    /// left to the creation to report.
+    pub async fn check_new_managed_services(
+        &self,
+        services: &[crate::services::types::NewManagedService],
+    ) -> Result<(), ProjectError> {
+        for service in services {
+            if let Err(temps_providers::ExternalServiceError::SourceRefused(refusal)) = self
+                .external_service_manager
+                .validate_create_request(&service.request)
+                .await
+            {
+                return Err(ProjectError::SourceRefused(refusal));
+            }
+        }
+        Ok(())
+    }
+
+    /// The check [`Self::trigger_pipeline_as`] makes of where the deployment
+    /// comes from, for asking before a second person is.
+    pub async fn check_pipeline_sources(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), ProjectError> {
+        if !self.workload_sources.has_gate() {
+            return Ok(());
+        }
+        let project = temps_entities::projects::Entity::find_by_id(project_id)
+            .filter(temps_entities::projects::Column::IsDeleted.eq(false))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or_else(|| ProjectError::NotFound(format!("project {project_id} not found")))?;
+        self.check_git_sources(&project, environment_id).await
     }
 
     /// [`Self::trigger_pipeline`] for a caller whose authority is known.
@@ -187,6 +305,11 @@ impl ProjectService {
     /// deployed image and command as host root, so it is admin-only — deploy
     /// permission on the project is not sufficient. Every other project is
     /// unaffected.
+    ///
+    /// `clearance` is what the approval gate answered (ADR-136). An approval
+    /// is compared again with the project and environment read here; the
+    /// queued job carries it on, for the deployment to be compared with this
+    /// project where it is planned.
     #[allow(clippy::too_many_arguments)]
     pub async fn trigger_pipeline_as(
         &self,
@@ -197,6 +320,7 @@ impl ProjectService {
         commit: Option<String>,
         caller: DeployCaller,
         github_user_id: Option<i32>,
+        clearance: &temps_core::Clearance,
     ) -> Result<(i32, i32, Option<String>, Option<String>, Option<String>), ProjectError> {
         // Get the project to validate it exists and get repository information.
         // A project marked deleted is answered as not found, like every read.
@@ -221,12 +345,21 @@ impl ProjectService {
                 )
             })?;
 
+        clearance.ensure_current(|| {
+            super::source_check::deploy_state(
+                &Self::map_db_project_to_project(project.clone()),
+                &environment,
+            )
+        })?;
+
         // Validate project has repository information
         if project.repo_owner.is_empty() || project.repo_name.is_empty() {
             return Err(ProjectError::InvalidInput(
                 "Project must have repository information to trigger pipeline".to_string(),
             ));
         }
+
+        self.check_git_sources(&project, environment_id).await?;
 
         // Use provided branch/commit or fall back to project defaults
         let branch_to_use = branch.unwrap_or(project.main_branch.clone());
@@ -440,7 +573,9 @@ impl ProjectService {
             // environment doesn't have the branch configured).
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
+            clearance: clearance.queued(|| project.built_from()),
         };
 
         // Send the job to the queue

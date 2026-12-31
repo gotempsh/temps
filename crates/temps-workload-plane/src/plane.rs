@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Statement,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
 };
 use temps_core::AuditLogger;
 use temps_entities::{workload_instances, workloads};
@@ -976,6 +976,55 @@ impl WorkloadPlane {
 
     /// Admit `request.spec` and store it. Returns the workload id.
     pub async fn apply(&self, request: ApplyRequest) -> Result<i64, PlaneError> {
+        let (owner, name) = (request.owner.clone(), request.name.clone());
+        match self.apply_on(self.db.as_ref(), request).await {
+            Ok(applied) => {
+                if let Some(profile) = applied.admitted_as {
+                    tracing::info!(
+                        workload_id = applied.workload_id,
+                        %owner,
+                        %name,
+                        profile,
+                        "workload applied"
+                    );
+                }
+                if applied.changed {
+                    self.wake();
+                }
+                Ok(applied.workload_id)
+            }
+            Err(PlaneError::Admission(refusal)) => Err(self.refuse(refusal).await),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// [`Self::apply`] on `db`, a transaction of the caller's: the workload
+    /// is stored with whatever else that transaction writes, or not at all,
+    /// and a caller that holds one connection needs no second one.
+    ///
+    /// Nothing here leaves the transaction: a refusal is returned without
+    /// being audit-logged, the reconciler is not told, and nothing is
+    /// logged as applied, since it is not until the caller commits. Once
+    /// the transaction has ended the caller reports a refusal with
+    /// [`Self::audit_refusal`] and, if it committed, calls
+    /// [`Self::committed`].
+    pub async fn apply_in<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        request: ApplyRequest,
+    ) -> Result<i64, PlaneError> {
+        self.apply_on(db, request)
+            .await
+            .map(|applied| applied.workload_id)
+    }
+
+    /// Admit `request.spec` and store it on `db`, and nothing else: no
+    /// audit log, no wake-up.
+    async fn apply_on<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        request: ApplyRequest,
+    ) -> Result<Applied, PlaneError> {
         let ApplyRequest {
             owner,
             name,
@@ -983,7 +1032,6 @@ impl WorkloadPlane {
             project_slug,
             finalizers,
         } = request;
-        let db = self.db.as_ref();
         let existing = workloads::Entity::find()
             .filter(workloads::Column::OwnerKind.eq(owner.kind.as_str()))
             .filter(workloads::Column::OwnerId.eq(owner.id))
@@ -1019,7 +1067,7 @@ impl WorkloadPlane {
             },
         ) {
             Ok(spec) => spec,
-            Err(refusal) => return Err(self.refuse(refusal).await),
+            Err(refusal) => return Err(refusal.into()),
         };
         let profile = admitted.security.map(|p| p.as_str()).unwrap_or("none");
         let spec_json = serde_json::to_value(&admitted).map_err(|e| PlaneError::Encode {
@@ -1030,7 +1078,11 @@ impl WorkloadPlane {
 
         if let Some(row) = existing {
             if row.spec == spec_json {
-                return Ok(row.id);
+                return Ok(Applied {
+                    workload_id: row.id,
+                    changed: false,
+                    admitted_as: None,
+                });
             }
             workloads::Entity::update_many()
                 .col_expr(workloads::Column::Spec, Expr::value(spec_json))
@@ -1051,15 +1103,22 @@ impl WorkloadPlane {
                 Utc::now(),
             )
             .await?;
-            self.wake();
-            return Ok(row.id);
+            return Ok(Applied {
+                workload_id: row.id,
+                changed: true,
+                admitted_as: None,
+            });
         }
 
         let inserted = db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO workloads (owner_kind, owner_id, name, spec, finalizers) \
-                 VALUES ($1, $2, $3, $4, $5) \
+                // Created when it is stored: the column's default is the
+                // time the transaction began, and a caller's transaction
+                // may have waited since, while the run's timeout counts
+                // from here.
+                "INSERT INTO workloads (owner_kind, owner_id, name, spec, finalizers, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, clock_timestamp()) \
                  ON CONFLICT (owner_kind, owner_id, name) WHERE deleted_at IS NULL DO NOTHING \
                  RETURNING id",
                 vec![
@@ -1104,13 +1163,37 @@ impl WorkloadPlane {
             Utc::now(),
         )
         .await?;
-        tracing::info!(workload_id = id, owner = %owner, name = %name, profile, "workload applied");
+        Ok(Applied {
+            workload_id: id,
+            changed: true,
+            admitted_as: Some(profile),
+        })
+    }
+
+    /// Tell the reconciler, and whoever waits on a workload's status, that
+    /// what [`Self::apply_in`] and [`Self::delete_in`] wrote is committed.
+    pub fn committed(&self) {
+        self.status_tx.send_modify(|seq| *seq += 1);
         self.wake();
-        Ok(id)
+    }
+
+    /// Log and audit-log `error` if it is the refusal of a workload at
+    /// admission, as [`Self::apply`] does itself: for the caller of
+    /// [`Self::apply_in`], once its transaction has ended.
+    pub async fn audit_refusal(&self, error: &PlaneError) {
+        if let PlaneError::Admission(refusal) = error {
+            self.log_refusal(refusal).await;
+        }
     }
 
     /// Log and audit an admission refusal, and return it as the error.
     async fn refuse(&self, refusal: crate::error::AdmissionError) -> PlaneError {
+        self.log_refusal(&refusal).await;
+        refusal.into()
+    }
+
+    /// Log and audit an admission refusal.
+    async fn log_refusal(&self, refusal: &crate::error::AdmissionError) {
         tracing::warn!(
             workload = %refusal.workload,
             owner = %refusal.owner,
@@ -1120,7 +1203,7 @@ impl WorkloadPlane {
         );
         if let Err(error) = self
             .audit
-            .create_audit_log(&AdmissionRefusedAudit::from(&refusal))
+            .create_audit_log(&AdmissionRefusedAudit::from(refusal))
             .await
         {
             tracing::error!(
@@ -1128,7 +1211,6 @@ impl WorkloadPlane {
                 "failed to audit-log an admission refusal: {error}"
             );
         }
-        refusal.into()
     }
 
     /// Apply a spec that mounts volumes of `volume_owner` (ADR-055 §12).
@@ -1347,6 +1429,17 @@ impl WorkloadPlane {
 
     /// Live workloads of `owner` that have not finished, oldest first.
     pub async fn list_active(&self, owner: &Owner) -> Result<Vec<WorkloadView>, PlaneError> {
+        self.list_active_in(self.db.as_ref(), owner).await
+    }
+
+    /// [`Self::list_active`] read on `db`, a transaction of the caller's:
+    /// what it reads is what [`Self::apply_in`] and [`Self::delete_in`]
+    /// then act on in that same transaction.
+    pub async fn list_active_in<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        owner: &Owner,
+    ) -> Result<Vec<WorkloadView>, PlaneError> {
         let rows = workloads::Entity::find()
             .filter(workloads::Column::OwnerKind.eq(owner.kind.as_str()))
             .filter(workloads::Column::OwnerId.eq(owner.id))
@@ -1356,7 +1449,7 @@ impl WorkloadPlane {
                 WorkloadPhase::Failed.as_str(),
             ]))
             .order_by_asc(workloads::Column::Id)
-            .all(self.db.as_ref())
+            .all(db)
             .await
             .map_err(PlaneError::db(
                 "listing the owner's active workloads",
@@ -1452,17 +1545,73 @@ impl WorkloadPlane {
     /// finalizers run, then the row goes. An unfinished workload fails
     /// with `reason`. Deleting a deleted workload is a no-op.
     pub async fn delete(&self, id: i64, reason: &str, message: &str) -> Result<(), PlaneError> {
-        let db = self.db.as_ref();
+        // One transaction, so that the row stays locked between reading its
+        // status and writing it: a run the reconciler finishes in between
+        // keeps how it ended.
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(PlaneError::db("starting to delete the workload", id))?;
+        let deleted = self.delete_on(&txn, id, reason, message, false).await?;
+        txn.commit()
+            .await
+            .map_err(PlaneError::db("committing the deleted workload", id))?;
+        if deleted {
+            self.committed();
+        }
+        Ok(())
+    }
+
+    /// Stop workload `id` on `db`, a transaction of the caller's, if it has
+    /// not finished: [`Self::delete`] for a workload the caller read as
+    /// active earlier in that transaction. `false`: it has finished since,
+    /// is deleted already or is gone, and nothing was written, so a
+    /// finished one is kept for its time to live.
+    ///
+    /// Only the workload's row and its event are written, as in
+    /// [`Self::delete`]: its instances are stopped by the reconciler,
+    /// later. The caller calls [`Self::committed`] once the transaction is
+    /// committed.
+    pub async fn delete_in<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        id: i64,
+        reason: &str,
+        message: &str,
+    ) -> Result<bool, PlaneError> {
+        match self.delete_on(db, id, reason, message, true).await {
+            Err(PlaneError::NotFound { .. }) => Ok(false),
+            deleted => deleted,
+        }
+    }
+
+    /// Mark workload `id` deleted on `db`. `false`: it already was, or it
+    /// has finished and only an `unfinished` one was to be.
+    async fn delete_on<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        id: i64,
+        reason: &str,
+        message: &str,
+        unfinished: bool,
+    ) -> Result<bool, PlaneError> {
+        // `db` is a transaction, so the row stays locked: the status written
+        // below is the one read here.
         let row = workloads::Entity::find_by_id(id)
+            .lock_exclusive()
             .one(db)
             .await
             .map_err(PlaneError::db("reading the workload to delete", id))?
             .ok_or(PlaneError::NotFound { workload_id: id })?;
         if row.deleted_at.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let now = Utc::now();
         let mut status = decode_status(&row)?;
+        if unfinished && status.phase.is_terminal() {
+            return Ok(false);
+        }
         if !status.phase.is_terminal() {
             status.set_condition(
                 ConditionKind::Completed,
@@ -1484,10 +1633,18 @@ impl WorkloadPlane {
             .await
             .map_err(PlaneError::db("marking the workload deleted", id))?;
         events::record(db, id, None, reason, message, now).await?;
-        self.status_tx.send_modify(|seq| *seq += 1);
-        self.wake();
-        Ok(())
+        Ok(true)
     }
+}
+
+/// What [`WorkloadPlane::apply_on`] stored.
+struct Applied {
+    workload_id: i64,
+    /// Whether anything was written: an unchanged spec stores nothing.
+    changed: bool,
+    /// The security profile a workload stored for the first time was
+    /// admitted as.
+    admitted_as: Option<&'static str>,
 }
 
 /// The condition's status, reason and message; when it is not set, the
@@ -1640,357 +1797,4 @@ pub(crate) fn view_from(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testing::{
-        apply_request, deployment_spec, job_spec, job_spec_with, plane_with, test_db,
-    };
-
-    /// One enforcing worker with exactly 512 MB of headroom. Reading it
-    /// takes a moment, as a database read does, so two placements started
-    /// together both read the facts before either decides.
-    struct OneSlot;
-
-    #[async_trait]
-    impl NodeInventory for OneSlot {
-        async fn nodes(&self, _: Option<&str>) -> Result<Vec<scheduler::NodeFacts>, String> {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut node = scheduler::NodeFacts::control_plane(Some("linux/amd64".into()));
-            node.id = 9;
-            node.name = "worker-9".into();
-            node.resource_policy =
-                temps_entities::node_resource_settings::NodeResourcePolicy::Enforced;
-            node.system_reserved = temps_entities::node_resource_settings::SystemReserved::NONE;
-            node.usage = Some(scheduler::NodeUsage {
-                cpu_percent: Some(0.0),
-                memory_used_bytes: Some(0.0),
-                memory_total_bytes: Some(512.0 * 1024.0 * 1024.0),
-                cpu_cores: Some(4.0),
-            });
-            Ok(vec![node])
-        }
-
-        fn socket_gate(&self, _: Option<&str>) -> Option<scheduler::SocketGate> {
-            None
-        }
-
-        async fn explain_context(
-            &self,
-            _: &PlacementHints,
-            _: Option<&str>,
-        ) -> Result<scheduler::ExplainContext, String> {
-            Ok(Default::default())
-        }
-    }
-
-    /// ADR-055 §5: two placements racing for the last 512 MB of a node:
-    /// exactly one is admitted, the other sees the first's reservation.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_placements_cannot_both_take_the_last_slot() {
-        let plane = Arc::new(
-            WorkloadPlane::new(
-                Arc::new(DatabaseConnection::Disconnected),
-                NodeDriver(None),
-                Arc::new(crate::NoEnvSource),
-                Arc::new(crate::testing::RecordingAudit::default()),
-                PlaneConfig::new("t-slot"),
-            )
-            .with_inventory(Arc::new(OneSlot)),
-        );
-        let mut spec = deployment_spec("app:1");
-        spec.resources.requests = Some(temps_workload::ResourceAmounts {
-            cpu_millis: Some(100),
-            memory_mb: Some(512),
-            ..Default::default()
-        });
-        let hints = PlacementHints {
-            exclude_control_plane: true,
-            ..Default::default()
-        };
-        let race = |name: &'static str| {
-            let plane = plane.clone();
-            let spec = spec.clone();
-            let hints = hints.clone();
-            tokio::spawn(async move { plane.schedule(name, &spec, &hints).await })
-        };
-        let (first, second) = (race("replica-a"), race("replica-b"));
-        let outcomes = [first.await.expect("joined"), second.await.expect("joined")];
-        let admitted: Vec<_> = outcomes.iter().filter_map(|o| o.as_ref().ok()).collect();
-        assert_eq!(
-            admitted.len(),
-            1,
-            "exactly one placement fits: {outcomes:?}"
-        );
-        assert_eq!(admitted[0].0.nodes, vec![9]);
-        assert!(
-            outcomes
-                .iter()
-                .any(|o| matches!(o, Err(PlaneError::Unschedulable { .. }))),
-            "the other is refused for capacity: {outcomes:?}"
-        );
-        // The held reservation is what refused it: once released, the
-        // slot is free again.
-        drop(outcomes);
-        assert!(plane.in_flight.by_node().is_empty());
-        assert!(plane.schedule("replica-c", &spec, &hints).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn an_abandoned_handoff_retires_its_workload_and_a_disarmed_one_keeps_it() {
-        let Some(db) = test_db().await else { return };
-        let (plane, driver, _audit) = plane_with(&db);
-        let abandoned = plane
-            .apply(apply_request(31, "replica-a", deployment_spec("app:1")))
-            .await
-            .expect("applied");
-        let kept = plane
-            .apply(apply_request(32, "replica-b", deployment_spec("app:1")))
-            .await
-            .expect("applied");
-        plane.reconcile_at(Utc::now(), false).await;
-        assert_eq!(driver.running().len(), 2);
-        let abandoned_instance = driver
-            .running()
-            .into_iter()
-            .find(|name| name.ends_with(&format!("-{abandoned}-a1")))
-            .expect("the abandoned replica's instance");
-
-        // The caller gave up (its wait failed or it was cancelled).
-        drop(plane.retire_on_drop(abandoned, "HandoffFailed", "the wait timed out"));
-        plane
-            .retire_on_drop(kept, "HandoffFailed", "unused")
-            .disarm();
-        let mut deleted = false;
-        for _ in 0..100 {
-            if plane
-                .get(abandoned)
-                .await
-                .map_or(true, |view| view.deleted_at.is_some())
-            {
-                deleted = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(deleted, "the abandoned workload is deleted");
-        plane.reconcile_at(Utc::now(), false).await;
-        assert!(
-            !driver.exists(&abandoned_instance),
-            "and its container removed"
-        );
-        let view = plane.get(kept).await.expect("the disarmed workload stays");
-        assert!(view.deleted_at.is_none());
-        assert_eq!(driver.running().len(), 1);
-    }
-
-    /// A finished job stays listed for its owner until its time-to-live,
-    /// with the phase it ended in; `list_active` drops it at once. Another
-    /// owner's workloads are never listed.
-    #[tokio::test]
-    async fn an_owners_finished_job_is_listed_until_it_is_removed() {
-        let Some(db) = test_db().await else { return };
-        let (plane, driver, _audit) = plane_with(&db);
-        let finished = plane
-            .apply(apply_request(41, "restore-a", job_spec("app:1")))
-            .await
-            .expect("applied");
-        let live = plane
-            .apply(apply_request(41, "restore-b", job_spec("app:1")))
-            .await
-            .expect("applied");
-        plane
-            .apply(apply_request(42, "restore-c", job_spec("app:1")))
-            .await
-            .expect("applied");
-        plane.reconcile_at(Utc::now(), false).await;
-        let instance = driver
-            .running()
-            .into_iter()
-            .find(|name| name.ends_with(&format!("-{finished}-a1")))
-            .expect("the finished job's instance");
-        driver.exit(&instance, 0);
-        plane.reconcile_at(Utc::now(), false).await;
-
-        let owner = apply_request(41, "unused", job_spec("app:1")).owner;
-        let owned = plane.list_owned(&owner).await.expect("listed");
-        let ids: Vec<i64> = owned.iter().map(|view| view.id).collect();
-        assert_eq!(ids, vec![finished, live]);
-        assert_eq!(owned[0].status.phase, WorkloadPhase::Succeeded);
-        // Each view is the one `get` returns, latest instance included,
-        // read in two queries rather than one per workload.
-        for view in &owned {
-            let one = plane.get(view.id).await.expect("read");
-            assert_eq!(view.status, one.status, "workload {}", view.id);
-            assert_eq!(view.attempt, one.attempt, "workload {}", view.id);
-            assert_eq!(view.finished_at, one.finished_at, "workload {}", view.id);
-        }
-        assert_eq!(owned[0].status.exit_code, Some(0));
-        assert_eq!(owned[0].attempt, 1);
-        assert!(owned[0].finished_at.is_some());
-        let active: Vec<i64> = plane
-            .list_active(&owner)
-            .await
-            .expect("listed")
-            .iter()
-            .map(|view| view.id)
-            .collect();
-        assert_eq!(active, vec![live]);
-    }
-
-    #[tokio::test]
-    async fn applying_the_same_spec_twice_is_one_workload() {
-        let Some(db) = test_db().await else { return };
-        let (plane, _driver, _audit) = plane_with(&db);
-        let first = plane
-            .apply(apply_request(1, "run-a", job_spec("app:1")))
-            .await
-            .expect("applied");
-        let again = plane
-            .apply(apply_request(1, "run-a", job_spec("app:1")))
-            .await
-            .expect("applied");
-        assert_eq!(first, again);
-        let view = plane.get(first).await.expect("read");
-        assert_eq!(view.generation, 1);
-
-        let third = plane
-            .apply(apply_request(1, "run-a", job_spec("app:2")))
-            .await
-            .expect("applied");
-        assert_eq!(third, first);
-        let view = plane.get(first).await.expect("read");
-        assert_eq!(view.generation, 2);
-        assert!(view.change_seq > 0);
-    }
-
-    #[tokio::test]
-    async fn a_refusal_is_typed_and_audit_logged() {
-        let Some(db) = test_db().await else { return };
-        let (plane, _driver, audit) = plane_with(&db);
-        let mut spec = job_spec("app:1");
-        spec.security = Some(temps_workload::SecurityProfile::HostPrivileged);
-        let error = plane
-            .apply(apply_request(2, "run-b", spec))
-            .await
-            .expect_err("refused");
-        let PlaneError::Admission(refusal) = error else {
-            panic!("expected an admission error, got {error}");
-        };
-        assert_eq!(refusal.rule, crate::AdmissionRule::SecurityProfile);
-        assert_eq!(refusal.workload, "run-b");
-        let logged = audit.operations();
-        assert_eq!(logged.len(), 1);
-        assert!(
-            logged[0].starts_with("WORKLOAD_ADMISSION_REFUSED"),
-            "{}",
-            logged[0]
-        );
-        assert!(logged[0].contains("security_profile"), "{}", logged[0]);
-    }
-
-    #[tokio::test]
-    async fn the_quota_counts_the_owners_unfinished_workloads() {
-        let Some(db) = test_db().await else { return };
-        let (plane, _driver, _audit) = plane_with(&db);
-        for i in 0..5 {
-            plane
-                .apply(apply_request(4, &format!("run-{i}"), job_spec("app:1")))
-                .await
-                .expect("applied");
-        }
-        let error = plane
-            .apply(apply_request(4, "run-5", job_spec("app:1")))
-            .await
-            .expect_err("over quota");
-        assert!(
-            matches!(&error, PlaneError::Admission(r) if r.rule == crate::AdmissionRule::Quota),
-            "{error}"
-        );
-        // Another owner is not affected.
-        plane
-            .apply(apply_request(5, "run-0", job_spec("app:1")))
-            .await
-            .expect("applied");
-    }
-
-    #[tokio::test]
-    async fn apply_and_wait_fails_with_the_reason_of_a_finished_run() {
-        let Some(db) = test_db().await else { return };
-        let (plane, driver, _audit) = plane_with(&db);
-        driver.fail_prepare(true);
-        let id = plane
-            .apply(apply_request(3, "run-c", job_spec("app:1")))
-            .await
-            .expect("applied");
-        plane.reconcile_at(Utc::now(), false).await;
-        let error = plane
-            .wait_for(id, ConditionKind::Ready, Duration::from_millis(200))
-            .await
-            .expect_err("failed");
-        match error {
-            PlaneError::ConditionFailed {
-                reason, message, ..
-            } => {
-                assert_eq!(reason, "ArtifactPullFailed");
-                assert!(message.contains("app:1"), "{message}");
-            }
-            other => panic!("expected ConditionFailed, got {other}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn apply_and_wait_times_out_with_the_condition_reason() {
-        let Some(db) = test_db().await else { return };
-        let (plane, driver, _audit) = plane_with(&db);
-        let id = plane
-            .apply(apply_request(
-                6,
-                "run-d",
-                job_spec_with("app:1", 600, 1, None),
-            ))
-            .await
-            .expect("applied");
-        plane.reconcile_at(Utc::now(), false).await;
-        let running = driver.running();
-        driver.exit(&running[0], 1);
-        // Observed; the retry waits for its back-off.
-        plane.reconcile_at(Utc::now(), false).await;
-        let error = plane
-            .wait_for(id, ConditionKind::Running, Duration::from_millis(150))
-            .await
-            .expect_err("timed out");
-        let PlaneError::WaitTimedOut {
-            reason,
-            message,
-            condition,
-            workload_id,
-            ..
-        } = error
-        else {
-            panic!("expected WaitTimedOut, got {error}");
-        };
-        assert_eq!(workload_id, id);
-        assert_eq!(condition, ConditionKind::Running);
-        assert_eq!(reason, "BackOff");
-        assert!(message.contains("attempt 1 exited 1"), "{message}");
-
-        // A condition never reported says so.
-        let pending = plane
-            .apply(apply_request(6, "run-e", job_spec("app:1")))
-            .await
-            .expect("applied");
-        let error = plane
-            .apply_and_wait(
-                apply_request(6, "run-e", job_spec("app:1")),
-                ConditionKind::Completed,
-                Duration::from_millis(100),
-            )
-            .await
-            .expect_err("timed out");
-        assert!(
-            matches!(&error, PlaneError::WaitTimedOut { reason, workload_id, .. }
-                if reason == "NotObserved" && *workload_id == pending),
-            "{error}"
-        );
-    }
-}
+mod tests;

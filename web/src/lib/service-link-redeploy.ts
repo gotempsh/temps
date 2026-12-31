@@ -21,6 +21,12 @@ import {
   getEnvironments,
   triggerProjectPipeline,
 } from '@/api/client/sdk.gen'
+import {
+  approvalRequestId,
+  approvalRequiredToast,
+  isApprovalRequired,
+  type ApprovalRequiredToast,
+} from '@/lib/approvals'
 import { deploymentRedeployPlan } from '@/lib/deployment-source-summary'
 import { historicalImageRuntime } from '@/lib/template-runtime-defaults'
 
@@ -109,6 +115,8 @@ export function serviceLinkRedeployMessage(
 export type RedeployOutcome = {
   environment: string
   failed?: string
+  /** Set when the deployment waits for a second person's approval. */
+  held?: { requestId?: number; toast: ApprovalRequiredToast }
   /** Why this environment was not redeployed, when it was not. */
   skipped?: string
 }
@@ -319,6 +327,19 @@ export async function redeployCurrentDeployments(
       })
       if (!skipped) completed.add(environment.id)
     } catch (error) {
+      if (isApprovalRequired(error)) {
+        // Recorded, and it runs once approved: asking again would only ask
+        // for the same thing twice.
+        outcomes.push({
+          environment: environment.name,
+          held: {
+            requestId: approvalRequestId(error),
+            toast: approvalRequiredToast(error),
+          },
+        })
+        completed.add(environment.id)
+        continue
+      }
       const failed =
         (error as { detail?: string })?.detail ??
         (error instanceof Error ? error.message : 'Request failed')
@@ -348,7 +369,7 @@ export function redeploySummary(outcomes: RedeployOutcome[]): {
   message: string
 } {
   const started = outcomes.filter(
-    (outcome) => !outcome.skipped && !outcome.failed
+    (outcome) => !outcome.skipped && !outcome.failed && !outcome.held
   )
   const skipped = outcomes.filter((outcome) => outcome.skipped)
   const parts: string[] = outcomes
@@ -361,6 +382,14 @@ export function redeploySummary(outcomes: RedeployOutcome[]): {
         : `Redeploying ${started.length} environments`
     )
   }
+  for (const { environment, held } of outcomes) {
+    if (!held) continue
+    const request =
+      held.requestId === undefined ? '' : ` (request #${held.requestId})`
+    parts.push(
+      `${environment} is redeployed once another administrator approves it${request}`
+    )
+  }
   for (const outcome of skipped) {
     parts.push(`${outcome.environment} not redeployed: ${outcome.skipped}`)
   }
@@ -368,6 +397,43 @@ export function redeploySummary(outcomes: RedeployOutcome[]): {
     started: started.length,
     message: parts.join('. ') || 'Nothing to redeploy',
   }
+}
+
+type RedeployNotify = {
+  info: (
+    title: string,
+    options: {
+      description: string
+      duration: number
+      action?: { label: string; onClick: () => void }
+    }
+  ) => void
+  success: (message: string) => void
+  warning: (message: string) => void
+}
+
+/**
+ * Say how a redeploy went. One that waits for a second person's approval has
+ * not failed: it is announced like any other held change, with the way to the
+ * request, unless another environment did fail.
+ */
+export function notifyRedeploy(
+  outcomes: RedeployOutcome[],
+  notify: RedeployNotify
+): void {
+  const { started, message } = redeploySummary(outcomes)
+  const held = outcomes.find((outcome) => outcome.held)?.held?.toast
+  if (held && !outcomes.some((outcome) => outcome.failed)) {
+    notify.info(held.title, {
+      description: message,
+      duration: 10_000,
+      action: {
+        label: held.actionLabel,
+        onClick: () => window.location.assign(held.actionPath),
+      },
+    })
+  } else if (started > 0) notify.success(message)
+  else notify.warning(message)
 }
 
 /**
@@ -383,19 +449,7 @@ export async function toastRedeployAfterLinkChange(
     allow_alternate_sources?: boolean | null
   },
   change: ServiceLinkChange,
-  notify: {
-    info: (
-      title: string,
-      options: {
-        description: string
-        duration: number
-        action?: { label: string; onClick: () => void }
-      }
-    ) => void
-    success: (message: string) => void
-    warning: (message: string) => void
-    error: (message: string) => void
-  }
+  notify: RedeployNotify & { error: (message: string) => void }
 ): Promise<void> {
   let environments: EnvironmentResponse[]
   try {
@@ -446,11 +500,7 @@ export async function toastRedeployAfterLinkChange(
           sdkRedeployApi,
           completed
         )
-          .then((outcomes) => {
-            const summary = redeploySummary(outcomes)
-            if (summary.started > 0) notify.success(summary.message)
-            else notify.warning(summary.message)
-          })
+          .then((outcomes) => notifyRedeploy(outcomes, notify))
           .catch((error: unknown) =>
             notify.error(
               `Failed to start the redeploy of ${project.name}: ${

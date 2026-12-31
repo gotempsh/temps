@@ -104,6 +104,10 @@ pub struct Process {
     /// Admission refuses them for every kind but a deployment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<crate::ContainerCapability>,
+    /// The project's read-only root filesystem opt-in. `None`, the default,
+    /// is a writable one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_root: Option<crate::ReadOnlyRoot>,
 }
 
 /// How variables reach the process (ADR-052 §3). A property of the kind.

@@ -115,7 +115,7 @@ pub(crate) fn has_sdk_event_id(data: &CreateErrorEventData) -> bool {
 /// How far back a spooled event's receive time is honoured. The dedup window
 /// and the chunk lookups cover a week; an older time (a clock that jumped, a
 /// spool restored from an old disk) is stored as the oldest allowed instead.
-const MAX_RECEIVE_AGE_DAYS: i64 = 7;
+pub(crate) const MAX_RECEIVE_AGE_DAYS: i64 = 7;
 
 /// The time an event is stored and counted at: when the server accepted it,
 /// never in the future and never older than [`MAX_RECEIVE_AGE_DAYS`].
@@ -217,6 +217,8 @@ pub(in crate::services) struct IngestedError {
     pub inserted: bool,
     /// The stored event's row ID, when this call inserted it.
     pub event_id: Option<i64>,
+    /// This is the group's first event in the event's environment.
+    pub reached_environment: bool,
     /// The ownership rule that matched the event creating the group.
     pub owner: Option<super::source_control::ownership::OwnershipMatch>,
 }
@@ -404,6 +406,7 @@ impl ErrorIngestionService {
                     current_status: String::new(),
                     inserted: false,
                     event_id: None,
+                    reached_environment: false,
                     owner: None,
                 });
             }
@@ -485,6 +488,12 @@ impl ErrorIngestionService {
                 "INSERT INTO error_event_source_keys(project_id,sdk_event_id,environment_id,deployment_id,error_group_id,error_event_id,received_at) VALUES($1,$2,$3,$4,$5,$6,NOW()) ON CONFLICT(project_id,sdk_event_id) DO UPDATE SET environment_id=EXCLUDED.environment_id,deployment_id=EXCLUDED.deployment_id,error_group_id=EXCLUDED.error_group_id,error_event_id=EXCLUDED.error_event_id,received_at=EXCLUDED.received_at",
                 [error_data.project_id.into(),id.into(),error_data.environment_id.into(),error_data.deployment_id.into(),group_id.into(),event_id.into()])).await?;
         }
+        let reached = super::group_environments::record(
+            &tx,
+            [(group_id, error_data.environment_id, event_time)],
+            &[event_id],
+        )
+        .await?;
         let current_status = super::group_workflow::count_event::count_event_in_group(
             &tx,
             group_id,
@@ -509,6 +518,7 @@ impl ErrorIngestionService {
             current_status,
             inserted: true,
             event_id: Some(event_id),
+            reached_environment: !reached.is_empty(),
             owner,
         })
     }

@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 use temps_core::AuditOperation;
+use temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditContext {
@@ -24,6 +25,9 @@ pub struct ProjectCreatedAudit {
     pub main_branch: String,
     pub preset: Option<String>,
     pub automatic_deploy: bool,
+    /// What its deployments may do in the Temps API, when the creation said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
 }
 
 #[derive(Debug, Clone, Serialize)]

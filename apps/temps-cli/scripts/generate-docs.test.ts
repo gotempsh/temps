@@ -3,10 +3,12 @@
 
 import { describe, expect, test } from 'bun:test'
 import { Command } from 'commander'
+import { join } from 'node:path'
+import { createProgram } from '../src/cli.js'
 import { registerImportDataCommands } from '../src/commands/services/import-data.js'
 import { registerEnvironmentWorkloadCommands } from '../src/commands/environments/workload.js'
 import { registerUsersCommands } from '../src/commands/users/index.js'
-import { extractCommandInfo, generateMarkdown } from './generate-docs.js'
+import { escapeForMdx, extractCommandInfo, generateMarkdown } from './generate-docs.js'
 
 function fixtureCommand(): Command {
   return new Command('fixture')
@@ -111,3 +113,82 @@ test('a pipe in an option flag is escaped so it does not split the table row', (
     expect(row.replace(/\\\|/g, '').split('|')).toHaveLength(6)
   }
 })
+
+test('placeholders in mdx text are escaped outside code spans, so they do not open JSX tags', () => {
+  expect(escapeForMdx('narrowed as <project_id>:<environment_id>')).toBe(
+    'narrowed as \\<project_id>:\\<environment_id>'
+  )
+  expect(escapeForMdx('run `temps data info <service>` first')).toBe(
+    'run `temps data info <service>` first'
+  )
+  const command = fixtureCommand()
+    .description('Files land in /run/secrets/<KEY>')
+    .option('--projects <projects>', 'IDs, each as <project_id>:<environment_id>')
+  const root = fixtureCommand().name('root')
+  root.addCommand(command)
+  const info = extractCommandInfo(root)
+  const mdx = generateMarkdown([info], 2, 'mdx')
+  const markdown = generateMarkdown([info], 2, 'markdown')
+  const outsideCode = mdx.replace(/`[^`]*`/g, '')
+  expect(outsideCode).not.toMatch(/(^|[^\\])<[A-Za-z_]/)
+  expect(mdx).toContain('`--projects <projects>`')
+  expect(markdown).toContain('each as \\<project_id>:\\<environment_id>')
+})
+
+test('placeholders and braces in descriptions are literal text in MDX', () => {
+  const parent = new Command('fixture').description('Make <member> the hub')
+  parent
+    .command('join')
+    .description('Named worker-<random>, see `temps join <node>`')
+    .option('--config <json>', 'Settings, e.g. {"path":"/healthz"} (<=1 MiB)')
+  const info = extractCommandInfo(parent)
+
+  const mdx = generateMarkdown([info], 2, 'mdx')
+  expect(mdx).toContain('Make \\<member> the hub')
+  expect(mdx).toContain('- `join` - Named worker-\\<random>, see `temps join <node>`')
+  expect(mdx).toContain('Settings, e.g. \\{"path":"/healthz"} (\\<=1 MiB)')
+
+  const markdown = generateMarkdown([info])
+  expect(markdown).toContain('Make \\<member> the hub')
+  expect(markdown).toContain('see `temps join <node>`')
+  expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
+})
+
+test('a flag is required only when nothing else can give its value', () => {
+  const rows = (path: string[]) => {
+    let command: Command = createProgram()
+    for (const name of path) command = command.commands.find((sub) => sub.name() === name)!
+    const lines = generateMarkdown([extractCommandInfo(command)]).split('\n')
+    return (flag: string) => lines.find((line) => line.startsWith(`| \`${flag}`))
+  }
+  // Query values: only their own flags set them.
+  const event = rows(['analytics', 'get-event-detail'])
+  expect(event('--start-date')).toEndWith('| - | Yes |')
+  expect(event('--end-date')).toEndWith('| - | Yes |')
+  // A secret comes from stdin or a file, and a body field also from --from-file.
+  const token = rows(['environments', 'reachability', 'check-cloudflare-token'])
+  expect(token('--token-stdin')).toEndWith('| - | Value needed |')
+  expect(token('--token-file')).toEndWith('| - | Value needed |')
+  expect(token('--from-file')).toEndWith('| - | No |')
+})
+
+test('the reference documents the same top-level commands as `temps --help`', () => {
+  const generator = Bun.spawnSync([
+    process.execPath,
+    join(import.meta.dir, 'generate-docs.ts'),
+    '--format',
+    'json',
+  ])
+  expect(generator.exitCode).toBe(0)
+  const commands = JSON.parse(generator.stdout.toString()) as {
+    name: string
+    subcommands: { name: string }[]
+  }[]
+  const documented = commands.map((command) => command.name)
+  const shown = createProgram()
+    .commands.filter((command) => !(command as Command & { _hidden?: boolean })._hidden)
+    .map((command) => command.name())
+  expect(documented.sort()).toEqual(shown.sort())
+  const plugin = commands.find((command) => command.name === 'plugin')
+  expect(plugin?.subcommands.map((sub) => sub.name)).not.toContain('plugin publish')
+}, 30_000)

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
+pub use temps_core::notifications::NotificationSource;
+
 /// Severity levels for notifications - more granular than priority
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NotificationSeverity {
@@ -144,6 +146,19 @@ pub struct Notification {
     pub metadata: HashMap<String, String>,
     /// Bypass all throttling and rate limiting - use with extreme caution
     pub bypass_throttling: bool,
+    /// Project the notification is about; routes filtered by project match on it.
+    #[serde(default)]
+    pub project_id: Option<i32>,
+    /// Environment within `project_id` the notification is about.
+    #[serde(default)]
+    pub environment_id: Option<i32>,
+    /// What raised the notification; routes filtered by source match on it.
+    #[serde(default)]
+    pub source: Option<NotificationSource>,
+    /// Further sources of a combined notification; a route filtered by
+    /// source receives it when it accepts any of them.
+    #[serde(default)]
+    pub extra_sources: Vec<NotificationSource>,
 }
 
 impl Default for Notification {
@@ -158,6 +173,10 @@ impl Default for Notification {
             timestamp: Utc::now(),
             metadata: HashMap::new(),
             bypass_throttling: false,
+            project_id: None,
+            environment_id: None,
+            source: None,
+            extra_sources: Vec::new(),
         }
     }
 }
@@ -208,6 +227,31 @@ impl Notification {
     pub fn bypass_throttling(mut self) -> Self {
         self.bypass_throttling = true;
         self
+    }
+
+    /// Scope the notification to a project, and optionally one of its environments.
+    pub fn with_project(mut self, project_id: i32, environment_id: Option<i32>) -> Self {
+        self.project_id = Some(project_id);
+        self.environment_id = environment_id;
+        self
+    }
+
+    /// Say what raised the notification.
+    pub fn with_source(mut self, source: NotificationSource) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Every source of the notification, sorted and without repeats.
+    pub fn sources(&self) -> Vec<NotificationSource> {
+        let mut sources: Vec<NotificationSource> = self
+            .source
+            .into_iter()
+            .chain(self.extra_sources.iter().copied())
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        sources
     }
 
     /// Add metadata

@@ -27,6 +27,11 @@ impl AgentPrincipal {
     pub fn has_permission(&self, permission: &Permission) -> bool {
         self.permissions.contains(permission)
     }
+
+    /// Why a call was refused, as `permission_guard!` says it.
+    pub fn missing_permission_detail(&self, permission: &Permission) -> String {
+        format!("This operation requires the {permission} permission")
+    }
 }
 
 /// Authenticate at the handler boundary too: mounting a handler without the

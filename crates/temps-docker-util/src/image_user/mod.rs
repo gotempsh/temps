@@ -147,8 +147,9 @@ struct GroupEntry<'a> {
     members: Vec<&'a str>,
 }
 
-/// `name:password:uid:gid:gecos:home:shell`. Blank lines, comments and
-/// malformed lines are skipped, as `getpwent` does.
+/// `name:password:uid:gid:gecos:home:shell`. Blank lines, comments and lines
+/// without a uid and gid are skipped. Fields missing after the gid are empty,
+/// as Docker reads them (`app:x:1000:1000` is a usable entry).
 fn parse_passwd(text: &str) -> Vec<PasswdEntry<'_>> {
     text.lines()
         .filter_map(|line| {
@@ -161,8 +162,8 @@ fn parse_passwd(text: &str) -> Vec<PasswdEntry<'_>> {
             let _password = fields.next()?;
             let uid = fields.next()?.parse().ok()?;
             let gid = fields.next()?.parse().ok()?;
-            let _gecos = fields.next()?;
-            let home = fields.next()?;
+            let _gecos = fields.next();
+            let home = fields.next().unwrap_or_default();
             (!name.is_empty()).then_some(PasswdEntry {
                 name,
                 uid,
@@ -625,6 +626,39 @@ where
     Ok(ImageIdentity { passwd, group })
 }
 
+/// Copy one path out of container `container`, made from `image`, through the
+/// daemon's archive API: the fetcher [`read_identity_files`] takes for a
+/// caller that has its own container of the image.
+pub async fn fetch_container_path(
+    docker: &Docker,
+    container: &str,
+    image: &str,
+    path: String,
+) -> Result<FetchedPath, ImageFileError> {
+    let stream = docker.download_from_container(
+        container,
+        Some(
+            bollard::query_parameters::DownloadFromContainerOptionsBuilder::new()
+                .path(&path)
+                .build(),
+        ),
+    );
+    let mut stream = std::pin::pin!(stream);
+    // The daemon answers 404 for a path the image does not have; it
+    // arrives as the stream's first item.
+    let first = match stream.next().await {
+        None => return Ok(FetchedPath::Archive(Vec::new())),
+        Some(Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        })) => return Ok(FetchedPath::Missing),
+        Some(first) => first,
+    };
+    let rest = futures::stream::once(async { first }).chain(stream);
+    collect_identity_archive(std::pin::pin!(rest), image, &path)
+        .await
+        .map(FetchedPath::Archive)
+}
+
 /// The scratch container [`read_image_identity`] created could not be
 /// removed. Handed back for the caller to log: this crate does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,30 +706,8 @@ pub async fn read_image_identity(docker: &Docker, image: &str) -> ImageIdentityR
         }
     };
     let container_id = container.id.as_str();
-    let identity = read_identity_files(image, IdentityFilesNeeded::ALL, |path| async move {
-        let stream = docker.download_from_container(
-            container_id,
-            Some(
-                bollard::query_parameters::DownloadFromContainerOptionsBuilder::new()
-                    .path(&path)
-                    .build(),
-            ),
-        );
-        let mut stream = std::pin::pin!(stream);
-        // The daemon answers 404 for a path the image does not have; it
-        // arrives as the stream's first item.
-        let first = match stream.next().await {
-            None => return Ok(FetchedPath::Archive(Vec::new())),
-            Some(Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })) => return Ok(FetchedPath::Missing),
-            Some(first) => first,
-        };
-        let rest = futures::stream::once(async { first }).chain(stream);
-        collect_identity_archive(std::pin::pin!(rest), image, &path)
-            .await
-            .map(FetchedPath::Archive)
+    let identity = read_identity_files(image, IdentityFilesNeeded::ALL, |path| {
+        fetch_container_path(docker, container_id, image, path)
     })
     .await;
     let leftover = docker

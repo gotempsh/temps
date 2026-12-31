@@ -2435,7 +2435,7 @@ mod tests {
             domain: &str,
             request: DnsRecordRequest,
         ) -> Result<DnsRecord, DnsError> {
-            self.set_record(domain, request).await
+            self.replace_owned_record(domain, request).await
         }
         async fn update_record(
             &self,
@@ -2443,7 +2443,7 @@ mod tests {
             _record_id: &str,
             request: DnsRecordRequest,
         ) -> Result<DnsRecord, DnsError> {
-            self.set_record(domain, request).await
+            self.replace_owned_record(domain, request).await
         }
         async fn delete_record(&self, _domain: &str, record_id: &str) -> Result<(), DnsError> {
             if self.failing_deletes.lock().unwrap().contains(record_id) {
@@ -2457,7 +2457,7 @@ mod tests {
                 .retain(|record| record.id.as_deref() != Some(record_id));
             Ok(())
         }
-        async fn set_record(
+        async fn replace_owned_record(
             &self,
             domain: &str,
             request: DnsRecordRequest,

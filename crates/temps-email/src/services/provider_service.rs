@@ -487,11 +487,13 @@ impl ProviderService {
     }
 
     /// Reset every domain bound to `provider_id` back to `pending`, clearing
-    /// its last-verified timestamp so the operator must re-verify before
-    /// Temps will send through it again. Called after a provider's
-    /// credentials change, in the same transaction as that change, so the
-    /// two writes commit or roll back together; see the call site for why
-    /// that's necessary.
+    /// its last-verified timestamp and any administrator's confirmation, so
+    /// it must be verified again before Temps will send through it. Called
+    /// after a provider's credentials change, in the same transaction as that
+    /// change, so the two writes commit or roll back together; see the call
+    /// site for why that's necessary. The database clears the confirmation
+    /// too (trigger `email_domains_trust_needs_verified`), for releases that
+    /// do not know the column.
     async fn invalidate_domain_verification(
         conn: &impl ConnectionTrait,
         provider_id: i32,
@@ -508,6 +510,10 @@ impl ProviderService {
             )
             .col_expr(
                 email_domains::Column::LastVerifiedAt,
+                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .col_expr(
+                email_domains::Column::TrustConfirmedAt,
                 Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
             )
             .filter(email_domains::Column::ProviderId.eq(provider_id))
@@ -673,6 +679,9 @@ impl ProviderService {
                 &timestamp,
             )),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         // Try to send the email. Every provider gets the same ceiling here:

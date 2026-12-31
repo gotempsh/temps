@@ -120,6 +120,7 @@ async fn record(
             .unwrap_or_default(),
         is_active: monitor.is_active,
         probe_from_nodes: monitor.probe_from_nodes,
+        failure_threshold: monitor.failure_threshold,
     };
     if let Err(error) = state.audit.create_audit_log(&entry).await {
         tracing::error!(

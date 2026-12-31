@@ -16,17 +16,20 @@ pub mod commands;
 pub(crate) mod database_url_source;
 mod docker_context;
 mod file_limit;
+pub(crate) mod host_audit;
+pub(crate) mod inherited_sockets;
+mod key_providers;
 pub mod otel_export;
 pub(crate) mod server_secrets;
 pub(crate) mod service_definition;
 
 use clap::{Parser, Subcommand};
 use commands::{
-    AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand, DeployCommand,
-    DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand, JoinCommand,
-    MicrosandboxCommand, MigrateCommand, NetworkCommand, NodeCommand, ProxyCommand,
-    ResetPasswordCommand, SandboxCommand, ServeCommand, ServicesCommand, SetupCommand,
-    UpgradeCommand,
+    AdminGateCommand, AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand,
+    DeployCommand, DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand,
+    HostPolicyCommand, ImagesCommand, JoinCommand, MicrosandboxCommand, MigrateCommand,
+    NetworkCommand, NodeCommand, ProxyCommand, ResetPasswordCommand, SandboxCommand, ServeCommand,
+    ServicesCommand, SetupCommand, UpgradeCommand,
 };
 use tracing_subscriber::{layer::SubscriberExt, Layer};
 
@@ -73,6 +76,14 @@ pub enum Commands {
     Migrate(MigrateCommand),
     /// Reset admin user password
     ResetAdminPassword(ResetPasswordCommand),
+    /// Bring an administrator back: undelete the account and give it the admin role
+    RestoreAdmin(commands::recovery::RestoreAdminCommand),
+    /// Second-person approvals, from the host
+    Approvals(commands::recovery::ApprovalsCommand),
+    /// This server's encryption key, from the host
+    EncryptionKey(commands::encryption_key::EncryptionKeyCommand),
+    /// Recover console access from the host (clear the console access allowlist)
+    AdminGate(AdminGateCommand),
     /// Create an API key with a specified role
     #[command(alias = "create-api-key")]
     ApiKey(ApiKeyCommand),
@@ -91,6 +102,8 @@ pub enum Commands {
     /// Self-upgrade temps to the latest version
     #[command(alias = "self-update")]
     Upgrade(UpgradeCommand),
+    /// List the database and helper images this release runs, by digest
+    Images(ImagesCommand),
     /// Diagnose the temps installation and check system health
     Doctor(DoctorCommand),
     /// Join this machine to a Temps cluster as a worker node
@@ -111,6 +124,8 @@ pub enum Commands {
     Firecracker(FirecrackerCommand),
     /// Install and verify the experimental microsandbox microVM sandbox backend
     Microsandbox(MicrosandboxCommand),
+    /// Check the host policy file: what this machine refuses whatever the API is asked
+    HostPolicy(HostPolicyCommand),
 }
 
 /// The filter used when `RUST_LOG` is unset: `extra` directives first, then
@@ -269,6 +284,31 @@ pub fn set_platform_console_addr(addr: impl Into<String>) -> Result<(), &'static
     commands::serve::console::set_platform_console_addr(addr.into())
 }
 
+/// Hold the keys `temps api-key` makes on the host to the limits an
+/// embedding binary's provider returns. The command opens the database
+/// itself and runs no plugins, so a provider registered through the plugin
+/// lifecycle never reaches it; this is the equivalent seam for that command.
+/// Call once, before [`dispatch`]. Without it the command applies the
+/// defaults: no longest lifetime, no required expiry.
+pub fn set_host_credential_limits(
+    builder: commands::api_key::HostCredentialLimitsBuilder,
+) -> Result<(), &'static str> {
+    commands::api_key::set_host_credential_limits(builder)
+}
+
+/// Add a key provider: something outside this machine's files that protects the
+/// keys Temps encrypts stored secrets with. An installation uses it when the
+/// key provider file in its data directory (`key-provider.toml`) names it.
+///
+/// Every command that opens the server's secrets needs it, not only `serve`,
+/// and it is needed before the database opens, so plugins come too late to add
+/// one. Call this before [`dispatch`] or [`run`].
+pub fn register_key_provider(
+    factory: std::sync::Arc<dyn temps_core::key_provider::KeyProviderFactory>,
+) -> Result<(), temps_core::key_provider::KeyProviderRegistrationError> {
+    key_providers::register(factory)
+}
+
 /// Dispatch the parsed CLI. `extra_plugins` is forwarded to `temps serve`
 /// only; every other subcommand ignores it (they have no plugin lifecycle).
 pub fn dispatch(
@@ -319,6 +359,10 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Setup(setup_cmd) => setup_cmd.execute(),
         Commands::Migrate(migrate_cmd) => migrate_cmd.execute(),
         Commands::ResetAdminPassword(reset_cmd) => reset_cmd.execute(),
+        Commands::RestoreAdmin(restore_cmd) => restore_cmd.execute(),
+        Commands::Approvals(approvals_cmd) => approvals_cmd.execute(),
+        Commands::EncryptionKey(encryption_key_cmd) => encryption_key_cmd.execute(),
+        Commands::AdminGate(admin_gate_cmd) => admin_gate_cmd.execute(),
         Commands::ApiKey(api_key_cmd) => api_key_cmd.execute(),
         Commands::Backup(backup_cmd) => backup_cmd.execute(),
         Commands::Backfill(backfill_cmd) => backfill_cmd.execute(),
@@ -327,6 +371,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Build(build_cmd) => build_cmd.execute(),
         Commands::Deploy(deploy_cmd) => deploy_cmd.execute(),
         Commands::Upgrade(upgrade_cmd) => upgrade_cmd.execute(),
+        Commands::Images(images_cmd) => images_cmd.execute(),
         Commands::Doctor(doctor_cmd) => doctor_cmd.execute(),
         Commands::Join(join_cmd) => join_cmd.execute(),
         Commands::Agent(agent_cmd) => agent_cmd.execute(),
@@ -337,6 +382,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Sandbox(sandbox_cmd) => sandbox_cmd.execute(),
         Commands::Firecracker(firecracker_cmd) => firecracker_cmd.execute(),
         Commands::Microsandbox(microsandbox_cmd) => microsandbox_cmd.execute(),
+        Commands::HostPolicy(host_policy_cmd) => host_policy_cmd.execute(),
     }
 }
 
@@ -549,12 +595,34 @@ fn server_needing_file_descriptors(command: &Commands) -> Option<&'static str> {
     }
 }
 
+/// Where the database URL comes from. A file that cannot be read stops every
+/// command except the one that needs no database: `temps images` is for a
+/// host that is still being set up.
+fn database_url_source_or<E>(
+    adopted: Result<database_url_source::DatabaseUrlSource, E>,
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<database_url_source::DatabaseUrlSource, E> {
+    adopted.or_else(|error| match Cli::try_parse_from(arguments) {
+        Ok(Cli {
+            command: Commands::Images(_),
+            ..
+        }) => Ok(database_url_source::DatabaseUrlSource::Unchanged),
+        _ => Err(error),
+    })
+}
+
 pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyhow::Result<()> {
+    // First of all: it owns the descriptors after stderr and changes the
+    // environment, so nothing may open a file or spawn a thread before it.
+    inherited_sockets::adopt();
     // Mutates the environment, so it runs before anything can spawn a thread.
     let docker_context = docker_context::adopt_active_docker_context();
     // Also mutates the environment: exports TEMPS_DATABASE_URL from
     // TEMPS_DATABASE_URL_FILE or a systemd credential before clap reads it.
-    let database_url_source = database_url_source::adopt_database_url_file()?;
+    let database_url_source = database_url_source_or(
+        database_url_source::adopt_database_url_file(),
+        std::env::args_os(),
+    )?;
     install_crypto_provider();
     let cli = Cli::parse();
     // Checked before the scrub below overwrites the value.
@@ -595,7 +663,10 @@ pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyh
             tracing::warn!("{}", database_url_source::command_line_warning());
         }
     }
+    inherited_sockets::report(matches!(cli.command, Commands::Serve(_)));
     match docker_context {
+        // Its output is a list for a script to read, and it uses no Docker.
+        _ if matches!(cli.command, Commands::Images(_)) => {}
         Ok(adopted) => tracing::info!(
             "Using Docker context '{}' ({}) because DOCKER_HOST is not set",
             adopted.name,
@@ -607,6 +678,15 @@ pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyh
     // Flush queued spans on the paths that return (e.g. `--role=console`).
     // The proxy path exits from its own shutdown handler, which flushes too.
     otel_export::shutdown_blocking();
+    if let Some((error, code)) = result
+        .as_ref()
+        .err()
+        .and_then(|error| Some((error, key_providers::exit_code(error)?)))
+    {
+        // As a returned error is printed.
+        eprintln!("Error: {error:?}");
+        std::process::exit(code);
+    }
     result
 }
 
@@ -620,7 +700,7 @@ mod argv_scrub_tests {
     use clap::Parser;
 
     use super::{
-        positional_secrets, reports_database_url_source, scrub_argv_raw,
+        database_url_source_or, positional_secrets, reports_database_url_source, scrub_argv_raw,
         server_needing_file_descriptors, Cli,
     };
 
@@ -740,6 +820,22 @@ mod argv_scrub_tests {
     /// `temps api-key --output-format json` is parsed by scripts (the
     /// scenario CI pipes it into `jq`), so a database URL notice must not be
     /// logged ahead of its JSON; `temps serve` is where the notice belongs.
+    /// `temps images` is for a host that is still being set up.
+    #[test]
+    fn only_the_image_list_works_with_an_unreadable_database_url_file() {
+        let after_failure = |args: &[&str]| {
+            database_url_source_or(Err("unreadable"), args.iter().map(std::ffi::OsString::from))
+        };
+        assert!(after_failure(&["temps", "images", "--json"]).is_ok());
+        for args in [
+            &["temps", "serve"][..],
+            &["temps", "images", "--nonsense"],
+            &["temps", "api-key", "--name", "images"],
+        ] {
+            assert_eq!(after_failure(args).unwrap_err(), "unreadable", "{args:?}");
+        }
+    }
+
     #[test]
     fn only_service_commands_report_the_database_url_source() {
         let api_key = Cli::try_parse_from([
@@ -874,6 +970,7 @@ mod command_tree_tests {
 
     fn expected_leaf_paths() -> BTreeSet<String> {
         [
+            "admin-gate clear",
             "agent ingress delegated",
             "agent ingress fixed",
             "agent ingress off",
@@ -887,6 +984,7 @@ mod command_tree_tests {
             "agent service status",
             "agent service uninstall",
             "api-key",
+            "approvals disable",
             "backfill clickhouse",
             "backfill cloud-telemetry",
             "backup list",
@@ -912,8 +1010,11 @@ mod command_tree_tests {
             "domain provision",
             "domain show",
             "edge",
+            "encryption-key keep",
             "firecracker install-launcher",
             "firecracker setup",
+            "host-policy check",
+            "images",
             "join",
             "microsandbox setup",
             "migrate",
@@ -928,6 +1029,7 @@ mod command_tree_tests {
             "node undrain",
             "proxy",
             "reset-admin-password",
+            "restore-admin",
             "sandbox create",
             "sandbox exec",
             "sandbox list",

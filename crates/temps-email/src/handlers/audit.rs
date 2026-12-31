@@ -272,6 +272,43 @@ pub struct EmailDomainDeletedAudit {
     pub delete_from_provider: bool,
 }
 
+/// DNS records of a sender domain written through a DNS provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmailDomainDnsSetupAudit {
+    pub context: AuditContext,
+    pub domain_id: i32,
+    pub domain: String,
+    pub dns_provider_id: i32,
+    /// The managed zone the records were written to.
+    pub zone: String,
+    pub records_created: u32,
+    pub records_already_present: u32,
+    pub records_unconfirmed: u32,
+    pub records_not_created: u32,
+}
+
+impl AuditOperation for EmailDomainDnsSetupAudit {
+    fn operation_type(&self) -> String {
+        "EMAIL_DOMAIN_DNS_SETUP".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EmailDomainProjectAuthorizedAudit {
     pub context: AuditContext,

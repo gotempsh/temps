@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { INPUT_ELSEWHERE } from '@/lib/session-activity'
 import { PluginConnectAgent } from '@/components/plugins/PluginConnectAgent'
 import { PluginAiTools } from '@/components/plugins/PluginAiTools'
 import { PluginUnavailable } from '@/components/plugins/PluginUnavailable'
 import { usePluginsContext } from '@/contexts/PluginsContext'
 import { usePluginPagePath } from '@/hooks/usePlugins'
+import { pluginConnectUrl } from '@/lib/add-plugin-navigation'
 import { pluginPageProblem } from '@/lib/plugin-frame'
 import { PLUGIN_AI_TOOLS_ANCHOR } from '@/lib/project-settings-index'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
@@ -52,7 +54,8 @@ import {
  * channel between origins: the plugin posts
  * `{ type: 'temps:route', path: 'app/21' }` when its route changes and
  * receives `{ type: 'temps:navigate', path }` when the user goes back or
- * forward.
+ * forward. It posts `{ type: 'temps:input' }` while somebody types or clicks
+ * in it, which the console cannot see and an idle limit would otherwise miss.
  *
  * Both directions are guarded against feedback loops by `syncedPathRef`:
  * whichever side moved last records the path, and the opposite direction
@@ -77,7 +80,6 @@ function PluginFrame() {
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [hasError, setHasError] = useState(false)
-  const [connecting, setConnecting] = useState(false)
   const plugin = pluginName ? getPlugin(pluginName) : undefined
   // Asked only for a plugin that is listed: anything else is "not loaded".
   const pagePath = usePluginPagePath(plugin?.name)
@@ -146,6 +148,10 @@ function PluginFrame() {
       if (event.source !== iframeRef.current?.contentWindow) return
 
       const data = event.data as { type?: string; path?: string } | null
+      if (data?.type === 'temps:input') {
+        window.dispatchEvent(new Event(INPUT_ELSEWHERE))
+        return
+      }
       if (data?.type !== 'temps:route' || typeof data.path !== 'string') return
 
       adoptPluginPath(data.path.replace(/^\/+/, ''))
@@ -285,20 +291,10 @@ function PluginFrame() {
           {!ownHeader && opening && (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
           )}
-          <PluginConnectAgent
-            name={plugin.name}
-            displayName={displayName}
-            open={connecting}
-            onOpenChange={setConnecting}
-            // The address that opens AI access, followed as a link is.
-            onAiAccess={() => {
-              setConnecting(false)
-              navigate({ hash: PLUGIN_AI_TOOLS_ANCHOR })
-            }}
-          />
+          <PluginConnectAgent name={plugin.name} displayName={displayName} />
           <PluginAiTools
             name={plugin.name}
-            onConnect={() => setConnecting(true)}
+            connectUrl={pluginConnectUrl(plugin.name)}
             // Each navigation has a key of its own, so following the link
             // again after closing the dialog opens it again.
             openForLink={

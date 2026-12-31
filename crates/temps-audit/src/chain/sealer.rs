@@ -112,11 +112,20 @@ impl ChainService {
     }
 
     /// Give a chain that has no link yet its key and its first sealed head.
+    ///
+    /// The key is never replaced, so it is made only while the encryption key
+    /// that seals it is not in doubt. Until then the rows stay queued.
     async fn start_chain(
         &self,
         txn: &DatabaseTransaction,
         state: audit_chain_state::Model,
     ) -> Result<LockedChain, ChainError> {
+        if temps_config::installation_key_is_doubted(txn, &self.encryption_service)
+            .await
+            .map_err(ChainError::database("read whether the encryption key fits"))?
+        {
+            return Err(ChainError::InstallationKeyDoubted);
+        }
         let mut bytes: Hash = [0; 32];
         temps_core::ecies::fill_secure_random_bytes("generating the audit chain key", &mut bytes)
             .map_err(|error| ChainError::KeyGeneration {

@@ -127,6 +127,15 @@ impl ComposeExecutor {
         compose_content: &str,
         compose_override: Option<&str>,
     ) -> Result<(), ComposeError> {
+        self.preflight_validate_inner(compose_content, compose_override)
+            .map_err(|error| self.explain_host_policy(error))
+    }
+
+    fn preflight_validate_inner(
+        &self,
+        compose_content: &str,
+        compose_override: Option<&str>,
+    ) -> Result<(), ComposeError> {
         self.validate_compose_security_policy("compose file", compose_content)?;
         if let Some(override_content) = compose_override {
             self.validate_compose_security_policy("compose override", override_content)?;
@@ -144,6 +153,22 @@ impl ComposeExecutor {
     /// This runs before the old stack is torn down, while `deploy` repeats the
     /// checks immediately before build/up as defense against later changes.
     pub fn preflight_validate_filesystem(
+        &self,
+        project_dir: &Path,
+        compose_file: &str,
+        compose_content: &str,
+        compose_override: Option<&str>,
+    ) -> Result<(), ComposeError> {
+        self.preflight_validate_filesystem_inner(
+            project_dir,
+            compose_file,
+            compose_content,
+            compose_override,
+        )
+        .map_err(|error| self.explain_host_policy(error))
+    }
+
+    fn preflight_validate_filesystem_inner(
         &self,
         project_dir: &Path,
         compose_file: &str,
@@ -424,6 +449,7 @@ impl ComposeExecutor {
             ] {
                 self.reject_present(service, service_name, field, reason)?;
             }
+            self.reject_pinned_privileged_hooks(service, service_name)?;
             self.reject_present(
                 service,
                 service_name,
@@ -560,6 +586,21 @@ impl ComposeExecutor {
                     reason: "network configuration must be a mapping".to_string(),
                 });
             };
+            // Joining the daemon's network called `host` is
+            // `network_mode: host` written another way.
+            if self.host_pins(PolicyCheck::HostNetwork)
+                && Self::daemon_network_name(name, options) == Some("host")
+            {
+                return Err(ComposeError::SecurityPolicyViolation {
+                    check: Some(PolicyCheck::HostNetwork),
+                    service: "<top-level>".to_string(),
+                    field: format!("networks.{name}"),
+                    reason: self.pinned_here(
+                        PolicyCheck::HostNetwork,
+                        "this network is the machine's own",
+                    ),
+                });
+            }
 
             if self.enforced(PolicyCheck::NetworkNames)
                 && options.contains_key(YamlValue::String("name".to_string()))
@@ -628,6 +669,32 @@ impl ComposeExecutor {
         }
 
         Ok(())
+    }
+
+    /// The daemon-wide name a network definition refers to, or `None` for one
+    /// scoped to the project.
+    fn daemon_network_name<'a>(key: &'a str, options: &'a Mapping) -> Option<&'a str> {
+        if let Some(name) = options.get("name").and_then(Value::as_str) {
+            return Some(name.trim());
+        }
+        match options.get("external")? {
+            // The legacy form: `external: { name: ... }`.
+            Value::Mapping(external) => external.get("name").and_then(Value::as_str),
+            Value::Null | Value::Bool(false) => None,
+            _ => Some(key),
+        }
+    }
+
+    /// Whether a volume's `driver_opts` make the local driver bind a path of
+    /// the machine: `type: none`, or `bind` or `rbind` among the options. The
+    /// kernel ignores the type of a bind, so one written as `nfs` still is.
+    pub(super) fn driver_opts_bind_a_path(options: &Mapping) -> bool {
+        let text = |key: &str| options.get(key).and_then(Value::as_str).unwrap_or_default();
+        text("type").trim().eq_ignore_ascii_case("none")
+            || text("o").split(',').any(|option| {
+                let option = option.trim();
+                option.eq_ignore_ascii_case("bind") || option.eq_ignore_ascii_case("rbind")
+            })
     }
 
     /// Validate top-level named volumes and collect definitions whose driver
@@ -733,15 +800,10 @@ impl ComposeExecutor {
                 .unwrap_or_default();
             let network_fs = ["nfs", "nfs4", "cifs", "smb", "smbfs", "glusterfs", "ceph"]
                 .contains(&fs_type.to_ascii_lowercase().as_str());
-            let bind = fs_type == "none"
-                || options
-                    .get("o")
-                    .and_then(Value::as_str)
-                    .is_some_and(|o| o.split(',').any(|v| v == "bind"));
-            let check = if network_fs {
-                PolicyCheck::VolumeNetworkFilesystems
-            } else if bind {
+            let check = if Self::driver_opts_bind_a_path(options) {
                 PolicyCheck::VolumeHostPaths
+            } else if network_fs {
+                PolicyCheck::VolumeNetworkFilesystems
             } else {
                 PolicyCheck::VolumeOptions
             };
@@ -1538,6 +1600,39 @@ impl ComposeExecutor {
         Ok(())
     }
 
+    /// On a machine that pins `privileged`, a hook may not run privileged
+    /// either. A project's exception for lifecycle hooks allows such hooks
+    /// where the machine does not object, so nothing changes there.
+    fn reject_pinned_privileged_hooks(
+        &self,
+        service: &yaml_serde::Mapping,
+        service_name: &str,
+    ) -> Result<(), ComposeError> {
+        if !self.host_pins(PolicyCheck::Privileged) {
+            return Ok(());
+        }
+        for field in ["post_start", "pre_stop"] {
+            let hooks = service.get(field).and_then(YamlValue::as_sequence);
+            let privileged = hooks.into_iter().flatten().any(|hook| {
+                // Anything but a literal `false` may resolve to `true`.
+                hook.get("privileged")
+                    .is_some_and(|value| value.as_bool() != Some(false))
+            });
+            if privileged {
+                return Err(ComposeError::SecurityPolicyViolation {
+                    check: Some(PolicyCheck::Privileged),
+                    service: service_name.to_string(),
+                    field: format!("{field}.privileged"),
+                    reason: self.pinned_here(
+                        PolicyCheck::Privileged,
+                        "this hook runs with the privileges of the machine",
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn reject_present(
         &self,
         service: &yaml_serde::Mapping,
@@ -1685,32 +1780,14 @@ impl ComposeExecutor {
         }
         let original = base.join(source);
         let candidate = std::fs::canonicalize(&original).unwrap_or_else(|_| original.clone());
-        let mut sockets = vec![
-            PathBuf::from("/var/run/docker.sock"),
-            PathBuf::from("/run/docker.sock"),
-        ];
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "host lookup: DOCKER_HOST names this host's daemon socket, which a bind mount must not expose"
-        )]
-        if let Ok(host) = std::env::var("DOCKER_HOST") {
-            if let Some(socket) = host.strip_prefix("unix://") {
-                sockets.push(PathBuf::from(socket));
-            }
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "host lookup: HOME locates per-user Docker/Colima daemon sockets on this host"
-        )]
-        if let Some(home) = std::env::var_os("HOME") {
-            sockets.push(PathBuf::from(&home).join(".docker/run/docker.sock"));
-            sockets.push(PathBuf::from(home).join(".colima/default/docker.sock"));
-        }
         let exposes_socket = Self::socket_source(source)
-            || candidate
-                .file_name()
-                .is_some_and(|name| name == "docker.sock")
-            || sockets.into_iter().any(|socket| {
+            || [original.as_path(), candidate.as_path()]
+                .iter()
+                .any(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name == "docker.sock" || name == "podman.sock")
+                })
+            || Self::host_engine_sockets().into_iter().any(|socket| {
                 let lexical_match = socket.starts_with(&original);
                 let socket = std::fs::canonicalize(&socket).unwrap_or(socket);
                 lexical_match || socket.starts_with(&candidate)
@@ -1723,6 +1800,85 @@ impl ComposeExecutor {
             });
         }
         Ok(())
+    }
+
+    /// Where this host's container engines (Docker, Colima, Kiri, Podman)
+    /// listen, whether or not they run now.
+    fn host_engine_sockets() -> Vec<PathBuf> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "host lookup: HOME, XDG_RUNTIME_DIR and DOCKER_HOST locate this host's engine sockets, which a bind mount must not expose"
+        )]
+        let (home, runtime_dir, docker_host) = (
+            std::env::var_os("HOME").map(PathBuf::from),
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var("DOCKER_HOST").ok(),
+        );
+        let mut sockets = Self::engine_sockets(
+            home.as_deref(),
+            runtime_dir.as_deref(),
+            Path::new("/run/user"),
+            &[std::env::temp_dir(), PathBuf::from("/tmp")],
+        );
+        if let Some(socket) = docker_host
+            .as_deref()
+            .and_then(|h| h.strip_prefix("unix://"))
+        {
+            sockets.push(PathBuf::from(socket));
+        }
+        sockets
+    }
+
+    fn engine_sockets(
+        home: Option<&Path>,
+        runtime_dir: Option<&Path>,
+        user_runtime_root: &Path,
+        temp_dirs: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut sockets: Vec<PathBuf> = [
+            "docker.sock",
+            "kiri/docker.sock",
+            "kiri/cri.sock",
+            "podman/podman.sock",
+        ]
+        .iter()
+        .flat_map(|socket| ["/var/run", "/run"].map(|run| Path::new(run).join(socket)))
+        .collect();
+        if let Some(home) = home {
+            sockets.extend(
+                [
+                    ".docker/run/docker.sock",
+                    ".colima/default/docker.sock",
+                    ".kiri/run/docker.sock",
+                    ".kiri/run/cri.sock",
+                    ".local/share/containers/podman/machine/podman.sock",
+                ]
+                .map(|socket| home.join(socket)),
+            );
+        }
+        // Rootless engines listen in their own user's runtime directory,
+        // which need not be the user Temps runs as.
+        let children = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+        };
+        for dir in children(user_runtime_root).chain(runtime_dir.map(Path::to_path_buf)) {
+            sockets.push(dir.join("docker.sock"));
+            sockets.push(dir.join("podman/podman.sock"));
+        }
+        // `podman machine` on macOS: <temp dir>/podman/<machine>-api.sock.
+        // Only the ones that exist, so that a host without a machine can
+        // still mount its temporary directory.
+        for temp_dir in temp_dirs {
+            sockets.extend(children(&temp_dir.join("podman")).filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "sock")
+            }));
+        }
+        sockets
     }
 
     fn bind_path_enforced(&self, source: &str) -> bool {

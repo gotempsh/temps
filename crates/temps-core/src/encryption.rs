@@ -9,7 +9,11 @@ use base64::{engine::general_purpose::STANDARD as BASE64, DecodeError, Engine};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub mod keys;
 mod project_keys;
+pub mod provider;
+pub mod saves;
+pub mod stored;
 
 const NONCE_LENGTH: usize = 12;
 
@@ -65,6 +69,32 @@ pub enum EncryptionError {
 
     #[error("UTF-8 decode failed: {reason}")]
     InvalidUtf8 { reason: std::str::Utf8Error },
+
+    #[error(
+        "This value was encrypted with data key {key_id}, which this process has not opened. \
+         Restart it if the key is new; if that does not help, the installation key it runs \
+         with is not the one that protects the data keys"
+    )]
+    UnknownDataKey { key_id: keys::KeyId },
+
+    #[error(
+        "Nothing was saved: this server's encryption key opens none of the secrets that were \
+         entered before, so it is probably not the one they were encrypted with. Put the original \
+         encryption_key file back and restart Temps. If that key is lost, keep this one: an \
+         instance administrator does that in the notice at the top of the console, or `temps \
+         encryption-key keep` on the server"
+    )]
+    KeyDoesNotFit,
+
+    #[error(
+        "Nothing was saved: while this server was running, another encryption key than its own \
+         was put on record as the one of this installation. Give this server that encryption_key \
+         file and restart it"
+    )]
+    AnotherKeyIsOnRecord,
+
+    #[error("The id of the key that encrypted this value cannot be read")]
+    MalformedKeyId,
 }
 
 /// Describe a base64 failure by position only. `DecodeError`'s own `Display`
@@ -178,13 +208,19 @@ fn open_password_ciphertext(
 
 /// Service for handling encryption and decryption operations
 pub struct EncryptionService {
+    /// The installation key.
     master_key: Arc<[u8; 32]>,
+    /// The data keys opened so far; empty until they are loaded.
+    ring: arc_swap::ArcSwap<keys::KeyRing>,
+    /// What may be encrypted, as a [`saves::Saves`].
+    saves: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for EncryptionService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EncryptionService")
             .field("master_key", &"***")
+            .field("data_keys", &self.ring.load())
             .finish()
     }
 }
@@ -217,6 +253,8 @@ impl EncryptionService {
 
         Ok(Self {
             master_key: Arc::new(key),
+            ring: arc_swap::ArcSwap::default(),
+            saves: std::sync::atomic::AtomicU8::default(),
         })
     }
 
@@ -239,6 +277,8 @@ impl EncryptionService {
 
         Self {
             master_key: Arc::new(key),
+            ring: arc_swap::ArcSwap::default(),
+            saves: std::sync::atomic::AtomicU8::default(),
         }
     }
 
@@ -262,14 +302,11 @@ impl EncryptionService {
             }
         })?;
         let key = derive_password_key_v1(password, &salt)?;
-        let service = Self {
-            master_key: Arc::new(key),
-        };
-        let inner = service
-            .seal(data)
-            .map_err(|error| PasswordEncryptionError::Encrypt {
+        let inner = keys::seal_bytes(&key, data, &[]).map_err(|error| {
+            PasswordEncryptionError::Encrypt {
                 reason: error.to_string(),
-            })?;
+            }
+        })?;
 
         let mut combined = Vec::with_capacity(PASSWORD_SALT_LENGTH + inner.len());
         combined.extend_from_slice(&salt);
@@ -339,58 +376,19 @@ impl EncryptionService {
         })
     }
 
-    /// Encrypts data using AES-256-GCM
+    /// Encrypts a value somebody entered with AES-256-GCM, unless the key does
+    /// not fit ([`saves`]). For what Temps makes itself, use
+    /// [`EncryptionService::made_by_temps`].
     /// Returns base64 encoded string containing nonce + ciphertext
     pub fn encrypt(&self, data: &[u8]) -> Result<String, EncryptionError> {
-        Ok(BASE64.encode(self.seal(data)?))
+        self.refuse_entered()?;
+        self.encrypt_with_aad(data, &[])
     }
 
-    /// AES-256-GCM encrypt under the master key; returns `nonce || ciphertext+tag`.
-    fn seal(&self, data: &[u8]) -> Result<Vec<u8>, EncryptionError> {
-        let key = Key::<Aes256Gcm>::from(*self.master_key.as_ref());
-        let cipher = Aes256Gcm::new(&key);
-        let mut nonce_bytes = [0u8; NONCE_LENGTH];
-        crate::ecies::fill_secure_random_bytes("generating an encryption nonce", &mut nonce_bytes)?;
-        let nonce = Nonce::from(nonce_bytes);
-
-        let ciphertext = cipher
-            .encrypt(&nonce, data)
-            .map_err(|_| EncryptionError::Encrypt)?;
-
-        let mut combined = nonce.to_vec();
-        combined.extend(ciphertext);
-        Ok(combined)
-    }
-
-    /// Decrypts base64 encoded data that was encrypted with encrypt()
+    /// Decrypts a value that was encrypted with encrypt(), whichever key
+    /// sealed it.
     pub fn decrypt(&self, encoded_data: &str) -> Result<Vec<u8>, EncryptionError> {
-        let data = BASE64
-            .decode(encoded_data)
-            .map_err(|error| EncryptionError::InvalidBase64 {
-                reason: describe_base64_error(&error),
-            })?;
-        self.open(&data)
-    }
-
-    /// Inverse of [`EncryptionService::seal`]: `data` is `nonce || ciphertext+tag`.
-    fn open(&self, data: &[u8]) -> Result<Vec<u8>, EncryptionError> {
-        if data.len() < NONCE_LENGTH {
-            return Err(EncryptionError::Truncated { length: data.len() });
-        }
-
-        let (nonce_bytes, ciphertext) = data.split_at(NONCE_LENGTH);
-        let key = Key::<Aes256Gcm>::from(*self.master_key.as_ref());
-        let cipher = Aes256Gcm::new(&key);
-        let nonce =
-            Nonce::try_from(nonce_bytes).map_err(|error| EncryptionError::InvalidNonce {
-                reason: error.to_string(),
-            })?;
-
-        let plaintext = cipher
-            .decrypt(&nonce, ciphertext)
-            .map_err(|_| EncryptionError::Decrypt)?;
-
-        Ok(plaintext)
+        self.decrypt_with_aad(encoded_data, &[])
     }
 
     /// AES-256-GCM encrypt `data` with `associated_data` authenticated but not
@@ -407,25 +405,8 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
-        use aes_gcm::aead::Payload;
-
-        let key = Key::<Aes256Gcm>::from(*self.master_key.as_ref());
-        let cipher = Aes256Gcm::new(&key);
-        let mut nonce_bytes = [0u8; NONCE_LENGTH];
-        crate::ecies::fill_secure_random_bytes("generating an encryption nonce", &mut nonce_bytes)?;
-        let nonce = Nonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: data,
-                    aad: associated_data,
-                },
-            )
-            .map_err(|_| EncryptionError::Encrypt)?;
-        let mut combined = nonce.to_vec();
-        combined.extend(ciphertext);
-        Ok(BASE64.encode(combined))
+        self.refuse_any()?;
+        keys::seal_with(&self.master_key, data, associated_data)
     }
 
     /// Inverse of [`EncryptionService::encrypt_with_aad`]. Fails with
@@ -436,32 +417,14 @@ impl EncryptionService {
         encoded_data: &str,
         associated_data: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        use aes_gcm::aead::Payload;
-
-        let data = BASE64
-            .decode(encoded_data)
-            .map_err(|error| EncryptionError::InvalidBase64 {
-                reason: describe_base64_error(&error),
-            })?;
-        if data.len() < NONCE_LENGTH {
-            return Err(EncryptionError::Truncated { length: data.len() });
-        }
-        let (nonce_bytes, ciphertext) = data.split_at(NONCE_LENGTH);
-        let key = Key::<Aes256Gcm>::from(*self.master_key.as_ref());
-        let cipher = Aes256Gcm::new(&key);
-        let nonce =
-            Nonce::try_from(nonce_bytes).map_err(|error| EncryptionError::InvalidNonce {
-                reason: error.to_string(),
-            })?;
-        cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: associated_data,
-                },
-            )
-            .map_err(|_| EncryptionError::Decrypt)
+        let Some((id, body)) = keys::split_named(encoded_data)? else {
+            return keys::open_with(&self.master_key, encoded_data, associated_data);
+        };
+        let ring = self.ring.load();
+        let key = ring
+            .sealing(&id)
+            .ok_or(EncryptionError::UnknownDataKey { key_id: id })?;
+        keys::open_with(key.expose(), body, associated_data)
     }
 
     /// Encrypts a string and returns base64 encoded encrypted data
@@ -479,28 +442,22 @@ impl EncryptionService {
         })
     }
 
-    /// Derive a domain-specific subkey from the master key using HMAC-SHA256.
+    /// Derive a domain-specific subkey from the derivation key using HMAC-SHA256.
     ///
     /// This produces a deterministic 32-byte key for a given domain string,
-    /// cryptographically independent from the master key and from other derived keys.
-    /// Use this when you need a separate key for a specific purpose (e.g., HMAC signing).
+    /// cryptographically independent from the derivation key and from other derived
+    /// keys. Use this when you need a separate key for a specific purpose (e.g., HMAC
+    /// signing). The derivation key is the installation key until another one is
+    /// stored, and stays the same when the installation key is replaced.
     pub fn derive_subkey(&self, domain: &str) -> [u8; 32] {
-        use hmac::{Hmac, KeyInit, Mac};
-        type HmacSha256 = Hmac<Sha256>;
+        match self.ring.load().derivation() {
+            Some(key) => derive(key.expose(), domain),
+            None => self.derive_from_installation_key(domain),
+        }
+    }
 
-        #[allow(
-            clippy::expect_used,
-            reason = "HMAC accepts keys of any length (long keys are hashed, short ones padded), \
-                      so new_from_slice never returns InvalidLength"
-        )]
-        let mut mac = HmacSha256::new_from_slice(self.master_key.as_slice())
-            .expect("HMAC can take key of any size");
-        mac.update(domain.as_bytes());
-        let result = mac.finalize().into_bytes();
-
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&result);
-        key
+    fn derive_from_installation_key(&self, domain: &str) -> [u8; 32] {
+        derive(&self.master_key, domain)
     }
 
     /// Generates a random encryption key as base64 string
@@ -519,6 +476,20 @@ impl EncryptionService {
         )?;
         Ok(bytes_to_hex(&key))
     }
+}
+
+/// HMAC-SHA256 of `domain` under `key`.
+fn derive(key: &[u8; 32], domain: &str) -> [u8; 32] {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    #[allow(
+        clippy::expect_used,
+        reason = "HMAC accepts keys of any length (long keys are hashed, short ones padded), \
+                  so new_from_slice never returns InvalidLength"
+    )]
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC can take key of any size");
+    mac.update(domain.as_bytes());
+    mac.finalize().into_bytes().into()
 }
 
 /// Convert bytes to hex string
@@ -580,7 +551,10 @@ mod tests {
     fn debug_output_redacts_the_master_key() {
         let debug = format!("{:?}", service());
 
-        assert_eq!(debug, r#"EncryptionService { master_key: "***" }"#);
+        assert_eq!(
+            debug,
+            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None } }"#
+        );
         assert!(!debug.contains(TEST_KEY));
         assert!(!debug.contains(&debug_key_bytes(TEST_KEY)));
     }

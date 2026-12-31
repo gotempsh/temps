@@ -354,6 +354,7 @@ impl AiService for AiProviderRegistry {
         &self,
         provider: &str,
         principal_id: i32,
+        trigger: temps_ai::HarnessUpdateTrigger,
     ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
         let service = self
             .routed(Some(provider))
@@ -363,7 +364,7 @@ impl AiService for AiProviderRegistry {
                 reason: format!("provider '{provider}' is unavailable"),
             })?;
         service
-            .update_workspace_harness(provider, principal_id)
+            .update_workspace_harness(provider, principal_id, trigger)
             .await
     }
 

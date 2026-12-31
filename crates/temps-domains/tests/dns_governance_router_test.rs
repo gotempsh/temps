@@ -202,7 +202,19 @@ fn metadata() -> RequestMetadata {
 fn permission_router() -> axum::Router {
     // Empty MockDatabase: if either guard is moved below service access, the
     // test fails on an unexpected query instead of producing a false-positive 403.
-    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    router_over(
+        MockDatabase::new(DatabaseBackend::Postgres),
+        Arc::new(RecordingAudit::default()),
+    )
+}
+
+/// The domain routes over `db`, recording audits in `audit`.
+fn router_over(db: MockDatabase, audit: Arc<RecordingAudit>) -> axum::Router {
+    router_on(Arc::new(db.into_connection()), audit)
+}
+
+/// The domain routes over a real database connection.
+fn router_on(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<RecordingAudit>) -> axum::Router {
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
     let repository = Arc::new(DefaultCertificateRepository::new(
         db.clone(),
@@ -220,12 +232,305 @@ fn permission_router() -> axum::Router {
         repository,
         domain_service,
         dns_provider_service: None,
-        audit_service: Arc::new(RecordingAudit::default()),
+        audit_service: audit,
         telemetry: Arc::new(NoopTelemetryReporter),
         sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
         address_records: unused_address_records(),
     });
     temps_domains::configure_routes().with_state(state)
+}
+
+// ── Delete by id (`DELETE /domains/by-id/{domain_id}`) ─────────────────
+
+async fn delete_by_id(
+    router: axum::Router,
+    permissions: Option<Vec<Permission>>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(Method::DELETE)
+        .uri("/domains/by-id/55")
+        .body(Body::empty())
+        .unwrap();
+    if let Some(permissions) = permissions {
+        request.extensions_mut().insert(auth(permissions));
+    }
+    request.extensions_mut().insert(metadata());
+    router.oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn delete_by_id_checks_authentication_and_permission_before_any_lookup() {
+    for (permissions, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(vec![]), StatusCode::FORBIDDEN),
+        (Some(vec![Permission::DomainsRead]), StatusCode::FORBIDDEN),
+    ] {
+        let response = delete_by_id(permission_router(), permissions.clone()).await;
+        assert_eq!(response.status(), expected, "{permissions:?}");
+    }
+}
+
+#[tokio::test]
+async fn delete_by_id_removes_a_duplicate_and_audits_it() {
+    let mut duplicate = http01_domain("app.example.com");
+    duplicate.superseded_at = Some(chrono::Utc::now());
+    let audit = Arc::new(RecordingAudit::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![duplicate.clone()], vec![duplicate]])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }]);
+
+    let response = delete_by_id(
+        router_over(db, audit.clone()),
+        Some(vec![Permission::DomainsDelete]),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        *audit.operations.lock().unwrap(),
+        vec!["DOMAIN_DELETED".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn delete_by_id_of_a_missing_row_is_a_problem_naming_the_id() {
+    let audit = Arc::new(RecordingAudit::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([Vec::<temps_entities::domains::Model>::new()]);
+
+    let response = delete_by_id(
+        router_over(db, audit.clone()),
+        Some(vec![Permission::DomainsDelete]),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let content_type = response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(content_type.contains("problem+json"), "{content_type}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        problem["detail"].as_str().unwrap().contains("domain id 55"),
+        "{problem}"
+    );
+    assert!(audit.operations.lock().unwrap().is_empty());
+}
+
+// ── A duplicate's id never reaches the live row of its name ────────────
+
+/// A live `app.example.test` with an order and a pending challenge, and a
+/// failed duplicate `App.example.test` (set aside for it) with a leftover
+/// order of its own, as the canonical-row migration leaves them.
+struct LiveAndDuplicate {
+    live: temps_entities::domains::Model,
+    live_order: temps_entities::acme_orders::Model,
+    duplicate: temps_entities::domains::Model,
+    duplicate_order: temps_entities::acme_orders::Model,
+}
+
+async fn seed_live_and_duplicate(db: &sea_orm::DatabaseConnection) -> LiveAndDuplicate {
+    use temps_entities::{acme_orders, domains};
+    let now = chrono::Utc::now();
+    let live = domains::ActiveModel {
+        domain: Set("app.example.test".to_string()),
+        status: Set("pending_http".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set("http-01".to_string()),
+        http_challenge_token: Set(Some("live-token".to_string())),
+        http_challenge_key_authorization: Set(Some("live-token.key".to_string())),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    let duplicate = domains::ActiveModel {
+        domain: Set("App.example.test".to_string()),
+        status: Set("failed".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set("http-01".to_string()),
+        superseded_at: Set(Some(now)),
+        superseded_by_id: Set(Some(live.id)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    let order = |domain_id: i32, url: &str| acme_orders::ActiveModel {
+        order_url: Set(url.to_string()),
+        domain_id: Set(domain_id),
+        email: Set("domains@example.com".to_string()),
+        status: Set("pending".to_string()),
+        identifiers: Set(serde_json::json!([])),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let live_order = order(live.id, "https://ca.example.test/order/live")
+        .insert(db)
+        .await
+        .unwrap();
+    let duplicate_order = order(duplicate.id, "https://ca.example.test/order/duplicate")
+        .insert(db)
+        .await
+        .unwrap();
+    LiveAndDuplicate {
+        live,
+        live_order,
+        duplicate,
+        duplicate_order,
+    }
+}
+
+async fn send(
+    router: axum::Router,
+    method: Method,
+    uri: &str,
+    permissions: Vec<Permission>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(auth(permissions));
+    request.extensions_mut().insert(metadata());
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Every row and order as stored, to show a refused request changed nothing.
+async fn snapshot(
+    db: &sea_orm::DatabaseConnection,
+) -> (
+    Vec<temps_entities::domains::Model>,
+    Vec<temps_entities::acme_orders::Model>,
+) {
+    use sea_orm::{EntityTrait, QueryOrder};
+    (
+        temps_entities::domains::Entity::find()
+            .order_by_asc(temps_entities::domains::Column::Id)
+            .all(db)
+            .await
+            .unwrap(),
+        temps_entities::acme_orders::Entity::find()
+            .order_by_asc(temps_entities::acme_orders::Column::Id)
+            .all(db)
+            .await
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn certificate_routes_on_a_duplicate_id_are_refused_and_change_nothing() {
+    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+        println!("Database not available, skipping duplicate id route test");
+        return;
+    };
+    let db = test_db.db.clone();
+    let seeded = seed_live_and_duplicate(db.as_ref()).await;
+    let before = snapshot(db.as_ref()).await;
+    let audit = Arc::new(RecordingAudit::default());
+    let id = seeded.duplicate.id;
+
+    for (method, uri) in [
+        (Method::DELETE, format!("/domains/{id}/order")),
+        (Method::POST, format!("/domains/{id}/order")),
+        (Method::POST, format!("/domains/{id}/order/finalize")),
+    ] {
+        let (status, problem) = send(
+            router_on(db.clone(), audit.clone()),
+            method.clone(),
+            &uri,
+            vec![Permission::DomainsWrite],
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {problem}");
+        assert_eq!(problem["title"], "Duplicate Domain", "{problem}");
+        let detail = problem["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("App.example.test (id {id})"))
+                && detail.contains(&format!("app.example.test (id {})", seeded.live.id)),
+            "{method} {uri}: the problem names both rows: {detail}"
+        );
+    }
+
+    assert_eq!(snapshot(db.as_ref()).await, before);
+    assert_eq!(before.1, vec![seeded.live_order, seeded.duplicate_order]);
+    assert!(audit.operations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_by_name_with_a_duplicate_is_refused_listing_every_row() {
+    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+        println!("Database not available, skipping delete-by-name duplicate test");
+        return;
+    };
+    let db = test_db.db.clone();
+    let seeded = seed_live_and_duplicate(db.as_ref()).await;
+    let before = snapshot(db.as_ref()).await;
+    let audit = Arc::new(RecordingAudit::default());
+
+    let (status, problem) = send(
+        router_on(db.clone(), audit.clone()),
+        Method::DELETE,
+        "/domains/app.example.test",
+        vec![Permission::DomainsDelete],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["title"], "Domain Name Has Duplicates", "{problem}");
+    assert_eq!(
+        problem["rows"],
+        serde_json::json!([
+            {"id": seeded.live.id, "domain": "app.example.test", "status": "pending_http", "live": true},
+            {"id": seeded.duplicate.id, "domain": "App.example.test", "status": "failed", "live": false},
+        ]),
+        "{problem}"
+    );
+    assert!(
+        problem["detail"].as_str().unwrap().contains("--id"),
+        "{problem}"
+    );
+    assert_eq!(snapshot(db.as_ref()).await, before, "nothing was deleted");
+    assert!(audit.operations.lock().unwrap().is_empty());
+
+    // By id, the duplicate goes alone, with its leftover order.
+    let (status, _) = send(
+        router_on(db.clone(), audit.clone()),
+        Method::DELETE,
+        &format!("/domains/by-id/{}", seeded.duplicate.id),
+        vec![Permission::DomainsDelete],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        snapshot(db.as_ref()).await,
+        (vec![seeded.live.clone()], vec![seeded.live_order.clone()])
+    );
+
+    // With no duplicate left, the name deletes the live row as before.
+    let (status, _) = send(
+        router_on(db.clone(), audit.clone()),
+        Method::DELETE,
+        "/domains/App.Example.test",
+        vec![Permission::DomainsDelete],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(snapshot(db.as_ref()).await, (vec![], vec![]));
 }
 
 async fn setup_dns_status(router: axum::Router, permissions: Vec<Permission>) -> StatusCode {
@@ -621,6 +926,9 @@ fn http01_domain(name: &str) -> temps_entities::domains::Model {
         on_demand_failure_streak: 0,
         on_demand_last_failure_at: None,
         failure_cause: None,
+        superseded_at: None,
+        superseded_by_id: None,
+        original_domain: None,
         created_at: now,
         updated_at: now,
     }
@@ -1059,4 +1367,396 @@ async fn an_http01_order_that_cannot_be_placed_is_still_a_failure() {
         events,
         [temps_core::telemetry::TelemetryEventKind::SslCertificateFailed.as_str()]
     );
+}
+
+/// What happens while the CA is asked to finalize a renewal's order.
+#[derive(Clone, Copy, PartialEq)]
+enum WhileFinalizing {
+    Cancelled,
+    Imported,
+    /// The CA rejects the challenge, for good.
+    Invalidated,
+    /// The CA cannot be reached; the order stays.
+    Unreachable,
+}
+
+struct InterruptedProvider {
+    then: WhileFinalizing,
+    order: Http01Provider,
+    service: std::sync::OnceLock<Arc<DomainService>>,
+    repository: Arc<DefaultCertificateRepository>,
+}
+
+#[async_trait]
+impl CertificateProvider for InterruptedProvider {
+    async fn provision(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        self.order.provision(domain, challenge, email).await
+    }
+
+    async fn complete_challenge(
+        &self,
+        domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        let certificate = |pem: &str| Certificate {
+            id: 0,
+            domain: domain.to_string(),
+            certificate_pem: pem.to_string(),
+            private_key_pem: format!("{pem} key"),
+            expiration_time: chrono::Utc::now() + chrono::Duration::days(90),
+            last_renewed: Some(chrono::Utc::now()),
+            is_wildcard: false,
+            verification_method: "manual".to_string(),
+            status: temps_domains::tls::CertificateStatus::Active,
+        };
+        match self.then {
+            WhileFinalizing::Cancelled => {
+                let service = self.service.get().expect("the service");
+                service.cancel_order(domain).await.expect("cancel");
+            }
+            WhileFinalizing::Imported => {
+                self.repository
+                    .save_certificate(certificate("imported certificate"))
+                    .await
+                    .expect("import");
+            }
+            WhileFinalizing::Invalidated => {
+                return Err(ProviderError::ChallengeInvalidated {
+                    domain: domain.to_string(),
+                    order_url: "https://acme.test/order/1".to_string(),
+                    detail: "the challenge file was not found".to_string(),
+                })
+            }
+            WhileFinalizing::Unreachable => {
+                return Err(ProviderError::Network("connection reset".to_string()))
+            }
+        }
+        Ok(certificate("renewed certificate"))
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        self.order.supported_challenges()
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        domain: &str,
+        email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        self.order.validate_prerequisites(domain, email).await
+    }
+
+    async fn cancel_order(&self, _domain: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+/// `POST /domains/{domain}/renew` answers 202 only while its order can still
+/// be finalized. Once it was cancelled or invalidated, or another certificate
+/// took its place, there is nothing to wait for: the caller hears so with a 409.
+#[tokio::test]
+async fn a_renewal_overtaken_while_finalizing_is_a_conflict_not_pending() {
+    for (then, expected, title) in [
+        (
+            WhileFinalizing::Cancelled,
+            StatusCode::CONFLICT,
+            "ACME Order Replaced",
+        ),
+        (
+            WhileFinalizing::Imported,
+            StatusCode::CONFLICT,
+            "Newer Certificate Kept",
+        ),
+        (
+            WhileFinalizing::Invalidated,
+            StatusCode::CONFLICT,
+            "ACME Challenge No Longer Valid",
+        ),
+        (WhileFinalizing::Unreachable, StatusCode::ACCEPTED, ""),
+    ] {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping renewal conflict test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.clone();
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+        let repository = Arc::new(DefaultCertificateRepository::new(
+            db.clone(),
+            encryption.clone(),
+        ));
+        let provider = Arc::new(InterruptedProvider {
+            then,
+            order: Http01Provider { reachable: true },
+            service: std::sync::OnceLock::new(),
+            repository: repository.clone(),
+        });
+        let domain_service = Arc::new(DomainService::new(
+            db.clone(),
+            provider.clone(),
+            repository.clone(),
+            encryption,
+        ));
+        assert!(provider.service.set(domain_service.clone()).is_ok());
+        let domain = domain_service
+            .create_domain("app.example.com", "http-01")
+            .await
+            .expect("create domain");
+        let state = Arc::new(DomainAppState {
+            tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+            repository: repository.clone(),
+            domain_service,
+            dns_provider_service: None,
+            audit_service: Arc::new(RecordingAudit::default()),
+            telemetry: Arc::new(RecordingTelemetry::default()),
+            sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+            address_records: unused_address_records(),
+        });
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/domains/app.example.com/renew")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(auth(vec![Permission::DomainsWrite]));
+        request.extensions_mut().insert(metadata());
+
+        let response = temps_domains::configure_routes()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, expected, "{body}");
+        let order = repository
+            .find_acme_order_by_domain(domain.id)
+            .await
+            .expect("read the order");
+        if then == WhileFinalizing::Unreachable {
+            assert_eq!(body["status"], "challenge_requested", "{body}");
+            assert_eq!(order.expect("the order to retry").status, "pending");
+        } else {
+            assert_eq!(body["title"], title, "{body}");
+            assert!(order.is_none_or(|order| order.status == "invalid"));
+        }
+    }
+}
+
+/// Provider that fails order creation immediately, so the HTTP create-domain
+/// path returns its stored row without leaving the test network.
+struct FailingProvisionProvider;
+
+#[async_trait]
+impl CertificateProvider for FailingProvisionProvider {
+    async fn provision(
+        &self,
+        _domain: &str,
+        _challenge: ChallengeType,
+        _email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        Err(ProviderError::Acme(
+            "simulated provisioning failure".to_string(),
+        ))
+    }
+
+    async fn complete_challenge(
+        &self,
+        _domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        unimplemented!("create-domain test never completes a challenge")
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        vec![ChallengeType::Http01, ChallengeType::Dns01]
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        _domain: &str,
+        _email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        Ok(ValidationResult {
+            is_valid: true,
+            errors: vec![],
+            warnings: vec![],
+        })
+    }
+
+    async fn cancel_order(&self, _domain: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: Arc::new(RecordingAudit::default()),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/domains")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"domain":"example.com ."}"#))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsCreate]));
+    request.extensions_mut().insert(metadata());
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["domain"], "example.com");
+
+    // The handler's challenge request and re-read found the stored row under
+    // the canonical name; the simulated provider error is persisted on it.
+    let row = temps_entities::domains::Entity::find()
+        .filter(temps_entities::domains::Column::Domain.eq("example.com"))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("normalized domain row exists");
+    assert_eq!(row.domain, "example.com");
+    assert!(row
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("simulated provisioning failure")));
+}
+
+/// While `POST /domains` audits the row it made, someone deletes that row and
+/// adds the name again.
+struct RecreatingAudit(Arc<sea_orm::DatabaseConnection>);
+
+#[async_trait]
+impl AuditLogger for RecreatingAudit {
+    async fn create_audit_log(
+        &self,
+        _operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        temps_entities::domains::Entity::delete_many()
+            .exec(self.0.as_ref())
+            .await
+            .expect("delete");
+        temps_entities::domains::ActiveModel {
+            domain: Set("app.example.com".to_string()),
+            status: Set("pending".to_string()),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(self.0.as_ref())
+        .await
+        .expect("add it again");
+        Ok(())
+    }
+}
+
+/// The request orders for the row it made, never for one that has its name
+/// by then.
+#[tokio::test]
+async fn creating_a_domain_never_orders_for_a_row_added_since() {
+    use sea_orm::EntityTrait;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping recreated domain test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider.clone()).unwrap()),
+        repository: repository.clone(),
+        domain_service: Arc::new(DomainService::new(
+            db.clone(),
+            provider,
+            repository,
+            encryption,
+        )),
+        dns_provider_service: None,
+        audit_service: Arc::new(RecreatingAudit(db.clone())),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/domains")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"domain":"App.example.com"}"#))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsCreate]));
+    request.extensions_mut().insert(metadata());
+
+    let response = temps_domains::configure_routes()
+        .with_state(state)
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let rows = temps_entities::domains::Entity::find()
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    let [added] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert_ne!(json["id"], added.id, "{json}");
+    assert_eq!(added.last_error, None, "nothing was ordered for it");
 }

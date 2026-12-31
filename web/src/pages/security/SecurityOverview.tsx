@@ -39,6 +39,12 @@ import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { useEffect, type ReactNode } from 'react'
 import { getErrorMessage } from '@/utils/errorHandling'
+import {
+  STALE_DATABASE_SHORT_LABEL,
+  scanCompletedToast,
+  scanFindingsTotal,
+  staleDatabaseReason,
+} from '@/lib/scan-verdict'
 
 interface SecurityOverviewProps {
   project: ProjectResponse
@@ -79,11 +85,53 @@ function getScanStatusBadge(scan: ScanResponse | undefined) {
   return null
 }
 
-function getVulnerabilitySeverityBadge(scan: ScanResponse | undefined) {
-  if (!scan) return null
+/** A settled scan's verdict, as the badge beside its environment's name. */
+/**
+ * The tab of one environment: its name and the state of its latest scan. A
+ * tab is never wider than the list, and a name too long for one line breaks,
+ * so the badge beside it stays on the screen of a phone.
+ */
+export function EnvironmentScanTab({
+  value,
+  name,
+  badge,
+}: {
+  value: string
+  name: string
+  badge: ReactNode
+}) {
+  return (
+    <TabsTrigger
+      value={value}
+      className="max-w-full shrink whitespace-normal rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-3"
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <span className="min-w-0 text-left [overflow-wrap:anywhere]">
+          {name}
+        </span>
+        {badge ? <span className="shrink-0">{badge}</span> : null}
+      </span>
+    </TabsTrigger>
+  )
+}
 
-  const total =
-    scan.critical_count + scan.high_count + scan.medium_count + scan.low_count
+export function ScanSeverityBadge({ scan }: { scan: ScanResponse }) {
+  const total = scanFindingsTotal(scan)
+  const staleDatabase = staleDatabaseReason(scan)
+
+  if (total === 0 && staleDatabase) {
+    return (
+      <Badge
+        variant="outline"
+        title={`Outdated database: ${staleDatabase}`}
+        className="bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20"
+      >
+        <AlertTriangle className="h-3 w-3 mr-1" />
+        {STALE_DATABASE_SHORT_LABEL}
+        <span className="sr-only"> database</span>
+      </Badge>
+    )
+  }
 
   if (total === 0) {
     return (
@@ -171,23 +219,8 @@ export function SecurityOverview({ project }: SecurityOverviewProps) {
 
         // Only show toast if scan completed in the last 10 seconds (recently completed)
         if (secondsSinceComplete < 10) {
-          const total =
-            scan.critical_count +
-            scan.high_count +
-            scan.medium_count +
-            scan.low_count
-          if (total > 0) {
-            toast.warning(
-              `Scan #${scan.id} completed with ${total} vulnerabilities found`,
-              {
-                description: `${scan.critical_count} critical, ${scan.high_count} high, ${scan.medium_count} medium, ${scan.low_count} low`,
-              }
-            )
-          } else {
-            toast.success(
-              `Scan #${scan.id} completed with no vulnerabilities found`
-            )
-          }
+          const { tone, title, description } = scanCompletedToast(scan)
+          toast[tone](title, { description })
         }
       }
     })
@@ -272,25 +305,21 @@ export function SecurityOverview({ project }: SecurityOverviewProps) {
 
       {/* Environment Tabs */}
       <Tabs defaultValue={environments[0]?.id.toString()} className="w-full">
-        <TabsList className="w-full justify-start border-b rounded-none h-auto p-0 bg-transparent">
+        {/* A badge beside each name: the tabs wrap instead of scrolling. */}
+        <TabsList className="w-full flex-wrap justify-start gap-y-0 overflow-x-visible border-b rounded-none h-auto p-0 bg-transparent">
           {environments.map((env) => {
             const scan = scansByEnvironment.get(env.id)
             const statusBadge = getScanStatusBadge(scan)
-            const severityBadge = statusBadge
-              ? null
-              : getVulnerabilitySeverityBadge(scan)
+            const severityBadge =
+              statusBadge || !scan ? null : <ScanSeverityBadge scan={scan} />
 
             return (
-              <TabsTrigger
+              <EnvironmentScanTab
                 key={env.id}
                 value={env.id.toString()}
-                className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-3"
-              >
-                <span className="flex items-center gap-2">
-                  {env.name}
-                  {statusBadge || severityBadge}
-                </span>
-              </TabsTrigger>
+                name={env.name}
+                badge={statusBadge || severityBadge}
+              />
             )
           })}
         </TabsList>

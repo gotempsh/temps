@@ -10,7 +10,7 @@ import { deployLocalImage } from '../deploy/deploy-local-image.js'
 import { runSetupWizard } from './setup-wizard.js'
 import { detectGitBranch } from '../../lib/detect-project.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
-import { startSpinner, succeedSpinner, failSpinner } from '../../ui/spinner.js'
+import { startSpinner, succeedSpinner, failSpinner, warnSpinner } from '../../ui/spinner.js'
 import { info, warning, newline, colors, icons, box } from '../../ui/output.js'
 import {
   getProjectBySlug,
@@ -19,7 +19,8 @@ import {
   getProjectDeployments,
 } from '../../api/sdk.gen.js'
 import type { ProjectResponse, EnvironmentResponse } from '../../api/types.gen.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { readDeploymentBaseline, waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
 
 export interface EnvironmentSelection {
@@ -74,18 +75,21 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
   // Resolve project — check if already linked
   const resolved = await resolveProjectSlug(projectArg ?? options.project)
 
+  const wizardOptions = {
+    name: options.name,
+    preset: options.preset,
+    branch: options.branch,
+    manual: options.manual,
+    static: options.static,
+    staticDir: options.staticDir,
+    noServices: options.noServices,
+    wait: options.wait,
+    yes: options.yes,
+  }
+
   if (!resolved) {
     // No project linked — run the setup wizard
-    const result = await runSetupWizard({
-      name: options.name,
-      preset: options.preset,
-      branch: options.branch,
-      manual: options.manual,
-      static: options.static,
-      staticDir: options.staticDir,
-      noServices: options.noServices,
-      yes: options.yes,
-    })
+    const result = await runSetupWizard(wizardOptions)
 
     if (!result) {
       // Wizard was cancelled
@@ -135,18 +139,12 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
         return
       }
 
-      failSpinner(`No project "${resolved.slug}" on this server (from ${resolved.source})`)
+      // The run goes on, so its exit code is that of the new project's setup.
+      warnSpinner(`No project "${resolved.slug}" on this server (from ${resolved.source})`)
       info('Setting up a new project instead...')
       newline()
 
-      const result = await runSetupWizard({
-        name: options.name,
-        preset: options.preset,
-        branch: options.branch,
-        manual: options.manual,
-        noServices: options.noServices,
-        yes: options.yes,
-      })
+      const result = await runSetupWizard(wizardOptions)
 
       // Wizard (when not cancelled) already triggered the deploy and saved config.
       void result
@@ -318,7 +316,8 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       }
 
       if (afterId === null) {
-        warning('Could not read the deployment history before triggering. Skipping automatic tracking.')
+        markFailed(EXIT_OUTCOME_UNKNOWN)
+        warning('The deployment was started, but its outcome is unknown: the deployment history could not be read before triggering, so it cannot be tracked.')
         info(`Check status: ${colors.muted('bunx @temps-sdk/cli status')}`)
         return
       }
@@ -327,7 +326,7 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       startSpinner('Waiting for deployment to start...')
       const waitResult = await waitForTriggeredDeployment(
         async () => {
-          const { data: deployList, error: deployError } = await getProjectDeployments({
+          const { data: deployList, error: deployError, response } = await getProjectDeployments({
             client,
             path: { id: project.id },
             query: {
@@ -335,13 +334,14 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
               ...(environmentId ? { environment_id: environmentId } : {}),
             },
           })
-          return { deployments: deployList?.deployments, error: deployError }
+          return { deployments: deployList?.deployments, error: deployError, status: response?.status }
         },
         { afterId },
       )
 
       if (!waitResult.ok && waitResult.error === 'fetch_failed') {
-        failSpinner('Failed to fetch deployment status')
+        markFailed(EXIT_OUTCOME_UNKNOWN)
+        failSpinner('The deployment was started, but its status could not be read')
         info(`Error: ${getErrorMessage(waitResult.cause)}`)
         return
       }
@@ -360,9 +360,7 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
         projectName: resolved.slug,
       })
 
-      if (!result.success) {
-        process.exitCode = 1
-      }
+      markDeploymentResult(result)
     } catch (err) {
       failSpinner('Deployment failed')
       throw err

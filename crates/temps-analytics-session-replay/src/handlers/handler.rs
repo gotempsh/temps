@@ -1353,6 +1353,11 @@ mod tests {
             source_type: Set(temps_entities::source_type::SourceType::Git),
             created_at: Set(chrono::Utc::now()),
             updated_at: Set(chrono::Utc::now()),
+            // Session replay needs a stored visitor id; a new project would
+            // otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db)

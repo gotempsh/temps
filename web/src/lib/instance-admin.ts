@@ -38,6 +38,20 @@ export function canCreateApiKeys(role: string | null | undefined): boolean {
   return typeof role === 'string' && KEY_CREATOR_ROLES.has(role)
 }
 
+/** Roles that hold `git_connections:write` (the same file). */
+const GIT_CONNECTION_WRITE_ROLES: ReadonlySet<string> = new Set([
+  'admin',
+  'platform_admin',
+  'user',
+])
+
+/** Whether a role may change git connections, its own included. */
+export function canWriteGitConnections(
+  role: string | null | undefined
+): boolean {
+  return typeof role === 'string' && GIT_CONNECTION_WRITE_ROLES.has(role)
+}
+
 /**
  * Whether a role may create a key that changes projects: a key never has a
  * permission its creator lacks, and `platform_admin` only reads projects.

@@ -115,10 +115,9 @@ Once created, Temps generates a connection string you can use in your applicatio
 import { Pool } from 'pg';
 
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: true
-  }
+  // A cluster's POSTGRES_URL lists several hosts, which node-postgres cannot
+  // parse; a cluster also sets POSTGRES_PRIMARY_URL, a single-host address.
+  connectionString: process.env.POSTGRES_PRIMARY_URL ?? process.env.POSTGRES_URL,
 });
 
 // Query example
@@ -126,21 +125,21 @@ const result = await pool.query('SELECT * FROM users WHERE id = $1', [userId]);
 ```
 
 ```python {{ title: 'Python' }}
+import os
 import psycopg2
 
-conn = psycopg2.connect(
-    os.environ['DATABASE_URL'],
-    sslmode='require'
-)
+conn = psycopg2.connect(os.environ['POSTGRES_URL'])
 
 cursor = conn.cursor()
 cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))
 ```
 
 <Note>
-**Connection String Format**: `postgresql://username:password@host:5432/database?sslmode=require`
+**Connection String Format**: `postgresql://username:password@host:port/database`
 
-The connection string is automatically injected as `DATABASE_URL` when you link the service to a project.
+Temps injects it as `POSTGRES_URL` when you link the service to a project, not as `DATABASE_URL`. If your app reads `DATABASE_URL`, add a variable alias when you link: `temps services link --id <service-id> --project <project> --env-alias DATABASE_URL=POSTGRES_URL`.
+
+The address has no `sslmode`, so an app encrypts the connection only if its driver asks for it. See [Connection Security](#security-best-practices) for when the database offers TLS and how to verify it.
 </Note>
 
 ### Linking to Projects
@@ -161,7 +160,7 @@ temps services env --id 12 --project my-app
 
 ```javascript {{ title: 'Access in your app' }}
 // Automatically available as environment variable
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = process.env.POSTGRES_URL;
 
 // Connection is injected when linked via dashboard or CLI
 const db = new Database(databaseUrl);
@@ -624,10 +623,11 @@ down together.
   | `POSTGRES_HOST`, `POSTGRES_PORT` | Always the same hosts: `temps-node.internal` and the endpoint's port while apps get the endpoint; otherwise the member hosts and one port per host (`host1,host2` and `6041,6042`), or one port when every member uses the same one | Building a connection yourself, read together as libpq reads `PGHOST` and `PGPORT`. Prefer `POSTGRES_URL` or `POSTGRES_PRIMARY_URL`: only they carry `target_session_attrs=read-write` or name the primary, so a connection built from the member list alone can land on a read-only standby. |
   | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The credentials and the database | Building a connection yourself. |
 
-  `DATABASE_URL` is a variable alias on the service link, not a variable the
-  cluster injects. Temps adds `{"DATABASE_URL": "POSTGRES_URL"}` when the
-  repository reads `DATABASE_URL`; without that alias the app gets no
-  `DATABASE_URL`.
+  `DATABASE_URL` is not one of them, and Temps does not add it for you, even
+  when your code reads it. Have your app read `POSTGRES_URL` or
+  `POSTGRES_PRIMARY_URL`, or add a variable alias when you link the cluster:
+  `temps services link --id <service-id> --project <project> --env-alias DATABASE_URL=POSTGRES_URL`
+  (use `DATABASE_URL=POSTGRES_PRIMARY_URL` for node-postgres).
 
   `tcp_user_timeout=30000` makes libpq drop a connection whose member stopped
   answering after 30 seconds, instead of the kernel's 15 minutes, so writes
@@ -771,15 +771,142 @@ sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp 
 - Environment overrides are not available for clusters yet: the console shows
   the field read-only, and the API rejects `env` for a cluster.
 
+### Major versions of a cluster {{ anchor: true, id: 'cluster-major-version' }}
+
+The PostgreSQL major version of a cluster cannot be upgraded. The console shows
+**Major Version Upgrade…** as unavailable, and the API answers `409` (`400` when
+a new image is set with **Edit** or **Upgrade**). Nothing is stopped, backed up or
+changed. A cluster's backups do not help here either: they only restore into the
+same major version.
+
+To move to another major version, as an instance administrator:
+
+1. Create a new service on that version. A standalone service lets you pick it;
+   new clusters run PostgreSQL 18. Projects and environments with a
+   [login of their own](/docs/howto/set-up-managed-services#limit-database-access)
+   need PostgreSQL 16 or newer.
+2. For every project linked to the cluster, write down its database setting and
+   its variable aliases. Unlinking forgets them.
+3. Stop the apps, and keep them stopped until step 8. In these projects, and
+   without deploying by hand in the meantime:
+   - Write down **Deploy on push** of the project and of each environment, and
+     turn all of them off. An environment's own setting wins over the project's.
+   - Pause every [image source](/docs/howto/follow-an-image-in-a-registry#pause-or-stop).
+   - Where an environment uses **Scale to zero**, open the app so that it is
+     awake, then turn the setting off. Otherwise a visit can start it again.
+   - Let running deployments finish, then choose **Pause deployment** on the
+     current deployment of each environment.
+
+   Stop anything else that writes to the cluster too.
+4. Copy each database that `\l` lists, except the templates, to one of the same
+   name. Use the tools of the newer version, and the administrator login of each
+   service. For a database `app`:
+
+   ```bash
+   OLD=postgresql://USER:PASSWORD@CLUSTER_PRIMARY:PORT
+   NEW=postgresql://USER:PASSWORD@NEW_SERVICE:PORT
+
+   psql "$OLD/postgres" -c '\l'
+   createdb --maintenance-db="$NEW/postgres" app
+   pg_dump --format=custom --no-owner --no-acl --file=app.dump "$OLD/app"
+   pg_restore --no-owner --no-acl --exit-on-error --dbname="$NEW/app" app.dump
+   ```
+
+   Skip `createdb` for a database the new service already has: `postgres`, and
+   the one it was created with. No other command may end with an error. Logins,
+   grants and `ALTER DATABASE … SET` settings are not copied: add those you made
+   yourself again.
+5. Unlink each project from the cluster and link it to the new service with the
+   settings from step 2. Only clusters set `POSTGRES_PRIMARY_URL`: on a standalone
+   service, use `POSTGRES_URL` instead, in aliases too.
+6. Where a project uses a login of its own, turn that setting off, save, turn it
+   on and save again. Do the same for each environment that has its own. This
+   lets the login take over the copied databases.
+7. Check each project before you redeploy it:
+
+   ```bash
+   bunx @temps-sdk/cli projects preview-postgres-login --project my-app
+   ```
+
+   Every database must be `ready`, or `already_scoped` if the login owns
+   everything in it already. `new` means that no copy has that name, and
+   the app would start with an empty one. `blocked` comes with its reason, and
+   only stops a project or environment that uses its own login. PostgreSQL 15 has
+   no such logins and always answers `unsupported`: compare the names yourself.
+8. Redeploy every environment and check that the apps show their data. Then put
+   the settings from step 3 back as they were.
+
+Keep the cluster until then. To go back, repeat step 3, and then steps 5 to 8
+from the new service to the cluster. What was written to the new service in the
+meantime is not in the cluster.
+
+<Note>
+  Earlier releases accepted a major upgrade of a cluster, and its first step
+  could turn on WAL archiving, which clusters do not use. WAL that cannot be
+  archived stays on the disk and can fill it. If a major upgrade was ever
+  started on your cluster, connect to each data member as a superuser and run
+  this, which also shows a setting that only takes effect at the next restart:
+
+  ```sql
+  SELECT name, setting FROM pg_file_settings
+  WHERE name IN ('archive_command', 'archive_mode');
+  ```
+
+  Where an `archive_command` mentions `walg.env`, turn it off:
+
+  ```sql
+  ALTER SYSTEM SET archive_command = '/bin/true';
+  ALTER SYSTEM RESET archive_mode;
+  SELECT pg_reload_conf();
+  ```
+
+  From then on nothing waits to be archived, and archiving itself goes off at
+  the member's next restart. The setting is not replicated, so run it on every
+  member that shows it. You can then delete `/var/lib/postgresql/walg.env` in
+  that member's container. The cluster's own backups use neither.
+</Note>
+
 ---
 
 ## Security Best Practices {{ anchor: true, id: 'security-best-practices' }}
 
 <Properties>
   <Property name="Connection Security">
-    - Always use SSL/TLS connections (`sslmode=require` for PostgreSQL)
     - Store credentials in environment variables, never in code
-    - Use the Temps-provided connection strings (automatically secured)
+    - The connection strings Temps injects carry no `sslmode`, so the driver's
+      default decides whether a connection is encrypted: node-postgres
+      connects in plaintext unless asked, and pgJDBC and libpq-based drivers
+      such as psycopg try TLS but fall back to plaintext (`sslmode=prefer`)
+    - A PostgreSQL service's TLS is set on its page under **Connection
+      encryption (TLS)**, or with `temps services get-tls` / `update-tls`. New
+      PostgreSQL services start at **Available**: the database offers TLS with
+      a certificate from the Temps managed-services CA and still accepts
+      plaintext. Older services, standalone services on worker nodes and
+      imported containers stay **Off**. **Required** is not supported yet. Redis,
+      MariaDB and MongoDB do not offer TLS yet
+    - To encrypt and verify the server when TLS is **Available**, download the
+      CA (**Download CA certificate**, or `temps services
+      get-managed-ca-certificate`) and pass the TLS options to the driver
+      rather than editing the URL, which for a cluster already has a query
+      string: `psycopg2.connect(url, sslmode='verify-full',
+      sslrootcert='/path/to/ca.pem')`, or `ssl: { ca }` with node-postgres.
+      `sslmode=require` encrypts without checking the server's identity
+    - Verification only succeeds for a host name the certificate lists: the
+      service's own names and, for a cluster, `<name>.temps.local` and each
+      data node's container name, host name and overlay address (the TLS card
+      shows them under **Names**). Verifying through a cluster's stable
+      endpoint, `temps-node.internal`, is not supported yet: its name is not
+      on the certificate, so `verify-full` fails on `POSTGRES_PRIMARY_URL` and
+      on the first host of `POSTGRES_URL` while apps get the endpoint. To
+      verify a cluster connection, connect to the data nodes by a listed name
+      and keep `target_session_attrs=read-write` so it lands on the primary
+    - Asking for TLS from a standalone service whose TLS is **Off** fails the
+      connection, because the server has none to offer. A cluster's data nodes
+      always offer TLS, but with **Off** their certificate is self-signed:
+      `verify-full` fails, and so does `require` when libpq finds a root CA
+      file (`~/.postgresql/root.crt`), since it then checks the chain. To
+      verify a cluster's certificate, set its TLS to **Available** and use
+      the Temps CA
   </Property>
   <Property name="Network Access">
     - Services are only accessible from projects within your Temps instance

@@ -11,7 +11,7 @@
 //! | `validate` | single-host cluster, members on record, local Docker | the cluster, untouched |
 //! | `stage` | fetch the backup into a scratch volume, recover and promote it there (`postgres_cluster_walg_restore`) | the cluster, untouched; the scratch volume is removed |
 //! | `begin writes` | the restore run's last chance to cancel | the cluster, untouched |
-//! | `teardown` | under the service's row lock, refuse if the members changed since `validate`, mark the service `creating`; then remove every member's container, data volume and DNS records | before any removal: the cluster, untouched; after: the service, marked `failed` |
+//! | `teardown` | under the service's row lock, refuse if the members changed since `validate` or one is being removed, mark the service `creating`; then remove every member's container, data volume and DNS records | before any removal: the cluster, untouched; after: the service, marked `failed` |
 //! | `seed` | copy the staged data into the volume of the first data member | the service, marked `failed` |
 //! | `rebuild` / `elect restored primary` | monitor first, then the seeded member, which must be reported primary with the staged system identifier before any other data member is created | the service, marked `failed` |
 //! | `verify` | every other data member cloned the seeded primary and is reported a healthy `secondary`, and the primary is still the seeded member, with the staged system identifier | the service, marked `failed` |
@@ -25,17 +25,29 @@
 //! them in one transaction, so a restore that fails after `teardown` can be
 //! run again in place from the same layout.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use super::cluster_backup::{cluster_fetch_target, walg_env_entries};
+use super::cluster_members::{
+    cluster_ordinals, removal_may_still_run, MEMBER_REMOVAL_SETTLED_AFTER,
+};
 use super::cluster_superuser::SuperuserGate;
+use super::free_names::WorkerClients;
+use super::member_ownership::{
+    planned_containers, volume_to_keep, MemberRemains, PlannedContainer,
+};
 use crate::externalsvc::postgres_cluster_walg_restore::{
     self as node, ClusterRestoreStage, StageFetch, StagedClusterBackup,
 };
+use crate::services::running_replay::{none_without_the_schema, RunId};
 use crate::services::*;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
 use temps_entities::{external_services, service_members};
+use temps_service_protocol::removal::{remove_service_container_only, ContainerRemoval};
 use tracing::{debug, error, info, warn};
 
 /// How long fetching and recovering the backup in the scratch volume may take.
@@ -107,6 +119,8 @@ pub(crate) const OUTCOME_TEARDOWN_PARTIAL: &str =
 pub(crate) struct RestoreSeed {
     /// Its ordinal in the rebuilt cluster.
     pub ordinal: i32,
+    /// The ordinals of all rebuilt members, in their order.
+    pub ordinals: Vec<i32>,
     /// Its container (and pg_auto_failover node) name.
     pub container_name: String,
     pub staged: StagedClusterBackup,
@@ -118,19 +132,44 @@ pub(super) fn restore_seed_index(members: &[ClusterMemberRequest]) -> Option<usi
     members.iter().position(|m| is_role_data_member(&m.role))
 }
 
-/// The order the rebuild creates `members` in: the monitor first, then the
-/// seed, then every other member, each in ordinal order. Without a seed,
-/// ordinal order (a new cluster, where any data member may become primary).
-pub(super) fn member_creation_order(roles: &[&str], seed: Option<usize>) -> Vec<usize> {
-    let Some(seed) = seed.filter(|&seed| seed < roles.len()) else {
-        return (0..roles.len()).collect();
-    };
-    let monitors = (0..roles.len()).filter(|&i| is_role_monitor(roles[i]));
-    let others = (0..roles.len()).filter(|&i| i != seed && !is_role_monitor(roles[i]));
-    monitors
-        .chain(std::iter::once(seed).filter(|&i| !is_role_monitor(roles[i])))
-        .chain(others)
+/// The ordinals `members` have in the rebuilt cluster, in their order. They keep
+/// theirs, and with them their names and ports: other numbers can be another
+/// service's, which is why a member may have skipped one. Rows that do not make
+/// a cluster, with a data member on the monitor's port or two members under one
+/// number, are numbered as a new cluster is.
+pub(super) fn rebuilt_ordinals(members: &[service_members::Model]) -> Vec<i32> {
+    let ordinals: Vec<i32> = members.iter().map(|member| member.ordinal).collect();
+    let distinct: HashSet<i32> = ordinals.iter().copied().collect();
+    let data_fits = members
+        .iter()
+        .filter(|member| !is_role_monitor(&member.role))
+        .all(|member| (1..i32::from(CLUSTER_PORT_BLOCK_SIZE)).contains(&member.ordinal));
+    if data_fits && distinct.len() == ordinals.len() {
+        ordinals
+    } else {
+        cluster_ordinals(&member_requests(members), |_, _| false)
+    }
+}
+
+/// `members` as they are asked for in a creation.
+fn member_requests(members: &[service_members::Model]) -> Vec<ClusterMemberRequest> {
+    members
+        .iter()
+        .map(|m| ClusterMemberRequest {
+            role: m.role.clone(),
+            node_id: m.node_id,
+        })
         .collect()
+}
+
+/// The order the rebuild creates `members` in: the monitor first, then the
+/// seed, then every other member, each in the order they are listed. Without a
+/// seed (a new cluster, where any data member may become primary) the data
+/// members only follow the monitor, which each of them registers with.
+pub(super) fn member_creation_order(roles: &[&str], seed: Option<usize>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..roles.len()).collect();
+    order.sort_by_key(|&i| (!is_role_monitor(roles[i]), Some(i) != seed));
+    order
 }
 
 /// What the monitor says about the primary of a cluster being restored.
@@ -381,31 +420,22 @@ impl ExternalServiceManager {
                     format!("could not read the cluster's members: {error}"),
                 )
             })?;
-        let member_specs: Vec<ClusterMemberRequest> = members
-            .iter()
-            .map(|m| ClusterMemberRequest {
-                role: m.role.clone(),
-                node_id: m.node_id,
-            })
-            .collect();
+        let member_specs = member_requests(&members);
         if let Some(reason) = self.cluster_in_place_restore_refusal(&member_specs) {
             return Err(untouched(step::VALIDATE, reason));
         }
-        // The rebuild gives members ordinals in this order (see
+        // The rebuild gives members these ordinals (see
         // `initialize_cluster_with_gate`), so the seed's container, and so its
         // volume, are known before anything is created.
-        let seed_index = restore_seed_index(&member_specs).ok_or_else(|| {
-            untouched(
-                step::VALIDATE,
-                "the cluster has no data member on record".to_string(),
-            )
-        })?;
-        let seed_ordinal = i32::try_from(seed_index).map_err(|_| {
-            untouched(
-                step::VALIDATE,
-                format!("member index {seed_index} is out of range"),
-            )
-        })?;
+        let ordinals = rebuilt_ordinals(&members);
+        let seed_ordinal = restore_seed_index(&member_specs)
+            .and_then(|index| ordinals.get(index).copied())
+            .ok_or_else(|| {
+                untouched(
+                    step::VALIDATE,
+                    "the cluster has no data member on record".to_string(),
+                )
+            })?;
         let seed_container = crate::externalsvc::naming::postgres_cluster_member_container_name(
             &service.name,
             seed_ordinal,
@@ -498,6 +528,7 @@ impl ExternalServiceManager {
                 &member_specs,
                 RestoreSeed {
                     ordinal: seed_ordinal,
+                    ordinals,
                     container_name: seed_container,
                     staged: staged.clone(),
                 },
@@ -516,7 +547,7 @@ impl ExternalServiceManager {
         clippy::too_many_arguments,
         reason = "one caller, each argument a distinct step input"
     )]
-    async fn replace_cluster_with_staged(
+    pub(super) async fn replace_cluster_with_staged(
         &self,
         service: &external_services::Model,
         docker: &bollard::Docker,
@@ -531,13 +562,53 @@ impl ExternalServiceManager {
             restore_failed(service, step::BEGIN_WRITES, cancelled, OUTCOME_UNTOUCHED)
         })?;
 
+        // Before the claim: while it cannot be told whose a container is, the
+        // cluster stays as it is.
+        let remains = self
+            .remains_by_member(service.id, members)
+            .await
+            .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
+        let planned = planned_containers(&service.name, member_specs, &seed.ordinals);
+        if let Some(reason) = name_not_cleared(members, &planned, &remains) {
+            return Err(restore_failed(
+                service,
+                step::TEARDOWN,
+                reason,
+                OUTCOME_UNTOUCHED,
+            ));
+        }
+        self.refuse_names_on_shared_machines(service, &planned)
+            .await
+            .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
+        // A name none of the members has is not cleared by the teardown.
+        let mut workers = WorkerClients::new();
+        for (name, node_id) in &planned {
+            if members.iter().any(|m| m.container_name == *name) {
+                continue;
+            }
+            let what = self
+                .in_the_way(*node_id, name, &mut workers)
+                .await
+                .map_err(|error| {
+                    restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED)
+                })?;
+            if let Some(what) = what {
+                return Err(restore_failed(
+                    service,
+                    step::TEARDOWN,
+                    what.describe(name, *node_id),
+                    OUTCOME_UNTOUCHED,
+                ));
+            }
+        }
+
         // ---- teardown: the only destructive step ----
         // Staging may have taken hours with the service `running`: claim it
         // under its row lock first, so a member added meanwhile is noticed
         // (and none can be added from here on), and the service shows
         // `creating` before anything is removed.
         let members = self
-            .claim_cluster_for_teardown(service, members)
+            .claim_cluster_for_teardown(service, members, &planned)
             .await
             .map_err(|reason| restore_failed(service, step::TEARDOWN, reason, OUTCOME_UNTOUCHED))?;
         info!(
@@ -545,7 +616,7 @@ impl ExternalServiceManager {
             "Restore: removing the cluster's members to rebuild it on the staged backup"
         );
         if let Err(error) = self
-            .tear_down_cluster_for_restore(service, docker, &members)
+            .tear_down_cluster_for_restore(service, docker, &members, &remains)
             .await
         {
             return Err(self
@@ -615,7 +686,8 @@ impl ExternalServiceManager {
 
     /// Claim `service` for the teardown: under its row lock, reload its
     /// members, refuse when they differ from `staged` (the list `validate`
-    /// read before staging), and mark it `creating`, all in one
+    /// read before staging) or when another service has the container name of
+    /// one of the containers `planned`, and mark it `creating`, all in one
     /// transaction. Add Member checks `running` under the same lock, so no
     /// member can join from here on. Returns the reloaded members. `Err`
     /// means nothing was changed.
@@ -623,8 +695,9 @@ impl ExternalServiceManager {
         &self,
         service: &external_services::Model,
         staged: &[service_members::Model],
+        planned: &[PlannedContainer],
     ) -> Result<Vec<service_members::Model>, String> {
-        use sea_orm::{QuerySelect, TransactionTrait};
+        use sea_orm::TransactionTrait;
 
         let read_error = |error: sea_orm::DbErr| {
             format!("could not claim the cluster for the teardown: {error}; nothing was removed")
@@ -638,13 +711,11 @@ impl ExternalServiceManager {
             .ok_or_else(|| format!("service {} no longer exists", service.id))?;
         // A Retry records itself before it releases this lock, and keeps the
         // record until its rebuild ends: a restore admitted while it runs
-        // must not replace the members it is recreating. Dropping `txn`
-        // rolls it back.
-        if self.cluster_retries.is_retrying(service.id) {
+        // must not replace the members it is recreating. The same goes for the
+        // cluster's creation. Dropping `txn` rolls it back.
+        if let Some(building) = self.cluster_work.build_of(service.id) {
             return Err(format!(
-                "a Retry is rebuilding cluster '{}'; nothing was removed. Run the restore again \
-                 once the Retry has finished",
-                service.name
+                "{building}; nothing was removed. Run the restore again once that has ended"
             ));
         }
         let current = service_members::Entity::find()
@@ -657,6 +728,23 @@ impl ExternalServiceManager {
             // Dropping `txn` rolls it back.
             return Err(reason);
         }
+        // A removal marks its member under this same lock and then deletes by
+        // container name, which the rebuilt cluster takes again. It runs in the
+        // server, this restore perhaps in the CLI, so the mark's age says
+        // whether it can still act. One admitted later finds `creating`.
+        let now = Utc::now();
+        if let Some(removing) = current.iter().find(|m| removal_may_still_run(m, now)) {
+            return Err(format!(
+                "member '{}' is being removed; nothing was removed by this restore. Run it again \
+                 once the removal has ended, or, if the removal failed, {} minutes after it was \
+                 last tried",
+                removing.container_name,
+                MEMBER_REMOVAL_SETTLED_AFTER.num_minutes()
+            ));
+        }
+        self.refuse_taken_member_names(&txn, &locked, planned)
+            .await
+            .map_err(|error| error.to_string())?;
         let mut update: external_services::ActiveModel = locked.into();
         update.status = Set("creating".to_string());
         update.updated_at = Set(Utc::now());
@@ -688,14 +776,24 @@ impl ExternalServiceManager {
     /// Remove every member of `service` (DNS records, container, data
     /// volume), keeping their rows: the rebuild replaces them in one
     /// transaction, and until then they are the layout a rerun restores.
-    async fn tear_down_cluster_for_restore(
+    /// `remains` says for each member what of it is there to remove.
+    pub(super) async fn tear_down_cluster_for_restore(
         &self,
         service: &external_services::Model,
         docker: &bollard::Docker,
         members: &[service_members::Model],
+        remains: &HashMap<i32, MemberRemains>,
     ) -> Result<(), ExternalServiceError> {
         self.stop_role_reconciler(service.id).await;
         for m in members {
+            let Some(remains) = remains.get(&m.id) else {
+                return Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "member '{}' (id {}) joined the cluster after the restore looked at it",
+                        m.container_name, m.id
+                    ),
+                });
+            };
             // DNS first, so consumers see NXDOMAIN rather than a stale address.
             if let Err(error) = self
                 .dns_registry
@@ -704,15 +802,19 @@ impl ExternalServiceManager {
             {
                 warn!(member_id = m.id, error = %error, "Restore: could not drop a member's DNS records");
             }
-            let _ = docker
-                .remove_container(
-                    &m.container_name,
-                    Some(bollard::query_parameters::RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
+            // A volume to keep has already refused the restore.
+            if !matches!(remains, MemberRemains::ContainerAndVolume { .. }) {
+                continue;
+            }
+            remove_container_for_restore(docker, m, remains)
+                .await
+                .map_err(|reason| ExternalServiceError::DockerError {
+                    id: service.id,
+                    reason: format!(
+                        "could not remove the container of member '{}': {reason}",
+                        m.container_name
+                    ),
+                })?;
             let volume_name = format!("{}_data", m.container_name);
             if let Err(error) = docker
                 .remove_volume(
@@ -1018,28 +1120,68 @@ pub(super) async fn active_in_place_restore_run<C: sea_orm::ConnectionTrait>(
             ),
         )
         .order_by_desc(Column::Id)
+        .select_only()
+        .column(Column::Id)
+        .into_model::<RunId>()
         .one(conn)
         .await?
         .map(|run| run.id))
 }
 
+/// Which control plane the restore runs a command reads belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreRecords {
+    /// The one that manages the services now.
+    Live,
+    /// One the same command has just restored: it tells what ran when it was
+    /// backed up, not what runs on this server.
+    FromBackup,
+}
+
 impl ExternalServiceManager {
-    /// Refuse an in-place restore of cluster `service_id` started outside a
-    /// restore run (the CLI) while a restore run restores it in place: its
-    /// teardown would remove the members that run is replacing, and its
-    /// cleanup the scratch copy that run is about to seed from. Call before
-    /// [`Self::restore_postgres_cluster`].
+    /// Whether the command line may restore `service` in place (see
+    /// [`Self::refuse_restore_during_in_place_run`]).
+    ///
+    /// A run that a restored control plane remembers does not keep a standalone
+    /// service from being restored: the command would find it again each time.
+    /// A replay that does run on this server still refuses another one, by the
+    /// lock it holds in the container.
+    pub async fn refuse_command_line_restore(
+        &self,
+        service: &external_services::Model,
+        records: RestoreRecords,
+    ) -> Result<(), ExternalServiceError> {
+        if records == RestoreRecords::FromBackup && service.topology != "cluster" {
+            return Ok(());
+        }
+        self.refuse_restore_during_in_place_run(service.id).await
+    }
+
+    /// Refuse an in-place restore of `service_id` started outside a restore run
+    /// (the CLI) while a restore run restores it in place, or the replay of one
+    /// may still be writing into it. On a cluster, its teardown would remove the
+    /// members that run is replacing, and its cleanup the scratch copy that run
+    /// is about to seed from. Call before [`Self::restore_postgres_cluster`] and
+    /// before a standalone restore.
     pub async fn refuse_restore_during_in_place_run(
         &self,
         service_id: i32,
     ) -> Result<(), ExternalServiceError> {
-        match active_in_place_restore_run(self.db.as_ref(), service_id).await? {
-            Some(run_id) => Err(ExternalServiceError::ParameterValidationFailed {
+        let active = active_in_place_restore_run(self.db.as_ref(), service_id).await;
+        if let Some(run_id) = none_without_the_schema(active)? {
+            return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
-                    "restore run {run_id} is restoring this cluster in place; nothing was \
+                    "restore run {run_id} is restoring this service in place; nothing was \
                      changed. Run this restore again once that run has finished, or cancel it"
                 ),
+            });
+        }
+        let replay = replay_that_may_run(self.db.as_ref(), service_id).await;
+        match none_without_the_schema(replay)? {
+            Some(restore_run_id) => Err(ExternalServiceError::RestoreMayBeWriting {
+                service_id,
+                restore_run_id,
             }),
             None => Ok(()),
         }
@@ -1113,6 +1255,59 @@ pub(super) fn members_changed_since_staging(
     ))
 }
 
+/// Remove the container of `member`, by what `remains` of it. Only the container:
+/// of the volumes it has mounted, the restore replaces the member's own. `Err`,
+/// with nothing touched, if the name is another container's by now.
+async fn remove_container_for_restore(
+    docker: &bollard::Docker,
+    member: &service_members::Model,
+    remains: &MemberRemains,
+) -> Result<(), String> {
+    let name = &member.container_name;
+    let expected = remains
+        .container_id(member)
+        .ok_or_else(|| format!("nobody looked at what is under the name '{name}'"))?;
+    match remove_service_container_only(docker, name, expected).await {
+        Ok(ContainerRemoval::Removed { .. } | ContainerRemoval::Absent { .. }) => Ok(()),
+        Ok(ContainerRemoval::Replaced { container_id }) => Err(format!(
+            "the name '{name}' belongs to another container now ({container_id}), so that one was \
+             not removed"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Why the teardown of `members` would not clear the names of the containers
+/// `needed` by the rebuilt cluster, by what `remains` of each member: the seed
+/// needs an empty volume, and a container that is not a member's stays where it
+/// is, also one that took the place of a member's.
+fn name_not_cleared(
+    members: &[service_members::Model],
+    needed: &[PlannedContainer],
+    remains: &HashMap<i32, MemberRemains>,
+) -> Option<String> {
+    let kept = volume_to_keep(members, remains).or_else(|| {
+        members.iter().find_map(|member| {
+            let name = &member.container_name;
+            match remains.get(&member.id) {
+                Some(MemberRemains::NotTheMembers(reason))
+                    if needed.iter().any(|(needed, _)| needed == name) =>
+                {
+                    Some(reason.clone())
+                }
+                Some(remains) => remains.replaced(member),
+                None => None,
+            }
+        })
+    });
+    kept.map(|reason| {
+        format!(
+            "{reason}, so the cluster cannot be rebuilt in place. Restore the backup to a new \
+             service instead"
+        )
+    })
+}
+
 /// Why an in-place restore of a cluster with `members` is refused before
 /// anything is touched, or `None` when it can run. Shared by the restore
 /// and by the restore capabilities, so the console never offers a restore
@@ -1164,6 +1359,11 @@ mod tests {
             bucket_path: "base".to_string(),
             force_path_style: true,
         }
+    }
+
+    /// The containers the default cluster `orders` is rebuilt with.
+    fn planned() -> Vec<PlannedContainer> {
+        planned_containers("orders", &default_cluster_members(), &[0, 1, 2])
     }
 
     /// The mock's log, once every other holder of the connection is gone.
@@ -1390,7 +1590,7 @@ mod tests {
         );
         let manager = mock_service_manager_with_db(db.clone());
         let refused = manager
-            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
             .await;
         drop(manager);
         let reason = refused.expect_err("a changed member list is refused");
@@ -1427,26 +1627,28 @@ mod tests {
                 .append_query_results([vec![cluster_service()]])
                 .append_query_results([vec![cluster_service()]])
                 .append_query_results([staged_members()])
+                // No other service has a member's container name.
+                .append_query_results([Vec::<service_members::Model>::new()])
                 .append_query_results([vec![creating]])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
         let retry = super::super::cluster_lifecycle::ClusterRetryClaim::try_new(
-            &manager.cluster_retries,
+            &manager.cluster_work,
             cluster_service().id,
         )
         .expect("no Retry is recorded yet");
         let refused = manager
-            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
             .await;
         let reason = refused.expect_err("a cluster a Retry is rebuilding is refused");
         assert!(reason.contains("a Retry is rebuilding"), "{reason}");
         assert!(reason.contains("nothing was removed"), "{reason}");
 
         drop(retry);
-        assert!(!manager.cluster_retries.is_retrying(cluster_service().id));
+        assert_eq!(manager.cluster_work.build_of(cluster_service().id), None);
         manager
-            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
             .await
             .expect("claimed once the Retry has finished");
         drop(manager);
@@ -1463,6 +1665,88 @@ mod tests {
         );
     }
 
+    /// A removal deletes its member by container name, which the rebuilt
+    /// cluster takes again. While one may still run, in the server or not, the
+    /// teardown is refused under the row lock with nothing written. A mark
+    /// older than any removal lasts is one that stopped part way: that member
+    /// is replaced with the others.
+    #[tokio::test]
+    async fn the_teardown_claim_waits_for_a_member_removal_to_end() {
+        let claim_with_mark_of_age = |age: chrono::Duration| async move {
+            let mut members = staged_members();
+            members[2].status = crate::services::MEMBER_REMOVING_STATUS.to_string();
+            members[2].updated_at = Utc::now() - age;
+            let mut creating = cluster_service();
+            creating.status = "creating".to_string();
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![cluster_service()]])
+                    .append_query_results([members])
+                    .append_query_results([Vec::<service_members::Model>::new()])
+                    .append_query_results([vec![creating]])
+                    .into_connection(),
+            );
+            let manager = mock_service_manager_with_db(db.clone());
+            let claimed = manager
+                .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
+                .await;
+            drop(manager);
+            (claimed, statements(&transaction_log(db)))
+        };
+
+        let (refused, sql) = claim_with_mark_of_age(chrono::Duration::seconds(90)).await;
+        let reason = refused.expect_err("a removal may still run");
+        assert!(
+            reason.contains("'postgres-ha-2' is being removed"),
+            "{reason}"
+        );
+        assert!(sql.iter().any(|s| s.contains("FOR UPDATE")), "{sql:?}");
+        assert!(
+            !sql.iter().any(|s| s.starts_with("UPDATE")),
+            "nothing is written: {sql:?}"
+        );
+
+        let (claimed, _) = claim_with_mark_of_age(MEMBER_REMOVAL_SETTLED_AFTER).await;
+        claimed.expect("a removal that stopped part way does not block the restore");
+    }
+
+    /// A rebuilt member could not have the container name another service has:
+    /// refused while the cluster is still whole.
+    #[tokio::test]
+    async fn the_teardown_claim_refuses_a_name_another_service_has() {
+        let holder = std::collections::BTreeMap::from([
+            ("container", sea_orm::Value::from("postgres-orders-1")),
+            ("held_as", "name".into()),
+            ("id", 31.into()),
+            ("name", "orders-1".into()),
+            ("service_type", "postgres".into()),
+            ("status", "running".into()),
+            ("node_id", Option::<i32>::None.into()),
+            ("container_id", Option::<String>::None.into()),
+        ]);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cluster_service()]])
+                .append_query_results([staged_members()])
+                .append_query_results([vec![holder]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let reason = manager
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
+            .await
+            .expect_err("the name is taken");
+        drop(manager);
+        assert!(reason.contains("another service"), "{reason}");
+        assert!(!reason.contains("id 31"), "{reason}");
+        assert!(reason.contains("Nothing was changed"), "{reason}");
+        let sql = statements(&transaction_log(db));
+        assert!(
+            !sql.iter().any(|s| s.starts_with("UPDATE")),
+            "nothing is written: {sql:?}"
+        );
+    }
+
     /// An unchanged member list: the service is marked `creating` in the
     /// transaction that holds the lock, before any member is removed.
     #[tokio::test]
@@ -1473,12 +1757,14 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![cluster_service()]])
                 .append_query_results([staged_members()])
+                // No other service has a member's container name.
+                .append_query_results([Vec::<service_members::Model>::new()])
                 .append_query_results([vec![creating]])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
         let claimed = manager
-            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members(), &planned())
             .await
             .expect("an unchanged cluster is claimed");
         drop(manager);
@@ -1564,6 +1850,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 
@@ -1614,7 +1901,11 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![restore_run(77, "in_place")]])
-                .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+                // No active run, and none whose replay may still be writing.
+                .append_query_results([
+                    Vec::<temps_entities::restore_runs::Model>::new(),
+                    Vec::new(),
+                ])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
@@ -1650,6 +1941,7 @@ mod tests {
     fn seed() -> RestoreSeed {
         RestoreSeed {
             ordinal: 1,
+            ordinals: vec![0, 1, 2],
             container_name: "postgres-orders-1".to_string(),
             staged: StagedClusterBackup {
                 volume: "temps-restore-orders-x".to_string(),
@@ -1670,6 +1962,28 @@ mod tests {
         assert_eq!(restore_seed_index(&[member("monitor", None)]), None);
     }
 
+    /// Restored members keep their numbers, also those that others were skipped
+    /// for. Rows no cluster can be built from are numbered afresh.
+    #[test]
+    fn a_rebuilt_member_keeps_its_number() {
+        let rebuilt = |rows: &[(i32, &str)]| {
+            let members: Vec<_> = rows
+                .iter()
+                .map(|(ordinal, role)| cluster_member(*ordinal, role, "running"))
+                .collect();
+            rebuilt_ordinals(&members)
+        };
+        for (rows, ordinals) in [
+            ([(0, "monitor"), (1, "replica"), (3, "replica")], [0, 1, 3]),
+            ([(1, "replica"), (2, "monitor"), (3, "replica")], [1, 2, 3]),
+            ([(0, "replica"), (1, "monitor"), (2, "replica")], [1, 0, 2]),
+            ([(0, "monitor"), (2, "replica"), (2, "replica")], [0, 1, 2]),
+            ([(0, "monitor"), (1, "replica"), (10, "replica")], [0, 1, 2]),
+        ] {
+            assert_eq!(rebuilt(&rows), ordinals, "{rows:?}");
+        }
+    }
+
     /// The reported failure: data members were created back to back, so an
     /// empty one could register with the monitor before the one holding the
     /// backup. The monitor now comes first, then the seed, then the rest.
@@ -1679,9 +1993,9 @@ mod tests {
         assert_eq!(member_creation_order(&roles, Some(3)), vec![1, 3, 0, 2]);
         assert_eq!(member_creation_order(&roles, Some(0)), vec![1, 0, 2, 3]);
         // No seed (a new cluster): ordinal order, unchanged.
-        assert_eq!(member_creation_order(&roles, None), vec![0, 1, 2, 3]);
+        assert_eq!(member_creation_order(&roles, None), vec![1, 0, 2, 3]);
         // A seed out of range or naming the monitor never drops a member.
-        assert_eq!(member_creation_order(&roles, Some(9)), vec![0, 1, 2, 3]);
+        assert_eq!(member_creation_order(&roles, Some(9)), vec![1, 0, 2, 3]);
         assert_eq!(member_creation_order(&roles, Some(1)), vec![1, 0, 2, 3]);
     }
 

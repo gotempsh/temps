@@ -66,10 +66,12 @@ export function error(message: string): void {
 /**
  * The user declined a confirmation or chose to cancel: say so and exit 1, so
  * a caller can tell the change asked for did not happen. (Ctrl+C at a prompt
- * exits 130 instead, through `handleError`.)
+ * exits 130 instead, through `handleError`.) With `toStderr`, for a command
+ * whose stdout holds only its JSON result, the message goes to stderr.
  */
-export function cancelled(message = 'Cancelled'): void {
-  info(message)
+export function cancelled(message = 'Cancelled', options: { toStderr?: boolean } = {}): void {
+  if (options.toStderr) warning(message)
+  else info(message)
   markFailed(EXIT_FAILURE)
 }
 

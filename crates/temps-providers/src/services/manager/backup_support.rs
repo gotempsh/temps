@@ -92,6 +92,48 @@ impl ExternalServiceManager {
         Ok(Some(report))
     }
 
+    /// Whether the replay of a whole-server dump may still be running in the
+    /// container of PostgreSQL service `service_id` on this host.
+    pub async fn postgres_dump_replay_may_run(
+        &self,
+        service_id: i32,
+    ) -> Result<bool, ExternalServiceError> {
+        let (postgres, config) = self.postgres_engine(service_id).await?;
+        postgres.dump_replay_may_run(config).await.map_err(|error| {
+            ExternalServiceError::DockerError {
+                id: service_id,
+                reason: error.to_string(),
+            }
+        })
+    }
+
+    /// Put the access rules of the project logins of PostgreSQL service
+    /// `service_id` back after such a replay ended.
+    pub async fn rebuild_postgres_login_rules(
+        &self,
+        service_id: i32,
+    ) -> Result<(), ExternalServiceError> {
+        let (postgres, config) = self.postgres_engine(service_id).await?;
+        postgres.rebuild_login_rules(config).await.map_err(|error| {
+            ExternalServiceError::DockerError {
+                id: service_id,
+                reason: error.to_string(),
+            }
+        })
+    }
+
+    async fn postgres_engine(
+        &self,
+        service_id: i32,
+    ) -> Result<(crate::externalsvc::postgres::PostgresService, ServiceConfig), ExternalServiceError>
+    {
+        let config = self.get_service_config(service_id).await?;
+        let docker = self.require_docker()?;
+        let postgres =
+            crate::externalsvc::postgres::PostgresService::new(config.name.clone(), docker);
+        Ok((postgres, config))
+    }
+
     /// Remove the Docker objects of a service that was provisioned but never
     /// registered (a cancelled or failed restore into a new service). Covers
     /// every engine that could have created it; objects that do not exist are
@@ -631,7 +673,7 @@ fn worker_restart_reason(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::externalsvc::ServiceType;
     use crate::services::test_support::*;
@@ -644,7 +686,10 @@ mod tests {
     /// encryption needed: the fields read by `repoint_continuous_archive_source`
     /// before the Postgres-specific decryption branch are only `service_type`,
     /// `id`, and `name`.
-    fn repoint_test_service(id: i32, service_type: &str) -> external_services::Model {
+    pub(in crate::services::manager) fn repoint_test_service(
+        id: i32,
+        service_type: &str,
+    ) -> external_services::Model {
         let now = Utc::now();
         external_services::Model {
             id,
@@ -680,6 +725,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
     }
 

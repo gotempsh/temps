@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use temps_core::outbound::OutboundCall;
 use temps_core::EncryptionService;
 use temps_entities::deployment_jobs;
 use thiserror::Error;
@@ -150,6 +151,9 @@ pub enum FailureReportError {
          no report was sent"
     )]
     ReportingDisabled,
+
+    #[error(transparent)]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
 }
 
 /// A redacted, user-editable preview of a failed deployment's trace.
@@ -265,7 +269,9 @@ impl FailureReportService {
     ) -> Result<Vec<deployment_jobs::Model>, FailureReportError> {
         let jobs = self
             .deployment_service
-            .get_deployment_jobs(project_id, deployment_id)
+            // Not confined to an environment: `ApiKeyScope` refuses the
+            // failure-report routes to environment keys.
+            .get_deployment_jobs(project_id, deployment_id, None)
             .await?;
 
         let idx = jobs
@@ -379,7 +385,8 @@ impl FailureReportService {
         Ok(FailureReportPreview {
             redacted_log,
             error_message,
-            reporting_enabled: Self::reporting_enabled_from_env(),
+            reporting_enabled: Self::reporting_enabled_from_env()
+                && !temps_core::outbound::is_private_server(),
             failed_job_type,
             github_issue_title,
             github_issue_body,
@@ -583,6 +590,7 @@ async fn post_report(
     deployment_id: i32,
     payload: &FailureReportPayload<'_>,
 ) -> Result<(), FailureReportError> {
+    temps_core::outbound::permit(OutboundCall::FailureReport)?;
     let response = client
         .post(endpoint)
         .json(payload)
@@ -614,7 +622,7 @@ async fn post_report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -778,7 +786,7 @@ mod tests {
 
     /// Collects what a `fmt` subscriber writes, so a test can assert a log line.
     #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct CapturedLogs(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for CapturedLogs {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -809,7 +817,7 @@ mod tests {
     /// nothing. With a second dispatcher registered, `tracing-core` combines
     /// every registered dispatcher, under its lock, and each event is checked
     /// against the emitting thread's subscriber.
-    fn keep_dispatchers_from_being_alone() {
+    pub(crate) fn keep_dispatchers_from_being_alone() {
         static SECOND_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> =
             std::sync::OnceLock::new();
         SECOND_DISPATCHER
@@ -1089,6 +1097,19 @@ mod tests {
         assert!(err
             .to_string()
             .ends_with("central endpoint returned 502 Bad Gateway"));
+    }
+
+    #[tokio::test]
+    async fn a_private_server_sends_no_report() {
+        let endpoint = serve_once(axum::http::StatusCode::OK, "{}").await;
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = post_report(&reqwest::Client::new(), &endpoint, 22, &sample_payload())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, FailureReportError::PrivateServer(_)),
+            "{error}"
+        );
     }
 
     #[tokio::test]

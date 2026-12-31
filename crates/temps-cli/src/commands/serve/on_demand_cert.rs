@@ -368,6 +368,7 @@ async fn seed_state_from_db(
     let cutoff = Utc::now() - ChronoDuration::hours(STATE_SEED_LOOKBACK_HOURS);
 
     let rows = domains::Entity::find()
+        .filter(domains::live())
         .filter(domains::Column::Status.is_in([
             "on_demand_pending",
             "on_demand_issuing",

@@ -55,7 +55,7 @@ use temps_node_dns::ZoneRecord;
 use temps_workload::{labels, WorkloadKind, WorkloadRef};
 use temps_workload_netpol::dns::{group_short_name, Alias, NamedWorkload};
 use temps_workload_netpol::enforcer::{EnforcerError, ObservedContainer};
-use temps_workload_netpol::executor::HELPER_IMAGE;
+use temps_workload_netpol::executor::helper_image;
 use temps_workload_netpol::{
     choose_executor, choose_port_resolver, Action, Direction, DnsPolicy, DockerInstanceSource,
     EgressTable, IdentityMap, InstanceSource, L4Protocol, NodeEnforcer, NodeMode, Origin,
@@ -301,7 +301,7 @@ impl Lab {
             println!("Docker not available, skipping");
             return None;
         }
-        for image in [IMAGE, HELPER_IMAGE] {
+        for image in [IMAGE, &helper_image()] {
             if docker.inspect_image(image).await.is_err() {
                 println!("{image} not present, skipping");
                 return None;
@@ -553,7 +553,7 @@ impl Lab {
             .create_container(
                 Some(CreateContainerOptionsBuilder::new().name(&name).build()),
                 ContainerCreateBody {
-                    image: Some(HELPER_IMAGE.to_string()),
+                    image: Some(helper_image()),
                     entrypoint: Some(vec!["sh".into(), "-c".into()]),
                     cmd: Some(vec![script.to_string()]),
                     labels: Some(self.run_labels()),

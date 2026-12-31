@@ -75,9 +75,14 @@ export const OPERATION_GROUPS: OperationGroup[] = [
     operations: [
       { value: 'MFA_SETUP_STARTED', label: 'MFA setup started' },
       { value: 'MFA_ENABLED', label: 'MFA enabled' },
+      {
+        value: 'SECOND_FACTOR_RULE_TURNED_ON',
+        label: 'Second factor rule turned on',
+      },
       { value: 'MFA_DISABLED', label: 'MFA disabled' },
       { value: 'MFA_VERIFIED', label: 'MFA verified' },
       { value: 'MFA_VERIFICATION_FAILED', label: 'MFA verification failed' },
+      { value: 'ADMIN_MFA_RESET', label: 'MFA reset by admin' },
     ],
   },
   {
@@ -200,7 +205,11 @@ export const OPERATION_GROUPS: OperationGroup[] = [
   },
   {
     label: 'Containers',
-    operations: [{ value: 'CONTAINER_ACTION', label: 'Container action' }],
+    operations: [
+      { value: 'CONTAINER_ACTION', label: 'Container action' },
+      { value: 'CONTAINER_COMMAND', label: 'Container command' },
+      { value: 'CONTAINER_TERMINAL', label: 'Container terminal' },
+    ],
   },
   {
     label: 'Workspaces',
@@ -276,6 +285,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
         value: 'EXTERNAL_SERVICE_BACKUP_RUN',
         label: 'External service backup run',
       },
+      {
+        value: 'EXTERNAL_SERVICE_RESTORE_RUN',
+        label: 'External service restore run',
+      },
     ],
   },
   {
@@ -285,6 +298,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       {
         value: 'BACKUP_SCHEDULE_STATUS_CHANGED',
         label: 'Backup schedule status changed',
+      },
+      {
+        value: 'CONTROL_PLANE_RESTORE_RUN',
+        label: 'Control plane restore run',
       },
     ],
   },
@@ -299,6 +316,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'DOMAIN_ORDER_FINALIZED', label: 'Domain order finalized' },
       { value: 'DOMAIN_ORDER_CANCELLED', label: 'Domain order cancelled' },
       { value: 'DNS_CHALLENGE_SETUP', label: 'DNS challenge setup' },
+      {
+        value: 'DOMAIN_CERTIFICATE_IMPORTED',
+        label: 'Domain certificate imported',
+      },
     ],
   },
   {
@@ -306,6 +327,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
     operations: [
       { value: 'EMAIL_DOMAIN_CREATED', label: 'Email domain created' },
       { value: 'EMAIL_DOMAIN_VERIFIED', label: 'Email domain verified' },
+      { value: 'EMAIL_DOMAIN_DNS_SETUP', label: 'Email domain DNS set up' },
       { value: 'EMAIL_DOMAIN_DELETED', label: 'Email domain deleted' },
       { value: 'EMAIL_PROVIDER_CREATED', label: 'Email provider created' },
       { value: 'EMAIL_PROVIDER_TESTED', label: 'Email provider tested' },
@@ -378,6 +400,27 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'JOIN_TOKEN_REVOKED', label: 'Join token revoked' },
       { value: 'LOGS_PURGED', label: 'Logs purged' },
       { value: 'AUDIT_LOG_EXPORTED', label: 'Audit log exported' },
+      { value: 'API_KEY_CREATED', label: 'API key created' },
+      { value: 'DNS_PROVIDER_CREATED', label: 'DNS provider created' },
+      { value: 'GIT_PROVIDER_CREATED', label: 'Git provider created' },
+      { value: 'GIT_CONNECTION_CREATED', label: 'Git account connected' },
+      {
+        value: 'GIT_CONNECTION_OWNER_CHANGED',
+        label: 'Git account owner changed',
+      },
+      {
+        value: 'CLUSTER_COMPUTE_POOL_CHANGED',
+        label: 'Cluster compute pool changed',
+      },
+      { value: 'WIREGUARD_MESH_ENABLED', label: 'WireGuard mesh enabled' },
+      {
+        value: 'CONTROL_PLANE_NETWORK_CONFIGURED',
+        label: 'Control plane network configured',
+      },
+      {
+        value: 'STATELESS_CONTROL_PLANE_BOUND',
+        label: 'Stateless control plane bound',
+      },
     ],
   },
 ]

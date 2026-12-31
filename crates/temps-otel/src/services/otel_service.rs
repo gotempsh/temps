@@ -26,6 +26,17 @@ use crate::storage::OtelStorage;
 use crate::types::*;
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 
+/// Who handed a batch of logs over, which decides what a failure means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogSender {
+    /// An OTLP exporter. It repeats a batch that is answered with 503
+    /// ([`OtelError::is_unavailable`]), and drops one answered with 500.
+    Exporter,
+    /// A Sentry SDK or the platform. Must hear whether the batch was stored,
+    /// and hands it over once: SDKs drop an envelope answered with any error.
+    Once,
+}
+
 /// Core OTel service that orchestrates ingest and storage.
 pub struct OtelService {
     storage: Arc<dyn OtelStorage>,
@@ -444,13 +455,16 @@ impl OtelService {
     }
 
     /// Authenticate a token (API key `tk_` or deployment token `dt_`).
+    /// `source` is the request's client address, checked against an API
+    /// key's allowed source networks (ADR-137).
     pub async fn authenticate(
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<std::net::IpAddr>,
     ) -> Result<ProjectAuth, OtelError> {
         self.auth_service
-            .authenticate(token, header_project_id)
+            .authenticate(token, header_project_id, source)
             .await
     }
 
@@ -487,9 +501,10 @@ impl OtelService {
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<std::net::IpAddr>,
     ) -> Result<IngestAuth, OtelError> {
         self.auth_service
-            .authenticate_any(token, header_project_id)
+            .authenticate_any(token, header_project_id, source)
             .await
     }
 
@@ -1072,15 +1087,20 @@ impl OtelService {
     /// Ingest log records.
     ///
     /// Stores all severities in queryable storage and attempts S3 archival.
-    /// The legacy native transport acknowledges receipt even if the DB fails;
-    /// adapters requiring durable confirmation use `ingest_logs_confirmed`.
+    /// With logs in PostgreSQL the native transport acknowledges receipt even
+    /// if the DB fails; adapters requiring durable confirmation use
+    /// `ingest_logs_confirmed`. With logs in ClickHouse a failure is returned
+    /// to the exporter, as for spans and metrics. One that can pass is answered
+    /// with 503, after which OTLP exporters send the batch again, so it is
+    /// archived once an attempt succeeds. After any other they drop the batch,
+    /// so it is archived at once.
     ///
     /// Records come from workloads: any attribute in the platform-only
     /// namespace ([`crate::platform_logs`]) is removed first, so a workload
     /// cannot pass its own records off as platform-observed.
     pub async fn ingest_logs(&self, mut records: Vec<LogRecord>) -> Result<u64, OtelError> {
         Self::strip_workload_claims(&mut records);
-        self.ingest_logs_inner(records, false).await
+        self.ingest_logs_inner(records, LogSender::Exporter).await
     }
 
     /// Ingest records the platform itself observed (the egress proxy's
@@ -1088,7 +1108,7 @@ impl OtelService {
     /// must confirm the batch, so the caller can tell its source that it
     /// was not stored. Never call this with records a workload supplied.
     pub async fn ingest_platform_logs(&self, records: Vec<LogRecord>) -> Result<u64, OtelError> {
-        self.ingest_logs_inner(records, true).await
+        self.ingest_logs_inner(records, LogSender::Once).await
     }
 
     fn strip_workload_claims(records: &mut [LogRecord]) {
@@ -1104,19 +1124,19 @@ impl OtelService {
 
     /// Require queryable storage confirmation, using the same retry, archival,
     /// routing and diagnostics as native ingestion. Compatibility transports must
-    /// not acknowledge a dropped batch as stored. Archival is still attempted.
+    /// not acknowledge a dropped batch as stored.
     pub async fn ingest_logs_confirmed(
         &self,
         mut records: Vec<LogRecord>,
     ) -> Result<u64, OtelError> {
         Self::strip_workload_claims(&mut records);
-        self.ingest_logs_inner(records, true).await
+        self.ingest_logs_inner(records, LogSender::Once).await
     }
 
     async fn ingest_logs_inner(
         &self,
         records: Vec<LogRecord>,
-        require_confirmation: bool,
+        sender: LogSender,
     ) -> Result<u64, OtelError> {
         let count = records.len() as u64;
         let unidentified = records
@@ -1137,11 +1157,23 @@ impl OtelService {
         // `store_with_retry`. S3 archival below is left un-retried: it is
         // already non-fatal, and doubling the permit hold time for a
         // best-effort cold copy is the wrong trade.
+        // One id for every attempt, by which a backend recognises the records
+        // an attempt with an unknown outcome did store.
+        let delivery = uuid::Uuid::new_v4();
         let db_result = store_with_retry("logs", || {
             let records = records.clone();
-            async move { self.storage.store_logs(records).await }
+            async move { self.storage.store_log_delivery(delivery, records).await }
         })
         .await;
+
+        // Refused, not lost: an exporter keeps the batch and sends it again
+        // (see `store_metrics_locally`), so it is not archived either. Nobody
+        // else does, so then the batch is lost, and handled as such.
+        if sender == LogSender::Exporter
+            && matches!(db_result, Err(OtelError::StorageMigrating { .. }))
+        {
+            return db_result;
+        }
 
         match &db_result {
             Ok(stored) => {
@@ -1163,6 +1195,20 @@ impl OtelService {
             }
         }
 
+        // An exporter hears of a ClickHouse failure, as it does for spans and
+        // metrics. One it answers by sending the batch again is not archived:
+        // every repeat would add another copy.
+        let exporter_hears = matches!(
+            &db_result,
+            Err(OtelError::Storage { kind, .. }) if kind.is_clickhouse()
+        );
+        if sender == LogSender::Exporter
+            && exporter_hears
+            && db_result.as_ref().is_err_and(OtelError::is_unavailable)
+        {
+            return db_result;
+        }
+
         // Archive all records to S3
         match self.storage.archive_logs(records).await {
             Ok(archived) => {
@@ -1176,7 +1222,8 @@ impl OtelService {
             }
         }
 
-        if require_confirmation {
+        // Only an exporter is told that a batch PostgreSQL lost was received.
+        if sender != LogSender::Exporter || exporter_hears {
             let stored = db_result?;
             // Atomic native storage may confirm fewer NEW rows when adapter
             // identities already exist. Every unidentified record must still
@@ -1397,6 +1444,24 @@ impl OtelService {
         self.storage.count_logs(query).await
     }
 
+    /// The destinations a workload's allowed outbound connections went to,
+    /// most used first. The caller authorized the workload.
+    pub async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> Result<Vec<LogDestination>, OtelError> {
+        self.storage.log_destinations(query).await
+    }
+
+    /// Logs, spans and metric points per release, or `None` when PostgreSQL
+    /// holds them all. See [`crate::storage::OtelStorage::release_signals`].
+    pub async fn release_signals(
+        &self,
+        query: ReleaseSignalQuery,
+    ) -> Result<Option<StoredReleaseSignals>, OtelError> {
+        self.storage.release_signals(query).await
+    }
+
     pub async fn query_genai_trace_summaries(
         &self,
         query: TraceQuery,
@@ -1544,10 +1609,12 @@ mod tests {
             span_id: None,
             attributes: Default::default(),
         };
-        for (kind, attempts, succeeds) in [
-            (StorageErrorKind::ClickHouseSchema, None, false),
-            (StorageErrorKind::ClickHouseNetwork, Some(1), true),
-            (StorageErrorKind::ClickHouseNetwork, None, false),
+        // Nobody sends a batch that failed again, whatever the cause.
+        for (kind, attempts, succeeds, archived) in [
+            (StorageErrorKind::ClickHouseSchema, None, false, 1),
+            (StorageErrorKind::ClickHouseNetwork, Some(1), true, 1),
+            (StorageErrorKind::ClickHouseNetwork, None, false, 1),
+            (StorageErrorKind::PostgresQuery, None, false, 1),
         ] {
             let mock = MockOtelStorage::new();
             *mock.fail_store_logs.lock().unwrap() = Some("synthetic storage failure".into());
@@ -1556,7 +1623,7 @@ mod tests {
             let (svc, storage) = make_service(mock);
             let result = svc.ingest_logs_confirmed(vec![log.clone()]).await;
             assert_eq!(result.is_ok(), succeeds);
-            assert_eq!(storage.stored_archived_logs().len(), 1);
+            assert_eq!(storage.stored_archived_logs().len(), archived);
             assert_eq!(storage.stored_logs().len(), usize::from(succeeds));
             assert_eq!(svc.pipeline_stats().logs_received, 1);
             assert_eq!(svc.pipeline_stats().logs_stored_db, u64::from(succeeds));
@@ -2285,11 +2352,17 @@ mod tests {
         let spans = svc.ingest_spans(spans).await;
         assert!(matches!(spans, Err(OtelError::StorageMigrating { .. })));
 
+        let logs = svc.ingest_logs(vec![platform_log("refused")]).await;
+        assert!(matches!(logs, Err(OtelError::StorageMigrating { .. })));
+        assert!(storage.stored_archived_logs().is_empty(), "sent again");
+
+        assert_eq!(storage.store_logs_call_count(), 1, "no in-process retry");
         assert_eq!(storage.store_metrics_call_count(), 1, "no in-process retry");
         assert_eq!(storage.store_spans_call_count(), 1, "no in-process retry");
         let stats = svc.pipeline_stats();
         assert_eq!(stats.metrics_dropped, 0);
         assert_eq!(stats.spans_dropped, 0);
+        assert_eq!(stats.logs_dropped, 0);
         assert_eq!(stats.ingest_errors, 0);
         assert!(
             storage.recent_ingest_errors(10).await.unwrap().is_empty(),
@@ -2416,16 +2489,88 @@ mod tests {
     async fn platform_logs_report_a_failed_store() {
         let mock = MockOtelStorage::new();
         mock.fail_store_logs_fatally("schema mismatch");
-        let (svc, _storage) = make_service(mock);
+        let (svc, storage) = make_service(mock);
         assert!(svc
             .ingest_platform_logs(vec![platform_log("observed")])
             .await
             .is_err());
+        // Nobody sends it again, so the archive is its only chance.
+        assert_eq!(storage.stored_archived_logs().len(), 1);
+    }
+
+    /// Neither the platform nor a Sentry SDK sends its records again, so while
+    /// the migrations run they are archived, and counted as missing from the
+    /// store.
+    #[tokio::test(start_paused = true)]
+    async fn records_nobody_repeats_are_archived_and_counted_while_migrating() {
+        for platform in [true, false] {
+            let mock = MockOtelStorage::new();
+            mock.refuse_writes_while_migrating();
+            let (svc, storage) = make_service(mock);
+            let records = vec![platform_log("observed")];
+            let result = if platform {
+                svc.ingest_platform_logs(records).await
+            } else {
+                svc.ingest_logs_confirmed(records).await
+            };
+            assert!(matches!(result, Err(OtelError::StorageMigrating { .. })));
+            assert_eq!(storage.store_logs_call_count(), 1, "no in-process retry");
+            assert_eq!(storage.stored_archived_logs().len(), 1);
+            let stats = svc.pipeline_stats();
+            assert_eq!((stats.logs_dropped, stats.ingest_errors), (1, 1));
+            assert_eq!(stats.logs_stored_s3, 1);
+        }
+    }
+
+    /// With logs in ClickHouse a failed write is reported as it is for spans:
+    /// counted, recorded, and returned to the sender. This one would fail again,
+    /// so the sender drops the batch, and the archive keeps it. Every kind of
+    /// failure: `handlers/ingest_handler/storage_failure_tests.rs`.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_clickhouse_log_write_reaches_the_sender() {
+        let mock = MockOtelStorage::new();
+        mock.fail_store_logs_fatally("schema mismatch");
+        let (svc, storage) = make_service(mock);
+        let result = svc.ingest_logs(vec![platform_log("one")]).await;
+        assert!(matches!(
+            result,
+            Err(OtelError::Storage {
+                kind: StorageErrorKind::ClickHouseSchema,
+                ..
+            })
+        ));
+        assert_eq!(storage.store_logs_call_count(), 1);
+        let stats = svc.pipeline_stats();
+        assert_eq!((stats.logs_dropped, stats.ingest_errors), (1, 1));
+        let recorded = svc.recent_ingest_errors(20).await.unwrap();
+        assert_eq!(recorded[0].error_class, "clickhouse_schema");
+        assert!(storage.stored_logs().is_empty());
+
+        assert_eq!(storage.stored_archived_logs().len(), 1);
+        assert_eq!(svc.pipeline_stats().logs_stored_s3, 1);
+    }
+
+    /// Every attempt at one batch names the same delivery, and the next batch
+    /// another: ClickHouse builds the key of a record without an identity
+    /// from it.
+    #[tokio::test(start_paused = true)]
+    async fn retries_of_a_log_batch_share_its_delivery_id() {
+        let mock = MockOtelStorage::new();
+        *mock.fail_store_logs.lock().unwrap() = Some("connection reset by peer".into());
+        *mock.fail_store_logs_kind.lock().unwrap() = Some(StorageErrorKind::ClickHouseNetwork);
+        *mock.fail_store_logs_times.lock().unwrap() = Some(2);
+        let (svc, storage) = make_service(mock);
+        svc.ingest_logs(vec![platform_log("one")]).await.unwrap();
+        svc.ingest_logs(vec![platform_log("two")]).await.unwrap();
+        let deliveries = storage.log_deliveries.lock().unwrap().clone();
+        assert_eq!(deliveries.len(), 4);
+        assert!(deliveries[..3].iter().all(|id| *id == deliveries[0]));
+        assert_ne!(deliveries[3], deliveries[0]);
     }
 
     // ── Logs ingest: the DB write is non-fatal to the overall result ────
 
-    /// `ingest_logs` deliberately diverges from `ingest_spans`/`ingest_metrics`:
+    /// With logs in PostgreSQL, `ingest_logs` deliberately diverges from `ingest_spans`/`ingest_metrics`:
     /// even a *terminal* DB failure must not fail the call, because the S3
     /// archive path is attempted regardless — see the doc comment on
     /// `OtelService::ingest_logs`. The DB failure still counts as a drop and
@@ -2434,7 +2579,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_ingest_logs_db_failure_is_non_fatal() {
         let mock = MockOtelStorage::new();
-        mock.fail_store_logs_fatally("schema mismatch: column `severity` is missing");
+        mock.fail_store_logs_in_postgres("column `severity` is missing");
         let (svc, storage) = make_service(mock);
 
         let now = chrono::Utc::now();

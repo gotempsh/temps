@@ -121,3 +121,22 @@ Otherwise fall back to exit-and-restart (exit 75, or the manual mode when
 3. Sequenced release of non-Pingora listeners and background tasks.
 4. Installer unit update (`Type=notify`, `NotifyAccess=main`, `READY=1`) and
    docs for existing installs.
+
+## Amendment (2026-12-30): the split console queues instead of handing over
+
+The handoff stays limited to `--role=all`. In the split topology
+([ADR-017](./017-split-proxy-console-processes.md#amendment-2026-12-30-systemd-holds-the-console-listeners))
+the process that updates itself is the console, which does not own 80/443. It
+exits and is started again, and systemd holds its listening sockets meanwhile, so
+requests wait for the new version. The capability shown before the click says
+whether that will happen: sockets inherited, requests wait; not inherited,
+which addresses close, with a link to the setup.
+
+The updater's exit is no longer immediate. It finishes requests in progress
+within a bounded time, as `SIGTERM` now does, before the process ends with
+status 75.
+
+A `--role=all` process can inherit its console listeners from systemd as well.
+Its successor receives them by descriptor number: the predecessor's copies are
+the only way in, because nothing else can bind an address systemd holds. The
+gap in step 6 becomes a wait on those listeners.

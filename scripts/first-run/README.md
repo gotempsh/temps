@@ -5,6 +5,12 @@ expects, run nightly by [`.github/workflows/first-run.yml`](../../.github/workfl
 (04:15 UTC, after the nightly release cut), on manual dispatch, and on pull
 requests that change the suite itself.
 
+That run uses x64. The first-run suite also runs on Linux ARM64, against the
+published binary of every nightly, from
+[`linux-arm64-nightly.yml`](../../.github/workflows/linux-arm64-nightly.yml);
+`gh workflow run linux-arm64-nightly.yml -f tag=<release tag>` tests a
+release by hand. The quiet-logs soak has no ARM64 run.
+
 Both start from nothing: the `temps` binary, an empty database, and the
 initial admin created from the one-shot bootstrap variables
 (`TEMPS_ADMIN_EMAIL` + `TEMPS_ADMIN_PASSWORD_FILE`). There is no `temps setup`
@@ -85,6 +91,9 @@ the workflow accepts `soak_minutes` up to about 320.
 ## Running locally
 
 ### Linux
+
+Needs Docker, Bun, `curl`, `jq`, `openssl`, `python3` and `zip`. A minimal
+Ubuntu lacks `zip`, and the steps that upload a sample app fail without it.
 
 ```bash
 export TEMPS_BIN=$PWD/target/release/temps          # cargo build --release --bin temps

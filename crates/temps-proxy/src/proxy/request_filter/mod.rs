@@ -18,7 +18,8 @@
 //!    plain HTTP never reach a later stage.
 //! 2. Status-page hostname: answered here and nowhere else. A connection
 //!    negotiated for such a hostname cannot carry any other host (421).
-//! 3. Sandbox preview hostname. The public ingress hostname is never one.
+//! 3. Sandbox preview hostname. The public ingress hostname is never one. An
+//!    ACME HTTP-01 challenge stored for it is answered before its sign-in.
 //! 4. Signed-in gate (ADR 065 D8), before anything can wake or reach the app.
 //! 5. Wake a sleeping host, after reserving a wake slot.
 //! 6. Path route (ADR 050): match, wake a sleeping target after reserving a
@@ -65,6 +66,8 @@ macro_rules! stage {
 
 mod access;
 mod admin_gate;
+#[cfg(test)]
+mod console_block_list_tests;
 #[cfg(test)]
 mod console_override_tests;
 mod hostname;

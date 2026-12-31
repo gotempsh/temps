@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useQuery } from '@tanstack/react-query'
 import { AlertCircle, ArrowRight, Inbox, Plus } from 'lucide-react'
 import { useState } from 'react'
@@ -23,9 +24,11 @@ import { InboundMessages } from './InboundMessages'
 import { InboundSetupDialog } from './InboundSetupDialog'
 import { receivableDomains } from './inbound-format'
 import { fetchInboundDomains, inboundKeys } from './inbound-queries'
+import { useAddressDomains } from './useAddressDomains'
 
 /** The Inbound tab: receiving mail through AWS SES. */
 export function InboundEmail() {
+  const isAdmin = useIsInstanceAdmin()
   const [setupFor, setSetupFor] = useState<{
     id: number
     domain: string
@@ -55,6 +58,7 @@ export function InboundEmail() {
       .map((provider) => provider.id)
   )
   const receiving = inbound.data ?? []
+  const addressDomains = useAddressDomains(receiving)
   const candidates = receivableDomains(
     emailDomains.data ?? [],
     sesProviderIds,
@@ -91,7 +95,7 @@ export function InboundEmail() {
         <section className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <h2 className="text-base font-semibold">Receiving domains</h2>
-            {candidates.length > 0 && (
+            {isAdmin && candidates.length > 0 && (
               <SetUpAnother candidates={candidates} onSetUp={setSetupFor} />
             )}
           </div>
@@ -103,8 +107,13 @@ export function InboundEmail() {
                 onOpenHealth={() =>
                   setHealthFor({ id: domain.id, domain: domain.domain })
                 }
-                onCreateAddress={(inboundDomainId, localPart) =>
-                  setDraft({ inboundDomainId, localPart })
+                onCreateAddress={
+                  addressDomains.available.some(
+                    (available) => available.domain.id === domain.id
+                  )
+                    ? (inboundDomainId, localPart) =>
+                        setDraft({ inboundDomainId, localPart })
+                    : undefined
                 }
               />
             ))}
@@ -116,7 +125,7 @@ export function InboundEmail() {
         <>
           <section>
             <InboundAddresses
-              domains={receiving}
+              domains={addressDomains}
               draft={draft}
               onDraftChange={setDraft}
             />
@@ -152,6 +161,7 @@ function Onboarding({
   hasSesProvider: boolean
   onSetUp: (domain: { id: number; domain: string }) => void
 }) {
+  const isAdmin = useIsInstanceAdmin()
   return (
     <section className="space-y-4 rounded-lg border p-6">
       <div className="flex items-start gap-3">
@@ -175,15 +185,21 @@ function Onboarding({
               <span className="min-w-0 font-mono text-sm [overflow-wrap:anywhere]">
                 {domain.domain}
               </span>
-              <Button
-                size="sm"
-                onClick={() =>
-                  onSetUp({ id: domain.id, domain: domain.domain })
-                }
-                title={`Preview receiving setup for ${domain.domain}`}
-              >
-                Receive mail
-              </Button>
+              {isAdmin ? (
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    onSetUp({ id: domain.id, domain: domain.domain })
+                  }
+                  title={`Preview receiving setup for ${domain.domain}`}
+                >
+                  Receive mail
+                </Button>
+              ) : (
+                <span className="text-xs text-muted-foreground">
+                  An instance administrator can set this up
+                </span>
+              )}
             </li>
           ))}
         </ul>

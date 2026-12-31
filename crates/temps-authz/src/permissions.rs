@@ -67,6 +67,11 @@ pub enum Permission {
     // Audit permissions
     AuditRead,
 
+    // Second-person approval permissions (ADR-136). Read lists approval
+    // requests; write approves or rejects them and changes the settings.
+    ApprovalsRead,
+    ApprovalsWrite,
+
     // Backup permissions
     BackupsRead,
     BackupsWrite,
@@ -99,6 +104,12 @@ pub enum Permission {
     /// Start, renew and end access sessions from the bundle an agent key is
     /// scoped to (ADR-132). Held only by the `vault_launcher` role.
     VaultAgentSessionsWrite,
+
+    /// See and check the accounts that pull private images, never their
+    /// passwords. Separate from `SettingsRead`, so that a key for rotating
+    /// registry passwords opens nothing else.
+    RegistryLoginsRead,
+    RegistryLoginsWrite,
 
     // DNS provider and unattended automation permissions
     DnsProvidersRead,
@@ -274,6 +285,11 @@ pub enum Permission {
     SandboxesRead,
     SandboxesWrite,
     SandboxesExec,
+    /// Issue the connection settings of the services linked to a sandbox's
+    /// project, for a sandbox the caller may already run commands in. Separate
+    /// from `SecretsRead`, which reveals every plaintext value the holder can
+    /// reach, so a key that prepares workspaces needs nothing that broad.
+    SandboxesRuntimeEnvironment,
 
     // Edge rule permissions (ADR-089): read and change a project's request
     // rules. Separate from ProjectsWrite so a token can manage rules without
@@ -328,6 +344,8 @@ impl fmt::Display for Permission {
             Permission::ApiKeysDelete => "api_keys:delete",
             Permission::ApiKeysCreate => "api_keys:create",
             Permission::AuditRead => "audit:read",
+            Permission::ApprovalsRead => "approvals:read",
+            Permission::ApprovalsWrite => "approvals:write",
             Permission::BackupsRead => "backups:read",
             Permission::BackupsWrite => "backups:write",
             Permission::BackupsDelete => "backups:delete",
@@ -383,6 +401,8 @@ impl fmt::Display for Permission {
             Permission::VaultAgentSessionsWrite => "vault_agent_sessions:write",
             Permission::DnsProvidersRead => "dns_providers:read",
             Permission::DnsProvidersWrite => "dns_providers:write",
+            Permission::RegistryLoginsRead => "registry_logins:read",
+            Permission::RegistryLoginsWrite => "registry_logins:write",
             Permission::DnsAutomationWrite => "dns_automation:write",
             Permission::PlatformUpdate => "platform:update",
             Permission::ErrorTrackingRead => "error_tracking:read",
@@ -449,6 +469,7 @@ impl fmt::Display for Permission {
             Permission::SandboxesRead => "sandboxes:read",
             Permission::SandboxesWrite => "sandboxes:write",
             Permission::SandboxesExec => "sandboxes:exec",
+            Permission::SandboxesRuntimeEnvironment => "sandboxes:runtime_environment",
             Permission::EdgeRulesRead => "edge_rules:read",
             Permission::EdgeRulesWrite => "edge_rules:write",
             Permission::WorkflowsRead => "workflows:read",
@@ -499,6 +520,8 @@ impl Permission {
             "api_keys:delete" => Some(Permission::ApiKeysDelete),
             "api_keys:create" => Some(Permission::ApiKeysCreate),
             "audit:read" => Some(Permission::AuditRead),
+            "approvals:read" => Some(Permission::ApprovalsRead),
+            "approvals:write" => Some(Permission::ApprovalsWrite),
             "backups:read" => Some(Permission::BackupsRead),
             "backups:write" => Some(Permission::BackupsWrite),
             "backups:delete" => Some(Permission::BackupsDelete),
@@ -518,6 +541,8 @@ impl Permission {
             "vault_agent_sessions:write" => Some(Permission::VaultAgentSessionsWrite),
             "dns_providers:read" => Some(Permission::DnsProvidersRead),
             "dns_providers:write" => Some(Permission::DnsProvidersWrite),
+            "registry_logins:read" => Some(Permission::RegistryLoginsRead),
+            "registry_logins:write" => Some(Permission::RegistryLoginsWrite),
             "dns_automation:write" => Some(Permission::DnsAutomationWrite),
             "platform:update" => Some(Permission::PlatformUpdate),
             "files:read" => Some(Permission::FilesRead),
@@ -620,6 +645,7 @@ impl Permission {
             "sandboxes:read" => Some(Permission::SandboxesRead),
             "sandboxes:write" => Some(Permission::SandboxesWrite),
             "sandboxes:exec" => Some(Permission::SandboxesExec),
+            "sandboxes:runtime_environment" => Some(Permission::SandboxesRuntimeEnvironment),
             "edge_rules:read" => Some(Permission::EdgeRulesRead),
             "edge_rules:write" => Some(Permission::EdgeRulesWrite),
             "workflows:read" => Some(Permission::WorkflowsRead),
@@ -667,6 +693,8 @@ impl Permission {
             Permission::ApiKeysDelete,
             Permission::ApiKeysCreate,
             Permission::AuditRead,
+            Permission::ApprovalsRead,
+            Permission::ApprovalsWrite,
             Permission::BackupsRead,
             Permission::BackupsWrite,
             Permission::BackupsDelete,
@@ -686,6 +714,8 @@ impl Permission {
             Permission::VaultAgentSessionsWrite,
             Permission::DnsProvidersRead,
             Permission::DnsProvidersWrite,
+            Permission::RegistryLoginsRead,
+            Permission::RegistryLoginsWrite,
             Permission::DnsAutomationWrite,
             Permission::PlatformUpdate,
             Permission::FilesRead,
@@ -787,6 +817,7 @@ impl Permission {
             Permission::SandboxesRead,
             Permission::SandboxesWrite,
             Permission::SandboxesExec,
+            Permission::SandboxesRuntimeEnvironment,
             Permission::EdgeRulesRead,
             Permission::EdgeRulesWrite,
             Permission::WorkflowsRead,
@@ -873,6 +904,8 @@ impl Role {
                 Permission::ApiKeysDelete,
                 Permission::ApiKeysRead,
                 Permission::ApiKeysWrite,
+                Permission::ApprovalsRead,
+                Permission::ApprovalsWrite,
                 Permission::AuditRead,
                 Permission::BackupsCreate,
                 Permission::BackupsDelete,
@@ -939,6 +972,8 @@ impl Role {
                 Permission::ClusterCaRotate,
                 Permission::DnsProvidersRead,
                 Permission::DnsProvidersWrite,
+                Permission::RegistryLoginsRead,
+                Permission::RegistryLoginsWrite,
                 Permission::DnsAutomationWrite,
                 Permission::SecretsRead,
                 Permission::SpeedInsightsRead,
@@ -1018,6 +1053,7 @@ impl Role {
                 Permission::SandboxesRead,
                 Permission::SandboxesWrite,
                 Permission::SandboxesExec,
+                Permission::SandboxesRuntimeEnvironment,
                 Permission::EdgeRulesRead,
                 Permission::EdgeRulesWrite,
                 Permission::WorkflowsRead,
@@ -1039,6 +1075,7 @@ impl Role {
                 Permission::ApiKeysDelete,
                 Permission::ApiKeysRead,
                 Permission::ApiKeysWrite,
+                Permission::ApprovalsRead,
                 Permission::AuditRead,
                 Permission::BackupsCreate,
                 Permission::BackupsDelete,
@@ -1097,6 +1134,8 @@ impl Role {
                 Permission::SettingsWrite,
                 Permission::DnsProvidersRead,
                 Permission::DnsProvidersWrite,
+                Permission::RegistryLoginsRead,
+                Permission::RegistryLoginsWrite,
                 Permission::DnsAutomationWrite,
                 Permission::SpeedInsightsRead,
                 Permission::SystemAdmin,
@@ -1184,6 +1223,7 @@ impl Role {
             // list) is deliberately absent: those settings affect every tenant on
             // the instance, so they are an administrator action.
             Role::User => &[
+                Permission::ApprovalsRead,
                 Permission::ProjectsRead,
                 Permission::ProjectsWrite,
                 Permission::ProjectsCreate,
@@ -1292,6 +1332,7 @@ impl Role {
                 Permission::SandboxesRead,
                 Permission::SandboxesWrite,
                 Permission::SandboxesExec,
+                Permission::SandboxesRuntimeEnvironment,
                 Permission::EdgeRulesRead,
                 Permission::EdgeRulesWrite,
                 Permission::WorkflowsRead,
@@ -1300,6 +1341,7 @@ impl Role {
                 Permission::WorkflowEventsCreate,
             ],
             Role::Reader => &[
+                Permission::ApprovalsRead,
                 Permission::ProjectsRead,
                 Permission::DeploymentsRead,
                 Permission::DomainsRead,
@@ -1553,6 +1595,8 @@ mod tests {
         for (permission, serialized) in [
             (Permission::DnsProvidersRead, "dns_providers:read"),
             (Permission::DnsProvidersWrite, "dns_providers:write"),
+            (Permission::RegistryLoginsRead, "registry_logins:read"),
+            (Permission::RegistryLoginsWrite, "registry_logins:write"),
             (Permission::DnsAutomationWrite, "dns_automation:write"),
         ] {
             assert_eq!(permission.to_string(), serialized);
@@ -1670,6 +1714,44 @@ mod tests {
             Some(Permission::SecretsRead)
         );
         assert!(Permission::all().contains(&Permission::SecretsRead));
+    }
+
+    /// A user prepares workspaces for the projects they deploy, without being
+    /// able to reveal every secret they can reach.
+    #[test]
+    fn a_workspaces_runtime_environment_does_not_take_secret_access() {
+        let issue = Permission::SandboxesRuntimeEnvironment;
+        assert_eq!(issue.to_string(), "sandboxes:runtime_environment");
+        assert_eq!(
+            Permission::from_str("sandboxes:runtime_environment"),
+            Some(issue)
+        );
+        assert!(Permission::all().contains(&issue));
+        assert!(Role::Admin.has_permission(&issue));
+        assert!(Role::User.has_permission(&issue));
+        assert!(!Role::PlatformAdmin.has_permission(&issue));
+        assert!(!Role::Reader.has_permission(&issue));
+        assert!(!Role::ApiReader.has_permission(&issue));
+    }
+
+    #[test]
+    fn administrator_permissions_named_by_security_alerts_are_held_only_by_administrators() {
+        // The admin API key alert treats a custom key carrying one of these as
+        // an administrator key; that is only sound while no other role holds
+        // them, and while each name is a real permission.
+        for name in temps_core::security_events::ADMINISTRATOR_PERMISSIONS {
+            let permission =
+                Permission::from_str(name).unwrap_or_else(|| panic!("{name} is not a permission"));
+            for role in Role::all() {
+                if role.has_permission(&permission) {
+                    assert!(
+                        temps_core::security_events::ADMINISTRATOR_ROLES
+                            .contains(&role.to_string().as_str()),
+                        "role {role} holds {name} but is not an administrator role"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1839,6 +1921,7 @@ mod tests {
         assert!(!platform_admin.contains(&Permission::ContainersExec));
         assert!(!platform_admin.contains(&Permission::SandboxesWrite));
         assert!(!platform_admin.contains(&Permission::SandboxesExec));
+        assert!(!platform_admin.contains(&Permission::SandboxesRuntimeEnvironment));
         assert!(!platform_admin.contains(&Permission::PipelinesExecute));
 
         // The Admin role still holds them (unchanged), and User keeps the two it

@@ -3,9 +3,10 @@
 
 //! Service and cluster health: probes, snapshots and health history.
 
+use super::crud::project_accessible_services;
 use crate::externalsvc::{HealthProbeStatus, ServiceType};
 use crate::services::*;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Select};
 use temps_entities::{external_service_health_checks, external_services};
 use tracing::{info, warn};
 
@@ -469,21 +470,44 @@ impl ExternalServiceManager {
         Ok(service.health_status.as_deref() == Some(HealthProbeStatus::Operational.as_str()))
     }
 
-    /// Return the current health status for many services in one query.
+    /// Return the current health status for many services in one query, or for
+    /// every service when no ids are given.
     /// Used by the Storage list page to render per-row status dots without
     /// issuing one HTTP request per service.
     pub async fn list_health_statuses(
         &self,
         service_ids: &[i32],
     ) -> Result<Vec<ServiceHealthStatusEntry>, ExternalServiceError> {
-        if service_ids.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.health_statuses_of(external_services::Entity::find(), service_ids)
+            .await
+    }
 
-        let rows = external_services::Entity::find()
-            .filter(external_services::Column::Id.is_in(service_ids.to_vec()))
-            .all(self.db.as_ref())
-            .await?;
+    /// [`Self::list_health_statuses`] for the services that
+    /// [`Self::list_project_accessible_services_paginated`] lists. Other ids
+    /// are left out, like ids that do not exist.
+    pub async fn list_project_accessible_health_statuses(
+        &self,
+        service_ids: &[i32],
+        hidden_project_ids: &[i32],
+        creator_user_id: i32,
+    ) -> Result<Vec<ServiceHealthStatusEntry>, ExternalServiceError> {
+        self.health_statuses_of(
+            project_accessible_services(hidden_project_ids, creator_user_id),
+            service_ids,
+        )
+        .await
+    }
+
+    async fn health_statuses_of(
+        &self,
+        mut services: Select<external_services::Entity>,
+        service_ids: &[i32],
+    ) -> Result<Vec<ServiceHealthStatusEntry>, ExternalServiceError> {
+        if !service_ids.is_empty() {
+            services =
+                services.filter(external_services::Column::Id.is_in(service_ids.iter().copied()));
+        }
+        let rows = services.all(self.db.as_ref()).await?;
 
         Ok(rows
             .into_iter()
@@ -529,10 +553,15 @@ impl ExternalServiceManager {
         // 24h uptime percentage based on stored history.
         let uptime_24h_percent = compute_uptime_percent(&recent_checks, 24);
 
-        let down_alarm = if service.consecutive_health_failures
-            >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT
-        {
+        let reached_threshold = service.consecutive_health_failures
+            >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT;
+        let down_alarm = if reached_threshold {
             self.open_down_alarm(service_id).await?
+        } else {
+            None
+        };
+        let alarm_project_id = if reached_threshold {
+            crate::health_monitor::alarm_project_id(self.db.as_ref(), service_id).await?
         } else {
             None
         };
@@ -547,6 +576,7 @@ impl ExternalServiceManager {
             uptime_24h_percent,
             recent_checks,
             down_alarm,
+            alarm_project_id,
         })
     }
 
@@ -720,7 +750,15 @@ impl ExternalServiceManager {
                 ))
             }
         };
-        let monitor_port = monitor.port.unwrap_or(5432);
+        let monitor_port = match cluster_monitor_port(&monitor.container_name, monitor.port) {
+            Ok(port) => port,
+            Err(reason) => {
+                return ClusterProbeResult::down(format!(
+                    "Cannot reach the monitor of cluster service {}: {reason}",
+                    service.id
+                ))
+            }
+        };
 
         // SECURITY: `sslmode=require` prevents tokio-postgres from silently
         // accepting a cleartext socket; `autoctl_node` authenticates with
@@ -973,7 +1011,18 @@ impl ExternalServiceManager {
                 );
             }
         };
-        let monitor_port = monitor.port.unwrap_or(5432);
+        let monitor_port = match cluster_monitor_port(&monitor.container_name, monitor.port) {
+            Ok(port) => port,
+            Err(reason) => {
+                return ClusterHealthReport::unreadable(
+                    0,
+                    format!(
+                        "Cannot reach the monitor of cluster service {}: {reason}",
+                        service.id
+                    ),
+                );
+            }
+        };
 
         let monitor_conn_str = self
             .monitor_conn_string(service.id, &monitor_host, monitor_port)

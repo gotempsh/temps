@@ -23,7 +23,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 /// DNS reads for the same reason.
 const RESOLV_CONF_PATHS: [&str; 2] = ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"];
 
-/// Last-resort upstreams, used only after every server the host configured.
+/// Upstreams added after every server the host configured. Not asked while the
+/// private server setting is on ([`temps_core::outbound`]).
 pub const PUBLIC_FALLBACK_RESOLVERS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(1, 0, 0, 1),
@@ -109,17 +110,32 @@ pub fn upstream_resolvers_from(
         .collect()
 }
 
-/// [`upstream_resolvers_from`] with the servers read from this host. The
-/// first file that names any server wins, loopback stubs included: the
-/// resolver shares the host's network namespace.
-pub fn host_upstream_resolvers(own_addresses: &[IpAddr]) -> Vec<SocketAddr> {
+/// Those of [`PUBLIC_FALLBACK_RESOLVERS`] the host does not itself use: the
+/// ones Temps added, which a private server must not ask.
+fn added_public_resolvers(host_servers: &[IpAddr]) -> Vec<SocketAddr> {
+    PUBLIC_FALLBACK_RESOLVERS
+        .iter()
+        .map(|ip| IpAddr::V4(*ip))
+        .filter(|ip| !host_servers.contains(ip))
+        .map(|ip| SocketAddr::new(ip, 53))
+        .collect()
+}
+
+/// [`upstream_resolvers_from`] with the servers read from this host, and
+/// which of them are the public ones Temps added. The first file that names
+/// any server wins, loopback stubs included: the resolver shares the host's
+/// network namespace.
+pub fn host_upstream_resolvers(own_addresses: &[IpAddr]) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
     let host_servers = RESOLV_CONF_PATHS
         .iter()
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .map(|contents| parse_nameservers(&contents))
         .find(|servers| !servers.is_empty())
         .unwrap_or_default();
-    upstream_resolvers_from(&host_servers, own_addresses)
+    (
+        upstream_resolvers_from(&host_servers, own_addresses),
+        added_public_resolvers(&host_servers),
+    )
 }
 
 #[cfg(test)]
@@ -223,5 +239,11 @@ mod tests {
         let upstreams = upstream_resolvers_from(&[ip("8.8.8.8")], &[]);
         let ips: Vec<IpAddr> = upstreams.iter().map(SocketAddr::ip).collect();
         assert_eq!(ips, vec![ip("8.8.8.8"), ip("1.1.1.1"), ip("1.0.0.1")]);
+        // And it is the host's choice, not one a private server drops.
+        let added: Vec<IpAddr> = added_public_resolvers(&[ip("8.8.8.8")])
+            .iter()
+            .map(SocketAddr::ip)
+            .collect();
+        assert_eq!(added, vec![ip("1.1.1.1"), ip("1.0.0.1")]);
     }
 }

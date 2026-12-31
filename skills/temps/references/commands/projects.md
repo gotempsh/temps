@@ -18,6 +18,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`projects source`](#projects-source)
 - [`projects hosting`](#projects-hosting)
 - [`projects container-security`](#projects-container-security)
+- [`projects deployment-access`](#projects-deployment-access)
 - [`projects identical-builds`](#projects-identical-builds)
 - [`projects config`](#projects-config)
 - [`projects delete`](#projects-delete-alias-rm)
@@ -27,7 +28,11 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`projects update-compose-security`](#projects-update-compose-security)
 - [`projects update-automatic-deploy`](#projects-update-automatic-deploy)
 - [`projects get-postgres-login`](#projects-get-postgres-login)
+- [`projects preview-postgres-login`](#projects-preview-postgres-login)
 - [`projects set-postgres-login`](#projects-set-postgres-login)
+- [`projects get-environment-postgres-login`](#projects-get-environment-postgres-login)
+- [`projects preview-environment-postgres-login`](#projects-preview-environment-postgres-login)
+- [`projects set-environment-postgres-login`](#projects-set-environment-postgres-login)
 - [`projects get-resolved-environment-variables`](#projects-get-resolved-environment-variables)
 - [`projects get-resolved-environment-variable-value`](#projects-get-resolved-environment-variable-value)
 - [`projects get-environment-variable`](#projects-get-environment-variable)
@@ -62,7 +67,8 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `git` - Update git repository settings
 - `source` - Show or change how a service is deployed (primary source, and whether it also accepts `drop` uploads)
 - `hosting` - Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
-- `container-security` - Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
+- `deployment-access` - Show or change what the project's apps may do in the Temps API with the TEMPS_API_TOKEN deploys give them: nothing, only the features they use, or everything. Their telemetry keeps arriving either way
 - `identical-builds` - Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
 - `config` - Update deployment configuration (resources, replicas)
 - `delete` (`rm`) - Delete a service
@@ -72,7 +78,11 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `update-compose-security` - Update compose security
 - `update-automatic-deploy` - Update automatic deployment setting for a project
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
+- `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
+- `get-environment-postgres-login` - Show which PostgreSQL login an environment will use on its next deployment
+- `preview-environment-postgres-login` - Show what an environment's own PostgreSQL login would change, without changing it
+- `set-environment-postgres-login` - Give an environment its own PostgreSQL login, or make it follow the project again
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
 - `get-environment-variable` - Get one environment variable of a project by its ID
@@ -220,6 +230,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--port <port>` | Application/container port (manual mode, default: 3000) | - | No |
 | `--external` | The app runs elsewhere (Vercel, Netlify, a VPS): Temps only receives its telemetry and never deploys it (needs --name with --yes) | - | No |
 | `--delivery-provider <provider>` | Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`) | - | No |
+| `--api-access <access>` | What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, full unless changed; change it later with `projects deployment-access`) | - | No |
 | `-y, --yes` | Skip optional prompts (services, env vars, set-default) | - | No |
 | `--cloudflare-enabled` | Serve through Cloudflare (overrides the instance default) | - | No |
 | `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
@@ -396,7 +407,7 @@ Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, 
 
 ### `projects container-security`
 
-Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 
 **Options:**
 
@@ -405,6 +416,25 @@ Show or change which Linux capabilities the project's deployment containers get 
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--allow <capabilities...>` | Allow these capabilities, e.g. NET_BIND_SERVICE (asks for confirmation) | - | No |
 | `--remove <capabilities...>` | Stop allowing these capabilities | - | No |
+| `--read-only-root` | Make the root filesystem read-only, except /tmp and volumes (a deployment that runs in a microVM is refused while this is on) | - | No |
+| `--no-read-only-root` | Make the root filesystem writable again | - | No |
+| `--writable-path <paths...>` | Read-only root filesystem with these folders writable too, e.g. /run (replaces the saved ones) | - | No |
+| `--refuse-root-images` | Fail a deployment whose image runs as root, or whose user cannot be told | - | No |
+| `--no-refuse-root-images` | Deploy images that run as root again, with a warning | - | No |
+| `--json` | Output in JSON format | - | No |
+| `-y, --yes` | Skip the confirmation (for automation) | - | No |
+
+### `projects deployment-access`
+
+Show or change what the project's apps may do in the Temps API with the TEMPS_API_TOKEN deploys give them: nothing, only the features they use, or everything. Their telemetry keeps arriving either way
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | none, features or full (the default for new projects) | - | No |
+| `--features <list>` | Comma-separated features the apps use, all of them, as the list replaces the one before: visitors, analytics, email, ai, flags, kv, blob, source_maps | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip the confirmation (for automation) | - | No |
 
@@ -486,6 +516,7 @@ Create a new project from a template
 | `--cpu-limit <n>` | CPU limit override in microcores | - | No |
 | `--cpu-request <n>` | CPU request override in microcores (1_000_000 = one CPU core) | - | No |
 | `--delivery-provider <value>` | Body field delivery_provider | - | No |
+| `--deployment-api-access <json>` | What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, full unless changed) (JSON) | - | No |
 | `--environment-variables <json>` | Environment variables to set (key-value pairs) (JSON) | - | No |
 | `--exposed-port <n>` | Public container port override | - | No |
 | `--git-provider-connection-id <n>` | Git provider connection ID | - | No |
@@ -572,6 +603,17 @@ Show which PostgreSQL login the project will use on its next deployment
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--json` | Output in JSON format | - | No |
 
+### `projects preview-postgres-login`
+
+Show what using the project PostgreSQL login would change, without changing it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `projects set-postgres-login`
 
 Change which PostgreSQL login the project will use on its next deployment
@@ -582,6 +624,49 @@ Change which PostgreSQL login the project will use on its next deployment
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--enabled` | Use a login scoped to this project [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects get-environment-postgres-login`
+
+Show which PostgreSQL login an environment will use on its next deployment
+
+**Usage:** `projects get-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-environment-postgres-login`
+
+Show what an environment's own PostgreSQL login would change, without changing it
+
+**Usage:** `projects preview-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects set-environment-postgres-login`
+
+Give an environment its own PostgreSQL login, or make it follow the project again
+
+**Usage:** `projects set-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--enabled` | Use a login that opens only this environment's databases [required] | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |

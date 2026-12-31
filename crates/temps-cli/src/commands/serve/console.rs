@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono;
 use colored::Colorize;
-use futures::FutureExt;
 use include_dir::{include_dir, Dir};
 use rand::RngExt;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
@@ -39,7 +38,9 @@ use temps_core::plugin::{PluginManager, TempsPlugin};
 use temps_product_telemetry::TelemetryPlugin;
 // `TempsPlugin` is used both directly (extra_plugins field) and through
 // `dyn TempsPlugin` in `ConsoleApiParams`.
+use super::exit_signal::ExitSignal;
 use super::static_files::StaticFilesPlugin;
+use server::{ConsoleListener, ConsoleServer, ExitBounds};
 use temps_core::{CookieCrypto, EncryptionService};
 use temps_database::DbConnection;
 use temps_deployer::plugin::DeployerPlugin;
@@ -73,6 +74,7 @@ use temps_projects::ProjectsPlugin;
 use temps_providers::ProvidersPlugin;
 use temps_proxy::ProxyPlugin;
 use temps_queue::QueuePlugin;
+use temps_registry_logins::RegistryLoginsPlugin;
 use temps_revenue::RevenuePlugin;
 use temps_sandbox::plugin::SandboxPlugin;
 use temps_screenshots::ScreenshotsPlugin;
@@ -587,6 +589,29 @@ async fn create_initial_admin_user(
             source,
         }
     })?;
+    let rules_stored = temps_config::store_new_installation_rules(&transaction, user.id)
+        .await
+        .map_err(|source| InitialAdminBootstrapError::StoreSignInRules {
+            email: email_lower.clone(),
+            source,
+        })?;
+    use crate::host_audit::operations as audit;
+    let created = crate::host_audit::insert(
+        &transaction,
+        &audit::UserCreatedAudit {
+            actor: audit::SERVE,
+            target_user_id: user.id,
+            username: user.name.clone(),
+            assigned_roles: vec![admin_role.name],
+        },
+    )
+    .await;
+    let rules = if rules_stored {
+        let rules = audit::SettingsUpdatedAudit::new_installation_rules(audit::SERVE);
+        Some(crate::host_audit::insert(&transaction, &rules).await)
+    } else {
+        None
+    };
     transaction
         .commit()
         .await
@@ -594,6 +619,10 @@ async fn create_initial_admin_user(
             email: email_lower.clone(),
             source,
         })?;
+    created.report();
+    if let Some(rules) = rules {
+        rules.report();
+    }
 
     println!();
     println!(
@@ -735,6 +764,12 @@ enum InitialAdminBootstrapError {
         role_id: i32,
         #[source]
         source: sea_orm::DbErr,
+    },
+    #[error("failed to store the sign-in rules of the new installation with initial admin '{email}': {source}")]
+    StoreSignInRules {
+        email: String,
+        #[source]
+        source: temps_config::settings_guard::StoreSettingsError,
     },
     #[error("failed to commit initial-admin transaction for '{email}': {source}")]
     CommitTransaction {
@@ -1263,8 +1298,11 @@ fn bootstrap_cloud_enrollment_from_env(
     // by the audit plugin, and a build without one must still be able to
     // enroll -- the missing trail is reported loudly inside the task.
     let audit_logger = service_context.get_service::<dyn temps_core::AuditLogger>();
+    let security_destination =
+        service_context.get_service::<dyn temps_core::security_events::CloudSecurityDestination>();
 
     Some(tokio::spawn(async move {
+        let link_audit_service = cloud_service.clone();
         let already_linked_service = cloud_service.clone();
         let apply_backend_url_service = cloud_service.clone();
         let enroll_service = cloud_service.clone();
@@ -1302,9 +1340,20 @@ fn bootstrap_cloud_enrollment_from_env(
             move || async move {
                 match &link_audit {
                     Some(audit_logger) => {
+                        // Usually `false`, on a first boot. An instance linked
+                        // again after a disconnect may have approved Cloud.
+                        let receives_security_events = match security_destination {
+                            Some(destination) => {
+                                temps_cloud::CloudSecurityRecipient::new(destination)
+                                    .receives(link_audit_service.feature_switches())
+                                    .await
+                            }
+                            None => false,
+                        };
                         temps_cloud::record_link_connected_audit(
                             audit_logger.as_ref(),
                             CloudEnrollmentActor::UnattendedBootstrap,
+                            receives_security_events,
                         )
                         .await;
                     }
@@ -2074,6 +2123,8 @@ pub struct ConsoleApiParams {
     pub config: Arc<ServerConfig>,
     pub cookie_crypto: Arc<CookieCrypto>,
     pub encryption_service: Arc<EncryptionService>,
+    /// The keys on record, for the encryption key's settings.
+    pub data_keys: Arc<temps_config::data_keys::DataKeys>,
     pub route_table: Arc<temps_proxy::CachedPeerTable>,
     /// The process runtime context (host or container), registered for
     /// plugins that resolve a deployment container's internal address.
@@ -2145,6 +2196,9 @@ pub struct ConsoleApiParams {
     /// further objects to the shared-slot pattern without their own review.
     pub project_ip_gate_slot: Arc<temps_core::ProjectIpGateSlot>,
     pub request_policy_gate_slot: Arc<temps_core::RequestPolicyGateSlot>,
+    /// What this process knows about where it runs, for the topology status
+    /// (ADR-134). Built by the caller, the only code that knows the role.
+    pub control_plane_process: Arc<temps_core::topology::ControlPlaneProcess>,
     /// Resolver address published by the proxy-owned DNS listener. The
     /// deployer reads this slot for each new container and never assumes that
     /// an enabled setting means a listener actually started.
@@ -2166,6 +2220,12 @@ pub struct ConsoleApiParams {
     /// resolved exactly once per process; registered below for ConfigPlugin's
     /// `GET/POST /settings/update`.
     pub self_updater: Arc<crate::commands::serve::self_update::BinarySelfUpdater>,
+    /// What this machine refuses whatever the API is asked (ADR-135). Loaded
+    /// once by the caller (`commands/serve/mod.rs`) from the host policy file,
+    /// before anything it governs is built, and registered below so every
+    /// plugin resolves the same immutable policy and passes it to the
+    /// services it constructs. Nothing writes to it.
+    pub host_policy: Arc<temps_host_policy::HostPolicy>,
     /// Startup-resolved state of Traefik label discovery. Built by
     /// `commands/serve/mod.rs` (which decides whether the watcher actually
     /// runs) and registered into the service registry below so
@@ -2206,27 +2266,60 @@ pub struct ConsoleApiParams {
     /// back until its predecessor has done exactly that. Neither fires on a
     /// process that is not part of a handoff.
     pub handoff_gates: temps_core::HandoffGates,
+    /// When this process should finish its requests and exit.
+    pub(crate) exit: ExitSignal,
 }
 
 /// The backlog `TcpListener::bind` uses, so a reserved port behaves the same.
 const RESERVED_LISTENER_BACKLOG: u32 = 1024;
 
 /// Bind a console listener, naming the address in the error so the startup
-/// status page can tell the operator which address is taken. A port the server
-/// picked for itself is already held, and starts listening here.
+/// status page can tell the operator which address is taken.
+///
+/// A socket the service manager passed for this address comes first (see
+/// [`crate::inherited_sockets`]), then a port the server picked for itself,
+/// which is already held and starts listening here.
 async fn bind_console_listener(
     address: &str,
-) -> Result<TcpListener, super::startup_failure::ConsoleStartupError> {
+) -> Result<ConsoleListener, super::startup_failure::ConsoleStartupError> {
+    use crate::inherited_sockets;
+
+    let named = |source| super::startup_failure::ConsoleStartupError::ListenerBind {
+        address: address.to_string(),
+        source,
+    };
+    let resolved = inherited_sockets::resolve(address).await;
+    if let Some(inherited) = inherited_sockets::take(&resolved) {
+        info!("Using the inherited listening socket for {address}");
+        return inherited
+            .and_then(TcpListener::from_std)
+            .map(ConsoleListener::from)
+            .map_err(named);
+    }
     let bound = match temps_config::loopback_reservation::take_reserved_socket(address) {
         Some(socket) => socket.listen(RESERVED_LISTENER_BACKLOG),
         None => TcpListener::bind(address).await,
     };
-    bound.map_err(
-        |source| super::startup_failure::ConsoleStartupError::ListenerBind {
-            address: address.to_string(),
-            source,
-        },
-    )
+    let error = match bound {
+        Ok(listener) => return Ok(listener.into()),
+        Err(error) => error,
+    };
+    // The unit passes a socket that is not quite this address but occupies
+    // it, so nothing else can bind it either. Serving on it beats not starting.
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        if let Some((inherited, on)) = inherited_sockets::take_overlapping(&resolved) {
+            warn!(
+                "The inherited listening socket is on {on}, but the console is configured for \
+                 {address}. Serving only connections made to {address} on it. Make ListenStream= \
+                 in the .socket unit equal to the console address flag"
+            );
+            return inherited
+                .and_then(TcpListener::from_std)
+                .map(|listener| ConsoleListener::overlapping(listener, &resolved))
+                .map_err(named);
+        }
+    }
+    Err(named(error))
 }
 
 /// Storage backend selection error for the log aggregator. Owned by
@@ -2394,10 +2487,13 @@ mod ai_secret_fields;
 
 mod api_docs;
 
+mod server;
+
 mod startup;
 
 mod usage_inventory;
 pub use startup::start_console_api;
+pub(in crate::commands::serve) use startup::LISTENERS_RELEASED_WITHIN;
 
 /// Test-only: the allowlists in `temps_ai_api_tools::allowlists` checked
 /// against the real API documents this binary serves.
@@ -2443,26 +2539,6 @@ async fn public_only_problem_details(req: Request, next: axum::middleware::Next)
         return next.run(req).await;
     }
     temps_core::api_problems::problem_details_for_unhandled(req, next).await
-}
-
-/// Serve the public-only app until shutdown. Resolves immediately when this
-/// process has no such listener (a split console started without
-/// `--console-ingress-address`), so callers can join it unconditionally.
-async fn serve_public_only(
-    ingress: Option<(TcpListener, Router)>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    match ingress {
-        Some((listener, app)) => {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await
-        }
-        None => Ok(()),
-    }
 }
 
 /// 404 for everything that is not a public route. A browser gets the same
@@ -3012,6 +3088,46 @@ mod initial_admin_tests {
     }
 
     #[tokio::test]
+    async fn the_first_administrator_is_recorded_once() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let now = chrono::Utc::now();
+        if temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq("admin"))
+            .one(db)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            temps_entities::roles::ActiveModel {
+                name: sea_orm::Set("admin".to_string()),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+
+        for _ in 0..2 {
+            create_initial_admin_user(db, "admin@example.com", Some("tT3!0123456789abcdef"))
+                .await
+                .unwrap();
+        }
+
+        let rows = host_rows(db, "temps serve").await;
+        let operations: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(operations, ["USER_CREATED", "SETTINGS_UPDATED"]);
+        assert_eq!(rows[0].1["assigned_roles"], serde_json::json!(["admin"]));
+        assert!(!rows[0].1.to_string().contains("tT3!"), "{}", rows[0].1);
+    }
+
+    #[tokio::test]
     async fn initial_admin_lookup_preserves_database_error_context() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_errors([DbErr::Custom("user lookup failed".to_string())])
@@ -3027,6 +3143,50 @@ mod initial_admin_tests {
                 source: DbErr::Custom(message),
             }) if email == "admin@example.com" && message == "user lookup failed"
         ));
+    }
+
+    /// Only the first administrator brings the sign-in rules of a new
+    /// installation: one created later changes nothing that is stored.
+    #[tokio::test]
+    async fn the_first_administrator_brings_the_sign_in_rules() {
+        let test = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test.db.as_ref();
+        let encryption = temps_core::EncryptionService::new_from_password("test");
+        temps_auth::UserService::new(test.db.clone(), Arc::new(encryption))
+            .initialize_roles()
+            .await
+            .unwrap();
+        let password = Some("tT3!0123456789abcdef");
+        let idle = || async {
+            temps_entities::settings::Entity::find_by_id(1)
+                .one(db)
+                .await
+                .unwrap()
+                .map(|row| row.data["session_idle_minutes"].clone())
+        };
+        create_initial_admin_user(db, "first@example.com", password)
+            .await
+            .unwrap();
+        assert_eq!(
+            idle().await,
+            Some(temps_config::NEW_INSTALLATION_SESSION_IDLE_MINUTES.into())
+        );
+
+        use sea_orm::ConnectionTrait;
+        db.execute_unprepared("DELETE FROM settings").await.unwrap();
+        create_initial_admin_user(db, "second@example.com", password)
+            .await
+            .unwrap();
+        assert_eq!(idle().await, None);
     }
 
     #[tokio::test]

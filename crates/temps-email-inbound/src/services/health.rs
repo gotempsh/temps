@@ -288,6 +288,11 @@ impl HealthService {
             )
             .fix("Run the round-trip test, or send a message to an address on this domain"),
         });
+        receiving.push(missed_mail_check(
+            &super::recovery::status(self.db.as_ref(), &domain).await?,
+            &domain,
+            chrono::Utc::now(),
+        ));
         if let Some(error) = &domain.last_error {
             receiving.push(
                 HealthCheck::new("last_error", "Last error", CheckStatus::Warn, error.clone())
@@ -369,6 +374,92 @@ impl HealthService {
             ),
         }
     }
+}
+
+/// Mail that reached the bucket but whose notification did not reach Temps.
+fn missed_mail_check(
+    recovery: &super::RecoveryStatus,
+    domain: &email_inbound_domains::Model,
+    now: temps_core::DBDateTime,
+) -> HealthCheck {
+    const KEY: &str = "missed_mail";
+    const TITLE: &str = "Mail without a notification";
+    let bucket = domain.bucket.as_deref().unwrap_or_default();
+    let mut found = match (recovery.recovered, recovery.last_recovered_at) {
+        (0, _) | (_, None) => "No message had to be recovered from the bucket".to_string(),
+        (count, Some(at)) => format!(
+            "{count} stored {} recovered from the bucket, the last at {}",
+            if count == 1 {
+                "message was"
+            } else {
+                "messages were"
+            },
+            at.format("%Y-%m-%d %H:%M UTC")
+        ),
+    };
+    if recovery.waiting > 0 {
+        found.push_str(&format!("; {} more waiting", recovery.waiting));
+    }
+    // Several can be wrong at once, and each needs its own fix.
+    let mut problems: Vec<String> = Vec::new();
+    let mut fixes: Vec<String> = Vec::new();
+    if let Some(error) = &recovery.last_error {
+        problems.push(format!(
+            "{error}. Mail whose notification was lost is not found"
+        ));
+        fixes.push(format!(
+            "Grant s3:ListBucket on s3://{bucket} to the provider's credentials if AWS refused \
+             the call; Temps tries again every hour"
+        ));
+    }
+    // Whatever else keeps the sweep from going on, it shows here.
+    let since = recovery.last_swept_at.unwrap_or_else(|| {
+        domain.created_at.max(
+            domain
+                .subscription_confirmed_at
+                .unwrap_or(domain.created_at),
+        )
+    });
+    let ready = domain.bucket.is_some() && domain.topic_arn.is_some();
+    if ready && now - since > chrono::Duration::hours(super::recovery::OVERDUE_HOURS) {
+        let last = match recovery.last_swept_at {
+            Some(at) => format!("since {}", at.format("%Y-%m-%d %H:%M UTC")),
+            None => "yet".to_string(),
+        };
+        problems.push(format!(
+            "The bucket was not compared with the received mail {last}"
+        ));
+        fixes.push(
+            "Temps compares at start and every hour, and goes on by itself. If this stays, look \
+             for 'received mail without a notification' in the server's log"
+                .to_string(),
+        );
+    }
+    if recovery.unrecoverable > 0 {
+        problems.push(format!(
+            "{} stored in the bucket could not be taken in during the last {} days: {}",
+            if recovery.unrecoverable == 1 {
+                "1 message".to_string()
+            } else {
+                format!("{} messages", recovery.unrecoverable)
+            },
+            super::ingest::DEAD_RECEIPT_DAYS,
+            recovery
+                .unrecoverable_reason
+                .as_deref()
+                .unwrap_or("processing never finished"),
+        ));
+        fixes.push(format!(
+            "Read them in s3://{bucket}, where each stays until {} days after it arrived. If AWS \
+             refused the read, grant s3:GetObject on that bucket to the provider's credentials",
+            domain.retention_days
+        ));
+    }
+    if problems.is_empty() {
+        return HealthCheck::new(KEY, TITLE, CheckStatus::Pass, found);
+    }
+    problems.push(found);
+    HealthCheck::new(KEY, TITLE, CheckStatus::Warn, problems.join(". ")).fix(fixes.join(". "))
 }
 
 fn quota_text(prefix: &str, account: &crate::aws::SesAccountState) -> String {
@@ -603,6 +694,100 @@ mod tests {
             overall(&[section(&[CheckStatus::Unknown])]),
             CheckStatus::Unknown
         );
+    }
+
+    #[test]
+    fn missed_mail_says_what_was_recovered_and_what_was_not() {
+        use crate::services::RecoveryStatus;
+        let now = chrono::Utc::now();
+        let domain = email_inbound_domains::Model {
+            id: 1,
+            provider_id: 1,
+            domain_id: 1,
+            domain: "in.example.com".into(),
+            region: "us-east-1".into(),
+            status: status::ACTIVE.into(),
+            last_error: None,
+            rule_problem: None,
+            rule_set_name: None,
+            rule_name: "temps-inbound-1".into(),
+            rule_set_owned_by_temps: true,
+            bucket: Some("bucket-a".into()),
+            topic_arn: Some("arn:aws:sns:us-east-1:123456789012:t".into()),
+            subscription_confirmed_at: None,
+            retention_days: 30,
+            retention_reconcile_at: None,
+            last_received_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let quiet = missed_mail_check(&RecoveryStatus::default(), &domain, now);
+        assert_eq!(quiet.status, CheckStatus::Pass);
+        assert!(quiet.reason.starts_with("No message"), "{}", quiet.reason);
+
+        let recovered = RecoveryStatus {
+            recovered: 12,
+            last_recovered_at: Some(now),
+            waiting: 3,
+            ..Default::default()
+        };
+        let check = missed_mail_check(&recovered, &domain, now);
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.reason.contains("12 stored messages were recovered"));
+        assert!(check.reason.contains("3 more waiting"), "{}", check.reason);
+
+        let failed = RecoveryStatus {
+            unrecoverable: 2,
+            unrecoverable_reason: Some("AccessDenied".into()),
+            ..recovered
+        };
+        let check = missed_mail_check(&failed, &domain, now);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.reason.contains("2 messages stored"));
+        assert!(check.reason.contains("AccessDenied"));
+        assert!(check.reason.contains("12 stored messages were recovered"));
+        assert!(check.fix.unwrap().contains("bucket-a"));
+
+        let unlisted = RecoveryStatus {
+            last_error: Some("Could not list".into()),
+            ..Default::default()
+        };
+        let check = missed_mail_check(&unlisted, &domain, now);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.fix.unwrap().contains("s3:ListBucket"));
+
+        // Runs are hourly: one that is late is normal, a sweep that stopped
+        // is not, even when it never got to record why.
+        let mut old = domain.clone();
+        old.created_at = now - chrono::Duration::days(3);
+        let never = missed_mail_check(&RecoveryStatus::default(), &old, now);
+        assert_eq!(never.status, CheckStatus::Warn);
+        for (hours, expected) in [(2, CheckStatus::Pass), (4, CheckStatus::Warn)] {
+            let status = RecoveryStatus {
+                last_swept_at: Some(now - chrono::Duration::hours(hours)),
+                waiting: 500,
+                ..Default::default()
+            };
+            let check = missed_mail_check(&status, &old, now);
+            assert_eq!(check.status, expected, "{}", check.reason);
+            assert!(check.reason.contains("500 more waiting"));
+        }
+        // One problem does not hide another.
+        let both = RecoveryStatus {
+            unrecoverable: 1,
+            unrecoverable_reason: Some("no recipient".into()),
+            last_swept_at: Some(now - chrono::Duration::hours(4)),
+            ..Default::default()
+        };
+        let check = missed_mail_check(&both, &old, now);
+        assert!(check.reason.contains("not compared"), "{}", check.reason);
+        assert!(check.reason.contains("no recipient"), "{}", check.reason);
+
+        let mut unfinished = old.clone();
+        unfinished.bucket = None;
+        let check = missed_mail_check(&RecoveryStatus::default(), &unfinished, now);
+        assert_eq!(check.status, CheckStatus::Pass, "setup has not finished");
     }
 
     #[tokio::test]

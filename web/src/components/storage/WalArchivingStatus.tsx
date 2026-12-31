@@ -8,13 +8,13 @@
  * archiving alarms would reach anyone.
  */
 import {
-  getNotificationDeliveryCoverageOptions,
+  getWalAlarmCoverageOptions,
   testWalArchiveTargetMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
   ArchiveTargetTestResponse,
-  NotificationDeliveryCoverageResponse,
   PostgresWalHealth,
+  WalAlarmCoverageResponse,
 } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { TimeAgo } from '@/components/utils/TimeAgo'
@@ -65,10 +65,12 @@ export function WalArchivingStatus(props: Props) {
 
 function WalArchivingStatusForService({ serviceId, snapshot }: Props) {
   const location = useLocation()
+  // A WAL archiving alarm is a metric alert, at the severity its alert rule
+  // has, raised for any one of the projects the database is linked to,
+  // including projects this user cannot list. The server answers for all of
+  // them; the page of links this user may read says nothing about the rest.
   const coverage = useQuery({
-    ...getNotificationDeliveryCoverageOptions({
-      query: { severity: 'critical' },
-    }),
+    ...getWalAlarmCoverageOptions({ path: { id: serviceId } }),
     retry: false,
   })
   const test = useMutation({
@@ -89,7 +91,7 @@ function WalArchivingStatusForService({ serviceId, snapshot }: Props) {
   return (
     <WalArchivingStatusView
       snapshot={snapshot}
-      coverage={coverage.data}
+      coverage={walAlarmCoverageNotice(coverage.data, coverage.isError)}
       returnTo={locationPath(location)}
       testing={test.isPending}
       result={test.data}
@@ -125,9 +127,34 @@ function WaitingSegments({ snapshot }: { snapshot: PostgresWalHealth }) {
   )
 }
 
+/**
+ * What the panel says about who the archiving alarms notify: nothing while
+ * the answer loads or when every alarm has a destination, and a warning
+ * otherwise. An answer that could not be read is a warning too: not knowing
+ * is never shown as "someone is notified". That holds when an earlier read
+ * said so and the latest one failed: routes and rules may have changed
+ * since, so the earlier "configured" is not shown as current.
+ */
+export function walAlarmCoverageNotice(
+  coverage: WalAlarmCoverageResponse | undefined,
+  failed: boolean
+): WalAlarmCoverageResponse | undefined {
+  if (coverage && !coverage.configured) return coverage
+  if (!failed) return undefined
+  return {
+    configured: false,
+    uncertain: true,
+    linked: true,
+    raised: true,
+    reason: 'Could not check where archiving alarms are delivered',
+    setup_path: '/settings/notifications?tab=routes',
+  }
+}
+
 interface ViewProps {
   snapshot: PostgresWalHealth
-  coverage?: NotificationDeliveryCoverageResponse
+  // Set when the alarms would not, or might not, notify anyone.
+  coverage?: WalAlarmCoverageResponse
   returnTo: string
   testing: boolean
   result?: ArchiveTargetTestResponse
@@ -206,22 +233,39 @@ export function WalArchivingStatusView({
         </Callout>
       ) : null}
 
-      {coverage && !coverage.configured ? (
+      {coverage && !coverage.configured && coverage.raised === false ? (
+        <Callout tone="warning" title="Archiving alarms are off">
+          {coverage.reason ??
+            'No WAL archiving alert rule of this database is on'}
+          .{' '}
+          <Link to={coverage.setup_path ?? '/storage'} className={linkClass}>
+            Review the alert rules
+          </Link>{' '}
+          to be told when WAL stops reaching the archive.
+        </Callout>
+      ) : coverage && !coverage.configured ? (
         <Callout
           tone="warning"
-          title="Archiving alarms won't notify anyone yet"
+          title={
+            coverage.uncertain
+              ? 'Archiving alarms may not notify anyone'
+              : "Archiving alarms won't notify anyone yet"
+          }
         >
           {coverage.reason ?? 'No notification destination is configured'}. The
           &ldquo;WAL archiving failing&rdquo; and &ldquo;WAL backlog&rdquo;
           alarms still fire on this page.{' '}
+          {coverage.linked
+            ? null
+            : 'This database is not linked to a project, so only a route without a project filter delivers them. '}
           <Link
             to={withReturnTo(
-              coverage.setup_path ?? '/settings/notifications/new',
+              coverage.setup_path ?? '/settings/notifications?tab=routes',
               returnTo
             )}
             className={linkClass}
           >
-            Add a notification provider
+            Check the notification routes
           </Link>{' '}
           to be told when WAL stops reaching the archive.
         </Callout>

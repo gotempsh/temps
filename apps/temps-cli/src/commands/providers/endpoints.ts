@@ -36,6 +36,7 @@ import {
   reauthorizeConnection,
   runConnectionHealthCheck,
   startGithubManifestFlow,
+  updateConnection,
   updateGitProviderCredentials,
 } from '../../api/sdk.gen.js'
 import { endpoint, topGroup } from '../../lib/endpoint.js'
@@ -49,6 +50,19 @@ export function registerProvidersEndpoints(program: Command): void {
     body: {
       code: { kind: 'string!', help: "Empty when the user cancelled at the provider; the state is still consumed" },
       state: 'string!',
+    },
+  })
+
+  endpoint(group, updateConnection, {
+    name: "connections update",
+    description: "Change who may use a git connection: only its owner, or everyone on this Temps",
+    path: { connection_id: 'int' },
+    body: {
+      scope: {
+        kind: 'string',
+        values: ['personal', 'team'],
+        help: "`team` lets everyone act with this connection's credential; only its owner may share it. An administrator may set it back to `personal`",
+      },
     },
   })
 

@@ -139,6 +139,60 @@ fn an_unusable_github_reply_is_a_502_that_names_the_missing_fields() {
 }
 
 #[test]
+fn an_app_that_a_plugin_refuses_is_a_422_with_its_reason() {
+    use crate::services::git_provider_manager::GitProviderManagerError;
+    let problem = app_creation_problem(crate::services::github::provider_error(
+        "Failed to create git provider",
+        GitProviderManagerError::SourceRefused(temps_core::WorkloadSourceError::Refused {
+            reason: "Git is off".to_string(),
+        }),
+    ));
+
+    assert_eq!(problem.status_code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(detail_of(&problem), "Git is off");
+}
+
+/// The code creates the app at GitHub, so it is not used when the app could
+/// not be kept here. Using it would end in GitHub's own refusal of the code.
+#[tokio::test]
+async fn a_refused_app_does_not_use_its_one_time_code() {
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+    let started = temps_entities::github_manifest_states::Model {
+        id: 1,
+        state_hash: "example".to_string(),
+        user_id: 5,
+        created_at: chrono::Utc::now(),
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+    };
+    let database = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([[started]]);
+    let mut state = Arc::unwrap_or_clone(crate::handlers::public_route_tests::state_over(database));
+    state.git_provider_manager = Arc::new(
+        state
+            .git_provider_manager
+            .as_ref()
+            .clone()
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                |_: WorkloadSourceScope, _: &[WorkloadSource]| GateDecision::Block {
+                    reason: "Git is off".to_string(),
+                },
+            ))),
+    );
+    let problem = handle_manifest_conversion_with_source(
+        &Arc::new(state),
+        "example-code".to_string(),
+        Some("example-state".to_string()),
+        None,
+    )
+    .await
+    .expect_err("must be refused");
+
+    assert_eq!(problem.status_code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(detail_of(&problem), "Git is off");
+}
+
+#[test]
 fn an_app_that_is_already_registered_is_a_409() {
     let problem = app_creation_problem(GithubAppServiceError::Conflict(
         "GitHub App with id 7 already exists as provider 3".to_string(),

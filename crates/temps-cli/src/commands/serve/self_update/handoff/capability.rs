@@ -80,6 +80,9 @@ pub(crate) struct HandoffFacts {
     /// This process binds the public ports itself (`--role=all`), so it has
     /// listening sockets to hand over.
     pub(crate) serves_public_ports: bool,
+    /// `--role=console`: the public ports belong to another process, which an
+    /// update of this one leaves alone.
+    pub(crate) console_only: bool,
     /// Pingora's `SCM_RIGHTS` socket transfer exists on Linux only.
     pub(crate) linux: bool,
     pub(crate) supervisor: SupervisorKind,
@@ -119,6 +122,12 @@ pub(crate) fn decide(facts: &HandoffFacts, restart_mode: SelfUpdateRestartMode) 
         },
         Some((blocker, why)) => {
             let (path, consequence) = match restart_mode {
+                SelfUpdateRestartMode::Automatic if facts.console_only => (
+                    SelfUpdatePath::Restart,
+                    "Temps will exit once the binary is replaced and the supervisor will start \
+                     it again on the new version; the public ports stay open in `temps proxy` for \
+                     that restart.",
+                ),
                 SelfUpdateRestartMode::Automatic => (
                     SelfUpdatePath::Restart,
                     "Temps will exit once the binary is replaced and the supervisor will start \
@@ -266,6 +275,7 @@ mod tests {
     fn handoff_capable() -> HandoffFacts {
         HandoffFacts {
             serves_public_ports: true,
+            console_only: false,
             linux: true,
             supervisor: SupervisorKind::Systemd,
             notify: Some(notify_unit()),
@@ -293,6 +303,7 @@ mod tests {
     fn a_console_only_process_has_no_socket_to_hand_over() {
         let facts = HandoffFacts {
             serves_public_ports: false,
+            console_only: true,
             ..handoff_capable()
         };
         let decision = decide(&facts, SelfUpdateRestartMode::Automatic);
@@ -302,6 +313,11 @@ mod tests {
             Some(SelfUpdateHandoffBlocker::NotServingPublicPorts)
         );
         assert!(decision.reason.contains("--role=console"));
+        assert!(
+            decision.reason.contains("the public ports stay open"),
+            "{}",
+            decision.reason
+        );
     }
 
     #[test]
@@ -489,6 +505,7 @@ mod tests {
         // could ever make a handoff possible here.
         let facts = HandoffFacts {
             serves_public_ports: false,
+            console_only: true,
             linux: false,
             supervisor: SupervisorKind::None,
             notify: None,

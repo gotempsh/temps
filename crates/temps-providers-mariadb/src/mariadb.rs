@@ -8,7 +8,7 @@ use crate::utils::ensure_network_exists;
 use super::container_download::{gzip_file_out_of_container, CopyOutFailure};
 use super::error::{EngineError, Result};
 use super::port_util::{find_available_port, find_available_port_async};
-use super::s3_multipart::{upload_produced, ProducedUploadError, UploadTarget};
+use super::s3_multipart::{upload_produced, ProducedUploadError, UploadTarget, PART_SIZE};
 use super::{
     ExternalService, HealthProbeResult, LogicalResource, NewServiceRestoreResult, RecoveryTarget,
     RuntimeEnvVar, ServiceConfig, ServiceResourceLimits, ServiceType,
@@ -38,8 +38,7 @@ const MARIADB_IMAGE_REFERENCE_EXAMPLE: &str =
 /// The managed MariaDB image: MariaDB 11.4 with WAL-G, pinned by digest to
 /// the image `.github/workflows/mariadb-walg-image.yml` published, the same
 /// one the console's "Managed + WAL-G" preset names.
-pub const MARIADB_WALG_IMAGE: &str =
-    "ghcr.io/gotempsh/mariadb-walg@sha256:fa4c9247f82c47ace7c1aa9b77010870f4905bbae57c4f0aa24ae6ba3b6cdbf3";
+pub const MARIADB_WALG_IMAGE: &str = temps_image_pins::MARIADB_WALG.reference;
 
 /// Default image for a MariaDB service that doesn't request a specific one:
 /// the managed WAL-G image, so a service created without naming one passes
@@ -1289,12 +1288,15 @@ impl MariaDbService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: crate::utils::MANAGED_SERVICE_CONTAINER_INIT,
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
 
         ensure_network_exists(docker).await.map_err(|e| {
             EngineError::failed(
@@ -1315,7 +1317,7 @@ impl MariaDbService {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["3306/tcp".to_string()])),
             env: Some(env_vars),
-            labels: Some(container_labels),
+            labels: Some(crate::utils::pinned_labels(container_labels)),
             // Tuning args + binary-logging args. Binlog is enabled by default
             // so the service is PITR-capable from creation (the MariaDB analog
             // of Postgres WAL archiving). Enabling binlog requires the flags at
@@ -2234,6 +2236,7 @@ impl MariaDbService {
                 service: &self.name,
                 content_type: "application/x-gzip",
             },
+            || PART_SIZE,
             chunks_rx,
             gzip_file_out_of_container(&self.docker, container_name, &path, size, chunks_tx),
         )

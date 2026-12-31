@@ -42,6 +42,14 @@ pub enum ChainError {
     #[error("Audit chain: could not generate a signing key: {reason}")]
     KeyGeneration { reason: String },
 
+    #[error(
+        "Audit chain: no signing key was made, because it is not clear that this server runs with \
+         the right encryption key and once that one is back this key could not be read. Put the \
+         original encryption_key file back and restart, or keep this one as the notice in the \
+         console says; new audit rows stay queued until then"
+    )]
+    InstallationKeyDoubted,
+
     #[error("Audit chain: sequence number {seq} cannot be followed by another entry")]
     SequenceExhausted { seq: i64 },
 

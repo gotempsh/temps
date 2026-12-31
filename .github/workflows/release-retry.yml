@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name: Release Retry
+
+# Retries a release that published nothing only because a job, in practice a
+# macOS build, never got a runner. .github/scripts/release_retry.py holds the
+# rules; anything it does not recognise is left for a person.
+#
+# release.yml starts this as its last job. `on: workflow_run` would not do:
+# GitHub starts no workflow for an event caused by GITHUB_TOKEN, other than a
+# dispatch, and nightly-release.yml starts every nightly with that token.
+#
+# The job runs the script of the default branch, never code of the release it
+# looks at, and holds a small runner while it waits.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "The failed Release run"
+        required: true
+        type: string
+      run_attempt:
+        description: "The attempt of that run that failed"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-retry-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry a release that got no runner
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      # Re-run the failed jobs.
+      actions: write
+      # Read why a job was cancelled.
+      checks: read
+      contents: read
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Decide, wait, and re-run the failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          RUN_ATTEMPT: ${{ inputs.run_attempt }}
+        run: |
+          python3 .github/scripts/release_retry.py retry \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT"

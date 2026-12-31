@@ -14,6 +14,7 @@ import {
   getHttpChallengeDebugOptions,
   getPublicIpOptions,
   listDnsProvidersOptions,
+  listRenewalAttemptsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { DomainDetail } from './DomainDetail'
 
@@ -338,6 +339,105 @@ test('failed domain whose challenge the CA invalidated starts a new order instea
   // The dead challenge's TXT value must not be offered as a record to publish.
   expect(html).not.toContain('stale-value')
   client.clear()
+})
+
+test('a duplicate domain says which name it duplicates and offers no order', () => {
+  const client = createClient()
+  client.setQueryData(domainKey, {
+    ...failedDomain,
+    domain: 'App.example.test',
+    duplicate_of: 'app.example.test',
+    duplicate_of_id: 7,
+    superseded_at: '2026-01-02T00:00:00Z',
+  })
+  client.setQueryData(orderKey, {
+    order: null,
+    reason: 'No ACME order has been created for this domain.',
+  })
+  const html = render(client)
+  expect(html).toContain('Duplicate of app.example.test')
+  expect(html).toContain('This domain is not served, renewed or issued for')
+  const startOrder = html.match(
+    /<button[^>]*>(?:(?!<\/button>).)*Start new order/
+  )
+  expect(startOrder?.[0]).toContain('disabled')
+  expect(html).not.toContain('Create order')
+  client.clear()
+})
+
+test("a duplicate never shows the live domain's renewal history", () => {
+  const attempts = {
+    attempts: [
+      {
+        id: 3,
+        stage: 'complete_challenge',
+        outcome: 'success',
+        verification_method: 'http-01',
+        error: null,
+        error_type: null,
+        created_at: '2026-01-03T00:00:00Z',
+      },
+    ],
+    total: 1,
+    page: 1,
+    page_size: 10,
+  }
+  for (const [duplicate, shown] of [
+    [{}, true],
+    [
+      {
+        duplicate_of: 'app.example.test',
+        superseded_at: '2026-01-02T00:00:00Z',
+      },
+      false,
+    ],
+  ] as const) {
+    const client = createClient()
+    client.setQueryData(domainKey, {
+      ...domain,
+      domain: 'App.example.test',
+      ...duplicate,
+    })
+    client.setQueryData(orderKey, { order: null, reason: 'None yet.' })
+    client.setQueryData(
+      listRenewalAttemptsOptions({
+        path: { domain: 'App.example.test' },
+        query: { page: 1, page_size: 10 },
+      }).queryKey,
+      attempts
+    )
+    const html = render(client)
+    expect(html.includes('Renewal history')).toBe(shown)
+    expect(html.includes('Succeeded')).toBe(shown)
+    client.clear()
+  }
+})
+
+test('a duplicate with a leftover open order offers no Verify or Cancel', () => {
+  const pendingDomain = {
+    ...domain,
+    status: 'pending_dns',
+    verification_method: 'dns-01',
+  }
+  const duplicateFields = {
+    domain: 'App.example.test',
+    duplicate_of: 'app.example.test',
+    duplicate_of_id: 7,
+    superseded_at: '2026-01-02T00:00:00Z',
+  }
+  for (const [row, offered] of [
+    [pendingDomain, true],
+    [{ ...pendingDomain, ...duplicateFields }, false],
+  ] as const) {
+    const client = createClient()
+    client.setQueryData(domainKey, row)
+    client.setQueryData(orderKey, orderWithStatus('pending'))
+    const html = render(client)
+    expect(html.includes('Verify &amp; finalize')).toBe(offered)
+    expect(html.includes('Cancel order')).toBe(offered)
+    expect(html.includes('stale-value')).toBe(offered)
+    client.clear()
+  }
 })
 
 test('failed domain without any order starts a new order', () => {

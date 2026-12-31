@@ -75,7 +75,6 @@ impl BackupEngine for PostgresWalgEngine {
 
         let service_id = v2_common::require_i32_param(&ctx.params, "service_id")?;
         let s3_source_id = v2_common::require_i32_param(&ctx.params, "s3_source_id")?;
-        let backup_uuid = v2_common::load_backup_uuid(deps.db.as_ref(), backup_id).await?;
 
         // ── Load service + S3 source ─────────────────────────────────────────
         let service = temps_entities::external_services::Entity::find_by_id(service_id)
@@ -87,6 +86,8 @@ impl BackupEngine for PostgresWalgEngine {
             .ok_or_else(|| BackupError::PermanentFailure {
                 reason: format!("service {} not found", service_id),
             })?;
+        let settings = v2_common::open_service_settings(&service, &deps.encryption_service)?;
+        let backup_uuid = v2_common::load_backup_uuid(deps.db.as_ref(), backup_id).await?;
 
         temps_providers::continuous_archive::ensure_continuous_archive_source_pin(
             deps.db.as_ref(),
@@ -161,6 +162,7 @@ impl BackupEngine for PostgresWalgEngine {
                     &deps,
                     ctx,
                     &service,
+                    settings,
                     &s3_source,
                     &backup_uuid,
                     allow_restart,
@@ -266,6 +268,7 @@ async fn backup_on_this_host(
     deps: &PostgresWalgDeps,
     ctx: &BackupContext,
     service: &temps_entities::external_services::Model,
+    settings: Value,
     s3_source: &temps_entities::s3_sources::Model,
     backup_uuid: &str,
     allow_restart: bool,
@@ -309,15 +312,11 @@ async fn backup_on_this_host(
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
     };
-    let config_json = deps
-        .encryption_service
-        .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-        .unwrap_or_else(|_| "{}".to_string());
     let service_config = temps_providers::externalsvc::ServiceConfig {
         name: service.name.clone(),
         service_type: temps_providers::externalsvc::ServiceType::Postgres,
         version: None,
-        parameters: serde_json::from_str(&config_json).unwrap_or(Value::Null),
+        parameters: settings,
     };
     node_half::walg_base_backup(
         Arc::new(docker),
@@ -620,20 +619,48 @@ pub(crate) async fn run_walg_exec(
     env: &[String],
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<ExecResult, BackupError> {
-    match node_half::run_walg_exec(docker, container_name, cmd, env, cancel).await {
-        Ok(output) => Ok(ExecResult {
+    node_half::run_walg_exec(docker, container_name, cmd, env, cancel)
+        .await
+        .map(ExecResult::from)
+        .map_err(exec_error)
+}
+
+/// [`run_walg_exec`] for a command that lists the repository, whose output is
+/// only of use whole. Also returns whether it was too long to keep whole
+/// ([`node_half::WALG_LISTING_BYTES`]).
+pub(crate) async fn run_walg_listing(
+    docker: &bollard::Docker,
+    container_name: &str,
+    cmd: &str,
+    env: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(ExecResult, bool), BackupError> {
+    node_half::run_walg_listing(docker, container_name, cmd, env, cancel)
+        .await
+        .map(|(output, cut)| (output.into(), cut))
+        .map_err(exec_error)
+}
+
+impl From<node_half::WalgExecOutput> for ExecResult {
+    fn from(output: node_half::WalgExecOutput) -> Self {
+        Self {
             exit_code: output.exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
-        }),
-        Err(WalgBaseBackupError::Exec {
+        }
+    }
+}
+
+fn exec_error(error: WalgBaseBackupError) -> BackupError {
+    match error {
+        WalgBaseBackupError::Exec {
             container,
             operation,
             reason,
-        }) => Err(BackupError::Failed {
+        } => BackupError::Failed {
             reason: format!("{operation} on {container}: {reason}"),
-        }),
-        Err(error) => Err(backup_error(error)),
+        },
+        error => backup_error(error),
     }
 }
 
@@ -835,6 +862,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
     }
 

@@ -43,6 +43,7 @@ import { useForm, useWatch } from 'react-hook-form'
 import { useLocation } from 'react-router'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { ExternalScreenshotNote } from '@/components/settings/ExternalScreenshotNote'
 import { LocalScreenshotNote } from '@/components/settings/LocalScreenshotNote'
 import { scrollToElementId } from '@/lib/scroll-to-element'
 
@@ -626,16 +627,11 @@ export function Settings() {
                       <Input
                         id="screenshot-url"
                         type="url"
-                        placeholder="https://<your-domain>/api/screenshot?url={url}&width=1920&height=1080"
+                        placeholder="https://screenshots.example.com/capture"
+                        aria-describedby="screenshot-external-note"
                         {...register('screenshots.url')}
                       />
-                      <p className="text-sm text-muted-foreground">
-                        Configure your API endpoint with{' '}
-                        <code className="px-1 py-0.5 bg-muted rounded text-xs">
-                          {'{url}'}
-                        </code>{' '}
-                        placeholder.
-                      </p>
+                      <ExternalScreenshotNote />
                     </div>
                   )}
                 </>

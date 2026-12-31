@@ -61,6 +61,30 @@ single file from the repository fails to deploy.
 
 ---
 
+## Names of uploaded images {{ anchor: true, id: 'uploaded-image-names' }}
+
+An uploaded image has one name in Docker, the one Temps gives it (`temps.internal/...`). Images uploaded to an older version can also carry the names that were in their archive. After the upgrade, Temps looks once at each server, the control plane and every worker, and removes those names from the images it has recorded as uploaded. This runs in the background, about a minute after the start. A server that cannot be reached or where something fails is tried again until it is done.
+
+Up to version 0.1.0-beta.55 an upload could also be stored under a tag you chose. Such an image gets a name from Temps that belongs to its project and environment, its deployments refer to that name from then on, and the chosen tag is removed at the next look, about ten minutes later. The deployment's image is shown under the new name.
+
+Only names are removed, never an image or a container. Deployments, rollbacks and running containers keep working. A name stays when something may use it:
+
+- a deployment refers to it and has not finished (its servers are looked at again), or pulled the same image from a registry under it
+- a container on that server, running or stopped, was created from it, other than by the deployments of the upload
+- a managed service is configured with it, Temps built an image under it, or it is one of Temps' own images
+- a plugin provided the same image
+
+Administrators see the removed and the kept names under **Monitoring → Server** or with `bunx @temps-sdk/cli server uploaded-image-names`, and the server log has every name with its image ID.
+
+Four limits:
+
+- **Archives with several images.** Temps records only the image that was deployed. The names of the other images in such an archive stay. `docker image ls` shows them, and `docker image rm <name>` removes one.
+- **An identical image you loaded yourself.** Docker stores identical images once, with all their names. If you loaded or tagged an image by hand that is identical to an uploaded one, and no container was created from your name, that name is removed as well. The image is still there: `docker tag <image ID> <name>` gives the name back, and Temps does not look at a finished server again.
+- **Chosen tags on some workers.** A worker whose Docker stores images differently from the control plane's can have another ID for the same image. If the image there only has a tag you chose, Temps does not recognize it and the tag stays.
+- **Going back with a restored database.** A database from before the upgrade refers to the chosen tags again, and Docker no longer has them. See [Tags of uploaded images after a rollback](#uploaded-image-tags-after-a-rollback).
+
+---
+
 ## Before you upgrade
 
 Check what you are running:
@@ -399,8 +423,115 @@ launchctl kickstart -k gui/$(id -u)/dev.temps.temps
 
 </CodeGroup>
 
-In a split topology, restart the console (`temps serve --role=console`) and then the separate proxy service (`sudo systemctl restart temps-proxy`). Run `temps upgrade --split` to print these steps for your install. In a terminal, stop `temps serve` with Ctrl+C and start it again.
+In a split topology, restart the console (`temps serve --role=console`) and then the separate proxy service (`sudo systemctl restart temps-proxy`). Run `temps upgrade --split` to print these steps for your install. To restart the console without failing a request, [let systemd hold its ports](#keep-the-console-ports-open). In a terminal, stop `temps serve` with Ctrl+C and start it again.
 
+---
+
+## Keep the console ports open {{ anchor: true, id: 'keep-the-console-ports-open' }}
+
+This applies to an installation that runs as two services on Linux with systemd: `temps proxy` on ports 80 and 443, and `temps serve --role=console` behind it. The proxy keeps serving your sites while the console restarts. What the console itself answers does not have that luxury: the dashboard and its API, analytics and error ingest, webhooks, and public status pages fail from the moment the old process exits until the new one listens again.
+
+With a systemd socket unit, systemd opens the console's ports and lends them to the service. They stay open while the service restarts, so requests that arrive in between wait a few seconds and are answered by the new process. It covers **Update now**, `systemctl restart` and a crash alike; after a crash, only the requests that were already in progress are lost.
+
+The three units below use `127.0.0.1:8081` for the console and `127.0.0.1:8082` for its public routes. Change the addresses, the data directory and the user to yours.
+
+```ini {{ title: '/etc/systemd/system/temps-console.socket' }}
+[Unit]
+Description=Temps console listening sockets
+
+[Socket]
+# One line per console address of temps-console.service, written the same way.
+# Add the --console-admin-address too, if you use one.
+ListenStream=127.0.0.1:8081
+ListenStream=127.0.0.1:8082
+# Connections that can wait per address while the console restarts. The kernel
+# caps it at net.core.somaxconn.
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target
+```
+
+```ini {{ title: '/etc/systemd/system/temps-console.service' }}
+[Unit]
+Description=Temps console
+Requires=temps-console.socket
+After=network-online.target temps-console.socket
+Wants=network-online.target
+# Keep trying after repeated failures: giving up would also close the ports.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=temps
+EnvironmentFile=/etc/temps/temps.env
+ExecStart=/usr/local/bin/temps serve --role=console \
+  --data-dir /var/lib/temps \
+  --console-address 127.0.0.1:8081 \
+  --console-ingress-address 127.0.0.1:8082 \
+  --proxy-address 127.0.0.1:80 \
+  --proxy-tls-address 127.0.0.1:443
+Restart=always
+RestartSec=1
+TimeoutStartSec=600
+TimeoutStopSec=90
+KillMode=process
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```ini {{ title: '/etc/systemd/system/temps-proxy.service' }}
+[Unit]
+Description=Temps proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=temps
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+EnvironmentFile=/etc/temps/temps.env
+ExecStart=/usr/local/bin/temps proxy \
+  --data-dir /var/lib/temps \
+  --address 0.0.0.0:80 \
+  --tls-address 0.0.0.0:443 \
+  --console-address 127.0.0.1:8081 \
+  --console-ingress-address 127.0.0.1:8082
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/temps/temps.env` holds `TEMPS_DATABASE_URL`, readable by root only. Both services need the same `--data-dir`: the encryption key is read from it. The user needs access to that directory and to Docker (`usermod -aG docker temps`). `KillMode=process` leaves sandbox VMs running when the console restarts.
+
+If your services already exist, add the socket unit and the `Requires=` and `After=` lines to them. The ports can only change hands while the console is stopped, so this is the last restart that interrupts it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl stop temps-console
+sudo systemctl enable --now temps-console.socket
+sudo systemctl enable --now temps-console temps-proxy
+```
+
+Check that it worked:
+
+```bash
+sudo journalctl -u temps-console -b | grep -i "inherited"
+sudo systemctl restart temps-console & sleep 0.5; curl -sS -o /dev/null -w '%{http_code} after %{time_total}s\n' http://127.0.0.1:8081/readyz; wait
+```
+
+The log has one line per address taken from systemd, and the request made during the restart is answered instead of refused. The confirmation of **Update now** also says whether requests will wait or fail.
+
+- **An address is still bound by Temps itself.** The address in the socket unit has to equal the one in the service: `ListenStream=8081` listens on `[::]:8081`, which is not `127.0.0.1:8081`. The log names every socket that no configured address uses. A mismatch never stops the console from starting.
+- **Stopping the console.** While the socket unit is active, the next request starts the console again. To keep it stopped, for example to roll back or restore the database, stop both: `sudo systemctl stop temps-console.socket temps-console`.
+- **What a restart still interrupts.** Requests in progress get up to 10 seconds to finish. Live streams (log tails, the assistant, terminals) are closed, and the dashboard connects again. Requests that wait are answered once the new process has started, including any database migrations it has to run. A status page on its own domain is the exception: the proxy waits 30 seconds for its answer and then reports an error.
+- **Restarting the proxy** still interrupts ports 80 and 443 for a moment.
+- **Going back to 0.1.0-beta.70 or earlier.** Those releases do not take ports from systemd. With the socket unit in place they fail to start, because the ports are in use. [Remove it first](#socket-unit-after-a-rollback).
 
 ---
 
@@ -425,6 +556,8 @@ Migrations only go forward. A full rollback to the previous release needs **both
 
 If the new release stops working and you need Temps back up quickly, you can roll back only the binary (`temps upgrade --version vX.Y.Z --yes`) and start it against the upgraded database. It starts with a [warning](#database-schema-is-newer-than-this-binary) that the schema is newer than the binary, and it leaves the newer migrations in place. That is a stopgap, not a rollback: the older binary does not know about the newer schema, so features that depend on it can misbehave, and anything it writes is written to that newer schema. Plan to either move forward to a fixed release or complete the rollback below. (Earlier releases refused to start in that state.)
 
+If systemd [holds the console's ports](#keep-the-console-ports-open), read [Socket unit after a rollback](#socket-unit-after-a-rollback) before you start the older binary.
+
 To roll back fully, restore the database as well.
 
 The example below is for a `deploy.sh` install (database container `temps-timescaledb`, user and database `temps`, data in `~/.temps/data`). Adjust names to your setup.
@@ -435,6 +568,9 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
    sudo systemctl stop temps
    # Split deploy.sh installations also have this service:
    sudo systemctl stop temps-proxy
+   # If systemd holds the console's ports, stop them together with the console.
+   # Otherwise the next request starts it again, also during the restore:
+   sudo systemctl stop temps-console.socket temps-console
    # On macOS, stop the corresponding launchctl jobs.
    ```
 
@@ -445,6 +581,8 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
    echo "$BACKUP"
    jq -r .previous_version "${BACKUP%.dump}.json"
    ```
+
+   If systemd holds the console's ports and that release is 0.1.0-beta.70 or earlier, [remove the socket unit](#socket-unit-after-a-rollback) now.
 
 3. **Install that release's binary.**
 
@@ -471,6 +609,75 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
 5. **Start Temps** and [verify](#verify-the-upgrade). Once you are satisfied, drop the set-aside database: `docker exec temps-timescaledb psql -U temps -d postgres -c 'DROP DATABASE temps_before_rollback'`.
 
 If you upgraded without `--pre-migration-backup`, restore the backup you took yourself in step 4 instead.
+
+### Tags of uploaded images after a rollback {{ anchor: true, id: 'uploaded-image-tags-after-a-rollback' }}
+
+This applies when you restore the database and used to choose tags for uploaded images, which was possible up to version 0.1.0-beta.55. Its deployments refer to those tags again, but the newer release has removed them from Docker.
+
+Containers that are running do not need the tag. To redeploy one of these deployments or roll back to it, first give the image its tag back with `docker tag <image ID> <tag>`, on every server that had it.
+
+The server log of the newer release has each removed tag with its image ID. The upgraded database you kept aside lists them too, up to 200 for each server. Step 4 closed it to connections, so open it first, and read the list before you drop it:
+
+```bash
+docker exec temps-timescaledb psql -U temps -d postgres \
+  -c 'ALTER DATABASE temps_before_rollback WITH ALLOW_CONNECTIONS true'
+docker exec temps-timescaledb psql -U temps -d temps_before_rollback \
+  -c "SELECT node_id, tag ->> 'name' AS tag, tag ->> 'image_id' AS image_id FROM image_name_cleanups, jsonb_array_elements(removed) AS tag ORDER BY node_id"
+```
+
+`node_id` 0 is the control plane, and any other number is the ID of a worker.
+
+### Socket unit after a rollback {{ anchor: true, id: 'socket-unit-after-a-rollback' }}
+
+This applies when systemd [holds the console's ports](#keep-the-console-ports-open) and you go back to 0.1.0-beta.70 or earlier, with or without restoring the database. Those releases open the ports themselves, which fails while systemd has them open. Stopping the socket unit is not enough: `Requires=temps-console.socket` starts it again together with the console.
+
+Before you start the older binary:
+
+1. Stop the console and take the socket unit out of use:
+
+   ```bash
+   sudo systemctl stop temps-console.socket temps-console
+   sudo systemctl disable temps-console.socket
+   ```
+
+2. In `/etc/systemd/system/temps-console.service`, delete the `Requires=temps-console.socket` line and remove `temps-console.socket` from `After=`. The units above also use settings that older releases do not have. Change them if you go back to:
+
+   - **0.1.0-beta.70 or earlier**, with `temps-proxy.service`: add `TEMPS_DATA_DIR=/var/lib/temps` to `/etc/temps/temps.env`. That proxy does not look for the encryption key in its `--data-dir`.
+   - **0.1.0-beta.68 or earlier:** replace `Type=notify` with `Type=simple` and delete `NotifyAccess=main` in `temps-console.service`. Otherwise systemd waits for a message that never comes, and stops the console.
+   - **0.1.0-beta.56 or earlier:** delete `--console-ingress-address` from both services, and `--proxy-address` and `--proxy-tls-address` from `temps-console.service`. Otherwise they do not start.
+
+3. Load the change:
+
+   ```bash
+   sudo systemctl daemon-reload
+   ```
+
+Then go on with the rollback. Start the console with `sudo systemctl start temps-console` once the older binary is installed and, if you restore the database, only after that has finished.
+
+When you are back on a newer release, [set the socket unit up again](#keep-the-console-ports-open).
+
+### Single sign-on after a rollback {{ anchor: true, id: 'single-sign-on-after-a-rollback' }}
+
+This applies when you go back from a release with **Confirm admin access** on its SSO providers to one without it.
+
+**If you roll back only the binary**, the older release does not apply the newer sign-in rules: a sign-in links to an account by email, a privileged role in a provider's claims is granted at once, administrators who sign in through SSO without a second factor are not asked to set one up, and new sessions last seven days. If you rely on those rules, do one of these **before** you start the older binary:
+
+- Turn the provider off, after checking that an administrator can sign in with a password.
+- Or remove the provider's mappings to privileged roles, and set its default role to `user`.
+
+When you start the newer release again, its links, provider switches and session lifetime are still there. Check the list of administrators and the pending SSO role requests on the **Users** page: roles granted in between stay.
+
+**If you restore the database**, sign-in state is what it was when the backup was taken. Repeat any SSO link reset, provider change or sign-out you made after the upgrade.
+
+### Git providers after a rollback {{ anchor: true, id: 'git-providers-after-a-rollback' }}
+
+Temps encrypts the credentials of Git providers in the database: GitHub App keys and secrets, OAuth client secrets, tokens, passwords and SSH keys. Earlier releases stored them as plain text. The first start of a release that encrypts them also encrypts the ones already stored, a moment after the server is up.
+
+**If you roll back only the binary** to a release that stored them as plain text, it cannot use the encrypted ones. GitHub Apps and OAuth providers stop working: repositories do not sync, private repositories may not deploy, and webhooks of a GitHub App are refused. Start the newer release again, and everything works as before. If you have to stay on the older one, enter all the credentials of each provider again on the **Git providers** page.
+
+**If you restore the database** from before the upgrade, the older release works with it.
+
+Database backups taken before the upgrade still contain the plain text. If somebody else may have read one, replace the credentials at the Git provider and enter the new ones in Temps.
 
 ---
 

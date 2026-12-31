@@ -132,7 +132,14 @@ mod tests {
     #[async_trait]
     impl CertificateRepository for SlowFirstOrder {
         async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError> {
-            let saved = self.inner.save_acme_order(order).await?;
+            self.inner.save_acme_order(order).await
+        }
+        async fn save_acme_order_on(
+            &self,
+            conn: &sea_orm::DatabaseTransaction,
+            order: AcmeOrder,
+        ) -> Result<AcmeOrder, RepositoryError> {
+            let saved = self.inner.save_acme_order_on(conn, order).await?;
             if !self.paused.swap(true, Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
@@ -143,6 +150,14 @@ mod tests {
             cert: Certificate,
         ) -> Result<Certificate, RepositoryError> {
             self.inner.save_certificate(cert).await
+        }
+        async fn save_certificate_owned(
+            &self,
+            conn: &sea_orm::DatabaseTransaction,
+            cert: Certificate,
+            owned: Option<i32>,
+        ) -> Result<Certificate, RepositoryError> {
+            self.inner.save_certificate_owned(conn, cert, owned).await
         }
         async fn find_certificate_by_id(
             &self,

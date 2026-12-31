@@ -5,22 +5,28 @@ import {
   createRule,
   deleteRule,
   getEffectivePolicy as getEffectivePolicyOperation,
+  getEnvironmentNetworkPolicy as getEnvironmentNetworkPolicyOperation,
+  getNetworkPolicySettings as getNetworkPolicySettingsOperation,
   getRule,
   listNodeModes,
   listRules,
   setNodeMode,
   setProfile,
+  updateNetworkPolicySettings as updateNetworkPolicySettingsOperation,
 } from '@/api/client'
 import type {
   CreateNetworkPolicyRuleRequest as CreateNetworkPolicyRuleBody,
   EffectivePolicyResponse,
+  EnforcementResponse,
   ListRulesData,
   NetworkPolicyRuleListResponse,
   NetworkPolicyRuleResponse,
+  NetworkPolicySettingsResponse,
   NodeNetworkPolicyModeListResponse,
   NodeNetworkPolicyModeResponse,
   ProfileResponse,
   SetProfileRequest as SetProfileBody,
+  ProfileChangeResponse,
 } from '@/api/client'
 
 /** What a rule is attached to (ADR-052 §4 / ADR-055 §9). */
@@ -89,6 +95,21 @@ export type ProfileSettings = ProfileResponse
 /** Everything that applies to one subject. */
 export type EffectivePolicy = EffectivePolicyResponse
 
+/**
+ * Whether a policy is applied where the workload runs: `configured`, and when
+ * it is not, the `reason` and the console path (`setup_path`) that fixes it.
+ */
+export type Enforcement = EnforcementResponse
+
+/** The profile now in effect after a change, and whether it is enforced. */
+export type ProfileChange = ProfileChangeResponse
+
+/** Instance-wide network policy settings. */
+export type NetworkPolicySettings = NetworkPolicySettingsResponse
+
+/** The egress profiles a new environment can start with. */
+export type DefaultEnvironmentEgress = 'open' | 'restricted'
+
 /** Omit a direction for the kind's default. */
 export type SetProfileRequest = SetProfileBody & {
   egress?: Profile
@@ -111,6 +132,9 @@ export const networkPolicyKeys = {
   subject: (kind: string, id: number) =>
     ['network-policy', 'subject', kind, id] as const,
   nodes: ['network-policy', 'nodes'] as const,
+  settings: ['network-policy', 'settings'] as const,
+  environment: (projectId: number, environmentId: number) =>
+    ['network-policy', 'environment', projectId, environmentId] as const,
 }
 
 // ── Requests ───────────────────────────────────────────────────────────────
@@ -169,17 +193,49 @@ export async function getEffectivePolicy(
     path: { subject_kind: subjectKind, subject_id: subjectId },
     throwOnError: true,
   })
-  return data
+  return withEnforcementReport(data)
 }
 
 export async function setSubjectProfile(
   subjectKind: SubjectKind,
   subjectId: number,
   request: SetProfileRequest
-): Promise<ProfileSettings> {
+): Promise<ProfileChange> {
   const { data } = await setProfile({
     path: { subject_kind: subjectKind, subject_id: subjectId },
     body: request,
+    throwOnError: true,
+  })
+  return data
+}
+
+/**
+ * An environment's policy, readable by anyone who can read the environment
+ * (the per-subject read above is for instance settings readers).
+ */
+export async function getEnvironmentNetworkPolicy(
+  projectId: number,
+  environmentId: number
+): Promise<EffectivePolicy> {
+  const { data } = await getEnvironmentNetworkPolicyOperation({
+    path: { project_id: projectId, environment_id: environmentId },
+    throwOnError: true,
+  })
+  return withEnforcementReport(data)
+}
+
+export async function getNetworkPolicySettings(): Promise<NetworkPolicySettings> {
+  const { data } = await getNetworkPolicySettingsOperation({
+    throwOnError: true,
+  })
+  return data
+}
+
+export async function updateNetworkPolicySettings(
+  defaultEnvironmentEgress: DefaultEnvironmentEgress
+): Promise<NetworkPolicySettings> {
+  const { data } = await updateNetworkPolicySettingsOperation({
+    body: { default_environment_egress: defaultEnvironmentEgress },
     throwOnError: true,
   })
   return data
@@ -399,13 +455,223 @@ export function isNodeNetworkPolicyMode(
 export function effectivePolicyEnforcementText(
   policy: EffectivePolicy
 ): string {
-  if (!policy.enforced) {
-    return 'Shown but not enforced anywhere yet: every node is in Off or Shadow mode.'
+  const enforcement = policy.enforcement
+  if (!enforcement.configured) {
+    return (
+      enforcement.reason ??
+      'Stored but not enforced where this workload runs: the node is in Off or Shadow mode.'
+    )
   }
-  const nodes = policy.enforcing_nodes
-    .map((id) => (id === 0 ? 'the control plane' : `node ${id}`))
-    .join(', ')
-  return `Enforced on ${nodes}.`
+  if (!enforcement.placed) {
+    return 'Enforced: every node that can run this workload is in Enforce mode.'
+  }
+  // The node names are withheld without instance settings access.
+  if (enforcement.nodes.length === 0) {
+    return 'Enforced on every node this workload runs on.'
+  }
+  return `Enforced on ${enforcement.nodes.map((node) => node.name).join(', ')}.`
+}
+
+/** Why the enforcement report is missing after a saved change. */
+export const ENFORCEMENT_NOT_CHECKED =
+  'The change was saved, but whether it is enforced where the workload runs could not be checked. It is shown again once the policy reloads.'
+
+/** Why there is no report from a server older than this console. */
+export const ENFORCEMENT_NOT_REPORTED =
+  'This Temps server does not report whether the policy is enforced where the workload runs. Update the server to see it here.'
+
+/** How often to ask again while nodes are applying a change: one pass. */
+const APPLYING_REFETCH_MS = 15_000
+
+/**
+ * `refetchInterval` for a query that shows an enforcement report: while the
+ * nodes are only applying the latest change the answer changes by itself.
+ */
+export function applyingRefetchInterval(
+  enforcement: Enforcement | null | undefined
+): number | false {
+  return enforcement?.applying ? APPLYING_REFETCH_MS : false
+}
+
+/** Stands in for a report the server did not give: never "enforced". */
+function missingEnforcement(reason: string, placed: boolean): Enforcement {
+  return {
+    configured: false,
+    reason,
+    setup_path: null,
+    placed,
+    applying: false,
+    nodes: [],
+    nodes_withheld: false,
+  }
+}
+
+/**
+ * A policy as this console reads it. A server from before enforcement was
+ * reported leaves `enforcement` out, and its `enforced` meant "some node
+ * enforces", so the policy reads as not checked instead of breaking the page
+ * or claiming protection.
+ */
+export function withEnforcementReport(
+  policy: EffectivePolicy
+): EffectivePolicy {
+  const reported: Enforcement | undefined = policy.enforcement
+  if (reported) return policy
+  return {
+    ...policy,
+    enforced: false,
+    enforcement: missingEnforcement(ENFORCEMENT_NOT_REPORTED, false),
+  }
+}
+
+/**
+ * Whether `enforcement` is the placeholder for a report the server did not
+ * give (it could not read the nodes after a saved change, or is too old to
+ * have one), rather than a report.
+ */
+export function enforcementNotChecked(
+  enforcement: EffectivePolicy['enforcement']
+): boolean {
+  return (
+    !enforcement.configured &&
+    (enforcement.reason === ENFORCEMENT_NOT_CHECKED ||
+      enforcement.reason === ENFORCEMENT_NOT_REPORTED)
+  )
+}
+
+/**
+ * The policy as it reads after a profile change: the new profile, and
+ * whether it is enforced where the workload runs.
+ *
+ * The server leaves `enforcement` out (`null`) when the profile was saved
+ * but reading the nodes then failed, and an older server never sends it. The
+ * report loaded earlier may be out of
+ * date (a node can have changed mode since), so it is not reused: the policy
+ * reads as not checked, never as enforced, until it is fetched again.
+ */
+export function applyProfileChange(
+  policy: EffectivePolicy,
+  change: ProfileChange
+): EffectivePolicy {
+  const enforcement =
+    change.enforcement ??
+    missingEnforcement(
+      change.enforcement === null
+        ? ENFORCEMENT_NOT_CHECKED
+        : ENFORCEMENT_NOT_REPORTED,
+      policy.enforcement.placed
+    )
+  return {
+    ...policy,
+    profile: {
+      egress: change.egress,
+      ingress: change.ingress,
+      egress_source: change.egress_source,
+      ingress_source: change.ingress_source,
+    },
+    enforcement,
+    enforced: enforcement.configured,
+  }
+}
+
+/**
+ * What a node in Enforce mode does not filter yet. Shown wherever a
+ * restriction is chosen or reported, so "enforced" is not read as more than
+ * it is.
+ */
+export const ENFORCEMENT_LIMITS =
+  "Not covered yet: on a node that filters with nftables, a new container is unfiltered until the node's next pass, up to about 15 seconds after it starts, and connections it opens before that stay open. A port a workload publishes can also be reached by others on the same Docker network past its inbound rules."
+
+/** What an egress profile lets a workload reach once a node enforces it. */
+export function egressProfileSummary(profile: string): string {
+  switch (profile) {
+    case 'open':
+      return 'Reaches any address, on any port.'
+    case 'restricted':
+      return 'Reaches its linked services and the destinations its rules allow. On a node that enforces it, other new connections are refused, the public internet included.'
+    case 'none':
+      return 'Reaches nothing: a node that enforces it refuses every new connection.'
+    default:
+      return `Unknown profile "${profile}".`
+  }
+}
+
+/** One egress rule of a policy, as one readable line. */
+export interface EgressRuleLine {
+  id: number
+  origin: string
+  text: string
+  /** `false` for a rule stored but not enforced (a hostname rule). */
+  enforceable: boolean
+}
+
+function egressRuleLines(
+  policy: Pick<EffectivePolicy, 'rules'>,
+  action: 'allow' | 'deny'
+): EgressRuleLine[] {
+  return policy.rules
+    .filter((rule) => rule.direction === 'egress' && rule.action === action)
+    .map((rule) => ({
+      id: rule.id,
+      origin: rule.origin,
+      text: `${rule.peer_kind} ${rule.peer_ref} on ${describePorts(rule)}`,
+      enforceable: rule.enforceable,
+    }))
+}
+
+/**
+ * The egress allow rules of a policy, the only destinations a restricted
+ * workload reaches, each as one readable line. A deny rule is checked before
+ * every allow, so with {@link egressDenyRules} present an entry here is reachable
+ * only where no deny matches it.
+ */
+export function allowedEgressDestinations(
+  policy: Pick<EffectivePolicy, 'rules'>
+): EgressRuleLine[] {
+  return egressRuleLines(policy, 'allow')
+}
+
+/**
+ * The egress deny rules of a policy. The enforcer evaluates them before any
+ * allow, so they block matching connections an allow rule also matches.
+ */
+export function egressDenyRules(
+  policy: Pick<EffectivePolicy, 'rules'>
+): EgressRuleLine[] {
+  return egressRuleLines(policy, 'deny')
+}
+
+/**
+ * Whether a policy blocks anything once enforced: a profile other than
+ * `open` in either direction, or a deny rule, which an open profile keeps.
+ */
+export function policyRestrictsSomething(
+  policy: Pick<EffectivePolicy, 'profile' | 'rules'>
+): boolean {
+  return (
+    policy.profile.egress !== 'open' ||
+    policy.profile.ingress !== 'open' ||
+    policy.rules.some((rule) => rule.action === 'deny')
+  )
+}
+
+/**
+ * What to tell the operator about a policy that is stored but not applied:
+ * the server's reason, only when the policy restricts something. An open
+ * profile with no deny rule has nothing to enforce, so a node that is not
+ * enforcing changes nothing for it.
+ */
+export function unenforcedRestrictionReason(
+  policy: Pick<EffectivePolicy, 'profile' | 'enforcement' | 'rules'>
+): string | null {
+  if (policy.enforcement.configured) return null
+  // Not a report: the caller says it could not be checked instead.
+  if (enforcementNotChecked(policy.enforcement)) return null
+  if (!policyRestrictsSomething(policy)) return null
+  return (
+    policy.enforcement.reason ??
+    'This policy is stored but not enforced where the workload runs.'
+  )
 }
 
 /**

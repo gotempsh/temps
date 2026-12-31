@@ -137,6 +137,13 @@ impl SandboxProvider for NoLocalSandboxProvider {
         false
     }
 
+    async fn default_image(
+        &self,
+        _config: &SandboxCreateConfig,
+    ) -> Result<Option<crate::DefaultImage>, AgentError> {
+        Self::refuse("Choosing the image of a sandbox")
+    }
+
     async fn image_status(&self) -> Result<(bool, String), AgentError> {
         Self::refuse("Checking the sandbox image")
     }

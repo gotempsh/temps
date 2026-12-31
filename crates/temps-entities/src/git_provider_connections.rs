@@ -7,6 +7,9 @@ use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
+use super::git_connection_scope::person_owner;
+pub use super::git_connection_scope::GitConnectionScope;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "git_provider_connections")]
 pub struct Model {
@@ -56,6 +59,15 @@ pub struct Model {
     /// When the refresh lease lapses, so a crashed holder cannot block refreshes.
     #[serde(default, skip_serializing)]
     pub token_refresh_lease_expires_at: Option<DBDateTime>,
+    /// Who may use the connection: only its owner (`personal`) or everyone on
+    /// this Temps within their permissions (`team`). A new row without one is
+    /// given [`GitConnectionScope::default_for`] by `before_save`.
+    #[serde(default)]
+    pub scope: GitConnectionScope,
+    /// Reserved for sharing with a named team later. Always `None` today:
+    /// `team` means the whole Temps.
+    #[serde(default)]
+    pub team_id: Option<i32>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }
@@ -96,6 +108,14 @@ impl Related<super::repositories::Entity> for Entity {
     }
 }
 
+impl Model {
+    /// The person who connected it, or `None` for a connection nobody owns: a
+    /// GitHub App installation is stored under the internal user.
+    pub fn owner_id(&self) -> Option<i32> {
+        person_owner(self.user_id)
+    }
+}
+
 #[async_trait]
 impl ActiveModelBehavior for ActiveModel {
     async fn before_save<C>(mut self, _db: &C, insert: bool) -> Result<Self, DbErr>
@@ -105,6 +125,24 @@ impl ActiveModelBehavior for ActiveModel {
         let now = chrono::Utc::now();
 
         if insert {
+            if self.scope.is_not_set() {
+                let installation_id = match &self.installation_id {
+                    sea_orm::ActiveValue::Set(value) | sea_orm::ActiveValue::Unchanged(value) => {
+                        value.clone()
+                    }
+                    sea_orm::ActiveValue::NotSet => None,
+                };
+                let user_id = match &self.user_id {
+                    sea_orm::ActiveValue::Set(value) | sea_orm::ActiveValue::Unchanged(value) => {
+                        *value
+                    }
+                    sea_orm::ActiveValue::NotSet => None,
+                };
+                self.scope = Set(GitConnectionScope::default_for(
+                    installation_id.as_deref(),
+                    user_id,
+                ));
+            }
             if self.created_at.is_not_set() {
                 self.created_at = Set(now);
             }

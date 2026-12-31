@@ -5,7 +5,9 @@ import {
   adminListNodesOptions,
   getServiceOptions,
 } from '@/api/client/@tanstack/react-query.gen'
+import { getClusterMember } from '@/api/client'
 import type { NodeInfoResponse } from '@/api/client/types.gen'
+import { dataOrThrow } from '@/lib/api-problem'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -144,17 +146,13 @@ export function AddClusterMember() {
   // service-detail polling pattern.
   const memberQuery = useQuery<WireMember>({
     queryKey: ['cluster-member', serviceIdNum, memberId],
-    queryFn: async () => {
-      const response = await fetch(
-        `/api/external-services/${serviceIdNum}/members/${memberId}`,
-        { credentials: 'include' }
-      )
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}))
-        throw new Error(err.detail || 'Failed to load member')
-      }
-      return response.json()
-    },
+    queryFn: async () =>
+      (await dataOrThrow(
+        getClusterMember({
+          path: { id: serviceIdNum, member_id: memberId! },
+        }),
+        'Failed to load member'
+      )) as WireMember,
     enabled: Number.isFinite(serviceIdNum) && memberId !== null,
     refetchInterval: (query) => {
       const step = query.state.data?.provisioning_step

@@ -42,6 +42,7 @@ fn onboarding_problem(error: OnboardingError) -> Problem {
                 .title("Invalid Onboarding Update")
                 .detail(error.to_string())
                 .build(),
+            OnboardingError::ChangeRefused(refusal) => refusal.to_problem(),
             OnboardingError::Database(_) => {
                 error!(%error, "Failed to read or write the onboarding record");
                 ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)

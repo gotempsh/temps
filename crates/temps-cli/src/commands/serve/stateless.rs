@@ -402,11 +402,31 @@ pub async fn verify_identity(
     instance_id: &str,
     storage_identity: &str,
 ) -> Result<(), StatelessStartupError> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
     let supplied_url = std::env::var("TEMPS_MANAGEMENT_URL").map_err(|_| {
         StatelessStartupError::Configuration { detail: "TEMPS_MANAGEMENT_URL is required so callbacks and workers keep the same address after replacement".into() }
     })?;
-    let url = management_url(&supplied_url)?;
+    bind_identity(
+        db,
+        config,
+        encryption,
+        &supplied_url,
+        instance_id,
+        storage_identity,
+    )
+    .await
+}
+
+/// [`verify_identity`] for a management URL already read from the environment.
+async fn bind_identity(
+    db: Arc<sea_orm::DatabaseConnection>,
+    config: Arc<temps_config::ServerConfig>,
+    encryption: &temps_core::EncryptionService,
+    supplied_url: &str,
+    instance_id: &str,
+    storage_identity: &str,
+) -> Result<(), StatelessStartupError> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    let url = management_url(supplied_url)?;
     let config_service = temps_config::ConfigService::new(config.clone(), db.clone());
     let settings =
         config_service
@@ -457,10 +477,24 @@ pub async fn verify_identity(
                 .map_err(|_| StatelessStartupError::State {
                     detail: "cannot encrypt installation secret verifier".into(),
                 })?;
-        db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+        let persist_error = |error| StatelessStartupError::State {
+            detail: format!("cannot persist installation identity: {error}"),
+        };
+        let txn = db.begin().await.map_err(persist_error)?;
+        txn.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
             "INSERT INTO stateless_control_plane (id, instance_id, management_url, storage_identity, secret_verifier) VALUES (1, $1, $2, $3, $4)",
             [instance_id.into(), url.clone().into(), storage_identity.into(), verifier.into()]))
-            .await.map_err(|error| StatelessStartupError::State { detail: format!("cannot persist installation identity: {error}") })?;
+            .await.map_err(persist_error)?;
+        let audited = crate::host_audit::insert(
+            &txn,
+            &crate::host_audit::operations::StatelessControlPlaneBoundAudit {
+                actor: crate::host_audit::operations::SERVE,
+                instance_id: instance_id.to_string(),
+            },
+        )
+        .await;
+        txn.commit().await.map_err(persist_error)?;
+        audited.report();
     }
     if settings.external_url.is_none() {
         config_service
@@ -469,6 +503,7 @@ pub async fn verify_identity(
             .map_err(|error| StatelessStartupError::State {
                 detail: format!("cannot persist management URL: {error}"),
             })?;
+        super::audit_serve_setting(db.as_ref(), "external_url").await;
     }
     Ok(())
 }
@@ -539,6 +574,57 @@ mod tests {
         )
         .unwrap();
         assert!(validate_scratch_directory(directory.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_first_binding_is_recorded_and_a_restart_or_mismatch_is_not() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            test_db.database_url.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        config.data_dir = directory.path().to_path_buf();
+        config.auth_secret = "auth-secret-value-of-at-least-32-bytes".to_string();
+        let config = Arc::new(config);
+        let encryption = temps_core::EncryptionService::new_from_password("test");
+        let bind = |storage: &'static str| {
+            bind_identity(
+                test_db.db.clone(),
+                config.clone(),
+                &encryption,
+                "https://console.example.test",
+                "instance-1",
+                storage,
+            )
+        };
+
+        bind("storage-1").await.unwrap();
+        bind("storage-1").await.unwrap();
+        assert!(bind("storage-2").await.is_err());
+
+        let rows = host_rows(test_db.db.as_ref(), "temps serve").await;
+        let operations: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            operations,
+            ["STATELESS_CONTROL_PLANE_BOUND", "SETTINGS_UPDATED"]
+        );
+        assert_eq!(rows[0].1["instance_id"], "instance-1");
+        assert_eq!(
+            rows[1].1["changed_settings"],
+            serde_json::json!(["external_url"])
+        );
+        for (_, data) in &rows {
+            let text = data.to_string();
+            assert!(!text.contains("storage-1"), "{text}");
+            assert!(!text.contains("auth-secret"), "{text}");
+        }
     }
 
     #[tokio::test]

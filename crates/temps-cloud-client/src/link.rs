@@ -325,6 +325,9 @@ impl ScopedSubmission {
     }
 }
 
+/// Keeps the identifiers of notifications apart from those of telemetry.
+const NOTIFICATION_ID_DOMAIN: &str = "notification";
+
 pub struct CloudLink {
     state: RwLock<Option<EnrollmentState>>,
     /// Present when a state file existed but could not be decoded. Mutations
@@ -404,6 +407,10 @@ pub struct CloudLink {
     telemetry_fallback_pending: AtomicBool,
 }
 
+fn state_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("cloud-link").join("state.json")
+}
+
 impl CloudLink {
     /// Load from disk. An unlinked or absent state is a normal outcome, not an
     /// error — most instances never connect anything.
@@ -411,12 +418,33 @@ impl CloudLink {
         Self::load_inner(data_dir, agent_version, false, None)
     }
 
+    /// `encrypt_plain_text`: whether a state file from before the encryption is
+    /// encrypted now. While the encryption key is not known to be the
+    /// installation's own it stays as it is, also when Temps saves it: it can be
+    /// read now, and could not once the right key is back.
     pub fn load_encrypted(
         data_dir: PathBuf,
         agent_version: impl Into<String>,
         encryption: Arc<temps_core::EncryptionService>,
+        encrypt_plain_text: bool,
     ) -> Self {
-        Self::load_inner(data_dir, agent_version, false, Some(encryption))
+        let encryption = Self::unless_plain(&data_dir, encryption, encrypt_plain_text);
+        Self::load_inner(data_dir, agent_version, false, encryption)
+    }
+
+    fn unless_plain(
+        data_dir: &std::path::Path,
+        encryption: Arc<temps_core::EncryptionService>,
+        encrypt_plain_text: bool,
+    ) -> Option<Arc<temps_core::EncryptionService>> {
+        if !encrypt_plain_text && EnrollmentState::is_plain_text(&state_path(data_dir)) {
+            tracing::warn!(
+                "The Cloud link state stays in plain text: this server's encryption key was not \
+                 seen to open what is already encrypted in the database"
+            );
+            return None;
+        }
+        Some(encryption)
     }
 
     /// Load Cloud credentials from PostgreSQL for a replaceable stateless
@@ -441,7 +469,7 @@ impl CloudLink {
                 operation: "load stateless Cloud link state",
                 reason: error.to_string(),
             })?;
-        let state_path = data_dir.join("cloud-link").join("state.json");
+        let state_path = state_path(&data_dir);
         let database_state_missing = row.is_none();
         let state = match row {
             Some(row) => {
@@ -537,8 +565,10 @@ impl CloudLink {
         data_dir: PathBuf,
         agent_version: impl Into<String>,
         encryption: Arc<temps_core::EncryptionService>,
+        encrypt_plain_text: bool,
     ) -> Self {
-        Self::load_inner(data_dir, agent_version, true, Some(encryption))
+        let encryption = Self::unless_plain(&data_dir, encryption, encrypt_plain_text);
+        Self::load_inner(data_dir, agent_version, true, encryption)
     }
 
     fn load_inner(
@@ -549,7 +579,7 @@ impl CloudLink {
     ) -> Self {
         // Credentials live in their own directory; state hardening must never
         // chmod an operator's shared TEMPS_DATA_DIR.
-        let state_path = data_dir.join("cloud-link").join("state.json");
+        let state_path = state_path(&data_dir);
         let loaded = encryption.as_ref().map_or_else(
             || EnrollmentState::load(&state_path),
             |encryption| EnrollmentState::load_encrypted(&state_path, encryption),
@@ -954,13 +984,16 @@ impl CloudLink {
         self.pseudonymize_linked_id(domain, value)
     }
 
+    /// The identifier Temps Cloud is sent for notification `value`. It is
+    /// keyed with the link's credential, so it also says which link the
+    /// notification was prepared for ([`Self::send_notification_once`]).
     pub fn pseudonymize_notification_id(&self, value: &str) -> Result<String, CloudError> {
         if !self.notifications_enabled() {
             return Err(CloudError::FeatureDisabled {
                 feature: "notifications",
             });
         }
-        self.pseudonymize_linked_id("notification", value)
+        self.pseudonymize_linked_id(NOTIFICATION_ID_DOMAIN, value)
     }
 
     fn pseudonymize_linked_id(
@@ -968,8 +1001,14 @@ impl CloudLink {
         domain: &'static str,
         value: &str,
     ) -> Result<String, CloudError> {
-        use hmac::{Hmac, KeyInit, Mac};
         let (_, token) = self.linked_credential()?;
+        Self::keyed_id(&token, domain, value)
+    }
+
+    /// `value` keyed with the link credential `token`: another link gives
+    /// another identifier.
+    fn keyed_id(token: &str, domain: &'static str, value: &str) -> Result<String, CloudError> {
+        use hmac::{Hmac, KeyInit, Mac};
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(token.as_bytes()).map_err(|error| {
             CloudError::ClientConfiguration {
                 reason: format!("could not initialize telemetry identifier HMAC: {error}"),
@@ -1076,6 +1115,15 @@ impl CloudLink {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .and_then(|state| state.tenant_id)
+    }
+
+    /// The Cloud address this installation is linked to.
+    pub fn base_url(&self) -> Option<String> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|state| state.base_url.clone())
     }
 
     pub fn account_email(&self) -> Option<String> {
@@ -1580,6 +1628,36 @@ impl CloudLink {
         &self,
         request: &ManagedNotificationRequest,
     ) -> Result<ManagedNotificationAccepted, CloudError> {
+        let (client, token) = self.notification_client()?;
+        client.send_notification(&token, request).await
+    }
+
+    /// [`Self::send_notification`] as one request
+    /// ([`CloudClient::send_notification_once`]). The switch and the link
+    /// are read again for every call, so an attempt made later is not sent
+    /// once notifications are switched off or the instance is disconnected.
+    ///
+    /// `request` was prepared for notification `notification_id`. When the
+    /// instance was linked again since, perhaps to another account, it is
+    /// [`CloudError::LinkReplaced`]: what happened while one account was
+    /// linked is not for the next. That is decided on the credential the
+    /// request is then sent with, so no new link can slip in between.
+    pub async fn send_notification_once(
+        &self,
+        notification_id: &str,
+        request: &ManagedNotificationRequest,
+    ) -> Result<ManagedNotificationAccepted, CloudError> {
+        let (client, token) = self.notification_client()?;
+        let prepared_for = Self::keyed_id(&token, NOTIFICATION_ID_DOMAIN, notification_id)?;
+        if prepared_for != request.source_notification_id {
+            return Err(CloudError::LinkReplaced);
+        }
+        client.send_notification_once(&token, request).await
+    }
+
+    /// The client and credential notifications are sent with, while they are
+    /// switched on and the instance is linked.
+    fn notification_client(&self) -> Result<(CloudClient, String), CloudError> {
         if !self.notifications_enabled.load(Ordering::Acquire) {
             return Err(CloudError::FeatureDisabled {
                 feature: "notifications",
@@ -1587,9 +1665,7 @@ impl CloudLink {
         }
         let (base_url, token) = self.linked_credential()?;
         let backend = self.parse_backend(&base_url)?;
-        CloudClient::new(backend)?
-            .send_notification(&token, request)
-            .await
+        Ok((CloudClient::new(backend)?, token))
     }
 
     /// The one place the instance credential is read. `pub(crate)` so
@@ -2574,14 +2650,19 @@ mod unreadable_state_tests {
             directory.path().to_path_buf(),
             "test-agent",
             encryption.clone(),
+            true,
         );
         first
             .configure(BackendUrl::loopback_development("http://127.0.0.1:19202").unwrap())
             .unwrap();
         drop(first);
 
-        let restarted =
-            CloudLink::load_encrypted(directory.path().to_path_buf(), "test-agent", encryption);
+        let restarted = CloudLink::load_encrypted(
+            directory.path().to_path_buf(),
+            "test-agent",
+            encryption,
+            true,
+        );
         assert!(restarted.allows_loopback_development());
         assert!(restarted.parse_backend("http://127.0.0.1:19202").is_ok());
         assert!(matches!(
@@ -2589,6 +2670,41 @@ mod unreadable_state_tests {
             LinkStatus::AwaitingEnrollment { base_url }
                 if base_url == "http://127.0.0.1:19202/"
         ));
+    }
+
+    /// The wrong key file, and then the right one back: a link from before the
+    /// encryption works all the time and is encrypted with the right key only.
+    #[test]
+    fn a_plain_link_is_encrypted_only_once_the_key_is_known_to_fit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = state_path(directory.path());
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.token = Some("inst_before_encryption".into());
+        state.save(&path).unwrap();
+        let load = |key: &str, key_is_recorded: bool| {
+            CloudLink::load_encrypted(
+                directory.path().to_path_buf(),
+                "test-agent",
+                Arc::new(temps_core::EncryptionService::new_from_password(key)),
+                key_is_recorded,
+            )
+        };
+        let raw = || std::fs::read_to_string(&path).unwrap();
+
+        let link = load("wrong", false);
+        assert!(!matches!(link.status(), LinkStatus::StateUnreadable { .. }));
+        assert!(raw().contains("inst_before_encryption"));
+
+        let link = load("right", true);
+        assert!(!matches!(link.status(), LinkStatus::StateUnreadable { .. }));
+        assert!(!raw().contains("inst_before_encryption"));
+
+        // An encrypted one is opened with either answer, and never replaced.
+        let encrypted = raw();
+        let link = load("right", false);
+        assert!(!matches!(link.status(), LinkStatus::StateUnreadable { .. }));
+        load("wrong", false);
+        assert_eq!(raw(), encrypted);
     }
 
     #[tokio::test]
@@ -2637,6 +2753,7 @@ mod unreadable_state_tests {
             directory.path().to_path_buf(),
             "test-agent",
             wrong_encryption,
+            true,
         );
 
         assert!(matches!(link.status(), LinkStatus::StateUnreadable { .. }));
@@ -2962,6 +3079,7 @@ mod first_link_enrollment_tests {
         release: Arc<Notify>,
         redeemed: Arc<AtomicUsize>,
         reassignment_support: Arc<Mutex<Vec<bool>>>,
+        notified: Arc<AtomicUsize>,
     }
 
     fn tenant_for(code: &str) -> Uuid {
@@ -2997,6 +3115,17 @@ mod first_link_enrollment_tests {
                         })
                     },
                 ),
+            )
+            .route(
+                "/v1/notifications",
+                post(|State(stub): State<Stub>| async move {
+                    stub.notified.fetch_add(1, Ordering::SeqCst);
+                    Json(ManagedNotificationAccepted {
+                        event_id: Uuid::new_v4(),
+                        queued_deliveries: 1,
+                        duplicate: false,
+                    })
+                }),
             )
             .with_state(stub);
         let listener = match tokio::net::TcpListener::bind::<SocketAddr>(
@@ -3217,5 +3346,56 @@ mod first_link_enrollment_tests {
             "the operator's tenant must survive the delayed unattended response"
         );
         assert!(link.is_linked());
+    }
+
+    /// A notification prepared for one link is not sent over the next: the
+    /// instance may belong to another account by then.
+    #[tokio::test]
+    async fn a_notification_prepared_for_a_replaced_link_is_not_sent() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = configured_link(stub.clone()).await else {
+            return;
+        };
+        link.enroll("first-account").await.expect("first link");
+        link.set_feature_switches(crate::CloudFeatureSwitches {
+            notifications: true,
+            ..Default::default()
+        })
+        .expect("enable notifications");
+        let prepare = |link: &CloudLink| ManagedNotificationRequest {
+            source_notification_id: link
+                .pseudonymize_notification_id("notification-1")
+                .expect("a linked instance has a credential"),
+            title: "Administrator created".into(),
+            message: "A user was given an administrator role".into(),
+            severity: temps_cloud_protocol::ManagedNotificationSeverity::Critical,
+            metadata: Default::default(),
+        };
+        let prepared = prepare(&link);
+        link.send_notification_once("notification-1", &prepared)
+            .await
+            .expect("the link it was prepared for takes it");
+        assert_eq!(stub.notified.load(Ordering::SeqCst), 1);
+
+        link.disconnect().expect("disconnect");
+        link.enroll("second-account").await.expect("second link");
+        link.set_feature_switches(crate::CloudFeatureSwitches {
+            notifications: true,
+            ..Default::default()
+        })
+        .expect("enable notifications");
+        assert_eq!(link.tenant_id(), Some(tenant_for("SECOND-ACCOUNT")));
+
+        let refused = link
+            .send_notification_once("notification-1", &prepared)
+            .await
+            .expect_err("it belongs to the first account");
+        assert!(matches!(refused, CloudError::LinkReplaced), "{refused}");
+        assert_eq!(stub.notified.load(Ordering::SeqCst), 1);
+
+        link.send_notification_once("notification-1", &prepare(&link))
+            .await
+            .expect("one prepared for the new link is sent");
+        assert_eq!(stub.notified.load(Ordering::SeqCst), 2);
     }
 }

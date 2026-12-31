@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { signalFixture } from './ingest-setup.fixture'
 import {
@@ -189,4 +189,59 @@ test('each prompt names the library to prefer over plain HTTP', () => {
     expect(prompt).toContain(expected[feature])
     expect(prompt).toContain('only where no library fits')
   }
+})
+
+describe('analytics prompt and identity mode', () => {
+  const project = { id: 42, name: 'My app', slug: 'my-app' }
+  const prompt = (cookieless: boolean) =>
+    monitoringSetupPrompt(
+      'analytics',
+      project,
+      'https://console.example.com',
+      signalFixture('analytics'),
+      { cookieless }
+    )
+
+  test('a persistent project is told to send stable client ids', () => {
+    expect(prompt(false)).toContain('stable per browser and per tab')
+    expect(prompt(false)).toContain('"visitor_id"')
+  })
+
+  test('a cookieless project is told to store and send no ids', () => {
+    const text = prompt(true)
+    expect(text).toContain('This project is cookieless')
+    expect(text).not.toContain('stable per browser and per tab')
+    // Neither the payloads it is told to send nor the verification curl
+    // carry ids.
+    expect(text).toContain('"event_name":"page_view"')
+    expect(text).not.toContain('visitor_id":')
+    expect(text).not.toContain('session_id":')
+  })
+})
+
+// ADR 109 D3: the server refuses session replay for a cookieless project,
+// and a replay needs an id stored on the device.
+describe('session replay prompt and identity mode', () => {
+  const prompt = (cookieless: boolean) =>
+    monitoringSetupPrompt(
+      'session_replay',
+      project,
+      'https://console.example.com',
+      signalFixture('session_replay'),
+      { cookieless }
+    )
+
+  test('a persistent project gets the replay flow', () => {
+    expect(prompt(false)).toContain('"visitorId"')
+  })
+
+  test('a cookieless project is told not to add replay and where to turn it on', () => {
+    const text = prompt(true)
+    expect(text).toContain('Do not add session replay')
+    expect(text).toContain(
+      'https://console.example.com/projects/my-app/analytics/settings#visitor-identity'
+    )
+    expect(text).not.toContain('visitorId')
+    expect(text).not.toContain('rrweb')
+  })
 })

@@ -46,12 +46,15 @@ Send an email
 | `--subject <subject>` | Email subject | - | No |
 | `--body <body>` | Email body | - | No |
 | `--from <email>` | Sender email address | - | No |
+| `--attach <file>` | File to attach (repeatable; about 7.5 MB in total) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 | `--cc <value>` | CC recipient (repeatable) (repeatable) | - | No |
 | `--bcc <value>` | BCC recipient (repeatable) (repeatable) | - | No |
 | `--reply-to <value>` | Reply-to address | - | No |
 | `--html <value>` | HTML body, sent alongside the text body | - | No |
-| `--headers <json>` | Extra headers as a JSON object, e.g. {"X-Campaign":"spring"} (JSON) | - | No |
+| `--headers <json>` | Extra X-Temps-* headers as a JSON object, e.g. {"X-Temps-Campaign":"spring"} (JSON) | - | No |
+| `--in-reply-to <value>` | Message id of the email this one answers | - | No |
+| `--references <value>` | Message id of the conversation, oldest first (repeatable) | - | No |
 
 ### `emails show`
 

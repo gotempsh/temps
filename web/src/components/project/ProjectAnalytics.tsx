@@ -42,6 +42,16 @@ import {
   rotateAnalyticsIngestKeyMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { useAnalyticsCheck } from './use-analytics-check'
+import { withCookielessTracker } from './analytics-tracker-snippets'
+import { sdkInstallCommand } from '@/lib/cookieless-sdk'
+import { IdentityModeGate } from './IdentityModeGate'
+import { useCookielessTracker } from './use-cookieless-tracker'
+import {
+  sdkFrameworkSetups,
+  type SdkFrameworkId,
+  type SdkFrameworkSetup,
+} from './analytics-framework-setups'
+import { analyticsAiPrompt, analyticsSkillCommand } from './analytics-ai-prompt'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
 import { VisitorGlobePage } from '@/components/analytics/VisitorGlobe'
@@ -1047,6 +1057,7 @@ function renderBaseUrlNote(source: IngestBaseUrlSource, readFailed: boolean) {
 
 function IngestKeySetup({ project }: ProjectAnalyticsProps) {
   const queryClient = useQueryClient()
+  const { cookieless } = useCookielessTracker(project.id)
   const [revokeTarget, setRevokeTarget] =
     React.useState<AnalyticsIngestKey | null>(null)
   // The public address comes from the project's own analytics endpoint, not
@@ -1324,20 +1335,27 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
           <TabsContent value="react" className="space-y-3 pt-3">
             <CodeBlock
               language="bash"
-              code="npm install @temps-sdk/react-analytics"
+              code={sdkInstallCommand(
+                'npm',
+                '@temps-sdk/react-analytics',
+                cookieless
+              )}
               showCopy
             />
             <CodeBlock
               title="layout.tsx"
               language="tsx"
-              code={`import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
+              code={withCookielessTracker(
+                `import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
 
 <TempsAnalyticsProvider
   basePath="${baseUrl}"
   ingestKey="${keySnippetValue}"
 >
   {children}
-</TempsAnalyticsProvider>`}
+</TempsAnalyticsProvider>`,
+                cookieless
+              )}
               showCopy
             />
           </TabsContent>
@@ -1345,12 +1363,15 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
             <CodeBlock
               title="index.html"
               language="html"
-              code={`<script
+              code={withCookielessTracker(
+                `<script
   defer
   data-base-path="${baseUrl}"
   data-ingest-key="${keySnippetValue}"
   src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@latest/dist/temps.min.js">
-</script>`}
+</script>`,
+                cookieless
+              )}
               showCopy
             />
           </TabsContent>
@@ -1418,6 +1439,14 @@ function MarkExternalNotice({ project }: ProjectAnalyticsProps) {
 /** The framework-agnostic option of the analytics setup. */
 const PLAIN_HTTP_OPTION = 'plain-http'
 
+/** A card of the analytics wizard's framework step. */
+type FrameworkOption = Omit<SdkFrameworkSetup, 'id' | 'packageName'> & {
+  id: string
+  /** Not set by the options that install no React SDK. */
+  packageName?: string
+  icon: () => React.JSX.Element
+}
+
 function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   // An app hosted elsewhere sends its data with an ingest key.
   const [selectedFramework, setSelectedFramework] = React.useState(
@@ -1425,22 +1454,13 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   )
   const [selectedPackageManager, setSelectedPackageManager] =
     React.useState('npm')
+  const identity = useCookielessTracker(project.id)
+  const { cookieless } = identity
 
-  // Package manager commands
-  const getInstallCommand = (basePackage: string) => {
-    switch (selectedPackageManager) {
-      case 'npm':
-        return `npm install ${basePackage}`
-      case 'yarn':
-        return `yarn add ${basePackage}`
-      case 'pnpm':
-        return `pnpm add ${basePackage}`
-      case 'bun':
-        return `bun add ${basePackage}`
-      default:
-        return `npm install ${basePackage}`
-    }
-  }
+  // Package manager commands; a cookieless tracker needs a release that
+  // honours the option, so its install is pinned to one.
+  const getInstallCommand = (basePackage: string) =>
+    sdkInstallCommand(selectedPackageManager, basePackage, cookieless)
 
   // Framework icons as inline SVG components
   const NextJsIcon = () => (
@@ -1461,182 +1481,19 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
     </svg>
   )
 
-  const frameworks = [
-    {
-      id: 'nextjs-app',
-      name: 'Next.js',
-      category: 'Next.js',
-      icon: NextJsIcon,
-      description: 'App Router (13+)',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// app/layout.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import type { Metadata } from "next";
-
-export const metadata: Metadata = {
-  title: "Your app",
-  description: "Your app description",
-};
-
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
-  return (
-    <html lang="en">
-      <body>
-        <TempsAnalyticsProvider basePath="/api/_temps">
-          {children}
-        </TempsAnalyticsProvider>
-      </body>
-    </html>
-  );
-}`,
-      envExample: `# .env.local
-TEMPS_API_KEY=your_api_key_here # Get this from your Temps dashboard
-NEXT_PUBLIC_PROJECT_SLUG=${project.slug}
-NEXT_PUBLIC_TEMPS_API_URL=https://your-temps-instance.com`,
-    },
-    {
-      id: 'nextjs-pages',
-      name: 'Next.js',
-      category: 'Next.js',
-      icon: NextJsIcon,
-      description: 'Pages Router',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// pages/_app.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import type { AppProps } from 'next/app';
-
-function MyApp({ Component, pageProps }: AppProps) {
-  return (
-    <TempsAnalyticsProvider basePath="/api/_temps">
-      <Component {...pageProps} />
-    </TempsAnalyticsProvider>
-  );
-}
-
-export default MyApp;`,
-      apiRouteCode: `// pages/api/_temps/[...path].ts
-import type { NextApiRequest, NextApiResponse } from 'next';
-
-export default async function handler(
-  req: NextApiRequest,
-  res: NextApiResponse
-) {
-  if (req.method === 'POST') {
-    // Forward analytics events to Temps API
-    const response = await fetch(\`\${process.env.NEXT_PUBLIC_TEMPS_API_URL}/api/analytics/\${process.env.NEXT_PUBLIC_PROJECT_SLUG}/events\`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': \`Bearer \${process.env.TEMPS_API_KEY}\`,
-      },
-      body: JSON.stringify(req.body),
-    });
-
-    if (!response.ok) {
-      return res.status(response.status).json({ error: 'Failed to send analytics' });
-    }
-
-    return res.status(200).json({ success: true });
+  const SDK_FRAMEWORK_ICONS: Record<SdkFrameworkId, () => React.JSX.Element> = {
+    'nextjs-app': NextJsIcon,
+    'nextjs-pages': NextJsIcon,
+    vite: ViteIcon,
+    react: ReactIcon,
+    remix: ReactIcon,
   }
 
-  if (req.method === 'GET') {
-    return res.status(200).json({ status: 'ok' });
-  }
-
-  return res.status(405).json({ error: 'Method not allowed' });
-}`,
-      envExample: `# .env.local
-TEMPS_API_KEY=your_api_key_here # Get this from your Temps dashboard
-NEXT_PUBLIC_PROJECT_SLUG=${project.slug}
-NEXT_PUBLIC_TEMPS_API_URL=https://your-temps-instance.com`,
-    },
-    {
-      id: 'vite',
-      name: 'Vite',
-      category: 'React',
-      icon: ViteIcon,
-      description: 'React + Vite',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// src/main.tsx
-import React from 'react'
-import ReactDOM from 'react-dom/client'
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics'
-import App from './App'
-
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <TempsAnalyticsProvider>
-      <App />
-    </TempsAnalyticsProvider>
-  </React.StrictMode>,
-)`,
-    },
-    {
-      id: 'react',
-      name: 'React',
-      category: 'React',
-      icon: ReactIcon,
-      description: 'Create React App',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// src/index.tsx
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import App from './App';
-
-const root = ReactDOM.createRoot(
-  document.getElementById('root') as HTMLElement
-);
-
-root.render(
-  <React.StrictMode>
-    <TempsAnalyticsProvider>
-      <App />
-    </TempsAnalyticsProvider>
-  </React.StrictMode>
-);`,
-    },
-    {
-      id: 'remix',
-      name: 'Remix',
-      category: 'React',
-      icon: ReactIcon,
-      description: 'Remix Framework',
-      installCommand: 'npm install @temps-sdk/react-analytics',
-      setupCode: `// app/root.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import {
-  Links,
-  Meta,
-  Outlet,
-  Scripts,
-  ScrollRestoration,
-} from "@remix-run/react";
-
-export default function App() {
-  return (
-    <html lang="en">
-      <head>
-        <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <Meta />
-        <Links />
-      </head>
-      <body>
-        <TempsAnalyticsProvider basePath="/api/_temps">
-          <Outlet />
-          <ScrollRestoration />
-          <Scripts />
-        </TempsAnalyticsProvider>
-      </body>
-    </html>
-  );
-}`,
-    },
+  const frameworks: FrameworkOption[] = [
+    ...sdkFrameworkSetups(project.slug).map((setup) => ({
+      ...setup,
+      icon: SDK_FRAMEWORK_ICONS[setup.id],
+    })),
     {
       id: 'external',
       name: 'Not hosted on Temps',
@@ -1655,129 +1512,24 @@ export default function App() {
     },
   ]
 
-  const selectedFrameworkData =
+  const chosenFramework =
     frameworks.find((f) => f.id === selectedFramework) || frameworks[0]
+  const selectedFrameworkData = {
+    ...chosenFramework,
+    setupCode: withCookielessTracker(chosenFramework.setupCode, cookieless),
+  }
   const isExternal = selectedFramework === 'external'
   const isPlainHttp = selectedFramework === PLAIN_HTTP_OPTION
 
   // Generate AI prompt for coding agents based on the selected framework
-  const getAnalyticsAiPrompt = () => {
-    const fw = selectedFrameworkData
-    return `Add Temps analytics to my ${fw.name}${fw.description ? ` (${fw.description})` : ''} application.
-
-## Using an AI coding CLI? Install the Temps skill
-
-Works with Claude Code, OpenCode, Codex, and any other CLI that supports the skills format. The \`temps\` skill has the canonical, framework-specific instructions and stays up to date.
-
-\`\`\`bash
-# Install the skill (one-time)
-npx skills add https://github.com/gotempsh/temps --skill temps
-
-# Then invoke it in your CLI:
-/temps add analytics
-\`\`\`
-
-If the skill is already installed, just run \`/temps add analytics\` and skip the manual steps below.
-
-## Installation
-
-\`\`\`bash
-${getInstallCommand(fw.packageName || '@temps-sdk/react-analytics')}
-\`\`\`
-
-## Setup
-
-Wrap the app with the TempsAnalyticsProvider. Here is the framework-specific setup:
-
-\`\`\`tsx
-${fw.setupCode}
-\`\`\`
-${fw.envExample ? `\n## Environment Variables\n\n\`\`\`bash\n${fw.envExample}\n\`\`\`` : ''}
-${fw.apiRouteCode ? `\n## API Route (for proxying analytics events)\n\n\`\`\`typescript\n${fw.apiRouteCode}\n\`\`\`` : ''}
-
-## Provider Configuration
-
-The TempsAnalyticsProvider accepts these options:
-
-\`\`\`tsx
-<TempsAnalyticsProvider
-  basePath="/api/_temps"
-  autoTrack={{
-    pageviews: true,       // Auto-track page views
-    pageLeave: true,       // Track time on page
-    speedAnalytics: true,  // Track Web Vitals (LCP, FCP, CLS, TTFB, INP)
-    engagement: true,      // Track engagement
-    engagementInterval: 30000,
-  }}
-  debug={process.env.NODE_ENV === 'development'}
->
-  {children}
-</TempsAnalyticsProvider>
-\`\`\`
-
-## Available Hooks
-
-| Hook | Purpose |
-|------|---------|
-| \`useTrackEvent\` | Track custom events |
-| \`useAnalytics\` | Access analytics context, identify users |
-| \`useScrollVisibility\` | Track element visibility on scroll |
-| \`usePageLeave\` | Track page leave and time on page |
-| \`useEngagementTracking\` | Heartbeat engagement monitoring |
-| \`useSpeedAnalytics\` | Web Vitals (LCP, FCP, CLS, TTFB, INP) |
-| \`useTrackPageview\` | Manual page view tracking |
-
-## Track Custom Events
-
-\`\`\`tsx
-'use client';
-import { useTrackEvent } from '@temps-sdk/react-analytics';
-
-function MyComponent() {
-  const trackEvent = useTrackEvent();
-
-  const handleClick = () => {
-    trackEvent('button_click', {
-      button_id: 'subscribe',
-      plan: 'premium'
-    });
-  };
-
-  return <button onClick={handleClick}>Subscribe</button>;
-}
-\`\`\`
-
-## Identify Users
-
-\`\`\`tsx
-'use client';
-import { useAnalytics } from '@temps-sdk/react-analytics';
-import { useEffect } from 'react';
-
-function UserProfile({ user }) {
-  const { identify } = useAnalytics();
-
-  useEffect(() => {
-    if (user) {
-      identify(user.id, {
-        email: user.email,
-        name: user.name,
-        plan: user.subscription?.plan
-      });
-    }
-  }, [user, identify]);
-
-  return <div>Profile</div>;
-}
-\`\`\`
-
-## Verification
-
-After implementation:
-1. Check browser DevTools Network tab for \`/api/_temps\` requests
-2. Verify events appear in the Temps dashboard
-3. Confirm Web Vitals are being captured`
-  }
+  const getAnalyticsAiPrompt = () =>
+    analyticsAiPrompt({
+      framework: selectedFrameworkData,
+      installCommand: getInstallCommand(
+        selectedFrameworkData.packageName || '@temps-sdk/react-analytics'
+      ),
+      cookieless,
+    })
 
   const [wizardStep, setWizardStep] = React.useState<WizardStepId>('framework')
   const navigate = useNavigate()
@@ -1864,170 +1616,178 @@ After implementation:
 
       {wizardStep === 'install' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between gap-3 rounded-lg border bg-card p-4">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="rounded-md bg-muted p-2">
-                {(selectedFrameworkData?.icon || ReactIcon)()}
-              </div>
-              <div className="min-w-0">
-                <p className="font-medium leading-none">
-                  {selectedFrameworkData.name}
-                </p>
-                {selectedFrameworkData.description && (
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {selectedFrameworkData.description}
+          {/* Every snippet, prompt and command below depends on the saved
+              identity mode; none is built from the cookieless fallback. */}
+          <IdentityModeGate identity={identity}>
+            <div className="flex items-center justify-between gap-3 rounded-lg border bg-card p-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="rounded-md bg-muted p-2">
+                  {(selectedFrameworkData?.icon || ReactIcon)()}
+                </div>
+                <div className="min-w-0">
+                  <p className="font-medium leading-none">
+                    {selectedFrameworkData.name}
                   </p>
-                )}
+                  {selectedFrameworkData.description && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {selectedFrameworkData.description}
+                    </p>
+                  )}
+                </div>
               </div>
+              {/* The plain HTTP view carries its own prompt. */}
+              {!isPlainHttp && !isExternal && (
+                <CopyButton
+                  value={getAnalyticsAiPrompt()}
+                  className="shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium"
+                >
+                  {HAND_OFF_LABEL}
+                </CopyButton>
+              )}
             </div>
-            {/* The plain HTTP view carries its own prompt. */}
-            {!isPlainHttp && !isExternal && (
-              <CopyButton
-                value={getAnalyticsAiPrompt()}
-                className="shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium"
-              >
-                {HAND_OFF_LABEL}
-              </CopyButton>
-            )}
-          </div>
 
-          {isPlainHttp ? (
-            <>
-              <IngestKeySetup project={project} />
-              {/* The key card above already shows the key. */}
-              <PlainHttpSetup
-                project={project}
-                signal="analytics"
-                showCredentialStep={false}
-              />
-              <PlainHttpSetup
-                project={project}
-                signal="session_replay"
-                showCredentialStep={false}
-              />
-            </>
-          ) : isExternal ? (
-            <>
-              {project.hosting !== 'external' && (
-                <MarkExternalNotice project={project} />
-              )}
-              <IngestKeySetup project={project} />
-            </>
-          ) : (
-            <>
-              <div className="rounded-lg border border-primary/30 bg-primary/5 p-4">
-                <div className="flex items-start gap-3">
-                  <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <div className="min-w-0 space-y-2">
-                    <div>
-                      <p className="text-sm font-medium">
-                        Using an AI coding CLI? Run the Temps skill.
-                      </p>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        Works with Claude Code, OpenCode, Codex, and any CLI
-                        that supports skills. The{' '}
-                        <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
-                          temps
-                        </code>{' '}
-                        skill detects your framework and wires analytics for
-                        you.
-                      </p>
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                        1. Install the skill (one-time)
-                      </p>
-                      <CodeBlock
-                        language="bash"
-                        code={`npx skills add https://github.com/gotempsh/temps --skill temps`}
-                        showCopy
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                        2. Invoke it in your CLI
-                      </p>
-                      <CodeBlock
-                        language="bash"
-                        code={`/temps add analytics`}
-                        showCopy
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {selectedFrameworkData.packageName && (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Terminal className="size-4 text-muted-foreground" />
-                    <h3 className="text-sm font-medium">1. Install the SDK</h3>
-                  </div>
-                  <div className="flex gap-1 rounded-lg border border-border bg-muted p-1 w-fit">
-                    {['npm', 'yarn', 'pnpm', 'bun'].map((pm) => {
-                      const isSelected = selectedPackageManager === pm
-                      return (
-                        <button
-                          key={pm}
-                          type="button"
-                          onClick={() => setSelectedPackageManager(pm)}
-                          className={cn(
-                            'rounded-md px-3 py-1 text-xs font-medium transition-colors',
-                            isSelected
-                              ? 'bg-background text-foreground shadow-sm'
-                              : 'text-muted-foreground hover:text-foreground'
-                          )}
-                          aria-pressed={isSelected}
-                        >
-                          {pm}
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <CodeBlock
-                    language="bash"
-                    code={getInstallCommand(selectedFrameworkData.packageName)}
-                    showCopy
-                  />
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <FileCode className="size-4 text-muted-foreground" />
-                  <h3 className="text-sm font-medium">
-                    {selectedFrameworkData.packageName ? '2' : '1'}. Wrap your
-                    app with the provider
-                  </h3>
-                </div>
-                <CodeBlock
-                  language={
-                    selectedFrameworkData.id.includes('next')
-                      ? 'typescript'
-                      : 'javascript'
-                  }
-                  code={selectedFrameworkData.setupCode}
-                  showCopy
+            {isPlainHttp ? (
+              <>
+                <IngestKeySetup project={project} />
+                {/* The key card above already shows the key. */}
+                <PlainHttpSetup
+                  project={project}
+                  signal="analytics"
+                  showCredentialStep={false}
                 />
-              </div>
+                <PlainHttpSetup
+                  project={project}
+                  signal="session_replay"
+                  showCredentialStep={false}
+                />
+              </>
+            ) : isExternal ? (
+              <>
+                {project.hosting !== 'external' && (
+                  <MarkExternalNotice project={project} />
+                )}
+                <IngestKeySetup project={project} />
+              </>
+            ) : (
+              <>
+                <div className="rounded-lg border border-primary/30 bg-primary/5 p-4">
+                  <div className="flex items-start gap-3">
+                    <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
+                    <div className="min-w-0 space-y-2">
+                      <div>
+                        <p className="text-sm font-medium">
+                          Using an AI coding CLI? Run the Temps skill.
+                        </p>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Works with Claude Code, OpenCode, Codex, and any CLI
+                          that supports skills. The{' '}
+                          <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                            temps
+                          </code>{' '}
+                          skill detects your framework and wires analytics for
+                          you.
+                        </p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          1. Install the skill (one-time)
+                        </p>
+                        <CodeBlock
+                          language="bash"
+                          code={`npx skills add https://github.com/gotempsh/temps --skill temps`}
+                          showCopy
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          2. Invoke it in your CLI
+                        </p>
+                        <CodeBlock
+                          language="bash"
+                          code={analyticsSkillCommand(cookieless)}
+                          showCopy
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
 
-              {selectedFrameworkData.envExample && (
+                {selectedFrameworkData.packageName && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-medium">
+                        1. Install the SDK
+                      </h3>
+                    </div>
+                    <div className="flex gap-1 rounded-lg border border-border bg-muted p-1 w-fit">
+                      {['npm', 'yarn', 'pnpm', 'bun'].map((pm) => {
+                        const isSelected = selectedPackageManager === pm
+                        return (
+                          <button
+                            key={pm}
+                            type="button"
+                            onClick={() => setSelectedPackageManager(pm)}
+                            className={cn(
+                              'rounded-md px-3 py-1 text-xs font-medium transition-colors',
+                              isSelected
+                                ? 'bg-background text-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground'
+                            )}
+                            aria-pressed={isSelected}
+                          >
+                            {pm}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <CodeBlock
+                      language="bash"
+                      code={getInstallCommand(
+                        selectedFrameworkData.packageName
+                      )}
+                      showCopy
+                    />
+                  </div>
+                )}
+
                 <div className="space-y-3">
                   <div className="flex items-center gap-2">
                     <FileCode className="size-4 text-muted-foreground" />
                     <h3 className="text-sm font-medium">
-                      3. Environment variables
+                      {selectedFrameworkData.packageName ? '2' : '1'}. Wrap your
+                      app with the provider
                     </h3>
                   </div>
                   <CodeBlock
-                    language="bash"
-                    code={selectedFrameworkData.envExample}
+                    language={
+                      selectedFrameworkData.id.includes('next')
+                        ? 'typescript'
+                        : 'javascript'
+                    }
+                    code={selectedFrameworkData.setupCode}
                     showCopy
                   />
                 </div>
-              )}
-            </>
-          )}
+
+                {selectedFrameworkData.envExample && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <FileCode className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-medium">
+                        3. Environment variables
+                      </h3>
+                    </div>
+                    <CodeBlock
+                      language="bash"
+                      code={selectedFrameworkData.envExample}
+                      showCopy
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </IdentityModeGate>
 
           <div className="flex items-center justify-between gap-3 pt-2">
             <Button variant="ghost" onClick={() => setWizardStep('framework')}>

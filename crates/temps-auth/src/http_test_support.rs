@@ -36,7 +36,59 @@ impl temps_core::AuditLogger for NoopAudit {
     }
 }
 
-struct NoopNotifications;
+/// One audit record as [`RecordingAudit`] saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedAudit {
+    pub operation_type: String,
+    pub user_id: Option<i32>,
+    pub data: serde_json::Value,
+}
+
+/// Keeps every audit record written through it, for tests that assert what
+/// a handler audits.
+#[derive(Default)]
+pub(crate) struct RecordingAudit {
+    events: std::sync::Mutex<Vec<RecordedAudit>>,
+}
+
+impl RecordingAudit {
+    pub(crate) fn events(&self) -> Vec<RecordedAudit> {
+        self.events
+            .lock()
+            .expect("recorded audit mutex is not poisoned")
+            .clone()
+    }
+
+    /// Each recorded operation type with its serialized payload, in order.
+    pub(crate) fn payloads(&self) -> Vec<(String, serde_json::Value)> {
+        let events = self.events().into_iter();
+        events
+            .map(|event| (event.operation_type, event.data))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for RecordingAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::audit::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        let data = serde_json::from_str(&operation.serialize()?)
+            .expect("audit operation serializes to valid JSON");
+        self.events
+            .lock()
+            .expect("recorded audit mutex is not poisoned")
+            .push(RecordedAudit {
+                operation_type: operation.operation_type(),
+                user_id: operation.user_id(),
+                data,
+            });
+        Ok(())
+    }
+}
+
+pub(crate) struct NoopNotifications;
 
 #[async_trait::async_trait]
 impl temps_core::notifications::NotificationService for NoopNotifications {
@@ -59,18 +111,150 @@ impl temps_core::notifications::NotificationService for NoopNotifications {
     }
 }
 
+/// A notification service that sends nothing.
+pub(crate) fn notifications() -> temps_core::notifications::DynNotificationService {
+    Arc::new(NoopNotifications)
+}
+
+/// An email provider that keeps what it was given to send.
+#[derive(Default)]
+pub(crate) struct RecordingEmails {
+    sent: std::sync::Mutex<Vec<temps_core::notifications::EmailMessage>>,
+}
+
+impl RecordingEmails {
+    pub(crate) fn sent(&self) -> Vec<temps_core::notifications::EmailMessage> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl temps_core::notifications::NotificationService for RecordingEmails {
+    async fn send_email(
+        &self,
+        message: temps_core::notifications::EmailMessage,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        self.sent.lock().unwrap().push(message);
+        Ok(())
+    }
+
+    async fn send_transactional_email(
+        &self,
+        message: temps_core::notifications::EmailMessage,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        self.send_email(message).await
+    }
+
+    async fn send_notification(
+        &self,
+        _notification: temps_core::notifications::NotificationData,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        Ok(())
+    }
+
+    async fn is_configured(&self) -> Result<bool, temps_core::notifications::NotificationError> {
+        Ok(true)
+    }
+
+    async fn is_email_provider_configured(
+        &self,
+    ) -> Result<bool, temps_core::notifications::NotificationError> {
+        Ok(true)
+    }
+}
+
 /// Auth state over `db` with no-op audit, notification and telemetry sinks.
 pub(crate) fn auth_state(db: Arc<DatabaseConnection>) -> Arc<AuthState> {
+    auth_state_with_audit(db, Arc::new(NoopAudit))
+}
+
+/// [`auth_state`] that sends mail through `notifications`.
+pub(crate) fn auth_state_with_notifications(
+    db: Arc<DatabaseConnection>,
+    notifications: temps_core::notifications::DynNotificationService,
+) -> Arc<AuthState> {
+    auth_state_with(db, Arc::new(NoopAudit), notifications)
+}
+
+/// [`auth_state`] whose audit records are kept in `audit`.
+pub(crate) fn recording_auth_state(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<RecordingAudit>,
+) -> Arc<AuthState> {
+    auth_state_with_audit(db, audit)
+}
+
+/// [`auth_state`] writing its audit rows to `audit`.
+pub(crate) fn auth_state_with_audit(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<dyn temps_core::AuditLogger>,
+) -> Arc<AuthState> {
+    auth_state_with(db, audit, Arc::new(NoopNotifications))
+}
+
+/// [`auth_state_with_audit`] sending its email through `notifications`.
+pub(crate) fn auth_state_with(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<dyn temps_core::AuditLogger>,
+    notifications: temps_core::notifications::DynNotificationService,
+) -> Arc<AuthState> {
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+        "auth-http-test",
+    ));
     Arc::new(AuthState::new(
-        db,
-        Arc::new(NoopAudit),
-        Arc::new(temps_core::EncryptionService::new_from_password(
-            "auth-http-test",
-        )),
+        db.clone(),
+        audit,
+        encryption.clone(),
         Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])),
-        Arc::new(NoopNotifications),
+        notifications,
         Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+        oidc_service(db, encryption),
     ))
+}
+
+pub(crate) fn oidc_service(
+    db: Arc<DatabaseConnection>,
+    encryption: Arc<temps_core::EncryptionService>,
+) -> Arc<crate::oidc_service::OidcService> {
+    let users = Arc::new(crate::UserService::new(db.clone(), encryption.clone()));
+    Arc::new(crate::oidc_service::OidcService::new(db, encryption, users))
+}
+
+/// A key an identity provider signs its tokens with.
+pub(crate) fn rsa_key(kid: &str) -> openidconnect::core::CoreRsaPrivateSigningKey {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
+    let pem = private
+        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+        .expect("pem");
+    openidconnect::core::CoreRsaPrivateSigningKey::from_pem(
+        &pem,
+        Some(openidconnect::JsonWebKeyId::new(kid.to_string())),
+    )
+    .expect("signing key")
+}
+
+/// `claims` as a token signed with `key`.
+pub(crate) fn jwt(
+    key: &openidconnect::core::CoreRsaPrivateSigningKey,
+    header: serde_json::Value,
+    claims: &serde_json::Value,
+) -> String {
+    use base64::Engine;
+    use openidconnect::PrivateSigningKey;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let input = format!(
+        "{}.{}",
+        engine.encode(serde_json::to_vec(&header).unwrap()),
+        engine.encode(serde_json::to_vec(claims).unwrap())
+    );
+    let signature = key
+        .sign(
+            &openidconnect::core::CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            input.as_bytes(),
+        )
+        .expect("sign");
+    format!("{input}.{}", engine.encode(signature))
 }
 
 pub(crate) async fn insert_request_metadata(request: Request<Body>, next: Next) -> Response {

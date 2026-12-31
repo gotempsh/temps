@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { AuditLogIpInfo, AuditLogUserInfo } from '@/api/client'
+import { isContainerAccess } from '@/lib/container-access-audit'
 import { vaultAuditLabel } from '@/lib/vault-audit'
 import { TERMS } from '@/lib/terminology'
 import {
@@ -90,8 +91,10 @@ export function categorize(op: string): Category {
     op === 'PERMISSION_DENIED'
   )
     return 'auth'
+  if (op === 'ADMIN_MFA_RESET') return 'mfa'
+  if (op === 'ADMIN_PASSWORD_RESET') return 'user'
   if (op.startsWith('USER_') || op.startsWith('ROLE_')) return 'user'
-  if (op.startsWith('MFA_')) return 'mfa'
+  if (op.startsWith('MFA_') || op.startsWith('SECOND_FACTOR_')) return 'mfa'
   if (
     op.startsWith('DEPLOYMENT_') ||
     op.startsWith('DEPLOY_FROM_') ||
@@ -99,7 +102,7 @@ export function categorize(op: string): Category {
     op.startsWith('EXTERNAL_IMAGE_')
   )
     return 'deployment'
-  if (op === 'CONTAINER_ACTION') return 'container'
+  if (op === 'CONTAINER_ACTION' || isContainerAccess(op)) return 'container'
   if (op.startsWith('WORKSPACE_')) return 'workspace'
   // Project groups are the console's "Projects"; checked before the broader
   // PROJECT_ prefix, which covers single services.
@@ -118,7 +121,8 @@ export function categorize(op: string): Category {
   if (
     op.startsWith('S3_SOURCE_') ||
     op.startsWith('BACKUP_') ||
-    op === 'BACKUP_RUN'
+    op === 'BACKUP_RUN' ||
+    op === 'CONTROL_PLANE_RESTORE_RUN'
   )
     return 'backup'
   if (op.startsWith('PIPELINE_')) return 'pipeline'
@@ -140,7 +144,15 @@ export function categorize(op: string): Category {
     op === 'JOIN_TOKEN_GENERATED' ||
     op === 'JOIN_TOKEN_REVOKED' ||
     op === 'LOGS_PURGED' ||
-    op === 'AUDIT_LOG_EXPORTED'
+    op === 'AUDIT_LOG_EXPORTED' ||
+    op === 'API_KEY_CREATED' ||
+    op === 'DNS_PROVIDER_CREATED' ||
+    op === 'GIT_PROVIDER_CREATED' ||
+    op.startsWith('GIT_CONNECTION_') ||
+    op === 'CLUSTER_COMPUTE_POOL_CHANGED' ||
+    op === 'WIREGUARD_MESH_ENABLED' ||
+    op === 'CONTROL_PLANE_NETWORK_CONFIGURED' ||
+    op === 'STATELESS_CONTROL_PLANE_BOUND'
   )
     return 'platform'
   return 'other'

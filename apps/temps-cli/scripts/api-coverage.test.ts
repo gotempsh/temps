@@ -307,3 +307,38 @@ describe('repository', () => {
     expect(text).toBe(formatAllowlist(readAllowlist(path)))
   })
 })
+
+// Here because this file runs on every pull request without an install, which
+// is all the generated package needs too.
+describe('@temps-sdk/api', () => {
+  const packageDir = resolve(CLI_ROOT, '../../packages/api')
+
+  test('ingestLogs sends OTLP logs, not newline-delimited JSON', async () => {
+    const api = await import(resolve(packageDir, 'src/index.ts'))
+    const { createClient } = await import(resolve(packageDir, 'src/client/index.ts'))
+    const sent: string[] = []
+    const client = createClient({
+      baseUrl: 'https://temps.example.test/api',
+      fetch: async (request: Request) => {
+        sent.push(`${request.method} ${new URL(request.url).pathname} ${request.headers.get('content-type')}`)
+        return new Response(null, { status: 204 })
+      },
+    })
+
+    await api.ingestLogs({ client, body: 'payload' })
+
+    expect(sent).toEqual(['POST /api/otel/v1/logs application/x-protobuf'])
+  })
+
+  test('operations the default client cannot call are left out', async () => {
+    const source = await Bun.file(resolve(packageDir, 'src/sdk.gen.ts')).text()
+    // This package is formatted with double quotes, the CLI's client with single ones.
+    const functions = sdkFunctionsByOperation(source.replaceAll(/url: "([^"]+)"/g, "url: '$1'"))
+
+    expect(functions.get('DELETE /domains/by-id/{}')).toEqual(['deleteDomainById'])
+    // Would quote the whole batch as one JSON string.
+    expect(functions.get('POST /logs/ingest')).toBeUndefined()
+    // Would buffer a streamed reply and type it as a whole message.
+    expect(functions.get('POST /ai/v1/messages')).toBeUndefined()
+  })
+})

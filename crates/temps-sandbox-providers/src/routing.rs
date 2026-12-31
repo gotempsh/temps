@@ -437,6 +437,15 @@ impl SandboxProvider for RoutingSandboxProvider {
             .unwrap_or_default()
     }
 
+    async fn default_image(
+        &self,
+        config: &super::SandboxCreateConfig,
+    ) -> Result<Option<super::DefaultImage>, AgentError> {
+        self.get(config.backend.unwrap_or(self.default))?
+            .default_image(config)
+            .await
+    }
+
     fn temps_api_url(&self, config: &super::SandboxCreateConfig) -> Option<String> {
         self.get(config.backend.unwrap_or(self.default))
             .ok()

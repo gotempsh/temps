@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use temps_core::{public_hostname::PublicHostnameStrategy, DockerHandle};
+use temps_image_pins::PinnedImage;
 use temps_import_types::sanitize_slug;
 use temps_import_types::{CreatedResource, DomainAction, ImportPlan, ServiceAction, StepResult};
 use temps_projects::services::CustomDomainService;
@@ -82,6 +83,11 @@ pub struct CreatedServiceRecord {
     pub source_url: Option<String>,
 }
 
+/// How an error names a service a failed import leaves behind.
+pub(super) fn describe_kept(service: &ExternalServiceInfo, reason: &str) -> String {
+    format!("'{}' (id {}; {reason})", service.name, service.id)
+}
+
 /// Executes the platform-generic parts of an import plan.
 pub struct ResourceExecutor {
     external_services: Arc<ExternalServiceManager>,
@@ -103,6 +109,11 @@ impl ResourceExecutor {
             custom_domains,
             docker,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn external_services(&self) -> &ExternalServiceManager {
+        &self.external_services
     }
 
     /// Map a plan's service type string to a temps [`ServiceType`].
@@ -282,6 +293,32 @@ impl ResourceExecutor {
         (steps, created, resources)
     }
 
+    /// Remove services [`Self::create_services`] created, with their containers
+    /// and volumes, after the import they were for failed. Nothing has been
+    /// copied into them by then. Returns the ones still there, each with the
+    /// reason: one a project was linked to meanwhile is refused, not removed.
+    pub async fn remove_services(&self, created: &[CreatedServiceRecord]) -> Vec<String> {
+        let mut left = Vec::new();
+        for service in created {
+            let info = &service.info;
+            match self.external_services.delete_service(info.id).await {
+                Ok(_) => info!(
+                    service_id = info.id,
+                    "Removed managed service '{}': the import it was created for failed", info.name
+                ),
+                Err(e) => {
+                    warn!(
+                        service_id = info.id,
+                        error = %e,
+                        "Could not remove managed service '{}' of a failed import", info.name
+                    );
+                    left.push(describe_kept(info, &e.to_string()));
+                }
+            }
+        }
+        left
+    }
+
     /// Build a locally reachable, correctly encoded connection URL for a
     /// created service. `get_local_address` yields only `host:port`; the
     /// credentials come from the service's (decrypted) config parameters.
@@ -395,7 +432,7 @@ impl ResourceExecutor {
         };
 
         match self
-            .run_transfer_container(&image, &command, source_url, local_url)
+            .run_transfer_container(image, &command, source_url, local_url)
             .await
         {
             Ok(()) => {
@@ -434,7 +471,7 @@ impl ResourceExecutor {
     /// Run a one-off transfer container: `<command>` with SRC/DST env vars.
     async fn run_transfer_container(
         &self,
-        image: &str,
+        image: &PinnedImage,
         command: &str,
         source_url: &str,
         local_url: &str,
@@ -452,12 +489,12 @@ impl ResourceExecutor {
             .map_err(|e| format!("data transfer requires a local Docker daemon: {}", e))?;
 
         // Ensure the image exists (no-op when already pulled)
-        temps_docker_util::pull_image(&docker, temps_docker_util::PullSpec::new(image))
+        let image = temps_image_pins::ready(&docker, image, None)
             .await
             .map_err(|e| {
                 format!(
                     "failed to pull transfer image '{}': {}",
-                    image,
+                    image.reference,
                     e.cause_text()
                 )
             })?;
@@ -772,21 +809,21 @@ fn percent_encode_userinfo(raw: &str) -> String {
 
 /// Image + shell command per service type for the one-off data transfer.
 /// The command reads `$SRC` (source platform URL) and `$DST` (new local URL).
-fn dump_restore_command(plan_type: &str) -> Option<(String, String)> {
+fn dump_restore_command(plan_type: &str) -> Option<(&'static PinnedImage, String)> {
     // Each command first waits for the freshly created managed service to
     // accept connections — the database container may still be initializing
     // when the transfer starts — then runs the dump/restore.
     match plan_type {
         "postgres" | "postgresql" => Some((
-            "postgres:16-alpine".to_string(),
+            &temps_image_pins::POSTGRES_16_ALPINE,
             "for i in $(seq 1 45); do pg_isready -d \"$DST\" >/dev/null 2>&1 && break; sleep 2; done; pg_dump --no-owner --no-privileges \"$SRC\" | psql \"$DST\"".to_string(),
         )),
         "mysql" | "mariadb" => Some((
-            "mariadb:11".to_string(),
+            &temps_image_pins::MARIADB_11,
             "for i in $(seq 1 45); do mariadb --skip-ssl \"--uri=$DST\" -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 2; done; mariadb-dump --skip-ssl \"--uri=$SRC\" | mariadb \"--uri=$DST\"".to_string(),
         )),
         "mongodb" | "mongo" => Some((
-            "mongo:7".to_string(),
+            &temps_image_pins::MONGO_7_0,
             "for i in $(seq 1 45); do mongosh \"$DST\" --quiet --eval 'db.runCommand({ping:1})' >/dev/null 2>&1 && break; sleep 2; done; mongodump --uri=\"$SRC\" --archive | mongorestore --uri=\"$DST\" --archive"
                 .to_string(),
         )),

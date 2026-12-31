@@ -99,6 +99,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // (the *_value reveal endpoints are intentionally excluded)
     "get_environments",
     "get_environment",
+    // Whether this server's host policy refuses container exec whatever the
+    // environment's setting says (ADR-135), EnvironmentsRead: a boolean and
+    // the reason, no machine list and no secrets.
+    "get_container_exec_availability",
     "get_environment_domains",
     "get_environment_crons",
     // Where a Compose stack lives, drift and a pending move: node ids
@@ -178,6 +182,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // discover and manage providers without receiving reusable secrets.
     "list_notification_providers",
     "get_notification_provider",
+    // Which provider sends password reset mail: names and on/off states only.
+    "get_account_email_setup",
     "list_notification_routes",
     "get_notification_route",
     // ── Service inventory / status / health / types (NOT params/env) ──
@@ -188,6 +194,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // database in order to link or inspect it.
     "list_services",
     "get_service_health_status",
+    // Whether the service's WAL archiving alarms would reach anyone: booleans,
+    // a reason and a console path. No destination or credential is returned.
+    "getWalAlarmCoverage",
     "list_service_health_statuses",
     "get_service_stats",
     "get_service_runtime",
@@ -328,6 +337,14 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Audit trail ──
     "list_audit_logs",
     "get_audit_log",
+    // ── Second-person approvals (ADR-136) ──
+    // What waits for approval, a summary and non-secret details; the handler
+    // opens neither the held request nor its sealed details for the
+    // assistant (`AiToolCall`). Deciding stays a person's (excluded).
+    "get_approvals_status",
+    "get_approval_settings",
+    "list_approval_requests",
+    "get_approval_request",
     // ── Analytics (the user's own traffic data) ──
     "get_general_stats",
     "get_visitor_stats",
@@ -767,6 +784,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // The running release tag and build string, so the assistant can say
     // which version answers. No secrets.
     "get_platform_version",
+    // The database and helper images this release runs, by digest. Public
+    // image names, no secrets.
+    "list_release_images",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason
@@ -778,6 +798,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // disk, Docker, who holds ports 80/443, its addresses and Tailscale
     // status. Hardware and network facts only, no secrets.
     "get_host_facts",
+    // Which roles run on which machines, and whether workloads share a
+    // machine with the installation key (ADR-134). It names where the key
+    // was read from, never the key, a path or the database URL.
+    "get_topology",
     // The first-run record: which welcome steps are done or left for later
     // and the default way projects are reached. No secrets.
     "get_onboarding",
@@ -802,6 +826,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // before responding — the actual provider API key is replaced with "***".
     "get_dns_provider",
     "list_dns_providers",
+    // Registry logins: `password` has no field in the response, only
+    // `has_password`.
+    "get_registry_login",
+    "list_registry_logins",
     // Cloudflare Access tokens (ADR 065 D9): the token is never returned,
     // `api_token` is always "***".
     "list_access_providers",
@@ -905,6 +933,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Deployment tokens (masked prefix only) ──
     // `DeploymentTokenResponse` exposes only `token_prefix` (first few chars),
     // not the full token — same masking class as `get_api_key` (already listed).
+    "get_deployment_api_access",
     "get_deployment_token",
     "list_deployment_tokens",
     // ── Backup metadata ──
@@ -1083,9 +1112,17 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_dns_queries",
     "dns_traffic",
     "NodeCapabilityGet",
+    // Which nodes are reached without mutual TLS and whether the shared join
+    // token is still accepted (ADR-020 rollout phase B): node names, booleans
+    // and setting names, never the token or its hash. SettingsRead.
+    "NodeTransportStatusGet",
     "NodeDockerDiskUsageGet",
+    "list_uploaded_image_names",
     "admin_list_nodes",
     "admin_get_node",
+    // What each machine's host policy file refuses (ADR-135), SettingsRead:
+    // capability and Compose check names and machine names, no secrets.
+    "get_host_policy",
     "admin_list_node_containers",
     "admin_drain_status",
     "admin_get_node_public_ingress_settings",
@@ -1096,12 +1133,20 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_feature_maturity",
     "get_geo_database_status",
     "get_telemetry_settings",
+    // Every address Temps contacts itself, why, and what stops it: a
+    // declared list, no credential.
+    "get_outbound_connections",
+    // Names of rules nothing enforces; what they say is not in it.
+    "get_unenforced_rules",
     "get_cloud_ai_capability",
     "get_cloud_capability",
     "get_cloud_status",
     // Databases and notifications
     "get_query_container_info",
     "get_notification_delivery_coverage",
+    // Which security notifications are on and whether they reach anyone; no
+    // secret in the response.
+    "get_security_notifications",
     // ── Workload plane (ADR-055): placement, volumes, node resources,
     //    workload modes and network policy, read only ──
     "admin_environment_pinning_recommendation",
@@ -1114,6 +1159,13 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "admin_get_node_build_limits",
     "admin_list_environment_volumes",
     "get_effective_policy",
+    // The same answer for one environment, for a caller with access to its
+    // project (EnvironmentsRead, narrowed to the project): profile, rules and
+    // whether the nodes it runs on enforce them. No credential.
+    "get_environment_network_policy",
+    // The egress profile new environments start with and whether every node
+    // enforces it. SettingsRead; no credential.
+    "get_network_policy_settings",
     // Which projects may call a project's internal addresses (ADR 101):
     // project and environment ids, names and a description, no credential.
     // ProjectsRead on the project, narrowed to it.
@@ -1136,6 +1188,19 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // The image an environment follows in a registry and how its last scan
+    // went (ADR-140): repository, policy, the tag and digest it resolved, and
+    // the registry's error when a scan failed. No credential is in it.
+    // Changing what is followed is withheld (see `EXCLUDED`).
+    "get_image_source",
+    // How an environment's containers receive credential-like variables
+    // (ADR-137): the mode, whether files can be selected and why not. A
+    // setting, never a variable's name or value. Changing it is withheld
+    // (see `EXCLUDED`).
+    "get_environment_credential_delivery",
+    // The same records grouped by destination, instance administrators only.
+    // Applying a proposal is withheld (see `EXCLUDED`).
+    "get_egress_proposal",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",
@@ -1240,6 +1305,10 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // runs it, never a permission mode, and the handler still requires an
     // instance administrator. Narrowing back is an ordinary confirmed write.
     "update_container_security",
+    // Loosening it needs the owner's confirmation, as above.
+    "update_read_only_root",
+    // Accepting images that run as root again needs it too.
+    "update_refuse_root_images",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──
@@ -1582,13 +1651,19 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // Transactional email providers (SES, Scaleway, SMTP): every credential
     // is a `SecretString` taken through a secret slot; the handlers need
     // `email_providers:create` / `email_providers:write`, mask credentials in
-    // responses and audit the write.
+    // responses and audit the write. Changing how an SMTP provider connects
+    // also needs an instance administrator.
     "create_email_provider",
     "update_email_provider",
+    // Sender domains, `email_domains:create` / `:write` on the instance.
+    // Importing or verifying one on an SMTP provider, which cannot check who
+    // controls it, also needs an instance administrator.
     "create_email_domain",
     "import_email_domain",
-    "setup_dns",
     "verify_domain",
+    // `email_domains:write` and `dns_providers:write`: it publishes the
+    // domain's records through a DNS provider, and audits what it created.
+    "setup_dns",
     // A project's own sender domain: a domain name and a provider id, no
     // credential. The handlers need `email_domains:create` / `:write` on that
     // project and audit the write, as the instance routes above do.
@@ -1596,13 +1671,18 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "verify_project_email_domain",
     "authorize_email_domain_project",
     "revoke_email_domain_project",
+    // A test email through a provider, and SES event tracking set up in the
+    // provider's AWS account: `email_providers:write` and an instance
+    // administrator.
     "test_provider",
     "setup_email_tracking",
-    // Receiving email: routing an address to a project, and a round-trip
-    // test that sends one probe message to the domain's own address.
-    // EmailDomainsCreate / EmailDomainsWrite on the instance.
+    // Receiving email: routing an address to a project needs
+    // `email_domains:write`, access to that project, and either a link from
+    // the domain to it or an instance administrator.
     "create_inbound_address",
     "update_inbound_address",
+    // A round-trip test sends one probe message to the domain's own address:
+    // `email_domains:write` and an instance administrator.
     "start_round_trip",
     // Alerting, checks and notifications
     "bulkUpdateProjectAlarms",
@@ -1768,6 +1848,7 @@ pub const AI_READ_SAFE_POSTS: &[&str] = &[
     // The receiving-setup plan: lists the AWS changes setup would make,
     // its blockers and the IAM policy. Reads AWS and the database, changes
     // and stores nothing; a POST only because it takes the domain and URL.
+    // Needs `email_domains:create` and an instance administrator.
     "plan_inbound_setup",
     // Backtest a metric-alert detector over historical data: replays the
     // metric against the band the evaluator would use and returns which
@@ -2036,6 +2117,7 @@ mod tests {
             "reveal_service_parameter",
             "reveal_service_environment_variables",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_resolved_environment_variable_value",
             "get_container_environment_variable",
             "get_service_environment_variable",

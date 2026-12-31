@@ -1331,9 +1331,10 @@ async fn execute_plan(
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| context.main_branch.clone());
 
-    let create_project_request = temps_projects::services::types::CreateProjectRequest {
+    let request = temps_projects::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: context.project_name.clone(),
         expected_slug: None,
         repo_name,
@@ -1383,7 +1384,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_imported_project(create_project_request, context.start_application)
+        .create_imported_project(request, context.start_application, context.user_id)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 

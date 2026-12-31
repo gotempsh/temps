@@ -12,7 +12,7 @@ use sea_orm::{sea_query::Expr, ColumnTrait, EntityTrait, QueryFilter};
 use temps_entities::{email_domains, projects};
 use tracing::{error, info};
 
-use super::{CreateDomainRequest, DomainService, DomainWithDnsRecords};
+use super::{CreateDomainRequest, DomainAuthority, DomainService, DomainWithDnsRecords};
 use crate::errors::EmailError;
 use crate::services::validation::is_valid_domain_name;
 
@@ -145,7 +145,7 @@ impl DomainService {
                 provider_type: provider_type.to_string(),
             });
         }
-        self.verify(domain_id).await
+        self.verify(domain_id, DomainAuthority::Member).await
     }
 
     async fn only_active_provider_id(
@@ -436,7 +436,10 @@ mod tests {
         );
 
         // An administrator's verification is unchanged.
-        let verified = service.verify(owned.domain.id).await.unwrap();
+        let verified = service
+            .verify(owned.domain.id, DomainAuthority::InstanceAdmin)
+            .await
+            .unwrap();
         assert_eq!(verified.domain.status, "verified");
     }
 

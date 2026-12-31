@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, info, warn};
 
+use super::addition::{conflict, plan_addition, RecordAddition};
 use super::credentials::Route53Credentials;
 use super::traits::{
     decode_txt_presentation, dns_names_equal, encode_txt_presentation, truncate_error_body,
@@ -271,6 +272,10 @@ struct ResourceRecordSet {
     name: String,
     #[serde(rename = "Type")]
     record_type: String,
+    /// Set on the record sets of a routing policy (weighted, latency,
+    /// geolocation, failover, ...).
+    #[serde(rename = "SetIdentifier")]
+    set_identifier: Option<String>,
     #[serde(rename = "TTL")]
     ttl: Option<u32>,
     #[serde(rename = "ResourceRecords")]
@@ -439,16 +444,23 @@ impl Route53Provider {
 
         debug!("Route53 API request: {} {}", method, path);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| DnsError::ApiError(format!("Route 53 API {method} {path} failed: {e}")))?;
+        let response = request.send().await.map_err(|e| {
+            DnsError::send_failed(
+                method != Method::GET,
+                &e,
+                format!("Route 53 API {method} {path} failed: {e}"),
+            )
+        })?;
 
         let status = response.status();
-        let response_body = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read Route 53 API response for {method} {path} (HTTP {status}): {e}"
-            ))
+        let response_body = response.text().await.or_else(|e| {
+            DnsError::unread_body(
+                method != Method::GET,
+                status,
+                format!(
+                    "Failed to read Route 53 API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
 
         Ok((status, response_body))
@@ -456,10 +468,14 @@ impl Route53Provider {
 
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &Method, path: &str, status: StatusCode, body: &str) -> DnsError {
-        DnsError::ApiError(format!(
-            "Route 53 API returned status {status} for {method} {path}: {}",
-            truncate_error_body(body)
-        ))
+        DnsError::failed_status(
+            *method != Method::GET,
+            status,
+            format!(
+                "Route 53 API returned status {status} for {method} {path}: {}",
+                truncate_error_body(body)
+            ),
+        )
     }
 
     /// Make a signed request to Route 53 API
@@ -747,6 +763,37 @@ impl Route53Provider {
                 })
             })
             .collect()
+    }
+
+    /// Every value of a record set read at (`name`, `record_type`), or a
+    /// conflict when temps cannot represent all of them (an alias record set,
+    /// or a value that does not parse).
+    fn readable_values(
+        record_set: &ResourceRecordSet,
+        zone_name: &str,
+        domain: &str,
+        name: &str,
+        record_type: DnsRecordType,
+    ) -> Result<Vec<DnsRecord>, DnsError> {
+        let values = record_set
+            .resource_records
+            .as_ref()
+            .map_or(0, |wrapper| wrapper.resource_record.len());
+        let converted = Self::convert_record(record_set, zone_name);
+        if values > 0 && converted.len() == values {
+            return Ok(converted);
+        }
+        let reason = match record_set
+            .alias_target
+            .as_ref()
+            .and_then(|alias| alias.dns_name.as_deref())
+        {
+            Some(target) => format!(
+                "Route 53 has an alias record set at this name and type (to {target}); temps cannot read its value, so it will not manage it"
+            ),
+            None => "Route 53 has a record set at this name and type whose values temps cannot read, so it will not manage it".to_string(),
+        };
+        Err(conflict(domain, name, record_type, reason))
     }
 
     /// Parse record value into DnsRecordContent
@@ -1048,30 +1095,13 @@ impl DnsProvider for Route53Provider {
 
         let mut records = Vec::new();
         for record_set in self.exact_record_sets(&zone, &fqdn, record_type).await? {
-            let values = record_set
-                .resource_records
-                .as_ref()
-                .map_or(0, |wrapper| wrapper.resource_record.len());
-            let converted = Self::convert_record(&record_set, &zone.name);
-            if values == 0 || converted.len() != values {
-                let reason = match record_set
-                    .alias_target
-                    .as_ref()
-                    .and_then(|alias| alias.dns_name.as_deref())
-                {
-                    Some(target) => format!(
-                        "Route 53 has an alias record set at this name and type (to {target}); temps cannot read its value, so it will not manage it"
-                    ),
-                    None => "Route 53 has a record set at this name and type whose values temps cannot read, so it will not manage it".to_string(),
-                };
-                return Err(DnsError::RecordConflict {
-                    domain: domain.to_string(),
-                    name: name.to_string(),
-                    record_type: record_type.to_string(),
-                    reason,
-                });
-            }
-            records.extend(converted);
+            records.extend(Self::readable_values(
+                &record_set,
+                &zone.name,
+                domain,
+                name,
+                record_type,
+            )?);
         }
         Ok(records)
     }
@@ -1154,6 +1184,128 @@ impl DnsProvider for Route53Provider {
             proxied: false,
             metadata: HashMap::new(),
         })
+    }
+
+    /// Route 53 stores the values of a (name, type) as one record set, so a
+    /// value is added by swapping the set for one that also has it: a DELETE
+    /// of exactly what was read and a CREATE with every value of it, verbatim,
+    /// plus the new one. Route 53 applies the batch as a whole or not at all,
+    /// and refuses the DELETE when the set is no longer what was read, so no
+    /// value written in between is lost.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        let record_type = request.content.record_type();
+        let zone = self.resolve_zone(domain).await?;
+        let fqdn = Self::build_fqdn(request.name.trim_end_matches('.'), &zone.name);
+        let mut record_sets = self.exact_record_sets(&zone, &fqdn, record_type).await?;
+        // Which of these answers depends on who asks, so a value in one of
+        // them is not in place, and none can be added to for every resolver.
+        if record_sets.len() > 1 || record_sets.iter().any(|set| set.set_identifier.is_some()) {
+            return Err(conflict(
+                domain,
+                &request.name,
+                record_type,
+                format!(
+                    "Route 53 answers this name and type through a routing policy, which gives different resolvers different values, so nothing was changed. Replace it in Route 53 with one simple record that also holds {}",
+                    request.content.to_value_string()
+                ),
+            ));
+        }
+
+        let mut existing = Vec::new();
+        for record_set in &record_sets {
+            existing.extend(Self::readable_values(
+                record_set,
+                &zone.name,
+                domain,
+                &request.name,
+                record_type,
+            )?);
+        }
+        if let Some(record) = plan_addition(domain, &existing, &request)? {
+            return Ok(RecordAddition::AlreadyPresent(record));
+        }
+        let (Some(current), Some(first)) = (record_sets.pop(), existing.into_iter().next()) else {
+            return self
+                .create_record(domain, request)
+                .await
+                .map(RecordAddition::Added);
+        };
+        let refused = |detail: &str| {
+            conflict(
+                domain,
+                &request.name,
+                record_type,
+                format!("Route 53 already has values at this name and type, and {detail}, so nothing was changed. Retry, or add the value in Route 53"),
+            )
+        };
+
+        let old_values: Vec<String> = current
+            .resource_records
+            .into_iter()
+            .flat_map(|wrapper| wrapper.resource_record)
+            .map(|record| record.value)
+            .collect();
+        let mut new_values = old_values.clone();
+        new_values.push(Self::format_record_value(&request.content));
+        let change = |action: &str, values: Vec<String>| Change {
+            action: action.to_string(),
+            resource_record_set: ChangeResourceRecordSet {
+                name: fqdn.clone(),
+                record_type: record_type.to_string(),
+                ttl: first.ttl,
+                resource_records: ChangeResourceRecords {
+                    resource_record: values
+                        .into_iter()
+                        .map(|value| ChangeResourceRecord { value })
+                        .collect(),
+                },
+            },
+        };
+        let body = quick_xml::se::to_string(&ChangeResourceRecordSetsRequest {
+            change_batch: ChangeBatch {
+                comment: Some("Value added by Temps".to_string()),
+                changes: Changes {
+                    change: vec![change("DELETE", old_values), change("CREATE", new_values)],
+                },
+            },
+        })
+        .map_err(|e| {
+            DnsError::ApiError(format!(
+                "Failed to serialize the Route 53 change adding {record_type} '{}' in zone {domain}: {e}",
+                request.name
+            ))
+        })?
+        .replace(
+            "<ChangeResourceRecordSetsRequest>",
+            "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">",
+        );
+
+        let path = format!("/2013-04-01/hostedzone/{}/rrset", zone.id);
+        let (status, response) = self
+            .send_request(Method::POST, &path, &[], Some(&body))
+            .await?;
+        if status == StatusCode::BAD_REQUEST && response.contains("InvalidChangeBatch") {
+            return Err(refused(&format!(
+                "Route 53 refused to add to them ({})",
+                truncate_error_body(&response)
+            )));
+        }
+        if !status.is_success() {
+            return Err(Self::status_error(&Method::POST, &path, status, &response));
+        }
+
+        info!(
+            "Added a {} value next to the existing ones at {} for domain {}",
+            record_type, request.name, domain
+        );
+        Ok(RecordAddition::Added(DnsRecord {
+            content: request.content,
+            ..first
+        }))
     }
 
     async fn update_record(
@@ -1618,6 +1770,8 @@ mod integration_tests {
         any, body_string_contains, header_exists, method, path, query_param, query_param_is_missing,
     };
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod addition;
 
     const RRSET_PATH: &str = "/2013-04-01/hostedzone/ZEXAMPLE/rrset";
 
@@ -2090,6 +2244,137 @@ mod integration_tests {
         );
     }
 
+    fn txt_request(name: &str, content: &str) -> DnsRecordRequest {
+        DnsRecordRequest {
+            name: name.to_string(),
+            content: DnsRecordContent::TXT {
+                content: content.to_string(),
+            },
+            ttl: Some(60),
+            proxied: false,
+        }
+    }
+
+    const SPF: &str = "v=spf1 include:mail.example.net ~all";
+
+    /// A zone whose apex holds the TXT `values` (raw, as Route 53 lists them).
+    async fn apex_txt(values: &[&str]) -> MockServer {
+        let server = MockServer::start().await;
+        mount_zone(&server).await;
+        mount_page_at(
+            &server,
+            "example.com.",
+            "TXT",
+            page(&[rrset("example.com.", "TXT", values)], None),
+        )
+        .await;
+        server
+    }
+
+    async fn mount_change(server: &MockServer, response: ResponseTemplate, times: u64) {
+        Mock::given(method("POST"))
+            .and(path(RRSET_PATH))
+            .respond_with(response)
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// One ID names the whole set here, so every value has to be sent back.
+    #[tokio::test]
+    async fn adding_a_txt_value_keeps_every_value_of_the_set() {
+        let server =
+            apex_txt(&["\"site-verification=abc123\"", "\"part one \" \"part two\""]).await;
+        mount_change(&server, ResponseTemplate::new(200), 1).await;
+
+        let added = create_mock_provider(&server)
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap();
+
+        assert!(matches!(added, RecordAddition::Added(record)
+            if record.content.to_value_string() == SPF));
+        let requests = server.received_requests().await.unwrap();
+        let body = String::from_utf8(requests.last().unwrap().body.clone())
+            .unwrap()
+            .replace("&quot;", "\"");
+        let kept = "<ResourceRecord><Value>\"site-verification=abc123\"</Value></ResourceRecord><ResourceRecord><Value>\"part one \" \"part two\"</Value></ResourceRecord>";
+        // The set as it was read is deleted, and created again with one more
+        // value and its own TTL, in one batch.
+        let set = |action: &str, values: &str| {
+            format!(
+                "<Change><Action>{action}</Action><ResourceRecordSet><Name>example.com.</Name><Type>TXT</Type><TTL>300</TTL><ResourceRecords>{values}</ResourceRecords></ResourceRecordSet></Change>"
+            )
+        };
+        let expected = set("DELETE", kept)
+            + &set(
+                "CREATE",
+                &format!("{kept}<ResourceRecord><Value>\"{SPF}\"</Value></ResourceRecord>"),
+            );
+        assert!(body.contains(&expected), "{body}");
+    }
+
+    #[tokio::test]
+    async fn adding_never_writes_over_a_present_or_conflicting_value() {
+        let quoted = format!("\"{SPF}\"");
+        let server = apex_txt(&["\"site-verification=abc123\"", &quoted]).await;
+        mount_change(&server, ResponseTemplate::new(200), 0).await;
+        let present = create_mock_provider(&server)
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap();
+        assert!(matches!(present, RecordAddition::AlreadyPresent(_)));
+
+        let server = apex_txt(&["\"v=spf1 mx -all\""]).await;
+        mount_change(&server, ResponseTemplate::new(200), 0).await;
+        let error = create_mock_provider(&server)
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("v=spf1 mx -all"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_set_that_changed_since_it_was_read_is_left_alone() {
+        let server = apex_txt(&["\"site-verification=abc123\""]).await;
+        mount_change(
+            &server,
+            ResponseTemplate::new(400).set_body_string(
+                "<InvalidChangeBatch><Messages><Message>Tried to delete resource record set [name='example.com.', type='TXT'] but the values provided do not match the current values</Message></Messages></InvalidChangeBatch>",
+            ),
+            1,
+        )
+        .await;
+
+        let error = create_mock_provider(&server)
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, DnsError::RecordConflict { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn adding_to_a_free_name_creates_the_set() {
+        let server = MockServer::start().await;
+        mount_zone(&server).await;
+        mount_page_at(&server, "example.com.", "TXT", page(&[], None)).await;
+        mount_change(&server, ResponseTemplate::new(200), 1).await;
+
+        let added = create_mock_provider(&server)
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap();
+
+        assert!(matches!(added, RecordAddition::Added(_)));
+        let requests = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests.last().unwrap().body).into_owned();
+        assert!(
+            body.contains("<Action>CREATE</Action>") && !body.contains("DELETE"),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn delete_record_reads_only_the_target_record_set() {
         let server = MockServer::start().await;
@@ -2459,6 +2744,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "www.example.com.".to_string(),
             record_type: "A".to_string(),
             ttl: Some(300),
@@ -2486,6 +2772,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record_apex() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "example.com.".to_string(),
             record_type: "A".to_string(),
             ttl: Some(300),
@@ -2507,6 +2794,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record_txt() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "_acme-challenge.example.com.".to_string(),
             record_type: "TXT".to_string(),
             ttl: Some(60),
@@ -2532,6 +2820,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record_mx() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "example.com.".to_string(),
             record_type: "MX".to_string(),
             ttl: Some(3600),

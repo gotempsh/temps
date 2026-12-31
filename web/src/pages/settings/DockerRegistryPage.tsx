@@ -4,9 +4,10 @@
 import { PageHeader, SaveRow } from '@temps-sdk/ds'
 import { SettingsLoadFailure } from '@/components/settings/SettingsLoadFailure'
 import { isForbiddenRead } from '@/lib/read-failure'
-import { DockerRegistrySettings } from '@/components/settings/DockerRegistrySettings'
+import { RegistryLogins } from '@/components/settings/RegistryLogins'
 import { RegistryMirrorSettings } from '@/components/settings/RegistryMirrorSettings'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
 import { Loader2 } from 'lucide-react'
@@ -15,44 +16,33 @@ import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 
 interface DockerRegistryFormData {
-  docker_registry: {
-    enabled: boolean
-    registry_url: string | null
-    username: string | null
-    password: string | null
-    tls_verify: boolean
-    ca_certificate: string | null
-  }
   registry_mirror_prefix: string | null
 }
 
 export function DockerRegistryPage() {
   const { setBreadcrumbs } = useBreadcrumbs()
   const { data: settings, isLoading, error, refetch } = useSettingsPage()
-  const updateSettings = useUpdateSettings()
-
   const {
     register,
     handleSubmit,
     control,
     formState: { isDirty, isSubmitting },
     reset,
-    setValue,
   } = useForm<DockerRegistryFormData>({
-    defaultValues: {
-      docker_registry: {
-        enabled: false,
-        registry_url: null,
-        username: null,
-        password: null,
-        tls_verify: true,
-        ca_certificate: null,
-      },
-      registry_mirror_prefix: null,
-    },
+    defaultValues: { registry_mirror_prefix: null },
   })
 
-  const dockerRegistry = useWatch({ control, name: 'docker_registry' })
+  // An unsaved mirror stays when the settings are read again, so its save says
+  // which settings it started from: it must not undo another admin's change.
+  const { baseRevision, adopt } = useFormBaseRevision(
+    isDirty,
+    settings?.revision
+  )
+  const updateSettings = useUpdateSettings({
+    baseRevision,
+    onLatestLoaded: (latest) => adopt(latest.revision),
+  })
+
   const registryMirrorPrefix = useWatch({
     control,
     name: 'registry_mirror_prefix',
@@ -68,20 +58,11 @@ export function DockerRegistryPage() {
   usePageTitle('Docker registry')
 
   useEffect(() => {
-    if (settings) {
-      reset({
-        docker_registry: settings.docker_registry || {
-          enabled: false,
-          registry_url: null,
-          username: null,
-          password: null,
-          tls_verify: true,
-          ca_certificate: null,
-        },
-        registry_mirror_prefix: settings.registry_mirror_prefix ?? null,
-      })
+    // Saving a login reads the settings again; an unsaved mirror stays.
+    if (settings && !isDirty) {
+      reset({ registry_mirror_prefix: settings.registry_mirror_prefix ?? null })
     }
-  }, [settings, reset])
+  }, [settings, isDirty, reset])
 
   const onSubmit = async (data: DockerRegistryFormData) => {
     try {
@@ -111,19 +92,16 @@ export function DockerRegistryPage() {
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+    <div className="space-y-6">
       <PageHeader title="Docker registry" />
-      <DockerRegistrySettings
-        control={control}
-        register={register}
-        setValue={setValue}
-        dockerRegistry={dockerRegistry}
-      />
-      <RegistryMirrorSettings
-        prefixField={register('registry_mirror_prefix')}
-        currentPrefix={registryMirrorPrefix}
-      />
-      <SaveRow sticky dirty={isDirty} saving={isSubmitting} />
-    </form>
+      <RegistryLogins />
+      <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+        <RegistryMirrorSettings
+          prefixField={register('registry_mirror_prefix')}
+          currentPrefix={registryMirrorPrefix}
+        />
+        <SaveRow sticky dirty={isDirty} saving={isSubmitting} />
+      </form>
+    </div>
   )
 }

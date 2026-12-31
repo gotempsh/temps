@@ -152,33 +152,7 @@ mod tests {
     }
 
     fn environment(id: i32, slug: &str) -> environments::Model {
-        environments::Model {
-            id,
-            name: slug.to_string(),
-            slug: slug.to_string(),
-            subdomain: format!("{slug}.example.com"),
-            last_deployment: None,
-            host: format!("{slug}.example.com"),
-            upstreams: Default::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            project_id: 1,
-            current_deployment_id: None,
-            branch: Some("main".to_string()),
-            deleted_at: None,
-            deployment_config: None,
-            is_preview: false,
-            protected: false,
-            sleeping: false,
-            attack_mode: None,
-            shield_mode: None,
-            shield_exempt_paths: Default::default(),
-            force_https: None,
-            last_activity_at: None,
-            ingress_mode: Default::default(),
-            egress_recording: false,
-            workload_mode: Default::default(),
-        }
+        crate::test_utils::environment_row(id, 1, slug)
     }
 
     fn membership(project_id: i32, group_id: i32) -> project_group_members::Model {

@@ -1687,6 +1687,7 @@ mod tests {
             state: None,
             compute_ip: None,
             observed: None,
+            data_volume: None,
         };
         let healthy = cluster_member(2, "replica", "running");
         let failed = cluster_member(2, "replica", "failed");

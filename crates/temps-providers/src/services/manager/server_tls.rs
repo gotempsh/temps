@@ -11,8 +11,8 @@
 //! `temps_providers_postgres::postgres_cluster_tls`.
 
 use crate::managed_tls::{
-    agreed_member_state, AuthorityCertificate, AuthorityInfo, ContainerTlsState, ManagedTlsService,
-    MemberTlsState, ServerTlsError, ServiceTlsStatus,
+    agreed_member_state, AuthorityCertificate, AuthorityInfo, ContainerTlsState, ManagedTlsError,
+    ManagedTlsService, MemberTlsState, ServerTlsError, ServiceTlsStatus,
 };
 use crate::services::*;
 use std::collections::HashMap;
@@ -24,11 +24,10 @@ use temps_providers_core::externalsvc::server_tls::{
     SERVER_TLS_MODE_PARAM,
 };
 use temps_providers_postgres::postgres_cluster_tls::{
-    parse_served_fingerprint, served_certificate_command, server_tls_apply_command,
-    ClusterServerCertificate, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_KEY_ENV,
-    MEMBER_APPLY_DEADLINE_SECS, MEMBER_KILL_GRACE_SECS, MEMBER_STATUS_DEADLINE_SECS,
-    NOT_INITIALIZED_EXIT_CODE,
+    parse_served_fingerprint, MEMBER_APPLY_DEADLINE_SECS, MEMBER_KILL_GRACE_SECS,
+    MEMBER_STATUS_DEADLINE_SECS, NOT_INITIALIZED_EXIT_CODE,
 };
+use temps_service_protocol::ServiceOperation;
 use tracing::{debug, info, warn};
 
 /// Upper bound for applying the setting on one data node. Longer than the
@@ -339,7 +338,35 @@ pub(crate) fn container_tls_state(
     }
 }
 
+fn key_does_not_fit(name: &str, error: &ManagedTlsError) -> ExternalServiceError {
+    ExternalServiceError::EncryptionKeyDoesNotFit {
+        name: name.to_string(),
+        reason: error.to_string(),
+    }
+}
+
 impl ExternalServiceManager {
+    /// Whether the new service `name` can get the certificate its TLS mode
+    /// needs, asked before anything of it is created.
+    pub(super) async fn check_initial_tls_mode(
+        &self,
+        name: &str,
+        mode: Option<ServerTlsMode>,
+    ) -> Result<(), ExternalServiceError> {
+        if !mode.is_some_and(ServerTlsMode::offers_tls) {
+            return Ok(());
+        }
+        self.managed_tls()
+            .check_authority()
+            .await
+            .map_err(|e| match e {
+                ManagedTlsError::KeyDoesNotFit => key_does_not_fit(name, &e),
+                e => ExternalServiceError::InternalError {
+                    reason: format!("Failed to check the TLS setup of new service '{name}': {e}"),
+                },
+            })
+    }
+
     /// The managed-TLS store over this manager's database and encryption.
     fn managed_tls(&self) -> ManagedTlsService {
         ManagedTlsService::new(self.db.clone(), self.encryption_service.clone())
@@ -364,13 +391,15 @@ impl ExternalServiceManager {
         {
             return Ok(Vec::new());
         }
-        let tls_error =
-            |e: crate::managed_tls::ManagedTlsError| ExternalServiceError::InternalError {
+        let tls_error = |e: ManagedTlsError| match e {
+            ManagedTlsError::KeyDoesNotFit => key_does_not_fit(&service.name, &e),
+            e => ExternalServiceError::InternalError {
                 reason: format!(
                     "Failed to prepare server TLS for service {} ('{}'): {}",
                     service.id, service.name, e
                 ),
-            };
+            },
+        };
         let tls = self.managed_tls();
         let record = tls.record(service.id).await.map_err(tls_error)?;
         let mut out = vec![(
@@ -500,12 +529,8 @@ impl ExternalServiceManager {
             if member.status != "running" {
                 return unknown(format!("the member is {}", member.status));
             }
-            let exec = self.exec_in_member_with_env(
-                member,
-                served_certificate_command(),
-                None,
-                HashMap::new(),
-            );
+            let exec =
+                self.run_operation_in_member(member, &ServiceOperation::ReadServedCertificate {});
             match tokio::time::timeout(MEMBER_INSPECT_TIMEOUT, exec).await {
                 Err(_) => unknown(format!(
                     "no answer within {}s",
@@ -557,33 +582,27 @@ impl ExternalServiceManager {
         let tls = self.managed_tls();
         let record = tls.record(service.id).await?;
         let members = self.get_service_members(service.id).await?;
-        let (target, material): (ClusterServerCertificate, Option<ServerTlsMaterial>) =
-            if record.mode.offers_tls() {
-                let material = tls
-                    .ensure_server_certificate(
-                        service.id,
-                        &postgres_container_name(&service.name),
-                        &cluster_subject_alt_names(service, &members),
-                    )
-                    .await?;
-                (ClusterServerCertificate::Managed, Some(material))
-            } else if record.certificate.is_some() {
-                (ClusterServerCertificate::SelfSigned, None)
-            } else {
-                debug!(
-                    service_id = service.id,
-                    "Cluster never had managed server TLS; its data nodes keep their certificates"
-                );
-                return Ok(ClusterTlsApplyReport::default());
-            };
-        let env: HashMap<String, String> = material
-            .map(|m| {
-                HashMap::from([
-                    (CLUSTER_TLS_CERT_ENV.to_string(), m.cert_pem),
-                    (CLUSTER_TLS_KEY_ENV.to_string(), m.key_pem),
-                ])
-            })
-            .unwrap_or_default();
+        let operation = if record.mode.offers_tls() {
+            let material = tls
+                .ensure_server_certificate(
+                    service.id,
+                    &postgres_container_name(&service.name),
+                    &cluster_subject_alt_names(service, &members),
+                )
+                .await?;
+            ServiceOperation::UseManagedCertificate {
+                certificate_pem: material.cert_pem,
+                private_key_pem: material.key_pem,
+            }
+        } else if record.certificate.is_some() {
+            ServiceOperation::UseSelfSignedCertificate {}
+        } else {
+            debug!(
+                service_id = service.id,
+                "Cluster never had managed server TLS; its data nodes keep their certificates"
+            );
+            return Ok(ClusterTlsApplyReport::default());
+        };
 
         let mut report = ClusterTlsApplyReport::default();
         for member in members.iter().filter(|m| !is_role_monitor(&m.role)) {
@@ -595,12 +614,7 @@ impl ExternalServiceManager {
                 continue;
             }
             let started = tokio::time::Instant::now();
-            let exec = self.exec_in_member_with_env(
-                member,
-                server_tls_apply_command(target),
-                None,
-                env.clone(),
-            );
+            let exec = self.run_operation_in_member(member, &operation);
             match tokio::time::timeout(MEMBER_APPLY_TIMEOUT, exec).await {
                 Err(_) => report.failed.push((
                     name,
@@ -877,6 +891,9 @@ impl ExternalServiceManager {
                 name: service.name.clone(),
                 status: service.status.clone(),
             });
+        }
+        if mode.offers_tls() {
+            tls.check_authority().await?;
         }
         let previous = tls.set_mode(service_id, mode).await?;
         if service.topology == "cluster" {
@@ -1288,9 +1305,13 @@ mod tests {
     }
 
     fn manager_without_data() -> ExternalServiceManager {
-        let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
-        );
+        manager_on(sea_orm::MockDatabase::new(
+            sea_orm::DatabaseBackend::Postgres,
+        ))
+    }
+
+    fn manager_on(database: sea_orm::MockDatabase) -> ExternalServiceManager {
+        let db = Arc::new(database.into_connection());
         ExternalServiceManager::new_with_handle(
             db.clone(),
             Arc::new(temps_core::EncryptionService::new_from_password(
@@ -1303,6 +1324,52 @@ mod tests {
             true,
             Arc::new(temps_dns::DnsRegistry::new(db)),
         )
+    }
+
+    /// With the wrong encryption_key file: before a new PostgreSQL service is
+    /// created, not when its container starts.
+    #[tokio::test]
+    async fn a_service_that_can_get_no_certificate_is_refused_before_it_is_made() {
+        use temps_entities::{encryption_key_doubts, managed_service_certificate_authorities};
+        let doubt = encryption_key_doubts::Model {
+            id: encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!([]),
+            judged_by: serde_json::json!([]),
+            unopened_columns: serde_json::json!([]),
+            values_opened: 0,
+            values_tried: 1,
+            remembers_all: true,
+            not_judged: serde_json::json!([]),
+            noted_at: Utc::now(),
+            last_start_at: Utc::now(),
+        };
+        let manager = manager_on(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(
+                    [Vec::<managed_service_certificate_authorities::Model>::new()],
+                )
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                ])
+                .append_query_results([[doubt]]),
+        );
+        let refused = manager
+            .check_initial_tls_mode("orders", Some(ServerTlsMode::Available))
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::EncryptionKeyDoesNotFit { name, .. }) if name == "orders"
+            ),
+            "{refused:?}"
+        );
+        // One without TLS needs no CA, and nothing is asked.
+        for mode in [None, Some(ServerTlsMode::Off)] {
+            manager
+                .check_initial_tls_mode("orders", mode)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

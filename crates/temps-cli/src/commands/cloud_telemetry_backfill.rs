@@ -200,13 +200,22 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     // After the mode checks, which only read, so a run they reject creates
     // no secret files; before migrations, so a missing or malformed key
     // fails with nothing changed.
-    let key = crate::server_secrets::encryption_key(&data_dir, &database)?;
+    let key = crate::server_secrets::encryption_key(&data_dir, &database).await?;
     key.announce();
+    let key_provider = crate::key_providers::chosen(&data_dir)?;
     let encryption = Arc::new(key.into_encryption()?);
+    let key_provider = key_provider.build(&encryption).await?;
     if !stateless {
         temps_schema::ensure_no_unprotected_upgrade(db.as_ref()).await?;
         temps_schema::run_migrations(db.as_ref()).await?;
     }
+    temps_config::data_keys::open_data_keys(
+        db.as_ref(),
+        &encryption,
+        key_provider.as_ref(),
+        temps_config::data_keys::Unopened::Refuse,
+    )
+    .await?;
     let link = load_cloud_link(&data_dir, encryption, db.clone(), database_url, stateless).await?;
     let compression = temps_config::stored_clickhouse_compression(db.as_ref()).await;
     let source = build_source(&args, db.clone(), compression)?;
@@ -545,10 +554,16 @@ async fn load_cloud_link(
         .map_err(|error| anyhow::anyhow!("Could not load stateless Cloud link state: {error}"));
     }
 
+    let key_is_recorded = temps_config::installation_key_is_recorded(db.as_ref(), &encryption)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Could not read whether the encryption key is recorded: {error}")
+        })?;
     Ok(Arc::new(temps_cloud_client::CloudLink::load_encrypted(
         data_dir.to_path_buf(),
         env!("CARGO_PKG_VERSION"),
         encryption,
+        key_is_recorded,
     )))
 }
 
