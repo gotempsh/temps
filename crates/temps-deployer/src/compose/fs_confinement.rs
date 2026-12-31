@@ -896,4 +896,92 @@ services:
             .is_ok()
         );
     }
+
+    /// Every engine whose socket gives the Docker API is refused, by the
+    /// socket itself and by any directory above it.
+    #[cfg(unix)]
+    #[test]
+    fn mount_exceptions_still_reject_kiri_and_podman_sockets() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("podman.sock"), "test socket placeholder").unwrap();
+        std::os::unix::fs::symlink(root.path().join("podman.sock"), root.path().join("engine"))
+            .unwrap();
+        let policy = ComposeSecurityPolicy {
+            disabled_checks: [PolicyCheck::BindMounts, PolicyCheck::VolumeHostPaths].into(),
+        };
+        let validate = |source: &str, policy: &ComposeSecurityPolicy| {
+            ComposeExecutor::validate_compose_filesystem_confinement_with_policy(
+                root.path(),
+                "compose.yml",
+                "test",
+                &format!("services: {{app: {{image: nginx, volumes: ['{source}:/mnt']}}}}"),
+                policy,
+            )
+        };
+        for source in [
+            "/run/kiri/docker.sock",
+            "/run/kiri/cri.sock",
+            "/run/kiri",
+            "/run/podman/podman.sock",
+            "/run/podman",
+            "/var/run/podman/podman.sock",
+            "/var/run/podman",
+            "/run/user/1000/podman/podman.sock",
+            "./engine",
+        ] {
+            assert!(
+                matches!(
+                    validate(source, &policy),
+                    Err(ComposeError::SecurityPolicyViolation {
+                        check: Some(PolicyCheck::DockerSocket),
+                        ..
+                    })
+                ),
+                "engine socket reachable through {source}"
+            );
+        }
+        // An unrelated directory is still what the exception allows.
+        assert!(validate("/srv/app", &policy).is_ok());
+
+        // Allowing the Docker socket alone does not open Podman's: it stays
+        // an ordinary bind mount, refused by the bind mount check.
+        let socket_only = ComposeSecurityPolicy {
+            disabled_checks: [PolicyCheck::DockerSocket].into(),
+        };
+        assert!(validate("/run/podman/podman.sock", &socket_only).is_err());
+    }
+
+    #[test]
+    fn engine_sockets_cover_home_runtime_and_podman_machine_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |suffix: &str| root.path().join(suffix);
+        std::fs::create_dir_all(path("run-user/1000")).unwrap();
+        std::fs::create_dir_all(path("tmp/podman")).unwrap();
+        std::fs::write(path("tmp/podman/dev-api.sock"), "").unwrap();
+        std::fs::write(path("tmp/podman/gvproxy.log"), "").unwrap();
+
+        let sockets = ComposeExecutor::engine_sockets(
+            Some(&path("home")),
+            Some(&path("xdg")),
+            &path("run-user"),
+            &[path("tmp")],
+        );
+        for expected in [
+            "home/.docker/run/docker.sock",
+            "home/.colima/default/docker.sock",
+            "home/.kiri/run/docker.sock",
+            "run-user/1000/podman/podman.sock",
+            "xdg/podman/podman.sock",
+            "tmp/podman/dev-api.sock",
+        ] {
+            assert!(sockets.contains(&path(expected)), "{expected}: {sockets:?}");
+        }
+        assert!(!sockets.contains(&path("tmp/podman/gvproxy.log")));
+
+        // Without a podman machine the temporary directory stays mountable.
+        std::fs::remove_file(path("tmp/podman/dev-api.sock")).unwrap();
+        let sockets =
+            ComposeExecutor::engine_sockets(None, None, &path("run-user"), &[path("tmp")]);
+        assert!(!sockets.iter().any(|socket| socket.starts_with(path("tmp"))));
+    }
 }
