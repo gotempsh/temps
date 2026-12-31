@@ -103,6 +103,19 @@ describe('probePluginMcp', () => {
     expect(stream.result).toEqual({ supported: true })
   })
 
+  test('an event-stream answer is one however its media type is cased', async () => {
+    const { result } = await probe(
+      () =>
+        new Response(
+          new ReadableStream({
+            start: (c) => c.enqueue(new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(initialized)}\n\n`)),
+          }),
+          { headers: { 'Content-Type': 'Text/Event-Stream; charset=utf-8' } },
+        ),
+    )
+    expect(result).toEqual({ supported: true })
+  })
+
   test('a notification before the answer is read past, in one chunk or two', async () => {
     const event = (value: unknown) => new TextEncoder().encode(`event: message\r\ndata: ${JSON.stringify(value)}\r\n\r\n`)
     const note = event({ jsonrpc: '2.0', method: 'notifications/message', params: {} })
