@@ -7131,6 +7131,28 @@ pub(crate) mod tests {
         incoming
     }
 
+    /// The CLI edits the account email by sending only the email and the
+    /// environment, and a client from before the key could be chosen knows
+    /// nothing about it. Neither may change which key is ordered next.
+    #[test]
+    fn editing_the_letsencrypt_email_keeps_the_chosen_certificate_key() {
+        let mut stored = AppSettings::default();
+        stored.letsencrypt.key_algorithm = temps_config::CertificateKeyAlgorithm::EcdsaP256;
+
+        let merged = merge_settings_body(
+            serde_json::json!({
+                "letsencrypt": { "email": "new@example.com", "environment": "production" }
+            }),
+            &stored,
+        );
+
+        assert_eq!(merged.letsencrypt.email.as_deref(), Some("new@example.com"));
+        assert_eq!(
+            merged.letsencrypt.key_algorithm,
+            temps_config::CertificateKeyAlgorithm::EcdsaP256
+        );
+    }
+
     /// The console's own save has never carried a `cloud` block, and no client
     /// built before ADR-041/ADR-042 does either. Such a save must leave every
     /// operator-tuned Cloud field exactly as stored, not reset it to the
