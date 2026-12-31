@@ -32,6 +32,7 @@
 //! not have to join to understand what they are looking at.
 
 use serde::Serialize;
+use temps_core::host_actor::HostCommandActor;
 use temps_core::{AuditLogger, AuditOperation, DBDateTime};
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use tracing::error;
@@ -64,6 +65,8 @@ pub struct CloudTelemetryBackfillAudit {
     /// repeated inside the JSON payload.
     #[serde(skip_serializing)]
     operation_type: &'static str,
+    /// Who acted: the command, run on the host. There is no user.
+    pub actor: HostCommandActor,
     pub project_id: i32,
     pub window_from: String,
     pub window_to: String,
@@ -107,6 +110,7 @@ impl CloudTelemetryBackfillAudit {
     ) -> Self {
         Self {
             operation_type: CLOUD_TELEMETRY_BACKFILL_STARTED,
+            actor: HostCommandActor::new("temps backfill cloud-telemetry"),
             project_id,
             window_from: window_from.to_rfc3339(),
             window_to: window_to.to_rfc3339(),
@@ -344,6 +348,13 @@ mod tests {
     fn a_run_has_no_user_or_ip_because_it_has_no_request() {
         let event = started();
         assert_eq!(event.user_id(), None);
+        assert!(
+            payload(&event).contains(
+                r#""actor":{"kind":"host_command","command":"temps backfill cloud-telemetry"}"#
+            ),
+            "{}",
+            payload(&event)
+        );
         assert_eq!(event.ip_address(), None);
         assert_eq!(event.user_agent(), CLOUD_TELEMETRY_BACKFILL_USER_AGENT);
     }

@@ -28,3 +28,19 @@ test('Vault management and grant operations have a dedicated audit category', ()
     expect(categorize(operation)).toBe('vault')
   }
 })
+
+test.each([
+  ['ADMIN_PASSWORD_RESET', 'user'],
+  ['ADMIN_MFA_RESET', 'mfa'],
+  ['CONTROL_PLANE_RESTORE_RUN', 'backup'],
+  ['EXTERNAL_SERVICE_RESTORE_RUN', 'service'],
+  ['DOMAIN_CERTIFICATE_IMPORTED', 'domain'],
+  ['API_KEY_CREATED', 'platform'],
+  ['GIT_CONNECTION_OWNER_CHANGED', 'platform'],
+  ['STATELESS_CONTROL_PLANE_BOUND', 'platform'],
+] as const)(
+  '%s, written by a host command, is in the %s category',
+  (operation, category) => {
+    expect(categorize(operation)).toBe(category)
+  }
+)

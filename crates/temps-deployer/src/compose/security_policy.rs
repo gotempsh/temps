@@ -1780,32 +1780,14 @@ impl ComposeExecutor {
         }
         let original = base.join(source);
         let candidate = std::fs::canonicalize(&original).unwrap_or_else(|_| original.clone());
-        let mut sockets = vec![
-            PathBuf::from("/var/run/docker.sock"),
-            PathBuf::from("/run/docker.sock"),
-        ];
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "host lookup: DOCKER_HOST names this host's daemon socket, which a bind mount must not expose"
-        )]
-        if let Ok(host) = std::env::var("DOCKER_HOST") {
-            if let Some(socket) = host.strip_prefix("unix://") {
-                sockets.push(PathBuf::from(socket));
-            }
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "host lookup: HOME locates per-user Docker/Colima daemon sockets on this host"
-        )]
-        if let Some(home) = std::env::var_os("HOME") {
-            sockets.push(PathBuf::from(&home).join(".docker/run/docker.sock"));
-            sockets.push(PathBuf::from(home).join(".colima/default/docker.sock"));
-        }
         let exposes_socket = Self::socket_source(source)
-            || candidate
-                .file_name()
-                .is_some_and(|name| name == "docker.sock")
-            || sockets.into_iter().any(|socket| {
+            || [original.as_path(), candidate.as_path()]
+                .iter()
+                .any(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name == "docker.sock" || name == "podman.sock")
+                })
+            || Self::host_engine_sockets().into_iter().any(|socket| {
                 let lexical_match = socket.starts_with(&original);
                 let socket = std::fs::canonicalize(&socket).unwrap_or(socket);
                 lexical_match || socket.starts_with(&candidate)
@@ -1818,6 +1800,85 @@ impl ComposeExecutor {
             });
         }
         Ok(())
+    }
+
+    /// Where this host's container engines (Docker, Colima, Kiri, Podman)
+    /// listen, whether or not they run now.
+    fn host_engine_sockets() -> Vec<PathBuf> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "host lookup: HOME, XDG_RUNTIME_DIR and DOCKER_HOST locate this host's engine sockets, which a bind mount must not expose"
+        )]
+        let (home, runtime_dir, docker_host) = (
+            std::env::var_os("HOME").map(PathBuf::from),
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var("DOCKER_HOST").ok(),
+        );
+        let mut sockets = Self::engine_sockets(
+            home.as_deref(),
+            runtime_dir.as_deref(),
+            Path::new("/run/user"),
+            &[std::env::temp_dir(), PathBuf::from("/tmp")],
+        );
+        if let Some(socket) = docker_host
+            .as_deref()
+            .and_then(|h| h.strip_prefix("unix://"))
+        {
+            sockets.push(PathBuf::from(socket));
+        }
+        sockets
+    }
+
+    fn engine_sockets(
+        home: Option<&Path>,
+        runtime_dir: Option<&Path>,
+        user_runtime_root: &Path,
+        temp_dirs: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut sockets: Vec<PathBuf> = [
+            "docker.sock",
+            "kiri/docker.sock",
+            "kiri/cri.sock",
+            "podman/podman.sock",
+        ]
+        .iter()
+        .flat_map(|socket| ["/var/run", "/run"].map(|run| Path::new(run).join(socket)))
+        .collect();
+        if let Some(home) = home {
+            sockets.extend(
+                [
+                    ".docker/run/docker.sock",
+                    ".colima/default/docker.sock",
+                    ".kiri/run/docker.sock",
+                    ".kiri/run/cri.sock",
+                    ".local/share/containers/podman/machine/podman.sock",
+                ]
+                .map(|socket| home.join(socket)),
+            );
+        }
+        // Rootless engines listen in their own user's runtime directory,
+        // which need not be the user Temps runs as.
+        let children = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+        };
+        for dir in children(user_runtime_root).chain(runtime_dir.map(Path::to_path_buf)) {
+            sockets.push(dir.join("docker.sock"));
+            sockets.push(dir.join("podman/podman.sock"));
+        }
+        // `podman machine` on macOS: <temp dir>/podman/<machine>-api.sock.
+        // Only the ones that exist, so that a host without a machine can
+        // still mount its temporary directory.
+        for temp_dir in temp_dirs {
+            sockets.extend(children(&temp_dir.join("podman")).filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "sock")
+            }));
+        }
+        sockets
     }
 
     fn bind_path_enforced(&self, source: &str) -> bool {

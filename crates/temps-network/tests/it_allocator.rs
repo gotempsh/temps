@@ -170,15 +170,22 @@ async fn insert_node(db: &DatabaseConnection, name: &str, underlay: Option<&str>
 async fn pool_can_change_before_first_allocation() {
     let Some(fx) = fixture().await else { return };
     let allocator = PostgresAllocator::new(fx.db.clone());
+    let initial = allocator.cluster_config().await.unwrap();
     let configured = allocator
         .configure_pool("10.240.0.0/16".parse().unwrap(), 24)
         .await
         .unwrap();
+    assert_eq!(configured.previous, initial);
     assert_eq!(
         configured.config.compute_pool_cidr.to_string(),
         "10.240.0.0/16"
     );
     assert!(configured.reassigned.is_empty());
+    let confirmed = allocator
+        .configure_pool("10.240.0.0/16".parse().unwrap(), 24)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.previous, confirmed.config);
 
     let node_id = insert_node(&fx.db, "node-custom", Some("10.0.0.1")).await;
     let allocation = allocator.allocate_for_node(node_id).await.unwrap();
@@ -378,6 +385,54 @@ async fn stale_control_plane_setup_cannot_publish_replacement_reservation() {
         persisted.control_plane_underlay_address.as_deref(),
         Some("10.200.4.1")
     );
+}
+
+/// A failed setup reports the addresses it left reserved, and none when it
+/// released them or a newer setup replaced them.
+#[tokio::test]
+async fn a_failed_control_plane_setup_reports_only_what_it_left_saved() {
+    use temps_network::control_plane::{settle_failed_setup, SavedControlPlane};
+    let Some(fx) = fixture().await else { return };
+    let allocator = PostgresAllocator::new(fx.db.clone());
+    let reserve = || allocator.ensure_control_plane_reservation("10.200.4.1".parse().unwrap());
+    let stored = || async {
+        network_config::Entity::find_by_id(1)
+            .one(fx.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .control_plane_underlay_address
+    };
+
+    // Refused before the host was changed: released.
+    let refused = reserve().await.unwrap();
+    let mut saved = SavedControlPlane {
+        reserved: Some(refused.alloc.clone()),
+        published_endpoint: None,
+    };
+    settle_failed_setup(&allocator, &refused, false, &mut saved)
+        .await
+        .unwrap();
+    assert_eq!(saved, SavedControlPlane::default());
+    assert_eq!(stored().await, None);
+
+    // Replaced by a newer setup, whose addresses are not its own.
+    let replaced = reserve().await.unwrap();
+    let newer = reserve().await.unwrap();
+    saved.reserved = Some(replaced.alloc.clone());
+    settle_failed_setup(&allocator, &replaced, false, &mut saved)
+        .await
+        .unwrap();
+    assert_eq!(saved, SavedControlPlane::default());
+    assert_eq!(stored().await.as_deref(), Some("10.200.4.1"));
+
+    // Failed while changing the host: kept for the retry.
+    saved.reserved = Some(newer.alloc.clone());
+    settle_failed_setup(&allocator, &newer, true, &mut saved)
+        .await
+        .unwrap();
+    assert_eq!(saved.reserved, Some(newer.alloc));
+    assert_eq!(stored().await.as_deref(), Some("10.200.4.1"));
 }
 
 #[tokio::test]

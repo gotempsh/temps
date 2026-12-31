@@ -199,6 +199,41 @@ started under the default profile keep running after the switch until you move
 or stop them; see
 [What each layout protects](/docs/multi-node#trust-boundaries).
 
+### Other container engines {{ anchor: true, id: 'container-engines' }}
+
+Temps uses the Docker API, so an engine that provides it can stand in for
+Docker. These were tested on macOS (Apple silicon) with the first-run checks:
+a public image, a Dockerfile from Git, a detected Node.js app, a Compose stack, a
+static site, and managed PostgreSQL and Redis.
+
+| Engine | Result | Known limits |
+| --- | --- | --- |
+| Docker Engine 29.5 in Colima 0.10 | All checks pass, sandboxes run | None found |
+| Kiri 0.3.4 | All checks pass, sandboxes run | No [multi-node network](/docs/multi-node): Kiri does not let Temps name the bridge it needs |
+| Podman 6.2 (rootless, `podman machine`) | Images, Dockerfiles, Compose and static sites work. Managed PostgreSQL and Redis start; linking them to an app was not tested | Apps built without a Dockerfile of their own fail, because their builds need BuildKit. Sandboxes and workspaces do not start, because Podman does not apply the network isolation they need. Needs the setting below |
+| OrbStack, Docker Desktop, Rancher Desktop, and Kiri or Podman on Linux | Not tested | |
+
+Temps finds the engine through `DOCKER_HOST` or the active Docker context; see
+[Docker is not reachable](/docs/troubleshooting#startup). A worker's
+`temps-agent` service does not need `docker.service`. It finds the engine the
+same way, from the active Docker context of the user it runs as (`root`), and
+falls back to `/var/run/docker.sock`. To choose the engine yourself, set
+`DOCKER_HOST` with `sudo systemctl edit temps-agent`.
+
+Podman does not let a container without extra capabilities listen on a port
+below 1024, which many images do (`listen tcp :80: bind: permission denied`).
+Allow it as Docker does, in
+`~/.config/containers/containers.conf.d/temps.conf` of the user that runs
+Podman (on macOS, inside `podman machine ssh`), then restart Podman:
+
+```toml
+[containers]
+default_sysctls = [
+  "net.ipv4.ping_group_range=0 0",
+  "net.ipv4.ip_unprivileged_port_start=0",
+]
+```
+
 ### Docker address pools {{ anchor: true, id: 'docker-address-pools' }}
 
 Every sandbox and workspace gets a Docker network of its own. Docker's built-in

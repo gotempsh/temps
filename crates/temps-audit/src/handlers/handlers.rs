@@ -290,6 +290,73 @@ mod tests {
 
     /// The response is a bare array, so a capped limit would look like the end of
     /// the data, or make a client paging by its own limit skip records.
+    /// A command run on the server host has no user: the API lists and returns
+    /// its record with `user` and `user_id` null and the actor in `data`.
+    #[tokio::test]
+    async fn a_host_command_record_is_served_without_a_user() {
+        use axum::response::IntoResponse;
+        use sea_orm::{ActiveModelTrait, Set};
+        let test = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(test) => test,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test.connection_arc();
+        let actor = temps_core::host_actor::HostCommandActor::new("temps reset-admin-password");
+        let now = chrono::Utc::now();
+        let row = temps_entities::audit_logs::ActiveModel {
+            user_id: Set(None),
+            operation_type: Set("ADMIN_PASSWORD_RESET".to_string()),
+            user_agent: Set(temps_core::host_actor::HOST_COMMAND_USER_AGENT.to_string()),
+            ip_address_id: Set(None),
+            audit_date: Set(now),
+            created_at: Set(now),
+            data: Set(serde_json::json!({ "actor": actor, "username": "Ada" }).to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+        let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
+        let ip_service = Arc::new(IpAddressService::new(db.clone(), geoip));
+        let state = Arc::new(AppState {
+            audit_service: Arc::new(AuditService::new(db, ip_service)),
+        });
+        let admin = || RequireAuth(AuthContext::new_session(test_user(), Role::Admin));
+        let listed = list_audit_logs(State(state.clone()), admin(), Query(empty_query()))
+            .await
+            .unwrap()
+            .into_response();
+        let single = get_audit_log(State(state), admin(), Path(row.id))
+            .await
+            .unwrap()
+            .into_response();
+        for (response, list) in [(listed, true), (single, false)] {
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let record = if list { &body[0] } else { &body };
+            assert_eq!(record["id"], row.id);
+            assert!(record["user_id"].is_null(), "{record}");
+            assert!(record["user"].is_null(), "{record}");
+            assert!(record["ip_address"].is_null(), "{record}");
+            assert_eq!(
+                record["data"]["actor"],
+                serde_json::json!({
+                    "kind": "host_command",
+                    "command": "temps reset-admin-password",
+                })
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_limit_above_the_maximum_is_refused_rather_than_capped() {
         let query = ListAuditLogsQuery {
