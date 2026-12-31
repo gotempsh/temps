@@ -78,7 +78,7 @@ async fn get(router: &Router, auth: AuthContext, uri: &str) -> (StatusCode, serd
     (status, body)
 }
 
-fn service(id: i32, slug: &str) -> external_services::Model {
+pub(super) fn service(id: i32, slug: &str) -> external_services::Model {
     let now = chrono::Utc::now();
     let encryption = temps_core::EncryptionService::new_from_password(PASSWORD);
     external_services::Model {
@@ -133,7 +133,7 @@ fn no_answers() -> Arc<DatabaseConnection> {
 }
 
 /// The statements a mock database was sent.
-fn statements(db: &DatabaseConnection) -> Vec<String> {
+pub(super) fn statements(db: &DatabaseConnection) -> Vec<String> {
     let DatabaseConnection::MockDatabaseConnection(connection) = db else {
         panic!("not a mock database");
     };

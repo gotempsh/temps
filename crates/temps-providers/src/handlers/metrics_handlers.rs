@@ -820,7 +820,8 @@ async fn create_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     validate_comparator(&request.comparator)?;
     validate_severity(&request.severity)?;
@@ -926,7 +927,8 @@ async fn update_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     if let Some(ref comp) = request.comparator {
         validate_comparator(comp)?;
@@ -1018,7 +1020,8 @@ async fn delete_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     let result = monitoring_alert_rules::Entity::delete_many()
         .filter(monitoring_alert_rules::Column::Id.eq(rule_id))
@@ -1077,7 +1080,8 @@ pub(super) async fn toggle_service_metrics(
     // before mutating it. Without this, any ExternalServicesWrite holder could
     // toggle monitoring on another tenant's service — and enabling it
     // provisions a new `si_` ingest key and restarts that service's container.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(id, &auth, &state, Permission::ExternalServicesWrite)
+        .await?;
 
     if request.enabled {
         // Look up the service engine so we can seed the right default rules.
@@ -2430,6 +2434,9 @@ fn validate_severity(sev: &str) -> Result<(), Problem> {
 /// Returns `Ok(())` if the caller may access the service, or `Err(Problem)`
 /// with a 404 (service not found / not linked to caller's project) or 403
 /// (linked, but caller's team has no grant on any of its projects).
+///
+/// For handlers that read a service. One that changes it calls
+/// [`assert_service_permission_for_caller`].
 pub(crate) async fn assert_service_owned_by_caller(
     service_id: i32,
     auth: &temps_auth::AuthContext,
@@ -2440,7 +2447,8 @@ pub(crate) async fn assert_service_owned_by_caller(
 
 /// [`assert_service_owned_by_caller`], plus: when project-scoped roles are
 /// configured, a session/API-key/CLI caller must hold `required` *within* a
-/// project the service is linked to, not just be a member of one. The
+/// project the service is linked to, not just be a member of one. Any one
+/// linked project is enough, as for linking the service to another project. The
 /// instance-level `permission_guard!` alone would let a member whose project
 /// role is read-only change a service of that project.
 pub(crate) async fn assert_service_permission_for_caller(

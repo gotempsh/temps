@@ -75,8 +75,16 @@ pub(super) fn router_with(
     checker: Arc<dyn temps_core::ProjectAccessChecker>,
     docker: temps_core::DockerHandle,
 ) -> Router {
+    super::handlers::configure_routes().with_state(state_with(db, Some(checker), docker))
+}
+
+pub(super) fn state_with(
+    db: Arc<DatabaseConnection>,
+    checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    docker: temps_core::DockerHandle,
+) -> Arc<AppState> {
     let manager = manager(db.clone(), docker);
-    super::handlers::configure_routes().with_state(Arc::new(AppState {
+    Arc::new(AppState {
         external_service_manager: manager.clone(),
         data_import_service: super::types::test_support::data_import_service(
             manager.clone(),
@@ -92,12 +100,12 @@ pub(super) fn router_with(
         api_key_service: Arc::new(temps_auth::ApiKeyService::new(db)),
         config_service: None,
         telemetry: Arc::new(temps_core::NoopTelemetryReporter),
-        project_access_checker: Some(checker),
+        project_access_checker: checker,
         application_network_reconciler: None,
         notification_service: Arc::new(super::types::StaticNotificationService {
             destinations: Some(0),
         }),
-    }))
+    })
 }
 
 pub(super) fn caller(role: Role) -> AuthContext {
