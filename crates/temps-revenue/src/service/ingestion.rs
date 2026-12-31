@@ -229,6 +229,11 @@ async fn persist_event(
         upsert_subscription(txn, integration, subscription_ref, event).await?;
     }
 
+    // After the subscription: churn is read from the projected rows.
+    if let (Some(customer_ref), Some(_)) = (&event.customer_ref, event.subscription_status) {
+        project_customer_churn(txn, integration, customer_ref).await?;
+    }
+
     Ok(PersistResult::Inserted)
 }
 
@@ -251,7 +256,7 @@ async fn upsert_customer(
     };
 
     // Insert or do nothing — the customer's `first_seen_at` must not
-    // move forward on subsequent events. Churn is set separately below.
+    // move forward on subsequent events. `project_customer_churn` sets churn.
     let _ = revenue_customers_state::Entity::insert(new_row)
         .on_conflict(
             OnConflict::columns([
@@ -264,34 +269,62 @@ async fn upsert_customer(
         .exec_without_returning(txn)
         .await?;
 
-    // If this event is a subscription cancellation and the customer has
-    // no other active subs left, stamp churned_at. We compute this in a
-    // second query rather than inline because SeaORM's insert-on-conflict
-    // doesn't give us access to "do_update only when predicate holds".
-    if matches!(event.event_type, NormalizedEventType::SubscriptionCanceled) {
-        let has_active = revenue_subscriptions_state::Entity::find()
-            .filter(revenue_subscriptions_state::Column::IntegrationId.eq(integration.id))
-            .filter(revenue_subscriptions_state::Column::CustomerRef.eq(customer_ref))
-            .filter(
-                revenue_subscriptions_state::Column::Status
-                    .is_in(vec!["active", "trialing", "past_due"]),
-            )
-            .one(txn)
-            .await?
-            .is_some();
+    Ok(())
+}
 
-        if !has_active {
-            if let Some(existing) = revenue_customers_state::Entity::find()
-                .filter(revenue_customers_state::Column::IntegrationId.eq(integration.id))
-                .filter(revenue_customers_state::Column::ProviderCustomerRef.eq(customer_ref))
-                .one(txn)
-                .await?
-            {
-                let mut active: revenue_customers_state::ActiveModel = existing.into();
-                active.churned_at = Set(Some(event.occurred_at));
-                active.update(txn).await?;
-            }
-        }
+/// Set or clear the customer's `churned_at` after a subscription lifecycle
+/// event.
+///
+/// A customer whose subscriptions have all ended churned at their latest
+/// cancellation. One with an open subscription is not churned, so a customer
+/// who comes back counts as active again. An unpaid subscription is still
+/// open: it can recover. An incomplete one never started.
+///
+/// This reads the projected rows only, never the event at hand, so the order
+/// in which the webhooks of several subscriptions arrive does not matter.
+async fn project_customer_churn(
+    txn: &DatabaseTransaction,
+    integration: &IntegrationModel,
+    customer_ref: &str,
+) -> Result<(), RevenueError> {
+    // Row lock: providers cancel all of a customer's subscriptions at once.
+    // Two such webhooks in flight must not each see the other's as live.
+    let Some(customer) = revenue_customers_state::Entity::find()
+        .filter(revenue_customers_state::Column::IntegrationId.eq(integration.id))
+        .filter(revenue_customers_state::Column::ProviderCustomerRef.eq(customer_ref))
+        .lock_exclusive()
+        .one(txn)
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let subscriptions = revenue_subscriptions_state::Entity::find()
+        .filter(revenue_subscriptions_state::Column::IntegrationId.eq(integration.id))
+        .filter(revenue_subscriptions_state::Column::CustomerRef.eq(customer_ref))
+        .all(txn)
+        .await?;
+    let has_open = subscriptions.iter().any(|s| {
+        matches!(
+            s.status.as_str(),
+            "active" | "trialing" | "past_due" | "unpaid"
+        )
+    });
+
+    let churned_at = if has_open {
+        None
+    } else {
+        subscriptions
+            .iter()
+            .filter(|s| s.status == "canceled")
+            .filter_map(|s| s.canceled_at.or(s.last_event_at))
+            .max()
+    };
+
+    if customer.churned_at != churned_at {
+        let mut active: revenue_customers_state::ActiveModel = customer.into();
+        active.churned_at = Set(churned_at);
+        active.update(txn).await?;
     }
 
     Ok(())
