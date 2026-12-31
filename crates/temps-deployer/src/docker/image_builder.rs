@@ -523,6 +523,7 @@ impl DockerRuntime {
         let memory_i32 = self.effective_build_memory(
             memory_bytes,
             configured_caps.is_some(),
+            use_buildkit,
             &request.image_name,
         );
         info!(

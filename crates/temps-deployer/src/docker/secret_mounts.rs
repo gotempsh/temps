@@ -543,6 +543,7 @@ impl DockerRuntime {
         let memory_i32 = self.effective_build_memory(
             memory_bytes,
             configured_caps.is_some(),
+            use_buildkit,
             &request.image_name,
         );
         let mut output = BuildOutput::open(
@@ -615,6 +616,7 @@ impl DockerRuntime {
                 error_text,
                 &build_start,
                 i64::from(memory_i32),
+                use_buildkit,
                 &dns_watch,
             );
             if let Some(line) = log_notes {

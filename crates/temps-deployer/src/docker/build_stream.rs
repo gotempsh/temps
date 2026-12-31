@@ -327,6 +327,7 @@ impl DockerRuntime {
                         error,
                         &build_start,
                         memory_cap_bytes,
+                        use_buildkit,
                         &dns_watch,
                     );
                     if let Some(notes) = log_notes {
