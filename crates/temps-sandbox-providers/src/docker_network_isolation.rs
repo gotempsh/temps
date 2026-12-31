@@ -44,17 +44,19 @@ pub fn has_host_isolation(options: Option<&HashMap<String, String>>) -> bool {
     })
 }
 
-/// Why a network failed [`has_host_isolation`], for the operator: an engine
-/// that accepts the network but drops the option (Podman does) cannot keep
-/// sandboxes away from the host, whatever is retried.
+/// Why a network failed [`has_host_isolation`], for the operator. An engine
+/// that drops the option (Podman does) cannot keep sandboxes away from the
+/// host, whatever is retried; a network that was created without it can be
+/// removed and created again.
 pub fn missing_host_isolation_reason(options: Option<&HashMap<String, String>>) -> Option<String> {
     (!has_host_isolation(options)).then(|| {
         format!(
-            "the container engine ignored the network options that keep sandboxes off the host \
-             ({BRIDGE_GATEWAY_MODE_IPV4_OPTION}={ISOLATED_GATEWAY_MODE} and \
-             {BRIDGE_INHIBIT_IPV4_OPTION}), as Podman does. Temps does not start sandboxes \
-             without them: run Temps with Docker Engine or another engine that applies them, by \
-             pointing DOCKER_HOST at its socket"
+            "the network has neither option that keeps sandboxes off the host \
+             ({BRIDGE_GATEWAY_MODE_IPV4_OPTION}={ISOLATED_GATEWAY_MODE} or \
+             {BRIDGE_INHIBIT_IPV4_OPTION}=true), and Temps does not start sandboxes without one. \
+             Podman ignores both: run Temps with Docker Engine or another engine that applies \
+             them, by pointing DOCKER_HOST at its socket. On an engine that applies them, the \
+             network was created without them: remove it, and Temps creates it again"
         )
     })
 }
@@ -232,6 +234,8 @@ mod tests {
             "Podman",
             "Docker Engine",
             "DOCKER_HOST",
+            // The same check runs on networks that already existed.
+            "created without them",
         ] {
             assert!(reason.contains(part), "{part}: {reason}");
         }
