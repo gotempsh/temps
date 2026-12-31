@@ -1662,7 +1662,19 @@ fn is_next_go_route_file(path: &str) -> bool {
     if name != "route.go" && name != "proxy.go" {
         return false;
     }
-    path == name || path.starts_with("app/") || path.starts_with("src/")
+    let relative = if path == name {
+        ""
+    } else if let Some(rest) = path
+        .strip_prefix("app/")
+        .or_else(|| path.strip_prefix("src/"))
+    {
+        rest
+    } else {
+        return false;
+    };
+    !relative.split('/').any(|segment| {
+        segment.starts_with('.') || matches!(segment, "node_modules" | "target" | "vendor")
+    })
 }
 
 /// Whether the Next.js app rooted at `dir` has native Go routes: a `go.mod`
@@ -2490,6 +2502,30 @@ mod file_tree_detection_tests {
             ]),
             vec![pair("web", "nextjs")]
         );
+    }
+
+    /// A vendored route file is not a Next native Go route: it must neither
+    /// suppress a real Go service nor make the Next app look like it uses Go.
+    #[test]
+    fn vendored_go_routes_do_not_suppress_the_go_preset() {
+        for route in [
+            "src/vendor/example/route.go",
+            "app/node_modules/example/route.go",
+            "app/target/example/route.go",
+        ] {
+            let detected = detect(&[
+                "package.json",
+                "next.config.ts",
+                "go.mod",
+                "main.go",
+                route,
+            ]);
+            assert!(detected.contains(&pair("./", "go")), "{route}: {detected:?}");
+            assert!(
+                detected.contains(&pair("./", "nextjs")),
+                "{route}: {detected:?}"
+            );
+        }
     }
 
     /// A separate Go service is still its own app beside a Next app with Go routes.
