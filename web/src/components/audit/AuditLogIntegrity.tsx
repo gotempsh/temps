@@ -47,8 +47,9 @@ function useAuditLogVerification() {
 }
 
 /** Verify and export the whole log, with the result of the last check. */
-export function AuditLogIntegrity() {
+export function AuditLogIntegrity({ open }: { open: boolean }) {
   const { mutate, data, error, isPending, checked } = useAuditLogVerification()
+  if (!open) return null
   return (
     <section aria-label="Audit log integrity" className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">

@@ -22,16 +22,24 @@ afterEach(cleanup)
 const VERIFY = 'GET /audit/chain/verify'
 
 function show() {
-  render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { mutations: { retry: false } } })
-      }
-    >
-      <AuditLogIntegrity />
+  return showWith().ui
+}
+
+/** Also returns a way to open and close the panel. */
+function showWith() {
+  const client = new QueryClient({
+    defaultOptions: { mutations: { retry: false } },
+  })
+  const panel = (open: boolean) => (
+    <QueryClientProvider client={client}>
+      <AuditLogIntegrity open={open} />
     </QueryClientProvider>
   )
-  return within(document.body)
+  const { rerender } = render(panel(true))
+  return {
+    ui: within(document.body),
+    setOpen: (open: boolean) => rerender(panel(open)),
+  }
 }
 
 async function verify(ui: ReturnType<typeof show>) {
@@ -54,6 +62,22 @@ const page = {
   head_seq: 5,
   head_hash: 'ab'.repeat(32),
 }
+
+test('a panel closed and opened again keeps the last result', async () => {
+  const api = mockApi({ [VERIFY]: () => jsonResponse(page) })
+  try {
+    const { ui, setOpen } = showWith()
+    await verify(ui)
+    await waitFor(() => ui.getByText('No change found in 5 rows'))
+    setOpen(false)
+    expect(ui.queryByRole('button', { name: 'Verify log' })).toBeNull()
+    expect(ui.queryByText('No change found in 5 rows')).toBeNull()
+    setOpen(true)
+    ui.getByText('No change found in 5 rows')
+  } finally {
+    api.restore()
+  }
+})
 
 test('nothing is checked until asked, then every page is', async () => {
   const cursors: (string | null)[] = []

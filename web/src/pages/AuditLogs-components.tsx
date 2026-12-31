@@ -54,7 +54,7 @@ export function AuditLogs() {
         title="Audit logs"
         description="Activity across the platform — authentication, service changes, settings, and more."
       />
-      {canViewAuditLogs ? <AuditLogIntegrity /> : null}
+      <AuditLogIntegrity open={canViewAuditLogs} />
       <AuditLogView />
     </PageContainer>
   )
