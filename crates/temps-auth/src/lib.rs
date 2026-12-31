@@ -20,6 +20,7 @@ mod auth_cookies;
 mod auth_service;
 mod avatar;
 mod awaited_second_factor_rule;
+mod caller_refresh;
 pub mod cli_auth_handler;
 pub mod cli_device_handler;
 mod cli_device_service;
@@ -90,6 +91,7 @@ pub use apikey_service::{
     CreateApiKeyResponse, KeyCaller, UpdateApiKeyRequest, AGENT_KEY_MAX_DAYS, AGENT_KEY_PREFIX,
 };
 pub use auth_service::{validate_password_complexity, AuthService, VerifiedSession};
+pub use caller_refresh::{refresh_caller, CallerRefreshError};
 pub use deployment_token_service::{
     DeploymentTokenValidationError, DeploymentTokenValidationService, ValidatedDeploymentToken,
 };

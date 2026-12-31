@@ -961,6 +961,7 @@ pub(super) fn create_deployment_service_for_test_with(
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
         workload_sources: temps_core::WorkloadSources::default(),
+        exit: temps_core::HandoffGates::standalone(),
     }
 }
 
@@ -1055,6 +1056,7 @@ pub(crate) fn create_cleanup_service_for_test(
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
         workload_sources: temps_core::WorkloadSources::default(),
+        exit: temps_core::HandoffGates::standalone(),
     }
 }
 
@@ -5386,6 +5388,7 @@ fn create_deployment_service_for_rebuild(
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
         workload_sources: temps_core::WorkloadSources::default(),
+        exit: temps_core::HandoffGates::standalone(),
     }
 }
 

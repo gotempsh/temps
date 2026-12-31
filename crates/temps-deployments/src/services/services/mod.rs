@@ -206,6 +206,9 @@ pub struct DeploymentService {
     image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
     /// Asked where a workload comes from before it is used.
     pub(crate) workload_sources: temps_core::WorkloadSources,
+    /// Tells the container terminals this server opened that it is about to
+    /// exit, so their shells do not outlive it.
+    exit: temps_core::HandoffGates,
 }
 
 impl DeploymentService {
@@ -213,6 +216,13 @@ impl DeploymentService {
     /// nothing is asked.
     pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
         self.workload_sources = sources;
+        self
+    }
+
+    /// End open container terminals when `exit` says this process stops.
+    /// Without this they are cut off with it.
+    pub fn with_exit(mut self, exit: temps_core::HandoffGates) -> Self {
+        self.exit = exit;
         self
     }
 
@@ -253,6 +263,7 @@ impl DeploymentService {
             egress_recorder: std::sync::OnceLock::new(),
             image_admission: std::sync::OnceLock::new(),
             workload_sources: temps_core::WorkloadSources::default(),
+            exit: temps_core::HandoffGates::standalone(),
         }
     }
 

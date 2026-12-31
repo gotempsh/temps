@@ -6,12 +6,16 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useQuery } from '@tanstack/react-query'
 import { ContainerLogs } from './ContainerLogs'
 import { ContainerConfiguration } from './ContainerConfiguration'
+import { ContainerTerminal } from './ContainerTerminal'
+import type { ContainerTab } from './container-tab'
 
 interface ContainerDetailProps {
   projectId: string
   environmentId: string
   containerId: string
-  tab: 'logs' | 'configuration'
+  tab: ContainerTab
+  isRunning: boolean
+  runtime: string
 }
 
 export function ContainerDetail({
@@ -19,6 +23,8 @@ export function ContainerDetail({
   environmentId,
   containerId,
   tab,
+  isRunning,
+  runtime,
 }: ContainerDetailProps) {
   const { data: container, isLoading } = useQuery({
     ...getContainerDetailOptions({
@@ -54,6 +60,18 @@ export function ContainerDetail({
         projectId={parseInt(projectId || '0')}
         environmentId={parseInt(environmentId || '0')}
         containerId={containerId}
+      />
+    )
+  }
+
+  if (tab === 'terminal') {
+    return (
+      <ContainerTerminal
+        projectId={projectId}
+        environmentId={environmentId}
+        containerId={containerId}
+        isRunning={isRunning}
+        runtime={runtime}
       />
     )
   }

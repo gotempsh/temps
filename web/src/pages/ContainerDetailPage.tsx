@@ -6,14 +6,21 @@ import {
   listContainerHistoryOptions,
   listContainersOptions,
 } from '@/api/client/@tanstack/react-query.gen'
+import { containerRuntime } from '@/components/containers/container-runtime'
 import { ContainerActionDialog } from '@/components/containers/ContainerActionDialog'
 import { ContainerDetail } from '@/components/containers/ContainerDetail'
 import { ContainerHeaderBar } from '@/components/containers/ContainerHeaderBar'
+import {
+  resolveContainerTab,
+  type ContainerTab,
+} from '@/components/containers/container-tab'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
+
+const STATUS_CHECK_INTERVAL_MS = 10_000
 
 interface ContainerDetailPageProps {
   project: ProjectResponse
@@ -27,23 +34,29 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
 
   const environmentId = searchParams.get('env') || ''
   const deploymentId = Number(searchParams.get('deployment')) || null
-  const rawTab = searchParams.get('tab')
-  const selectedTab: 'logs' | 'configuration' =
-    rawTab === 'configuration' ? 'configuration' : 'logs'
+  const selectedTab = resolveContainerTab(searchParams.get('tab'))
 
   const [actionType, setActionType] = useState<
     'start' | 'stop' | 'restart' | null
   >(null)
 
+  const currentContainersOptions = listContainersOptions({
+    path: {
+      project_id: project.id,
+      environment_id: parseInt(environmentId || '0'),
+    },
+  })
+  const refreshCurrentContainers = () =>
+    queryClient.invalidateQueries({
+      queryKey: currentContainersOptions.queryKey,
+    })
   const currentContainersQuery = useQuery({
-    ...listContainersOptions({
-      path: {
-        project_id: project.id,
-        environment_id: parseInt(environmentId || '0'),
-      },
-    }),
+    ...currentContainersOptions,
     enabled: !!environmentId && deploymentId === null,
     staleTime: 5000,
+    // The terminal opens once the container runs, whoever starts it.
+    refetchInterval:
+      selectedTab === 'terminal' ? STATUS_CHECK_INTERVAL_MS : false,
   })
   const retainedContainersQuery = useQuery({
     ...listContainerHistoryOptions({
@@ -80,9 +93,11 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
   const selectedContainer =
     containers.find((c) => c.container_id === containerId) ?? null
 
-  const handleTabChange = (tab: 'logs' | 'configuration') => {
+  const handleTabChange = (tab: ContainerTab) => {
     searchParams.set('tab', tab)
     setSearchParams(searchParams, { replace: true })
+    // Whether it can open must not wait for the next check.
+    if (tab === 'terminal') void refreshCurrentContainers()
   }
 
   const handleSelectContainer = (id: string) => {
@@ -162,23 +177,23 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
       />
 
       <div className="flex-1 overflow-auto">
-        {selectedTab === 'logs' ? (
+        {/* Logs and terminal fill the page; configuration is a padded form. */}
+        <div
+          className={
+            selectedTab === 'configuration'
+              ? 'w-full px-4 py-6 sm:px-6 sm:py-8 lg:px-8'
+              : 'h-full'
+          }
+        >
           <ContainerDetail
             projectId={project.id.toString()}
             environmentId={environmentId}
             containerId={selectedContainer.container_id}
             tab={selectedTab}
+            isRunning={selectedContainer.status === 'running'}
+            runtime={containerRuntime(selectedContainer)}
           />
-        ) : (
-          <div className="w-full px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
-            <ContainerDetail
-              projectId={project.id.toString()}
-              environmentId={environmentId}
-              containerId={selectedContainer.container_id}
-              tab={selectedTab}
-            />
-          </div>
-        )}
+        </div>
       </div>
 
       {deploymentId === null && (
@@ -188,16 +203,7 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
           action={actionType}
           containerId={selectedContainer.container_id}
           onClose={() => setActionType(null)}
-          onSuccess={() => {
-            queryClient.invalidateQueries({
-              queryKey: listContainersOptions({
-                path: {
-                  project_id: project.id,
-                  environment_id: parseInt(environmentId),
-                },
-              }).queryKey,
-            })
-          }}
+          onSuccess={() => void refreshCurrentContainers()}
         />
       )}
     </div>

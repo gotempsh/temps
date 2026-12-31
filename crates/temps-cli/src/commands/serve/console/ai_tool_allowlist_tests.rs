@@ -412,6 +412,18 @@ fn deployment_and_node_metrics_tools_resolve_against_real_openapi() {
     }
 }
 
+/// The assistant can say why a terminal is unavailable, and open none.
+#[test]
+fn the_terminal_capability_is_readable_and_the_terminal_is_not() {
+    let openapi = temps_deployments::handlers::deployments::DeploymentsApiDoc::openapi();
+    let allowlist = ai_read_allowlist();
+    let allowlist_refs: Vec<&str> = allowlist.iter().map(String::as_str).collect();
+    let index = ReadOnlyApiIndex::from_openapi_allowlist(&openapi, &allowlist_refs);
+
+    assert!(index.get("get_container_terminal_capability").is_some());
+    assert!(index.get("container_terminal").is_none());
+}
+
 /// The companion write operation `DeploymentMetricsToggle` (a PATCH) must
 /// never become callable through the read-only index, even though it is
 /// declared in the same `MetricsApiDoc` — `from_openapi_allowlist` only

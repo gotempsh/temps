@@ -12,7 +12,10 @@ use axum::extract::ws::{Message, WebSocket};
 use bollard::exec::StartExecResults;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
+use std::future::Future;
 use std::sync::Arc;
+use temps_core::{HandoffGates, ReleaseHold};
+use temps_docker_util::terminal_session;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 
@@ -64,14 +67,12 @@ enum TerminalBackend {
     /// The shell is running in the container.
     Local(Box<LocalTerminal>),
     /// The worker accepted the terminal: its own host policy allows it.
-    Remote(Box<AgentTerminalStream>),
+    Remote(Box<RemoteTerminal>),
 }
 
 /// A shell started in a container of this server's Docker, attached.
 struct LocalTerminal {
-    docker: Arc<bollard::Docker>,
-    container_id: String,
-    exec_id: String,
+    shell: LocalShell,
     output: std::pin::Pin<
         Box<
             dyn futures::Stream<
@@ -82,15 +83,120 @@ struct LocalTerminal {
     input: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
 }
 
+/// A shell on a worker, which hangs it up once this connection closes.
+struct RemoteTerminal {
+    agent: AgentTerminalStream,
+    /// Ends the terminal when this process is about to exit.
+    exit: HandoffGates,
+    /// Keeps this process from exiting before the browser is told why.
+    _holds: [ReleaseHold; 2],
+}
+
+/// A shell in a container. It is hung up when this is dropped or when this
+/// process is about to exit, whichever comes first: Docker leaves it running
+/// when its client goes away, and either can happen before the terminal is
+/// served, while it opens or during the WebSocket upgrade.
+struct LocalShell {
+    docker: Arc<bollard::Docker>,
+    container_id: String,
+    exec_id: String,
+    /// Ends the terminal when this process is about to exit.
+    exit: HandoffGates,
+    /// Dropped with the shell, which tells the task that hangs it up.
+    _open: tokio::sync::oneshot::Sender<std::convert::Infallible>,
+}
+
+/// What an exit that waits for a terminal says it is waiting for.
+const TERMINAL_HOLD: &str = "container terminal";
+
+/// Why no terminal is opened once this process has begun to exit.
+const SERVER_STOPPING: &str = "the server is stopping; try again once it is back";
+
+/// Resolves when this process stops or hands over to its successor.
+async fn exiting(exit: &HandoffGates) {
+    tokio::select! {
+        () = exit.stop.wait() => {}
+        () = exit.drain.wait() => {}
+    }
+}
+
+/// Keeps this process from exiting before a terminal it opens is closed, or
+/// `None` once it has begun to: an exit that found nothing to wait for may be
+/// over at any moment.
+fn hold_exit(exit: &HandoffGates) -> Option<[ReleaseHold; 2]> {
+    let holds = [
+        exit.stop.hold(TERMINAL_HOLD),
+        exit.drain.hold(TERMINAL_HOLD),
+    ];
+    // Held first: an exit that begins after this look waits for the hold.
+    let exiting = exit.stop.is_fired() || exit.drain.is_fired();
+    (!exiting).then_some(holds)
+}
+
+impl LocalShell {
+    fn new(
+        docker: Arc<bollard::Docker>,
+        container_id: String,
+        exec_id: String,
+        session_id: String,
+        exit: HandoffGates,
+        holds: [ReleaseHold; 2],
+    ) -> Self {
+        let (open, closed) = tokio::sync::oneshot::channel();
+        let shell = Self {
+            docker: docker.clone(),
+            container_id: container_id.clone(),
+            exec_id: exec_id.clone(),
+            exit: exit.clone(),
+            _open: open,
+        };
+        tokio::spawn(async move {
+            let _holds = holds;
+            tokio::select! {
+                _ = closed => {}
+                () = exiting(&exit) => {}
+            }
+            match terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(container_id = %container_id, exec_id = %exec_id, "A closed terminal's shell did not confirm its exit after it was hung up; it may still be running");
+                }
+                Err(error) => {
+                    warn!(container_id = %container_id, exec_id = %exec_id, %error, "Could not hang up a closed terminal; its shell may still be running");
+                }
+            }
+        });
+        shell
+    }
+}
+
 type AgentTerminalStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl TerminalSession {
-    /// Relay between `socket` and the container until either side ends.
-    pub async fn serve(self, socket: WebSocket) {
+    /// Relay between `socket` and the container until either side ends, this
+    /// process is about to exit, or `access_ended` resolves with why the
+    /// caller may not go on.
+    pub async fn serve(self, socket: WebSocket, access_ended: impl Future<Output = String>) {
+        let exit = match &self.0 {
+            TerminalBackend::Local(terminal) => terminal.shell.exit.clone(),
+            TerminalBackend::Remote(terminal) => terminal.exit.clone(),
+        };
+        let must_close = async {
+            tokio::select! {
+                reason = access_ended => reason,
+                () = exiting(&exit) => {
+                    "The server is stopping. Open a new terminal once it is back.".to_string()
+                }
+            }
+        };
         match self.0 {
-            TerminalBackend::Local(terminal) => serve_local_terminal(socket, *terminal).await,
-            TerminalBackend::Remote(agent) => relay_remote_terminal(socket, *agent).await,
+            TerminalBackend::Local(terminal) => {
+                serve_local_terminal(socket, *terminal, must_close).await;
+            }
+            TerminalBackend::Remote(terminal) => {
+                relay_remote_terminal(socket, *terminal, must_close).await;
+            }
         }
     }
 }
@@ -101,6 +207,8 @@ pub struct LocalContainerOperations {
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     /// The workload plane, for the replicas Docker cannot see (a microVM).
     plane: Option<Arc<temps_workload_plane::WorkloadPlane>>,
+    /// Tells the terminals opened here that this process is about to exit.
+    exit: HandoffGates,
 }
 
 impl LocalContainerOperations {
@@ -114,7 +222,15 @@ impl LocalContainerOperations {
             log_service,
             deployer,
             plane: None,
+            exit: HandoffGates::standalone(),
         }
+    }
+
+    /// End the terminals opened here when `exit` says this process stops, and
+    /// have that exit wait for their shells to be hung up.
+    pub fn with_exit(mut self, exit: HandoffGates) -> Self {
+        self.exit = exit;
+        self
     }
 
     /// Serve a microVM replica's logs from the workload plane instead of
@@ -252,33 +368,31 @@ impl ContainerOperations for LocalContainerOperations {
         &self,
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
+        let holds = hold_exit(&self.exit).ok_or_else(|| {
+            Self::operation_error(&container_id, "terminal creation", SERVER_STOPPING)
+        })?;
+        let session_id = uuid::Uuid::new_v4().to_string();
         let exec = self
             .docker
-            .create_exec(
-                &container_id,
-                bollard::models::ExecConfig {
-                    attach_stdin: Some(true),
-                    attach_stdout: Some(true),
-                    attach_stderr: Some(true),
-                    tty: Some(true),
-                    cmd: Some(vec![
-                        "/bin/sh".to_string(),
-                        "-c".to_string(),
-                        "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
-                            .to_string(),
-                    ]),
-                    ..Default::default()
-                },
-            )
+            .create_exec(&container_id, terminal_session::exec_config(&session_id))
             .await
             .map_err(|error| {
                 error!(container_id = %container_id, %error, "Failed to create terminal exec");
                 Self::operation_error(&container_id, "terminal creation", error)
             })?;
+        // From here on, however this ends, the shell ends with it.
+        let shell = LocalShell::new(
+            self.docker.clone(),
+            container_id.clone(),
+            exec.id,
+            session_id,
+            self.exit.clone(),
+            holds,
+        );
         let started = self
             .docker
             .start_exec(
-                &exec.id,
+                &shell.exec_id,
                 Some(bollard::exec::StartExecOptions {
                     detach: false,
                     tty: true,
@@ -300,9 +414,7 @@ impl ContainerOperations for LocalContainerOperations {
         };
         Ok(TerminalSession(TerminalBackend::Local(Box::new(
             LocalTerminal {
-                docker: self.docker.clone(),
-                container_id,
-                exec_id: exec.id,
+                shell,
                 output,
                 input,
             },
@@ -318,6 +430,8 @@ pub struct RemoteContainerOperations {
     terminal_connector: Option<tokio_tungstenite::Connector>,
     /// Always [`AGENT_TERMINAL_CONNECT_TIMEOUT`] outside tests, which shorten it.
     terminal_connect_timeout: std::time::Duration,
+    /// Tells the terminals opened here that this process is about to exit.
+    exit: HandoffGates,
 }
 
 impl RemoteContainerOperations {
@@ -335,7 +449,15 @@ impl RemoteContainerOperations {
             http_client,
             terminal_connector,
             terminal_connect_timeout: AGENT_TERMINAL_CONNECT_TIMEOUT,
+            exit: HandoffGates::standalone(),
         }
+    }
+
+    /// End the terminals opened here when `exit` says this process stops, and
+    /// have that exit wait until they are closed.
+    pub fn with_exit(mut self, exit: HandoffGates) -> Self {
+        self.exit = exit;
+        self
     }
 
     fn location(&self) -> String {
@@ -544,6 +666,9 @@ impl ContainerOperations for RemoteContainerOperations {
         &self,
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
+        let holds = hold_exit(&self.exit).ok_or_else(|| {
+            self.operation_error(&container_id, "terminal creation", SERVER_STOPPING)
+        })?;
         let url = self.terminal_url(&container_id)?;
         let connecting =
             connect_agent_terminal(&url, self.deployer.token(), self.terminal_connector.clone());
@@ -558,7 +683,13 @@ impl ContainerOperations for RemoteContainerOperations {
                 }
             })?;
         match connected {
-            Ok(agent) => Ok(TerminalSession(TerminalBackend::Remote(Box::new(agent)))),
+            Ok(agent) => Ok(TerminalSession(TerminalBackend::Remote(Box::new(
+                RemoteTerminal {
+                    agent,
+                    exit: self.exit.clone(),
+                    _holds: holds,
+                },
+            )))),
             Err(error) => {
                 // The address stays in the log: the caller's answer names the
                 // worker and what went wrong, never where it was dialled.
@@ -656,38 +787,54 @@ async fn connect_agent_terminal(
     Ok(agent_stream)
 }
 
-async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTerminalStream) {
+/// How long the far ends of a terminal get to take what closes it.
+const TERMINAL_FAREWELL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The last message of a terminal that is closed for `reason`.
+fn terminal_closed(reason: &str) -> Message {
+    let event = serde_json::json!({ "type": "error", "message": reason });
+    Message::Text(event.to_string().into())
+}
+
+/// The reason sent through `told`, and nothing else: a terminal that ends in
+/// any other way drops the sender.
+async fn told_reason(told: tokio::sync::oneshot::Receiver<String>) -> String {
+    match told.await {
+        Ok(reason) => reason,
+        Err(_) => std::future::pending().await,
+    }
+}
+
+async fn relay_remote_terminal(
+    browser_socket: WebSocket,
+    terminal: RemoteTerminal,
+    must_close: impl Future<Output = String>,
+) {
     use tokio_tungstenite::tungstenite::protocol::Message as AgentMessage;
 
-    let (mut agent_tx, mut agent_rx) = agent_stream.split();
+    let RemoteTerminal { agent, _holds, .. } = terminal;
+    let (mut agent_tx, mut agent_rx) = agent.split();
     let (mut browser_tx, mut browser_rx) = browser_socket.split();
-    let browser_to_agent = tokio::spawn(async move {
-        while let Some(Ok(message)) = browser_rx.next().await {
-            let message = match message {
-                Message::Binary(value) => AgentMessage::Binary(value),
-                Message::Text(value) => AgentMessage::Text(value.to_string().into()),
-                Message::Close(_) => AgentMessage::Close(None),
-                Message::Ping(value) => AgentMessage::Ping(value),
-                Message::Pong(value) => AgentMessage::Pong(value),
-            };
-            if agent_tx.send(message).await.is_err() {
-                break;
-            }
-        }
-        let _ = agent_tx.close().await;
-    });
-    let agent_to_browser = tokio::spawn(async move {
-        while let Some(Ok(message)) = agent_rx.next().await {
-            let message = match message {
-                AgentMessage::Binary(value) => Message::Binary(value.to_vec().into()),
-                AgentMessage::Text(value) => Message::Text(value.to_string().into()),
-                AgentMessage::Close(_) => {
-                    let _ = browser_tx.close().await;
-                    return;
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let mut to_browser = tokio::spawn(async move {
+        let told = told_reason(told);
+        tokio::pin!(told);
+        loop {
+            let message = tokio::select! {
+                biased;
+                reason = &mut told => {
+                    let _ = browser_tx.send(terminal_closed(&reason)).await;
+                    break;
                 }
-                AgentMessage::Ping(value) => Message::Ping(value.to_vec().into()),
-                AgentMessage::Pong(value) => Message::Pong(value.to_vec().into()),
-                AgentMessage::Frame(_) => continue,
+                message = agent_rx.next() => message,
+            };
+            let message = match message {
+                Some(Ok(AgentMessage::Binary(value))) => Message::Binary(value.to_vec().into()),
+                Some(Ok(AgentMessage::Text(value))) => Message::Text(value.to_string().into()),
+                Some(Ok(AgentMessage::Ping(value))) => Message::Ping(value.to_vec().into()),
+                Some(Ok(AgentMessage::Pong(value))) => Message::Pong(value.to_vec().into()),
+                Some(Ok(AgentMessage::Frame(_))) => continue,
+                Some(Ok(AgentMessage::Close(_)) | Err(_)) | None => break,
             };
             if browser_tx.send(message).await.is_err() {
                 break;
@@ -695,27 +842,82 @@ async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTer
         }
         let _ = browser_tx.close().await;
     });
+    let to_agent = async {
+        while let Some(Ok(message)) = browser_rx.next().await {
+            let message = match message {
+                Message::Binary(value) => AgentMessage::Binary(value),
+                Message::Text(value) => AgentMessage::Text(value.to_string().into()),
+                Message::Close(_) => break,
+                Message::Ping(value) => AgentMessage::Ping(value),
+                Message::Pong(value) => AgentMessage::Pong(value),
+            };
+            if agent_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
     tokio::select! {
-        _ = browser_to_agent => {}
-        _ = agent_to_browser => {}
+        () = to_agent => {}
+        _ = &mut to_browser => {}
+        reason = must_close => {
+            let _ = tell.send(reason);
+        }
     }
+    // The worker hangs the shell up once its connection closes. What the
+    // browser still sends is read and dropped, or closing its connection would
+    // discard the messages it has not taken yet.
+    let _ = tokio::time::timeout(TERMINAL_FAREWELL, async {
+        tokio::join!(agent_tx.close(), async {
+            if !to_browser.is_finished() {
+                let _ = (&mut to_browser).await;
+            }
+            while let Some(Ok(_)) = browser_rx.next().await {}
+        })
+    })
+    .await;
+    to_browser.abort();
 }
 
-async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
+async fn serve_local_terminal(
+    socket: WebSocket,
+    terminal: LocalTerminal,
+    must_close: impl Future<Output = String>,
+) {
     let LocalTerminal {
-        docker,
-        container_id,
-        exec_id,
+        shell,
         output: mut docker_output,
         input: mut docker_input,
     } = terminal;
+    let LocalShell {
+        docker,
+        container_id,
+        exec_id,
+        ..
+    } = &shell;
     debug!(container_id = %container_id, "Terminal session started");
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let output_exec_id = exec_id.clone();
     let output_docker = docker.clone();
-    let output_task = tokio::spawn(async move {
-        while let Some(Ok(message)) = docker_output.next().await {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let mut output_task = tokio::spawn(async move {
+        let told = told_reason(told);
+        tokio::pin!(told);
+        let last = loop {
+            let message = tokio::select! {
+                biased;
+                reason = &mut told => break terminal_closed(&reason),
+                message = docker_output.next() => message,
+            };
+            let Some(Ok(message)) = message else {
+                let exit_code = output_docker
+                    .inspect_exec(&output_exec_id)
+                    .await
+                    .ok()
+                    .and_then(|inspection| inspection.exit_code)
+                    .unwrap_or(-1);
+                break Message::Text(format!(r#"{{"type":"exit","code":{exit_code}}}"#).into());
+            };
             let bytes: Bytes = match message {
                 bollard::container::LogOutput::StdOut { message }
                 | bollard::container::LogOutput::StdErr { message }
@@ -727,76 +929,84 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
                 .await
                 .is_err()
             {
-                break;
+                return;
             }
-        }
-        let exit_code = output_docker
-            .inspect_exec(&output_exec_id)
-            .await
-            .ok()
-            .and_then(|inspection| inspection.exit_code)
-            .unwrap_or(-1);
-        let _ = ws_sender
-            .send(Message::Text(
-                format!(r#"{{"type":"exit","code":{exit_code}}}"#).into(),
-            ))
-            .await;
+        };
+        let _ = ws_sender.send(last).await;
         let _ = ws_sender.close().await;
     });
 
     let idle_timeout = tokio::time::Duration::from_secs(15 * 60);
-    loop {
-        match tokio::time::timeout(idle_timeout, ws_receiver.next()).await {
-            Ok(Some(Ok(Message::Binary(data)))) => {
-                if docker_input.write_all(&data).await.is_err()
-                    || docker_input.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            Ok(Some(Ok(Message::Text(text)))) => {
-                if let Ok(control) = serde_json::from_str::<TerminalControl>(&text) {
-                    match control.r#type.as_str() {
-                        "resize" => {
-                            if let (Some(cols), Some(rows)) = (control.cols, control.rows) {
-                                if let Err(error) = docker
-                                    .resize_exec(
-                                        &exec_id,
-                                        bollard::exec::ResizeExecOptions {
-                                            width: cols,
-                                            height: rows,
-                                        },
-                                    )
-                                    .await
-                                {
-                                    warn!(container_id = %container_id, %error, "Failed to resize terminal");
-                                }
-                            }
-                        }
-                        "input" => {
-                            if let Some(data) = control.data {
-                                if docker_input.write_all(data.as_bytes()).await.is_err() {
-                                    break;
-                                }
-                                let _ = docker_input.flush().await;
-                            }
-                        }
-                        _ => {}
+    let relay_input = async {
+        loop {
+            match tokio::time::timeout(idle_timeout, ws_receiver.next()).await {
+                Ok(Some(Ok(Message::Binary(data)))) => {
+                    if docker_input.write_all(&data).await.is_err()
+                        || docker_input.flush().await.is_err()
+                    {
+                        break;
                     }
-                } else if docker_input.write_all(text.as_bytes()).await.is_err() {
+                }
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Ok(control) = serde_json::from_str::<TerminalControl>(&text) {
+                        match control.r#type.as_str() {
+                            "resize" => {
+                                if let (Some(cols), Some(rows)) = (control.cols, control.rows) {
+                                    if let Err(error) = docker
+                                        .resize_exec(
+                                            exec_id,
+                                            bollard::exec::ResizeExecOptions {
+                                                width: cols,
+                                                height: rows,
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        warn!(container_id = %container_id, %error, "Failed to resize terminal");
+                                    }
+                                }
+                            }
+                            "input" => {
+                                if let Some(data) = control.data {
+                                    if docker_input.write_all(data.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = docker_input.flush().await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if docker_input.write_all(text.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+                Err(_) => {
+                    info!(container_id = %container_id, "Terminal timed out after 15 idle minutes");
                     break;
                 }
+                _ => {}
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-            Err(_) => {
-                info!(container_id = %container_id, "Terminal timed out after 15 idle minutes");
-                break;
-            }
-            _ => {}
         }
+    };
+    let closed_because = tokio::select! {
+        () = relay_input => None,
+        reason = must_close => Some(reason),
+    };
+    info!(container_id = %container_id, reason = ?closed_because, "Terminal session ended");
+    if let Some(reason) = closed_because {
+        // Told before the shell ends, or its exit would be the reason given.
+        let _ = tell.send(reason);
+        drop(shell);
+        // What the browser still sends is read and dropped, or closing its
+        // connection would discard the reason before it is taken.
+        let _ = tokio::time::timeout(TERMINAL_FAREWELL, async {
+            let _ = (&mut output_task).await;
+            while let Some(Ok(_)) = ws_receiver.next().await {}
+        })
+        .await;
     }
     output_task.abort();
-    info!(container_id = %container_id, "Terminal session ended");
 }
 
 #[derive(serde::Deserialize)]
@@ -808,418 +1018,4 @@ struct TerminalControl {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A worker's agent that answers one terminal handshake with `status_line`
-    /// and, when given, the host policy denial header. The body follows the
-    /// headers only once the client has given up on it, as it can on a real
-    /// network: the handshake error then does not hold it.
-    async fn refusing_worker(
-        status_line: &'static str,
-        denial: Option<&'static str>,
-    ) -> (
-        std::net::SocketAddr,
-        tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let body = r#"{"success":false,"error":"no"}"#;
-        let header = denial
-            .map(|denial| {
-                format!(
-                    "{}: {denial}\r\n",
-                    temps_host_policy::HOST_POLICY_DENIED_HEADER
-                )
-            })
-            .unwrap_or_default();
-        let head = format!(
-            "HTTP/1.1 {status_line}\r\n{header}content-length: {}\r\n\r\n",
-            body.len()
-        );
-        let (client_done, wait_for_client) = tokio::sync::oneshot::channel::<()>();
-        let worker = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
-            socket.write_all(head.as_bytes()).await.unwrap();
-            socket.flush().await.unwrap();
-            let _ = wait_for_client.await;
-            let _ = socket.write_all(body.as_bytes()).await;
-        });
-        (address, client_done, worker)
-    }
-
-    const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worker-1"}"#;
-    const NEWER_CAPABILITY: &str = r#"{"capability":"something_newer","node":"worker-1"}"#;
-
-    /// ADR-135: a worker that refuses a terminal because of its host policy
-    /// is recognised however the response reaches the client. Any other
-    /// failed handshake is not a refusal.
-    #[tokio::test]
-    async fn a_worker_host_policy_refusal_is_read_from_the_terminal_handshake() {
-        async fn refused_with(
-            status_line: &'static str,
-            denial: Option<&'static str>,
-        ) -> Option<WorkerTerminalRefusal> {
-            let (address, client_done, worker) = refusing_worker(status_line, denial).await;
-            let error = tokio_tungstenite::connect_async(format!("ws://{address}/"))
-                .await
-                .unwrap_err();
-            let _ = client_done.send(());
-            worker.await.unwrap();
-            worker_host_policy_refusal(&error)
-        }
-
-        assert_eq!(
-            refused_with("403 Forbidden", Some(WORKER_DENIES_EXEC)).await,
-            Some(WorkerTerminalRefusal::Denied(
-                temps_host_policy::HostPolicyDenied {
-                    capability: temps_host_policy::HostCapability::ContainerExec,
-                    node: "worker-1".to_string(),
-                }
-            ))
-        );
-
-        // Bad credentials are not a policy refusal.
-        assert_eq!(refused_with("401 Unauthorized", None).await, None);
-
-        // A capability only a newer worker knows, or no reason at all: still
-        // a refusal.
-        for unreadable in [Some(NEWER_CAPABILITY), Some("not json"), None] {
-            assert_eq!(
-                refused_with("403 Forbidden", unreadable).await,
-                Some(WorkerTerminalRefusal::Unreadable)
-            );
-        }
-    }
-
-    fn remote_operations(agent: std::net::SocketAddr) -> RemoteContainerOperations {
-        RemoteContainerOperations::new(
-            7,
-            "worker-1".to_string(),
-            Arc::new(
-                temps_deployer::remote::RemoteNodeDeployer::new(
-                    format!("http://{agent}"),
-                    "token".to_string(),
-                    "worker-1".to_string(),
-                )
-                .expect("building the client does not connect"),
-            ),
-            reqwest::Client::new(),
-            None,
-        )
-    }
-
-    /// ADR-135: when only the worker's host policy denies `container_exec`,
-    /// opening a terminal fails with the typed refusal naming that worker,
-    /// before the caller's WebSocket exists. The handler opens the terminal
-    /// before it upgrades, so the caller gets the same `403` as for an exec.
-    #[tokio::test]
-    async fn a_terminal_the_worker_refuses_is_a_typed_refusal_before_any_upgrade() {
-        async fn opened_against(
-            status_line: &'static str,
-            denial: Option<&'static str>,
-        ) -> DeploymentError {
-            let (address, client_done, worker) = refusing_worker(status_line, denial).await;
-            let outcome = remote_operations(address)
-                .open_terminal("replica-1".to_string())
-                .await;
-            let _ = client_done.send(());
-            worker.await.unwrap();
-            match outcome {
-                Ok(_) => panic!("a refused handshake must not yield a terminal"),
-                Err(error) => error,
-            }
-        }
-
-        match opened_against("403 Forbidden", Some(WORKER_DENIES_EXEC)).await {
-            DeploymentError::HostPolicyDenied { source } => {
-                assert_eq!(
-                    source.capability,
-                    temps_host_policy::HostCapability::ContainerExec
-                );
-                assert_eq!(source.node, "worker-1");
-            }
-            other => panic!("expected the worker's host policy refusal, got {other:?}"),
-        }
-
-        // A refusal whose reason cannot be read is still a refusal by that
-        // worker.
-        match opened_against("403 Forbidden", Some(NEWER_CAPABILITY)).await {
-            DeploymentError::WorkerTerminalRefused { container_id, node } => {
-                assert_eq!(container_id, "replica-1");
-                assert_eq!(node, "worker-1");
-            }
-            other => panic!("expected a refused terminal, got {other:?}"),
-        }
-
-        // Bad credentials and a missing container are a worker that could
-        // not open the terminal, not a policy refusal.
-        for (status_line, status) in [("401 Unauthorized", "401"), ("404 Not Found", "404")] {
-            match opened_against(status_line, None).await {
-                DeploymentError::WorkerTerminalUnavailable { node, reason, .. } => {
-                    assert_eq!(node, "worker-1");
-                    assert!(reason.contains(status), "{reason}");
-                }
-                other => panic!("expected an unavailable worker, got {other:?}"),
-            }
-        }
-    }
-
-    /// What the caller is told about a worker that could not be reached
-    /// names the worker and the kind of failure, never the address that was
-    /// dialled or the token sent to it.
-    #[tokio::test]
-    async fn an_unreachable_worker_is_reported_without_its_address_or_token() {
-        // A port nothing listens on: bound, then released.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-
-        let error = match remote_operations(address)
-            .open_terminal("replica-1".to_string())
-            .await
-        {
-            Ok(_) => panic!("nothing listens there"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, DeploymentError::WorkerTerminalUnavailable { .. }),
-            "{error:?}"
-        );
-        let told = error.to_string();
-        assert!(told.contains("worker-1"), "{told}");
-        assert!(!told.contains(&address.port().to_string()), "{told}");
-        assert!(!told.contains("127.0.0.1"), "{told}");
-        assert!(!told.contains("token"), "{told}");
-    }
-
-    /// A worker that accepts the connection and then says nothing fails the
-    /// request at the deadline instead of holding it open.
-    #[tokio::test]
-    async fn a_worker_that_never_answers_the_handshake_times_out() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let silent = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            // Held open, never answered.
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            drop(socket);
-        });
-        let mut operations = remote_operations(address);
-        operations.terminal_connect_timeout = std::time::Duration::from_millis(200);
-
-        let error = match operations.open_terminal("replica-1".to_string()).await {
-            Ok(_) => panic!("the worker never answered"),
-            Err(error) => error,
-        };
-        silent.abort();
-        match error {
-            DeploymentError::WorkerTerminalTimeout { node, .. } => assert_eq!(node, "worker-1"),
-            other => panic!("expected a timeout, got {other:?}"),
-        }
-    }
-
-    /// A worker that accepts the handshake yields a terminal to relay.
-    #[tokio::test]
-    async fn a_terminal_the_worker_accepts_is_opened() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let worker = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut path = String::new();
-            let callback =
-                |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                    path = request.uri().path().to_string();
-                    Ok(response)
-                };
-            let _stream = tokio_tungstenite::accept_hdr_async(socket, callback)
-                .await
-                .unwrap();
-            path
-        });
-        let opened = remote_operations(address)
-            .open_terminal("replica-1".to_string())
-            .await;
-        assert!(opened.is_ok(), "{:?}", opened.err());
-        assert_eq!(
-            worker.await.unwrap(),
-            "/agent/containers/replica-1/terminal"
-        );
-    }
-
-    fn local_operations(docker: bollard::Docker) -> LocalContainerOperations {
-        let docker = Arc::new(docker);
-        LocalContainerOperations::new(
-            docker.clone(),
-            Arc::new(temps_deployment_logs::DockerLogService::new(Arc::new(
-                temps_core::DockerHandle::disabled("test", "no Docker in this test"),
-            ))),
-            Arc::new(temps_deployer::docker::DockerRuntime::new(
-                docker,
-                false,
-                "test-network".to_string(),
-            )),
-        )
-    }
-
-    #[tokio::test]
-    async fn exec_on_an_unreachable_daemon_fails_at_exec_creation() {
-        let docker = bollard::Docker::connect_with_http(
-            "http://127.0.0.1:1",
-            1,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .expect("building the client does not connect");
-        let error = local_operations(docker)
-            .exec("replica-1", vec!["true".to_string()], 5)
-            .await
-            .expect_err("no daemon answers on that port");
-        assert!(
-            matches!(
-                &error,
-                DeploymentError::ContainerOperation { container_id, operation: "exec creation", .. }
-                    if container_id == "replica-1"
-            ),
-            "{error:?}"
-        );
-    }
-
-    /// Output is separated and uncapped, the exit code comes back, and an exec
-    /// that outlasts its timeout is the typed timeout error.
-    #[tokio::test]
-    async fn exec_captures_output_and_reports_its_timeout() {
-        use bollard::query_parameters::{
-            CreateContainerOptionsBuilder, RemoveContainerOptions, StartContainerOptions,
-        };
-
-        let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        if docker.ping().await.is_err() {
-            println!("Docker not available, skipping");
-            return;
-        }
-        temps_docker_util::pull_image(&docker, temps_docker_util::PullSpec::new("busybox:1.36"))
-            .await
-            .expect("pull the test image");
-        let name = format!("temps-exec-test-{}", uuid::Uuid::new_v4().simple());
-        docker
-            .create_container(
-                Some(CreateContainerOptionsBuilder::new().name(&name).build()),
-                bollard::models::ContainerCreateBody {
-                    image: Some("busybox:1.36".to_string()),
-                    cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("create the test container");
-        if let Err(error) = docker
-            .start_container(&name, None::<StartContainerOptions>)
-            .await
-        {
-            // The panic ends the test before its own cleanup can run.
-            let _ = docker
-                .remove_container(
-                    &name,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        v: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-            panic!("start the test container {name}: {error}");
-        }
-
-        let operations = local_operations(docker.clone());
-        let sh = |script: &str| vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        let finished = operations
-            .exec(&name, sh("echo out; echo err >&2; exit 6"), 30)
-            .await;
-        let timed_out = operations.exec(&name, sh("sleep 60"), 1).await;
-        let _ = docker
-            .remove_container(
-                &name,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    v: true,
-                    ..Default::default()
-                }),
-            )
-            .await;
-
-        let finished = finished.expect("exec");
-        assert_eq!(finished.exit_code, Some(6));
-        assert_eq!(finished.stdout, "out\n");
-        assert_eq!(finished.stderr, "err\n");
-        assert!(
-            matches!(
-                &timed_out,
-                Err(DeploymentError::ContainerExecTimeout { container_id, timeout_seconds: 1 })
-                    if container_id == &name
-            ),
-            "{timed_out:?}"
-        );
-    }
-
-    #[test]
-    fn terminal_url_maps_http_schemes() {
-        assert_eq!(
-            terminal_base("http://10.0.0.2:3100").expect("http URL"),
-            "ws://10.0.0.2:3100"
-        );
-        assert_eq!(
-            terminal_base("https://worker.example.test").expect("https URL"),
-            "wss://worker.example.test"
-        );
-    }
-
-    #[test]
-    fn terminal_url_rejects_unknown_scheme() {
-        assert!(terminal_base("ftp://worker.example.test").is_none());
-        assert!(terminal_base("10.0.0.2:3100").is_none());
-    }
-
-    /// A cause that quotes where the worker was dialled is told without it,
-    /// in each form an address takes: the URL, `host:port`, and a bare IP.
-    #[test]
-    fn a_cause_is_told_without_the_workers_address() {
-        for (agent_url, reason) in [
-            (
-                "http://10.0.0.2:3100",
-                "Failed to reach agent on node w1 at http://10.0.0.2:3100/agent/containers/c/exec: \
-                 error sending request for url (http://10.0.0.2:3100/agent/containers/c/exec)",
-            ),
-            (
-                "http://10.0.0.2:3100/",
-                "tcp connect error to 10.0.0.2:3100: connection refused",
-            ),
-            ("10.0.0.2:3100", "no route to host 10.0.0.2"),
-            ("https://[fd00::2]:3100", "handshake with fd00::2 failed"),
-            ("https://[fd00::2]", "handshake with fd00::2 failed"),
-        ] {
-            let shown = without_agent_address(reason, agent_url);
-            assert!(!shown.contains("10.0.0.2"), "{shown}");
-            assert!(!shown.contains("fd00::2"), "{shown}");
-            assert!(!shown.contains("3100"), "{shown}");
-            assert!(shown.contains(AGENT_ADDRESS_WITHHELD), "{shown}");
-        }
-        // A host name is not an address to hide on its own: workers are
-        // named after it, and the answer names the worker.
-        assert_eq!(
-            without_agent_address(
-                "worker-1 answered 500",
-                "https://worker-1.example.test:3100"
-            ),
-            "worker-1 answered 500"
-        );
-        assert_eq!(without_agent_address("it timed out", ""), "it timed out");
-    }
-}
+mod tests;
