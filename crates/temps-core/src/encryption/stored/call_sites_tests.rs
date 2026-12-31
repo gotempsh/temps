@@ -58,6 +58,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         &["analytics_identity_salts.salt"],
     ),
     (
+        "temps-audit/src/chain/sealer.rs",
+        &["audit_chain_state.signing_key_encrypted"],
+    ),
+    (
         "temps-auth/src/approvals/service/mod.rs",
         &[
             "approval_requests.request_body_encrypted",
@@ -107,9 +111,11 @@ const WRITERS: &[(&str, &[&str])] = &[
     ),
     (
         "temps-cli/src/commands/setup.rs",
+        &["dns_providers.credentials", "domains.private_key"],
+    ),
+    (
+        "temps-cli/src/commands/setup/git_provider.rs",
         &[
-            "dns_providers.credentials",
-            "domains.private_key",
             "git_provider_connections.access_token",
             "git_providers.webhook_secret",
         ],
@@ -677,6 +683,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "installation_key_is_recorded(",
     ),
     (
+        "temps-audit/src/chain/sealer.rs",
+        "installation_key_is_doubted(",
+    ),
+    (
         "temps-auth/src/mfa_guard.rs",
         "installation_key_is_recorded(",
     ),
@@ -745,6 +755,7 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-ai-chat/src/sensitive.rs", 1),
     ("temps-ai-gateway/src/services/provider_key_service.rs", 3),
     ("temps-analytics/src/cookieless.rs", 1),
+    ("temps-audit/src/chain/sealer.rs", 1),
     ("temps-auth/src/approvals/service/mod.rs", 2),
     ("temps-auth/src/cli_device_handler.rs", 1),
     ("temps-auth/src/mfa_guard.rs", 1),
@@ -759,7 +770,8 @@ const CALLS: &[(&str, usize)] = &[
     ),
     ("temps-cli/src/commands/domain.rs", 1),
     ("temps-cli/src/commands/serve/stateless.rs", 1),
-    ("temps-cli/src/commands/setup.rs", 4),
+    ("temps-cli/src/commands/setup.rs", 2),
+    ("temps-cli/src/commands/setup/git_provider.rs", 2),
     ("temps-cloud-client/src/state.rs", 1),
     ("temps-config/src/app_settings/mod.rs", 1),
     ("temps-config/src/app_settings/otel_backup.rs", 1),

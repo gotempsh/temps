@@ -31,7 +31,7 @@ use crate::build_timings::BuildStepTimer;
 use crate::{BuildOutputSecrets, BuildRequest, BuilderError, ImageImportStream, LogCallback};
 use bollard::grpc::build::moby::buildkit::v1::StatusResponse;
 use bollard::models::{BuildInfo, BuildInfoAux};
-use bollard::query_parameters::BuildImageOptions;
+use bollard::query_parameters::{BuildImageOptions, BuilderVersion};
 use bollard::Docker;
 use futures::{Stream, StreamExt};
 use std::os::unix::fs::FileExt;
@@ -197,16 +197,18 @@ impl DockerRuntime {
     /// `log_callback`, running the build once more when the connection to Docker
     /// breaks before the result is known (see the module documentation).
     ///
-    /// `start_time` is the build's, for its step timings.
+    /// `use_buildkit` is whether the engine builds in BuildKit, whichever
+    /// request it takes. `start_time` is the build's, for its step timings.
     pub(super) async fn run_docker_build(
         &self,
-        docker: &Docker,
         options: BuildImageOptions,
+        use_buildkit: bool,
         request: &BuildRequest,
         output_secrets: &BuildOutputSecrets,
         log_callback: Option<LogCallback>,
         start_time: Instant,
     ) -> Result<(), BuilderError> {
+        let docker = &self.require_docker_for_build()?;
         // One snapshot for every run, so the second one finds the first one's
         // layers in the cache, taken before the build's log is opened: the log
         // may be inside the context.
@@ -228,13 +230,17 @@ impl DockerRuntime {
         let memory_cap_bytes = i64::from(options.memory.unwrap_or_default());
         // Owed from the first request on, whichever way the build ends.
         let mut history_cleanup = None;
+        // Kiri takes a classic request although it builds with BuildKit.
+        let buildkit_request = options.version == BuilderVersion::BuilderBuildKit;
         let retry = RetryConfig::new(BUILD_MAX_ATTEMPTS).with_base_delay(RETRY_DELAY);
         let mut attempt = 0;
         loop {
             let mut options = options.clone();
-            if self.use_buildkit {
+            if buildkit_request {
                 // A session ID belongs to one build request.
                 options.session = Some(uuid::Uuid::new_v4().to_string());
+            }
+            if use_buildkit {
                 history_cleanup
                     .get_or_insert_with(|| SecretHistoryCleanup::new(request, output_secrets));
             }
@@ -250,7 +256,7 @@ impl DockerRuntime {
             );
             let end = follow_build(
                 stream,
-                self.use_buildkit,
+                use_buildkit,
                 output,
                 &mut step_timer,
                 &mut dns_watch,
@@ -321,6 +327,7 @@ impl DockerRuntime {
                         error,
                         &build_start,
                         memory_cap_bytes,
+                        use_buildkit,
                         &dns_watch,
                     );
                     if let Some(notes) = log_notes {
@@ -450,6 +457,8 @@ mod tests {
         builds: Vec<String>,
         /// The body of each, as sent.
         contexts: Vec<Vec<u8>>,
+        /// What `/version` lists as the engine's components.
+        components: Vec<&'static str>,
     }
 
     /// Start a daemon that answers each build with the next of `answers`.
@@ -461,6 +470,7 @@ mod tests {
             tagged: tagged.map(str::to_string),
             builds: Vec::new(),
             contexts: Vec::new(),
+            components: vec!["Engine"],
         }));
         let shared = state.clone();
         tokio::spawn(async move {
@@ -564,6 +574,13 @@ mod tests {
                 "Name": "temps-test-network", "Id": "network", "Driver": "bridge",
             });
             ("200 OK", serde_json::json!([network]))
+        } else if path.ends_with("/version") {
+            let components = state.lock().unwrap().components.clone();
+            let components: Vec<_> = components
+                .iter()
+                .map(|name| serde_json::json!({ "Name": name, "Version": "1.0.0" }))
+                .collect();
+            ("200 OK", serde_json::json!({ "Components": components }))
         } else {
             ("200 OK", serde_json::json!({}))
         };
@@ -632,7 +649,10 @@ mod tests {
 
     /// Build with a log callback, the way deployments and worker nodes do.
     async fn build(use_buildkit: bool, tagged: Option<&str>, answers: Vec<Answer>) -> Outcome {
-        let daemon = daemon(tagged, answers).await;
+        build_on(daemon(tagged, answers).await, use_buildkit).await
+    }
+
+    async fn build_on(daemon: Daemon, use_buildkit: bool) -> Outcome {
         let context = tempfile::tempdir().unwrap();
         let request = request(context.path());
         let log_path = request.log_path.clone();
@@ -650,6 +670,100 @@ mod tests {
             contexts: state.contexts.clone(),
             log: std::fs::read_to_string(log_path).unwrap_or_default(),
         }
+    }
+
+    /// The query of the one build an engine with `components` was sent.
+    async fn build_query(components: Vec<&'static str>, use_buildkit: bool) -> String {
+        let daemon = daemon(
+            None,
+            vec![Answer {
+                status: "200 OK",
+                chunks: vec!["{\"stream\":\"done\"}\r\n".to_string()],
+                tags: Some(BUILT),
+                ending: Ending::Complete,
+            }],
+        )
+        .await;
+        daemon.state.lock().unwrap().components = components;
+        let outcome = build_on(daemon, use_buildkit).await;
+        assert_eq!(outcome.image(), BUILT);
+        assert_eq!(outcome.builds.len(), 1, "{:?}", outcome.builds);
+        outcome.builds[0].clone()
+    }
+
+    #[tokio::test]
+    async fn docker_is_sent_a_buildkit_request() {
+        let query = build_query(vec!["Engine", "containerd", "runc"], true).await;
+        assert!(query.contains("version=2"), "{query}");
+        assert!(query.contains("session="), "{query}");
+        assert!(
+            query.contains("extrahosts=host.docker.internal%3Ahost-gateway"),
+            "{query}"
+        );
+    }
+
+    /// Kiri answers `version=2` with a 400, and runs a classic request in
+    /// BuildKit.
+    #[tokio::test]
+    async fn kiri_is_sent_a_classic_request() {
+        let query = build_query(vec!["Engine", "Kiri"], true).await;
+        assert!(query.contains("version=1"), "{query}");
+        assert!(!query.contains("session="), "{query}");
+        assert!(query.contains("networkmode=default"), "{query}");
+    }
+
+    /// Kiri reports the finished image although it was sent a classic request,
+    /// so a connection that breaks after that does not run the build again.
+    #[tokio::test]
+    async fn a_kiri_build_cut_after_its_image_is_reported_succeeds() {
+        let reported = format!("{{\"aux\":{{\"ID\":\"{BUILT}\"}}}}\r\n");
+        let cut = answer(vec![step(), reported], Ending::Cut, Some(BUILT));
+        let daemon = daemon(None, vec![cut]).await;
+        daemon.state.lock().unwrap().components = vec!["Engine", "Kiri"];
+        let outcome = build_on(daemon, true).await;
+        assert_eq!(outcome.image(), BUILT);
+        assert_eq!(outcome.builds.len(), 1, "{:?}", outcome.builds);
+    }
+
+    /// A worker node assumes BuildKit without asking the engine.
+    #[tokio::test]
+    async fn podman_is_never_sent_a_buildkit_request() {
+        let query = build_query(vec!["Podman Engine", "Conmon"], true).await;
+        assert!(query.contains("version=1"), "{query}");
+        assert!(!query.contains("session="), "{query}");
+        assert!(query.contains("networkmode=temps-test-network"), "{query}");
+    }
+
+    #[tokio::test]
+    async fn podman_refuses_secret_mounts_and_says_why() {
+        let daemon = daemon(None, Vec::new()).await;
+        daemon.state.lock().unwrap().components = vec!["Podman Engine", "Conmon"];
+        let context = tempfile::tempdir().unwrap();
+        let mut request = request(context.path());
+        request.build_secrets =
+            crate::BuildSecrets::new([("TOKEN".to_string(), "value".to_string())].into());
+        let error = runtime(&daemon.docker, true)
+            .build_image_with_callback(BuildRequestWithCallback {
+                request,
+                log_callback: None,
+                output_secrets: Default::default(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs BuildKit"), "{error}");
+        assert!(error.contains("Podman"), "{error}");
+    }
+
+    /// Podman answers a plain `extrahosts` value with a 400.
+    #[tokio::test]
+    async fn podman_is_sent_extra_hosts_as_a_json_array() {
+        let query = build_query(vec!["Podman Engine", "Conmon"], false).await;
+        assert!(query.contains("version=1"), "{query}");
+        assert!(
+            query.contains("extrahosts=%5B%22host.docker.internal%3Ahost-gateway%22%5D"),
+            "{query}"
+        );
     }
 
     /// The reported failure (issue #2759): every step finished and the image was

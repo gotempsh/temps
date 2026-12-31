@@ -506,14 +506,17 @@ impl DockerRuntime {
     pub(super) async fn build_image_with_secret_mounts(
         &self,
         request: BuildRequest,
+        use_buildkit: bool,
         log_callback: Option<crate::LogCallback>,
         output_secrets: crate::BuildOutputSecrets,
         start_time: Instant,
     ) -> Result<BuildResult, BuilderError> {
-        if !self.use_buildkit {
+        if !use_buildkit {
             return Err(BuilderError::Other(format!(
                 "Cannot build image '{}': its Dockerfile uses RUN --mount=type=secret, which \
-                 needs BuildKit, and this server builds with the legacy builder.",
+                 needs BuildKit, and this server's container engine builds without it (Podman uses \
+                 Buildah; Docker has BuildKit since 18.09). Run Temps with Docker Engine or \
+                 another engine that has BuildKit, or deploy an image built elsewhere.",
                 request.image_name
             )));
         }
@@ -540,6 +543,7 @@ impl DockerRuntime {
         let memory_i32 = self.effective_build_memory(
             memory_bytes,
             configured_caps.is_some(),
+            use_buildkit,
             &request.image_name,
         );
         let mut output = BuildOutput::open(
@@ -612,6 +616,7 @@ impl DockerRuntime {
                 error_text,
                 &build_start,
                 i64::from(memory_i32),
+                use_buildkit,
                 &dns_watch,
             );
             if let Some(line) = log_notes {

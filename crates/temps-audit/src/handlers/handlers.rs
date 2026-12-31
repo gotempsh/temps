@@ -15,12 +15,30 @@ use temps_authz::RequireAuth;
 use tracing::error;
 use utoipa::OpenApi;
 
+use super::chain::{
+    export_audit_logs, verify_audit_chain, AuditChainProblemKind, AuditChainProblemResponse,
+    AuditChainStatus, AuditChainVerificationResponse,
+};
 use super::types::{AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo, ListAuditLogsQuery};
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(list_audit_logs, get_audit_log),
-    components(schemas(AuditLogResponse, ListAuditLogsQuery, AuditLogUserInfo, AuditLogIpInfo)),
+    paths(
+        list_audit_logs,
+        get_audit_log,
+        super::chain::verify_audit_chain,
+        super::chain::export_audit_logs
+    ),
+    components(schemas(
+        AuditLogResponse,
+        ListAuditLogsQuery,
+        AuditLogUserInfo,
+        AuditLogIpInfo,
+        AuditChainVerificationResponse,
+        AuditChainStatus,
+        AuditChainProblemKind,
+        AuditChainProblemResponse
+    )),
     info(
         title = "Audit API",
         description = "API endpoints for managing and retrieving audit logs. \
@@ -33,7 +51,9 @@ pub struct AuditApiDoc;
 pub fn configure_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/audit/logs", get(list_audit_logs))
+        .route("/audit/logs/export", get(export_audit_logs))
         .route("/audit/logs/{id}", get(get_audit_log))
+        .route("/audit/chain/verify", get(verify_audit_chain))
 }
 
 /// Most audit logs one request returns.
@@ -147,7 +167,7 @@ async fn get_audit_log(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{get_audit_log, list_audit_logs};
     use crate::handlers::types::{AppState, ListAuditLogsQuery};
     use crate::services::AuditService;
@@ -172,7 +192,7 @@ mod tests {
         }
     }
 
-    fn test_user() -> users::Model {
+    pub(crate) fn test_user() -> users::Model {
         let now = chrono::Utc::now();
         users::Model {
             id: 1,
@@ -200,8 +220,19 @@ mod tests {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
         let ip_service = Arc::new(IpAddressService::new(db.clone(), geoip));
-        let audit_service = Arc::new(AuditService::new(db, ip_service));
-        Arc::new(AppState { audit_service })
+        let audit_service = Arc::new(AuditService::new(db.clone(), ip_service));
+        state(db, audit_service)
+    }
+
+    fn state(
+        db: Arc<sea_orm::DatabaseConnection>,
+        audit_service: Arc<AuditService>,
+    ) -> Arc<AppState> {
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password("fixture"));
+        Arc::new(AppState {
+            audit_service,
+            chain_service: Arc::new(crate::chain::ChainService::new(db, encryption)),
+        })
     }
 
     fn empty_query() -> ListAuditLogsQuery {
@@ -250,16 +281,14 @@ mod tests {
         let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
         let service = Arc::new(AuditService::new(
             db.clone(),
-            Arc::new(IpAddressService::new(db, geoip)),
+            Arc::new(IpAddressService::new(db.clone(), geoip)),
         ));
         let query = ListAuditLogsQuery {
             resource_id: Some("vault_fixture".into()),
             ..empty_query()
         };
         let response = list_audit_logs(
-            State(Arc::new(AppState {
-                audit_service: service,
-            })),
+            State(state(db, service)),
             RequireAuth(AuthContext::new_session(test_user(), Role::Admin)),
             Query(query.clone()),
         )
@@ -286,6 +315,72 @@ mod tests {
         assert!(!serde_json::to_string(&problem.body)
             .unwrap()
             .contains("vault_fixture"));
+    }
+
+    /// A command run on the server host has no user: the API lists and returns
+    /// its record with `user` and `user_id` null and the actor in `data`.
+    #[tokio::test]
+    async fn a_host_command_record_is_served_without_a_user() {
+        use axum::response::IntoResponse;
+        use sea_orm::{ActiveModelTrait, Set};
+        let test = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(test) => test,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test.connection_arc();
+        let actor = temps_core::host_actor::HostCommandActor::new("temps reset-admin-password");
+        let now = chrono::Utc::now();
+        let row = temps_entities::audit_logs::ActiveModel {
+            user_id: Set(None),
+            operation_type: Set("ADMIN_PASSWORD_RESET".to_string()),
+            user_agent: Set(temps_core::host_actor::HOST_COMMAND_USER_AGENT.to_string()),
+            ip_address_id: Set(None),
+            audit_date: Set(now),
+            created_at: Set(now),
+            data: Set(serde_json::json!({ "actor": actor, "username": "Ada" }).to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+        let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
+        let ip_service = Arc::new(IpAddressService::new(db.clone(), geoip));
+        let audit_service = Arc::new(AuditService::new(db.clone(), ip_service));
+        let state = state(db, audit_service);
+        let admin = || RequireAuth(AuthContext::new_session(test_user(), Role::Admin));
+        let listed = list_audit_logs(State(state.clone()), admin(), Query(empty_query()))
+            .await
+            .unwrap()
+            .into_response();
+        let single = get_audit_log(State(state), admin(), Path(row.id))
+            .await
+            .unwrap()
+            .into_response();
+        for (response, list) in [(listed, true), (single, false)] {
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let record = if list { &body[0] } else { &body };
+            assert_eq!(record["id"], row.id);
+            assert!(record["user_id"].is_null(), "{record}");
+            assert!(record["user"].is_null(), "{record}");
+            assert!(record["ip_address"].is_null(), "{record}");
+            assert_eq!(
+                record["data"]["actor"],
+                serde_json::json!({
+                    "kind": "host_command",
+                    "command": "temps reset-admin-password",
+                })
+            );
+        }
     }
 
     /// The response is a bare array, so a capped limit would look like the end of

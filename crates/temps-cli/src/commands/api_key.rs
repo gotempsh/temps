@@ -10,11 +10,13 @@ use std::sync::{Arc, OnceLock};
 
 use clap::Args;
 use colored::Colorize;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
-use temps_auth::{ApiKeyService, CreateApiKeyRequest};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait};
+use temps_auth::{ApiKeyService, CreateApiKeyRequest, CreateApiKeyResponse};
 use temps_core::{CredentialLimitsProvider, CredentialLimitsSlot};
 use temps_entities::users;
 use tracing::debug;
+
+use crate::host_audit::{self, operations as audit};
 
 /// Builds the provider of credential limits for this command.
 ///
@@ -110,6 +112,37 @@ pub struct ApiKeyCommand {
     pub output_format: OutputFormat,
 }
 
+/// Issue the key and its audit record in one transaction.
+async fn create_audited_key(
+    db: &DatabaseConnection,
+    service: &ApiKeyService,
+    owner_user_id: i32,
+    request: CreateApiKeyRequest,
+) -> anyhow::Result<(CreateApiKeyResponse, host_audit::AuditOutcome)> {
+    let txn = db.begin().await?;
+    let created = service
+        .create_api_key_in(&txn, owner_user_id, request)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to create API key: {}", e))?;
+    let audited = host_audit::insert(
+        &txn,
+        &audit::ApiKeyCreatedAudit {
+            actor: audit::API_KEY,
+            owner_user_id,
+            api_key_id: created.id,
+            api_key_name: created.name.clone(),
+            project_id: created.project_id,
+            environment_id: created.environment_id,
+            role_type: created.role_type.clone(),
+            permissions: created.permissions.clone(),
+            expires_at: created.expires_at,
+        },
+    )
+    .await;
+    txn.commit().await?;
+    Ok((created, audited))
+}
+
 impl ApiKeyCommand {
     pub fn execute(self) -> anyhow::Result<()> {
         debug!("Creating API key with role: {}", self.role);
@@ -181,9 +214,13 @@ impl ApiKeyCommand {
             expires_at,
         };
 
-        let response = rt
-            .block_on(api_key_service.create_api_key(user.id, request))
-            .map_err(|e| anyhow::anyhow!("Failed to create API key: {}", e))?;
+        let (response, audited) =
+            rt.block_on(create_audited_key(&db, &api_key_service, user.id, request))?;
+        match self.output_format {
+            // Scripts parse stdout, where the log goes too.
+            OutputFormat::Json => audited.report_on_stderr(),
+            OutputFormat::Text => audited.report(),
+        }
 
         // Output the result
         match self.output_format {
@@ -287,8 +324,127 @@ impl ApiKeyCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{DatabaseBackend, MockDatabase};
+    use crate::host_audit::tests::{drop_audit_table, host_rows, test_db};
+    use sea_orm::{ActiveModelTrait, DatabaseBackend, MockDatabase, Set};
     use temps_core::{CredentialLimits, CredentialLimitsError};
+
+    async fn owner(db: &sea_orm::DatabaseConnection) -> users::Model {
+        let now = chrono::Utc::now();
+        users::ActiveModel {
+            name: Set("Operator".to_string()),
+            email: Set("operator@example.com".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    fn request(name: &str) -> CreateApiKeyRequest {
+        CreateApiKeyRequest {
+            allowed_cidrs: None,
+            project_id: None,
+            environment_id: None,
+            name: name.to_string(),
+            role_type: "admin".to_string(),
+            permissions: None,
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn issuing_a_key_is_recorded_without_the_key() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let owner = owner(test_db.db.as_ref()).await;
+        let service = ApiKeyService::new(test_db.db.clone());
+
+        let (created, audited) = create_audited_key(&test_db.db, &service, owner.id, request("ci"))
+            .await
+            .unwrap();
+        audited.report_on_stderr();
+
+        let rows = host_rows(test_db.db.as_ref(), "temps api-key").await;
+        assert_eq!(rows.len(), 1);
+        let (operation, data) = &rows[0];
+        assert_eq!(operation, "API_KEY_CREATED");
+        assert_eq!(data["api_key_id"], created.id);
+        assert_eq!(data["owner_user_id"], owner.id);
+        assert_eq!(data["api_key_name"], "ci");
+        assert_eq!(data["role_type"], "admin");
+        let text = data.to_string();
+        assert!(!text.contains(&created.api_key), "{text}");
+        assert!(!text.contains(&created.key_prefix), "{text}");
+
+        // A refused key leaves no record of having been issued.
+        assert!(
+            create_audited_key(&test_db.db, &service, owner.id, request("ci"))
+                .await
+                .is_err(),
+            "the name is taken"
+        );
+        assert_eq!(
+            host_rows(test_db.db.as_ref(), "temps api-key").await.len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_is_issued_without_an_audit_table() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let owner = owner(test_db.db.as_ref()).await;
+        let service = ApiKeyService::new(test_db.db.clone());
+        drop_audit_table(test_db.db.as_ref()).await;
+
+        let (created, _) = create_audited_key(&test_db.db, &service, owner.id, request("ci"))
+            .await
+            .unwrap();
+        assert!(temps_entities::api_keys::Entity::find_by_id(created.id)
+            .one(test_db.db.as_ref())
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// A key made on the host is held to the server's limits, and one they
+    /// refuse is not recorded.
+    #[tokio::test]
+    async fn a_key_beyond_the_limits_is_neither_issued_nor_recorded() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let owner = owner(test_db.db.as_ref()).await;
+        let service =
+            ApiKeyService::new(test_db.db.clone()).with_credential_limits(Arc::new(Capped(30)));
+        let expiring = |days| CreateApiKeyRequest {
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::days(days)),
+            ..request("ci")
+        };
+
+        let refused = create_audited_key(&test_db.db, &service, owner.id, expiring(31))
+            .await
+            .expect_err("longer than the limit allows");
+        assert!(refused.to_string().contains("30"), "{refused}");
+        assert!(host_rows(test_db.db.as_ref(), "temps api-key")
+            .await
+            .is_empty());
+
+        let (_, audited) = create_audited_key(&test_db.db, &service, owner.id, expiring(20))
+            .await
+            .unwrap();
+        audited.report_on_stderr();
+        assert_eq!(
+            host_rows(test_db.db.as_ref(), "temps api-key").await.len(),
+            1
+        );
+    }
 
     struct Capped(u32);
 

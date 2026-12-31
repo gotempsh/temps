@@ -69,6 +69,11 @@ enum Origin {
 
 /// The columns that are not [`Origin::Entered`].
 const NOT_JUST_ENTERED: &[(&str, &str, Origin)] = &[
+    (
+        "audit_chain_state",
+        "signing_key_encrypted",
+        Origin::Lasting,
+    ),
     ("domains", "private_key", Origin::Lasting),
     (
         "environment_postgres_logins",

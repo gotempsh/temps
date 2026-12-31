@@ -20,7 +20,10 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import type { PublicIngressStatusResponse } from '@/api/client/types.gen'
+import type {
+  CertificateKeyAlgorithm,
+  PublicIngressStatusResponse,
+} from '@/api/client/types.gen'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { usePublicIngress } from '@/hooks/usePublicIngress'
@@ -168,6 +171,7 @@ export function Settings() {
       letsencrypt: {
         email: '',
         environment: 'production',
+        key_algorithm: 'ecdsa-p384',
       },
     },
   })
@@ -185,6 +189,10 @@ export function Settings() {
   const letsencryptEnvironment = useWatch({
     control,
     name: 'letsencrypt.environment',
+  })
+  const certificateKeyAlgorithm = useWatch({
+    control,
+    name: 'letsencrypt.key_algorithm',
   })
 
   useEffect(() => {
@@ -210,6 +218,7 @@ export function Settings() {
         letsencrypt: {
           email: settings.letsencrypt?.email || '',
           environment: settings.letsencrypt?.environment || 'production',
+          key_algorithm: settings.letsencrypt?.key_algorithm || 'ecdsa-p384',
         },
       })
     }
@@ -537,6 +546,39 @@ export function Settings() {
                   testing.
                 </p>
               )}
+            </div>
+
+            <div className="space-y-2 pt-4">
+              <Label htmlFor="letsencrypt-key-algorithm">Certificate key</Label>
+              <Select
+                value={certificateKeyAlgorithm}
+                onValueChange={(value: CertificateKeyAlgorithm) =>
+                  setValue('letsencrypt.key_algorithm', value, {
+                    shouldDirty: true,
+                  })
+                }
+              >
+                <SelectTrigger id="letsencrypt-key-algorithm">
+                  <SelectValue placeholder="Select key type" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ecdsa-p384">
+                    ECDSA P-384 (recommended)
+                  </SelectItem>
+                  <SelectItem value="ecdsa-p256">
+                    ECDSA P-256 (less CPU per connection)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-sm text-muted-foreground">
+                The key of certificates issued or renewed from now on.
+              </p>
+              <Disclosure label="When a change applies">
+                <p>
+                  Existing certificates keep their key until they renew.
+                  On-demand certificates follow a change after Temps restarts.
+                </p>
+              </Disclosure>
             </div>
 
             <SettingsSection title="Advanced DNS settings" icon={ShieldCheck}>

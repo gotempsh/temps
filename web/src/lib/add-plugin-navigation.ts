@@ -23,6 +23,11 @@ export function pluginUpdateUrl(name: string): string {
   return `${PLUGINS_URL}/${encodeURIComponent(name)}/update`
 }
 
+/** The prompt that gives a coding agent a plugin's tools. */
+export function pluginConnectUrl(name: string): string {
+  return `${PLUGINS_URL}/${encodeURIComponent(name)}/connect`
+}
+
 // What one page hands the next travels in the navigation's state and not in
 // the address: a link from elsewhere cannot fill the form with an image.
 

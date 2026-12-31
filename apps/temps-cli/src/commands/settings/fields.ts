@@ -42,7 +42,7 @@ export const SETTING_FIELDS = {
   insecure_tls: 'Skip TLS verification on outbound clients (unsafe)',
   internal_url: 'URL containers use to reach the Temps API inside Docker',
   kv: 'Managed KV service settings',
-  letsencrypt: "Let's Encrypt account email and environment",
+  letsencrypt: "Let's Encrypt account email, environment and certificate key",
   loopback_ja4_header: "Header a trusted loopback proxy puts the visitor's JA4 fingerprint in",
   managed_service_healthchecks: 'Default Docker healthcheck of managed service containers',
   mcp_server: 'MCP server settings',

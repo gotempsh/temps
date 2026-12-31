@@ -543,6 +543,11 @@ const PluginPermissionsPage = lazy(() =>
     default: m.PluginPermissionsPage,
   }))
 )
+const PluginConnectPage = lazy(() =>
+  import('./pages/settings/PluginConnectPage').then((m) => ({
+    default: m.PluginConnectPage,
+  }))
+)
 const PluginUpdatePage = lazy(() =>
   import('./pages/settings/PluginUpdatePage').then((m) => ({
     default: m.PluginUpdatePage,
@@ -1228,6 +1233,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="plugins/:name/update"
                             element={<PluginUpdatePage />}
+                          />
+                          <Route
+                            path="plugins/:name/connect"
+                            element={<PluginConnectPage />}
                           />
                           <Route
                             path="plugins/install"

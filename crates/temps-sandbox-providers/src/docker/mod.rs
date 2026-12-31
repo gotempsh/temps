@@ -20,7 +20,8 @@ use super::{
     SandboxEgressPolicy, SandboxExecResult, SandboxHandle, SandboxProvider, PTY_AGENT_SOCKET,
 };
 use crate::docker_network_isolation::{
-    create_host_isolated_network, has_host_isolation, with_host_isolation,
+    create_host_isolated_network, has_host_isolation, missing_host_isolation_reason,
+    with_host_isolation,
 };
 #[cfg(test)]
 use crate::docker_network_isolation::{

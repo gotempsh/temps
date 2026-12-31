@@ -11,4 +11,4 @@ mod config;
 mod kv_service;
 
 pub use config::{KvConfig, KvInputConfig};
-pub use kv_service::{KvService, SetOptions};
+pub use kv_service::{KvConnectionSource, KvService, SetOptions};

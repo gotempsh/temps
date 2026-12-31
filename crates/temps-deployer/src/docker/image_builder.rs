@@ -455,16 +455,15 @@ impl DockerRuntime {
         let log_callback = request_with_callback.log_callback;
         let output_secrets = request_with_callback.output_secrets;
 
-        // BuildKit is automatically detected and enabled if supported by Docker daemon
-        // The standard Docker build API will use BuildKit when available (Docker 18.09+)
+        let docker = self.require_docker_for_build()?;
+        let api = BuildApi::of(&docker).await;
+        // Worker nodes and CI runners do not probe the engine at startup and
+        // assume BuildKit, which Podman does not have.
+        let use_buildkit = self.use_buildkit && api != BuildApi::Podman;
         info!(
             "Building image {} (BuildKit: {})",
             request.image_name,
-            if self.use_buildkit {
-                "enabled"
-            } else {
-                "disabled"
-            }
+            if use_buildkit { "enabled" } else { "disabled" }
         );
 
         // Gate on the build concurrency semaphore when one is configured.
@@ -501,12 +500,18 @@ impl DockerRuntime {
 
         if !request.build_secrets.is_empty() {
             return self
-                .build_image_with_secret_mounts(request, log_callback, output_secrets, start_time)
+                .build_image_with_secret_mounts(
+                    request,
+                    use_buildkit,
+                    log_callback,
+                    output_secrets,
+                    start_time,
+                )
                 .await;
         }
 
         // Prepare build options using Bollard
-        let build_args = docker_build_args(&request, self.use_buildkit);
+        let build_args = docker_build_args(&request, use_buildkit);
 
         // Resolve effective build caps from settings (or fall back to the
         // legacy 50%-of-host heuristic when no override is set). The memory
@@ -518,17 +523,17 @@ impl DockerRuntime {
         let memory_i32 = self.effective_build_memory(
             memory_bytes,
             configured_caps.is_some(),
+            use_buildkit,
             &request.image_name,
         );
         info!(
             "{}",
-            describe_build_memory_request(&request.image_name, memory_i32, self.use_buildkit)
+            describe_build_memory_request(&request.image_name, memory_i32, use_buildkit)
         );
 
         let labels = image_labels(&request);
 
-        let docker = self.require_docker_for_build()?;
-        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
+        let extrahosts = build_extra_hosts(&docker, api, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -542,7 +547,7 @@ impl DockerRuntime {
             pull: request.pull_base_images.then(|| "true".to_string()),
             labels: Some(labels),
             extrahosts,
-            networkmode: if self.use_buildkit {
+            networkmode: if use_buildkit {
                 Some(buildkit_network.to_string())
             } else {
                 // Legacy builder supports custom networks
@@ -555,7 +560,7 @@ impl DockerRuntime {
             memory: Some(memory_i32),
             cpuquota: Some(cpu_quota_us),
             cpuperiod: Some(cpu_period_us),
-            version: if self.use_buildkit {
+            version: if use_buildkit && api != BuildApi::Kiri {
                 BuilderVersion::BuilderBuildKit
             } else {
                 BuilderVersion::BuilderV1
@@ -564,8 +569,8 @@ impl DockerRuntime {
         };
 
         self.run_docker_build(
-            &docker,
             build_options,
+            use_buildkit,
             &request,
             &output_secrets,
             log_callback,
@@ -1088,6 +1093,46 @@ mod tests;
 /// the host gateway here, as it is for deployed containers.
 const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
 
+/// How the engine behind the Docker API takes `POST /build`, where that
+/// differs from Docker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildApi {
+    Docker,
+    /// Refuses `version=2` and runs a `version=1` request in BuildKit.
+    Kiri,
+    /// Builds without BuildKit and reads `extrahosts` as a JSON array.
+    Podman,
+}
+
+impl BuildApi {
+    /// Kiri and Podman name themselves among the components of `/version`.
+    /// Anything else, or no answer, is treated as Docker.
+    async fn of(docker: &Docker) -> Self {
+        let components = match docker.version().await {
+            Ok(version) => version.components.unwrap_or_default(),
+            Err(error) => {
+                debug!(error = %error, "Could not ask the container engine for its version");
+                return Self::Docker;
+            }
+        };
+        let named = |name: &str| components.iter().any(|component| component.name == name);
+        if named("Kiri") {
+            Self::Kiri
+        } else if named("Podman Engine") {
+            Self::Podman
+        } else {
+            Self::Docker
+        }
+    }
+
+    fn extra_hosts(self) -> String {
+        match self {
+            Self::Docker | Self::Kiri => BUILD_EXTRA_HOSTS.to_string(),
+            Self::Podman => format!("[\"{BUILD_EXTRA_HOSTS}\"]"),
+        }
+    }
+}
+
 /// Whether a build's arguments name this node's PostgreSQL HA primary
 /// endpoint. A build cannot resolve that name: the build API takes a single
 /// extra host and it is [`BUILD_EXTRA_HOSTS`], which a Dockerfile may use
@@ -1104,6 +1149,7 @@ pub(super) fn names_node_endpoint(build_args: &HashMap<String, String>) -> bool 
 /// cannot resolve the host gateway: BuildKit fails the whole build there.
 async fn build_extra_hosts(
     docker: &Docker,
+    api: BuildApi,
     image_name: &str,
     build_args: &HashMap<String, String>,
 ) -> Option<String> {
@@ -1116,7 +1162,7 @@ async fn build_extra_hosts(
         );
     }
     if temps_workload_docker::host_gateway_resolves(docker).await {
-        return Some(BUILD_EXTRA_HOSTS.to_string());
+        return Some(api.extra_hosts());
     }
     warn!(
         image = %image_name,

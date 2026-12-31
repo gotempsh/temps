@@ -338,6 +338,7 @@ impl DockerRuntime {
         &self,
         requested_bytes: i64,
         caps_configured: bool,
+        use_buildkit: bool,
         image_name: &str,
     ) -> i32 {
         let (memory, clamped) = clamp_build_memory(requested_bytes);
@@ -347,9 +348,9 @@ impl DockerRuntime {
                 requested_bytes,
                 memory,
                 caps_configured,
-                self.use_buildkit,
+                use_buildkit,
             );
-            if self.use_buildkit {
+            if use_buildkit {
                 debug!("{}", message);
             } else {
                 warn!("{}", message);

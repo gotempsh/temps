@@ -7,6 +7,9 @@ mod audit;
 mod handler;
 mod types;
 
+#[cfg(test)]
+mod project_role_tests;
+
 pub use audit::*;
 pub use handler::*;
 pub use types::*;

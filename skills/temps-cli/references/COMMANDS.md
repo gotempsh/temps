@@ -101,7 +101,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`preview-gateway`](#preview-gateway-alias-pgw) - Manage the preview gateway that serves workspace preview URLs (status, settings, logs, restart, upgrade)
 - [`edge-rules`](#edge-rules-alias-edge-rule) - Block, allow, challenge, redirect or log requests before they reach the app. Rules run top to bottom; the first match decides
 - [`network-policy`](#network-policy-alias-netpol) - Manage network policy for workloads: rules, egress/ingress profiles and the effective policy
-- [`audit`](#audit) - View audit logs
+- [`audit`](#audit) - View, verify and export audit logs
 - [`approvals`](#approvals) - Changes waiting for a second person, and the approval settings
 - [`proxy-logs`](#proxy-logs-alias-plogs) - View proxy request logs and statistics
 - [`logs`](#logs-alias-glogs) - Search collected logs across every project and database you can access
@@ -16769,12 +16769,14 @@ Set node mode
 
 ## `audit`
 
-View audit logs
+View, verify and export audit logs
 
 **Subcommands:**
 
 - `list` (`ls`) - List audit logs
 - `show` - Show audit log details
+- `verify` - Check that audit rows were not edited, removed or added
+- `export` - Save the audit log and its chain as JSON Lines
 
 ### `audit list` (alias: `ls`)
 
@@ -16803,6 +16805,27 @@ Show audit log details
 |------|-------------|---------|----------|
 | `--id <id>` | Audit log ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
+
+### `audit verify`
+
+Check that audit rows were not edited, removed or added
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--against <file>` | Also check that the log still has every entry of this export | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `audit export`
+
+Save the audit log and its chain as JSON Lines
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-o, --output <file>` | File to write (default: audit-log-<time>.jsonl) | - | No |
 
 ## `approvals`
 

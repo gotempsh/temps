@@ -56,6 +56,10 @@ urlencoding.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
+# The permissions of the real project roles, in the handler tests.
+temps-teams = { path = "../temps-teams" }
+temps-dns = { path = "../temps-dns" }
+tower.workspace = true
 
 [lints]
 workspace = true
