@@ -269,7 +269,7 @@ export function ContainerHeaderBar({
         </div>
 
         <nav
-          className="-mb-px flex gap-6 overflow-x-auto"
+          className="-mb-px flex flex-wrap gap-x-6"
           aria-label="Container sections"
         >
           {navItems.map((item) => {

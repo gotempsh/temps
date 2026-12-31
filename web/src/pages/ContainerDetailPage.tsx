@@ -20,6 +20,8 @@ import { ArrowLeft } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 
+const STATUS_CHECK_INTERVAL_MS = 10_000
+
 interface ContainerDetailPageProps {
   project: ProjectResponse
 }
@@ -47,6 +49,9 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
     }),
     enabled: !!environmentId && deploymentId === null,
     staleTime: 5000,
+    // The terminal opens once the container runs, whoever starts it.
+    refetchInterval:
+      selectedTab === 'terminal' ? STATUS_CHECK_INTERVAL_MS : false,
   })
   const retainedContainersQuery = useQuery({
     ...listContainerHistoryOptions({

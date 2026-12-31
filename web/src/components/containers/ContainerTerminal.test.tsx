@@ -210,6 +210,7 @@ test('an open shell checks by itself that access still holds', async () => {
 
   const [observer] = client.getQueryCache().getAll()[0].observers
   expect(observer.options.refetchInterval).toBe(30_000)
+  expect(observer.options.refetchIntervalInBackground).toBe(true)
 })
 
 test('an API on another host is explained instead of failing to connect', async () => {

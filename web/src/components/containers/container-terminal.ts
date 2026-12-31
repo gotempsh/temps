@@ -62,6 +62,38 @@ export function refusalAnswer(
   }
 }
 
+/**
+ * Remembers which modes a program switched on or off (the alternate screen,
+ * mouse reports, a hidden cursor) in output that is not shown.
+ */
+function skippedModes() {
+  const modes = new Map<string, 'h' | 'l'>()
+  const decoder = new TextDecoder('latin1')
+  // A sequence can be split between two messages.
+  let unfinished = ''
+  return {
+    read(data: Uint8Array) {
+      const text = unfinished + decoder.decode(data)
+      // eslint-disable-next-line no-control-regex -- escape sequences
+      for (const [, list, set] of text.matchAll(/\x1b\[\?([\d;]+)([hl])/g)) {
+        for (const mode of list.split(';')) {
+          modes.delete(mode)
+          modes.set(mode, set as 'h' | 'l')
+        }
+      }
+      // eslint-disable-next-line no-control-regex -- escape sequences
+      unfinished = /\x1b(\[(\?[\d;]{0,32})?)?$/.exec(text)?.[0] ?? ''
+    },
+    /** The sequences that leave the terminal as the skipped output would. */
+    take(): string {
+      const sequences = [...modes].map(([mode, set]) => `\x1b[?${mode}${set}`)
+      modes.clear()
+      unfinished = ''
+      return sequences.join('')
+    },
+  }
+}
+
 /** What of xterm.js the writer needs. */
 interface OutputTerminal {
   write(data: Uint8Array | string, onParsed?: () => void): void
@@ -82,19 +114,22 @@ export function terminalOutputWriter(
 ): (data: Uint8Array) => void {
   let pending = 0
   let skipped = 0
+  const modes = skippedModes()
   return (data) => {
     // Until it has caught up, so that skipping does not turn on and off.
     if (skipped > 0 || (pending > 0 && pending + data.length > maxPending)) {
       skipped += data.length
+      modes.read(data)
       return
     }
     pending += data.length
     terminal.write(data, () => {
       pending -= data.length
       if (pending > 0 || skipped === 0) return
-      // The skipped part may have been what turned a color off again.
+      // The skipped part may have been what turned a color off again, or a
+      // program leaving the full screen it had taken.
       terminal.write(
-        `\x1b[0m\r\n[${formatBytes(skipped)} of output skipped: it came faster than it can be shown]\r\n`
+        `${modes.take()}\x1b[0m\r\n[${formatBytes(skipped)} of output skipped: it came faster than it can be shown]\r\n`
       )
       skipped = 0
     })

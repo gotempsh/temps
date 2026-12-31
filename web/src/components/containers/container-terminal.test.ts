@@ -114,6 +114,31 @@ describe('terminalOutputWriter', () => {
     expect(terminal.written[3]).toBe('10 bytes')
   })
 
+  test('applies the modes a program changed in what was skipped', () => {
+    const terminal = slowTerminal()
+    const write = terminalOutputWriter(terminal, 3000)
+    const encoder = new TextEncoder()
+
+    write(new Uint8Array(3000))
+    // Skipped: an editor opens with the mouse on and closes again, the last
+    // sequence arriving in two messages.
+    write(encoder.encode('\x1b[?1049h\x1b[?1000;1006h text \x1b[?25l'))
+    write(encoder.encode('\x1b[?1000;1006l\x1b[?25h\x1b[?10'))
+    write(encoder.encode('49l$ '))
+    terminal.drawAll()
+
+    expect(terminal.written[1]).toStartWith(
+      '\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l\x1b[0m'
+    )
+
+    // Used up: a later notice does not repeat them.
+    write(new Uint8Array(3000))
+    write(new Uint8Array(10))
+    terminal.drawAll()
+    expect(terminal.written).toHaveLength(4)
+    expect(terminal.written[3]).toStartWith('\x1b[0m')
+  })
+
   test('shows everything while the terminal keeps up', () => {
     const terminal = slowTerminal()
     const write = terminalOutputWriter(terminal, 3000)

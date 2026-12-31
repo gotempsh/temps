@@ -64,6 +64,8 @@ function terminalAccessOptions(path: {
       }
     },
     refetchInterval: ACCESS_CHECK_INTERVAL_MS,
+    // A shell stays open in a tab nobody is looking at.
+    refetchIntervalInBackground: true,
   })
 }
 
