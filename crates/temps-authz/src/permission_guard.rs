@@ -1345,6 +1345,9 @@ mod tests {
             // Per-database backups narrow backup permissions to the project
             // whose database is backed up, restored or downloaded.
             "temps-backup",
+            // Uploading, copying and deleting a project's blobs narrow
+            // BlobWrite/BlobDelete to that project.
+            "temps-blob",
             "temps-deployments",
             "temps-dns",
             "temps-environments",
@@ -1363,6 +1366,9 @@ mod tests {
             // project's visitor data: every handler narrows AnalyticsRead,
             // AnalyticsWrite or AnalyticsPersonsDelete to that project.
             "temps-insights",
+            // Setting, counting, expiring and deleting a project's keys narrow
+            // KvWrite/KvDelete to that project.
+            "temps-kv",
             // Internal access grants (ADR 101) are a project's own setting:
             // listing them narrows ProjectsRead, and granting or revoking
             // narrows ProjectsWrite, to the project being called.

@@ -19,6 +19,7 @@ import type {
   ServiceHealthStatusEntryResponse,
 } from '@/api/client'
 import { problemDetail } from '@/lib/api-problem'
+import { errorWithStatus } from '@/lib/http-error-status'
 
 export type HealthStatus = 'operational' | 'degraded' | 'down'
 
@@ -134,7 +135,7 @@ export function serviceFailureSummary(
 }
 
 function healthError(error: unknown, fallback: string): Error {
-  return new Error(problemDetail(error, fallback))
+  return errorWithStatus(problemDetail(error, fallback), error)
 }
 
 /**

@@ -214,7 +214,7 @@ KV operations support two authentication methods:
     Tokens prefixed with `dt_`. Automatically scoped to the project the token belongs to -- the `project_id` field in requests is ignored for security.
   </Property>
   <Property name="API Key">
-    Tokens prefixed with `tk_`. Requires `project_id` in the request body to specify which project's KV store to access.
+    Tokens prefixed with `tk_`. Requires `project_id` in the request body to specify which project's KV store to access. In a project with [team roles](/docs/teams#team-roles), reading takes any role; setting, incrementing, expiring and deleting keys take **Admin** or **Owner**. The same goes for the CLI.
   </Property>
 </Properties>
 
