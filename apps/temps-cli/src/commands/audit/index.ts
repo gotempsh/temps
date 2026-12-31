@@ -60,12 +60,48 @@ export function registerAuditCommands(program: Command): void {
 // Helpers
 // ============================================================================
 
-/** Who performed the action: display name, falling back to email, then the raw ID. */
+/** The command that made a change on the server host, for a record written there. */
+export function hostCommand(data: unknown): string | undefined {
+  const actor = (data as { actor?: { kind?: unknown; command?: unknown } } | null | undefined)
+    ?.actor
+  return actor?.kind === 'host_command' && typeof actor.command === 'string'
+    ? actor.command
+    : undefined
+}
+
+/** The plugin or deployment token named in a record made without a user account. */
+function credentialActor(data: unknown): string | undefined {
+  const record = data as
+    | {
+        actor?: { kind?: unknown; name?: unknown }
+        actor_kind?: unknown
+        deployment_token_name?: unknown
+      }
+    | null
+    | undefined
+  const named = (label: string, name: unknown) =>
+    typeof name === 'string' && name !== '' ? `${label} ${name}` : label
+  if (record?.actor?.kind === 'plugin') return named('plugin', record.actor.name)
+  if (record?.actor_kind === 'deployment_token') {
+    return named('deployment token', record.deployment_token_name)
+  }
+  return undefined
+}
+
+/**
+ * Who performed the action: display name, falling back to email, then the raw
+ * ID. A record without a user was made by a command run on the server host, a
+ * plugin, a deployment token, or the server itself.
+ */
 export function formatAuditUser(log: {
   user?: AuditLogUserInfo | null
   user_id?: number | null
+  data?: unknown
 }): string {
-  return log.user ? log.user.name || log.user.email : `ID: ${log.user_id}`
+  if (log.user) return log.user.name || log.user.email
+  if (log.user_id != null) return `ID: ${log.user_id}`
+  if (hostCommand(log.data)) return 'server host'
+  return credentialActor(log.data) ?? 'system'
 }
 
 /** City/country summary for the table view; `-` when nothing is known. */
@@ -182,7 +218,13 @@ async function showAuditLogAction(options: ShowOptions): Promise<void> {
   newline()
   header(`${icons.info} Audit Log #${log.id}`)
   keyValue('Operation', colors.bold(log.operation_type))
-  keyValue('User ID', log.user_id)
+  if (log.user_id != null) {
+    keyValue('User ID', log.user_id)
+  } else {
+    keyValue('Performed By', formatAuditUser(log))
+    const command = hostCommand(log.data)
+    if (command) keyValue('Command', command)
+  }
 
   if (log.user) {
     keyValue('User Name', log.user.name)

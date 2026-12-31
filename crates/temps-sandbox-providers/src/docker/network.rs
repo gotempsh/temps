@@ -729,9 +729,14 @@ impl DockerSandboxProvider {
         ) {
             return Err(AgentError::SandboxProviderUnavailable {
                 provider: "docker".to_string(),
-                reason: format!(
-                    "sandbox isolation is unavailable because Docker did not preserve the required host-isolation policy for '{name}'"
-                ),
+                reason: match missing_host_isolation_reason(network.options.as_ref()) {
+                    Some(cause) => format!(
+                        "sandbox isolation is unavailable for network '{name}': {cause}"
+                    ),
+                    None => format!(
+                        "sandbox isolation is unavailable because Docker did not preserve the required host-isolation policy for '{name}'"
+                    ),
+                },
             });
         }
         // A gateway rename is refused while this network exists, including

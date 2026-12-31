@@ -11,7 +11,6 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use colored::Colorize;
-use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1980,64 +1979,28 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
     let encrypted_private_key =
         encrypt_imported_key(db.as_ref(), &encryption_service, &private_key_pem).await?;
 
-    // Check if domain already exists
-    let existing = domains::find_live(db.as_ref(), &cmd.domain).await?;
-
     let is_wildcard = cmd.domain.starts_with("*.");
-
-    if let Some(existing_domain) = existing {
-        if !cmd.force {
-            return Err(anyhow::anyhow!(
-                "Domain '{}' already exists. Use --force to overwrite.",
-                cmd.domain
-            ));
+    let (_, existed) = super::certificate_import::store(
+        db.as_ref(),
+        crate::host_audit::operations::DOMAIN_IMPORT,
+        super::certificate_import::ImportedCertificate {
+            domain: &cmd.domain,
+            certificate_pem: &certificate_pem,
+            encrypted_private_key,
+            expiration_time,
+        },
+        cmd.force,
+    )
+    .await?;
+    println!(
+        "{} {}",
+        "→".bright_blue(),
+        if existed {
+            "Updated the existing domain's certificate"
+        } else {
+            "Created the domain with its certificate"
         }
-
-        println!(
-            "{} Updating existing domain certificate...",
-            "→".bright_yellow()
-        );
-
-        // Update existing domain
-        let mut domain_update: domains::ActiveModel = existing_domain.into();
-        domain_update.certificate = Set(Some(certificate_pem.clone()));
-        domain_update.private_key = Set(Some(encrypted_private_key));
-        domain_update.expiration_time = Set(Some(expiration_time));
-        domain_update.status = Set("active".to_string());
-        domain_update.last_renewed = Set(Some(Utc::now()));
-        // An imported certificate ends any failed ACME or on-demand streak.
-        domain_update.clear_certificate_failure();
-        domain_update.verification_method = Set("manual".to_string());
-        domain_update.updated_at = Set(Utc::now());
-
-        // An order placed before this import is never finalized over it.
-        let txn = db.begin().await?;
-        let updated = domain_update.update(&txn).await?;
-        temps_entities::acme_orders::supersede_pending(&txn, updated.id).await?;
-        txn.commit().await?;
-    } else {
-        println!(
-            "{} Creating new domain with certificate...",
-            "→".bright_blue()
-        );
-
-        // Create new domain
-        let new_domain = domains::ActiveModel {
-            domain: Set(cmd.domain.clone()),
-            certificate: Set(Some(certificate_pem.clone())),
-            private_key: Set(Some(encrypted_private_key)),
-            expiration_time: Set(Some(expiration_time)),
-            status: Set("active".to_string()),
-            is_wildcard: Set(is_wildcard),
-            verification_method: Set("manual".to_string()),
-            last_renewed: Set(Some(Utc::now())),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-
-        new_domain.insert(db.as_ref()).await?;
-    }
+    );
 
     println!();
     println!(

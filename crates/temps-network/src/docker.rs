@@ -337,6 +337,20 @@ pub async fn ensure_network_for_subnets(
 }
 
 const MTU_OPTION: &str = "com.docker.network.driver.mtu";
+const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
+
+/// The engine's own message, plus what to do when the engine does not let
+/// Temps choose the bridge (Kiri names every bridge itself).
+fn create_failure_reason(message: String, bridge: &str) -> String {
+    if !message.contains(BRIDGE_NAME_OPTION) {
+        return message;
+    }
+    format!(
+        "{message}. The multi-node network attaches containers to the bridge '{bridge}', which \
+         this container engine does not allow. Run this node on Docker Engine, or use Temps on \
+         this engine as a single node"
+    )
+}
 
 /// Create our bridge network, pinned to the overlay bridge.
 async fn create_owned_network(
@@ -346,10 +360,7 @@ async fn create_owned_network(
 ) -> crate::Result<String> {
     let mtu = config.transport.bridge_mtu(config.underlay_mtu);
     let mut driver_opts: HashMap<String, String> = HashMap::new();
-    driver_opts.insert(
-        "com.docker.network.bridge.name".into(),
-        config.bridge_name.clone(),
-    );
+    driver_opts.insert(BRIDGE_NAME_OPTION.into(), config.bridge_name.clone());
     driver_opts.insert(MTU_OPTION.into(), mtu.to_string());
     // We handle masquerading ourselves via nftables so that the rules survive
     // a Docker daemon restart and we have a single source of truth.
@@ -384,7 +395,7 @@ async fn create_owned_network(
         .map_err(|e| NetworkError::Docker {
             op: "create_network",
             network: config.docker_network_name.clone(),
-            reason: e.to_string(),
+            reason: create_failure_reason(e.to_string(), &config.bridge_name),
         })?;
 
     let id = resp.id;
@@ -700,6 +711,24 @@ pub async fn remove_network(docker: &Docker, config: &NetworkConfig) -> crate::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_engine_that_names_its_own_bridges_gets_a_way_out() {
+        let rejected = create_failure_reason(
+            "Docker responded with status code 400: Kiri does not support the network option \
+             com.docker.network.bridge.name (br-test)"
+                .to_string(),
+            "br-test",
+        );
+        assert!(rejected.starts_with("Docker responded with status code 400: Kiri"));
+        assert!(rejected.contains("'br-test'"), "{rejected}");
+        assert!(rejected.contains("Docker Engine"), "{rejected}");
+        assert!(rejected.contains("single node"), "{rejected}");
+
+        // Any other failure is reported as the engine worded it.
+        let other = "Pool overlaps with other one on this address space";
+        assert_eq!(create_failure_reason(other.to_string(), "br-test"), other);
+    }
 
     #[test]
     fn overlap_detects_parent_docker_pool_containing_node_subnet() {
