@@ -574,9 +574,10 @@ impl LetsEncryptProvider {
     }
 
     /// The key for the certificate about to be ordered. A settings read
-    /// failure fails the order, which is not finalized yet: the certificate
-    /// could not be stored either, and another key than the chosen one would
-    /// go unnoticed until the next renewal.
+    /// failure is an error: the certificate could not be stored either, and
+    /// another key than the chosen one would go unnoticed until the next
+    /// renewal. Read it before the ACME server is told anything, so that the
+    /// same order can be tried again.
     pub async fn key_algorithm(&self) -> Result<CertificateKeyAlgorithm, ProviderError> {
         match &self.environment {
             AcmeEnvironmentSource::Fixed(_) => Ok(self.key_algorithm),
@@ -744,8 +745,9 @@ impl LetsEncryptProvider {
         domain: &str,
         order: &mut Order,
         challenge_type: &str,
+        key_algorithm: CertificateKeyAlgorithm,
     ) -> Result<Certificate, ProviderError> {
-        let (private_key, csr) = certificate_request(domain, self.key_algorithm().await?)?;
+        let (private_key, csr) = certificate_request(domain, key_algorithm)?;
 
         // Finalize order. In instant-acme 0.8.5 the CSR-based finalize is
         // `finalize_csr` (`finalize` is the rcgen-convenience variant that
@@ -1126,6 +1128,7 @@ impl CertificateProvider for LetsEncryptProvider {
             vec![Identifier::Dns(domain.to_string())]
         };
 
+        let key_algorithm = self.key_algorithm().await?;
         let (acme_account, _) = self.get_or_create_acme_account(email).await?;
 
         // Every step that could fail without an order is done: from here the
@@ -1144,7 +1147,12 @@ impl CertificateProvider for LetsEncryptProvider {
         if order.state().status == OrderStatus::Ready {
             info!("Order is already ready, generating certificate");
             let cert = self
-                .generate_certificate_from_order(domain, &mut order, challenge_type_str)
+                .generate_certificate_from_order(
+                    domain,
+                    &mut order,
+                    challenge_type_str,
+                    key_algorithm,
+                )
                 .await?;
             return Ok(ProvisioningResult::Certificate(cert));
         }
@@ -1175,7 +1183,12 @@ impl CertificateProvider for LetsEncryptProvider {
                 authz_count
             );
             let cert = self
-                .generate_certificate_from_order(domain, &mut order, challenge_type_str)
+                .generate_certificate_from_order(
+                    domain,
+                    &mut order,
+                    challenge_type_str,
+                    key_algorithm,
+                )
                 .await?;
             return Ok(ProvisioningResult::Certificate(cert));
         }
@@ -1203,6 +1216,7 @@ impl CertificateProvider for LetsEncryptProvider {
             challenge_data.challenge_type, domain, email
         );
 
+        let key_algorithm = self.key_algorithm().await?;
         let (acme_account, _) = self.get_or_create_acme_account(email).await?;
 
         // Load the existing order using the stored order URL
@@ -1316,7 +1330,7 @@ impl CertificateProvider for LetsEncryptProvider {
             ChallengeType::Http01 => "http-01",
             ChallengeType::Dns01 => "dns-01",
         };
-        self.generate_certificate_from_order(domain, &mut order, challenge_type_str)
+        self.generate_certificate_from_order(domain, &mut order, challenge_type_str, key_algorithm)
             .await
     }
 
@@ -1559,6 +1573,54 @@ mod tests {
         let error = provider.key_algorithm().await.unwrap_err();
         assert!(matches!(error, ProviderError::Configuration(_)), "{error}");
         assert!(error.to_string().contains("connection lost"), "{error}");
+    }
+
+    /// A validated order that is then not finalized cannot be tried again, so
+    /// the choice is read before an order is sent or its challenge submitted.
+    #[tokio::test]
+    async fn an_unreadable_key_choice_leaves_the_order_untouched() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lost = || DbErr::Custom("connection lost".to_string());
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([lost(), lost()])
+            .into_connection();
+        let config_service = temps_config::ConfigService::new(
+            Arc::new(shim_test_server_config(std::env::temp_dir())),
+            Arc::new(db),
+        );
+        // No answer is expected from this directory: nothing may ask it.
+        let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
+            .with_directory_url("https://127.0.0.1:1/directory")
+            .with_settings(Arc::new(config_service));
+
+        let sent = AtomicBool::new(false);
+        let error = provider
+            .provision_announcing_order(
+                "app.example.com",
+                ChallengeType::Http01,
+                "ops@example.com",
+                &|| sent.store(true, Ordering::SeqCst),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("key_algorithm"), "{error}");
+        assert!(!sent.load(Ordering::SeqCst), "no order is sent");
+
+        let challenge = ChallengeData {
+            challenge_type: ChallengeType::Http01,
+            domain: "app.example.com".to_string(),
+            token: "token".to_string(),
+            key_authorization: "authorization".to_string(),
+            validation_url: None,
+            dns_txt_records: vec![],
+            order_url: Some("https://127.0.0.1:1/order/1".to_string()),
+        };
+        let error = provider
+            .complete_challenge("app.example.com", &challenge, "ops@example.com")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("key_algorithm"), "{error}");
     }
 
     #[tokio::test]

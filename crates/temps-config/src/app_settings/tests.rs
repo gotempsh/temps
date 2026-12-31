@@ -1749,3 +1749,23 @@ fn certificates_are_ordered_with_p384_unless_p256_was_chosen() {
         "an unknown key type is refused, not replaced by another"
     );
 }
+
+#[test]
+fn an_unrelated_bad_section_does_not_change_how_certificates_are_ordered() {
+    let document = serde_json::json!({
+        "monitoring": "not an object",
+        "letsencrypt": {
+            "email": "ops@example.com",
+            "environment": "staging",
+            "key_algorithm": "ecdsa-p256"
+        }
+    });
+    assert!(serde_json::from_value::<AppSettings>(document.clone()).is_err());
+    let letsencrypt = AppSettings::from_json(document).letsencrypt;
+    assert_eq!(
+        letsencrypt.key_algorithm,
+        CertificateKeyAlgorithm::EcdsaP256
+    );
+    assert_eq!(letsencrypt.environment, "staging");
+    assert_eq!(letsencrypt.email.as_deref(), Some("ops@example.com"));
+}

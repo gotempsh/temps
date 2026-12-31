@@ -2968,6 +2968,14 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // Certificates are ordered as chosen: another key, or production
+            // instead of staging, would go unnoticed.
+            let letsencrypt = value
+                .get("letsencrypt")
+                .and_then(|section| {
+                    serde_json::from_value::<LetsEncryptSettings>(section.clone()).ok()
+                })
+                .unwrap_or_default();
             // An unrelated bad section must not reopen or move a public
             // listener an administrator configured.
             let vault_agent_proxy = value
@@ -2989,6 +2997,7 @@ impl AppSettings {
                 shield,
                 managed_service_healthchecks,
                 preview_gateway,
+                letsencrypt,
                 vault_agent_proxy,
                 ..session_rules::readable_sign_in_rules(&value)
             }
