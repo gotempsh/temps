@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use temps_config::{AppSettings, OnDemandZoneUnavailable};
+use temps_config::{AppSettings, LetsEncryptSettings, OnDemandZoneUnavailable};
 use temps_core::EncryptionService;
 use temps_database::DbConnection;
 use temps_domains::{DefaultCertificateRepository, DomainService, LetsEncryptProvider};
@@ -220,6 +220,17 @@ fn derive_console_host(zone: &str) -> Option<String> {
     Some(format!("console.{zone}"))
 }
 
+/// Orders certificates as `letsencrypt` says: from staging or production, and
+/// with which key. A startup snapshot, so a change applies at restart.
+fn certificate_provider(
+    repository: Arc<DefaultCertificateRepository>,
+    letsencrypt: &LetsEncryptSettings,
+) -> LetsEncryptProvider {
+    LetsEncryptProvider::new(repository)
+        .with_environment(letsencrypt.environment.clone())
+        .with_key_algorithm(letsencrypt.key_algorithm)
+}
+
 /// Build the [`OnDemandCertManager`] for a proxy process when on-demand TLS is
 /// enabled, or `None` when the feature is off / cannot be safely enabled.
 ///
@@ -284,17 +295,15 @@ pub async fn build_on_demand_cert_manager(
     // Build the DomainService that drives the ACME flow. Reuses the same
     // repository + LetsEncryptProvider construction as the domains plugin so
     // on-demand issuance is byte-for-byte the same code path as manual
-    // provisioning (`letsencrypt.environment` selects staging vs production;
-    // read from this startup snapshot, so a change applies at restart).
+    // provisioning.
     let repository = Arc::new(DefaultCertificateRepository::new(
         db.clone(),
         encryption_service.clone(),
     ));
-    let cert_provider = Arc::new(
-        LetsEncryptProvider::new(repository.clone())
-            .with_environment(settings.letsencrypt.environment.clone())
-            .with_key_algorithm(settings.letsencrypt.key_algorithm),
-    );
+    let cert_provider = Arc::new(certificate_provider(
+        repository.clone(),
+        &settings.letsencrypt,
+    ));
     // The DNS preflight keeps an environment URL whose hostname has no DNS
     // record yet (e.g. a base domain with only an apex record, no wildcard)
     // from sending an order that cannot validate and spending the CA's
@@ -475,6 +484,27 @@ mod tests {
             })
         );
         assert_eq!(seed_for_row("active", now, None), None);
+    }
+
+    #[tokio::test]
+    async fn certificates_on_demand_use_the_stored_key() {
+        use temps_config::CertificateKeyAlgorithm;
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let encryption = Arc::new(EncryptionService::new(&"0".repeat(64)).unwrap());
+        let repository = Arc::new(DefaultCertificateRepository::new(db, encryption));
+        for (stored, expected) in [
+            (serde_json::json!({}), CertificateKeyAlgorithm::EcdsaP384),
+            (
+                serde_json::json!({ "letsencrypt": { "key_algorithm": "ecdsa-p256" } }),
+                CertificateKeyAlgorithm::EcdsaP256,
+            ),
+        ] {
+            let settings = AppSettings::from_json(stored);
+            let provider = certificate_provider(repository.clone(), &settings.letsencrypt);
+            assert_eq!(provider.key_algorithm().await, expected);
+        }
     }
 
     #[test]

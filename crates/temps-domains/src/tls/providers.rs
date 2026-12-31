@@ -575,7 +575,7 @@ impl LetsEncryptProvider {
 
     /// The key for the certificate about to be ordered. A settings read
     /// failure uses the default rather than failing the order.
-    async fn key_algorithm(&self) -> CertificateKeyAlgorithm {
+    pub async fn key_algorithm(&self) -> CertificateKeyAlgorithm {
         match &self.environment {
             AcmeEnvironmentSource::Fixed(_) => self.key_algorithm,
             AcmeEnvironmentSource::Settings(config_service) => {
@@ -1514,6 +1514,30 @@ mod tests {
         );
         let provider =
             LetsEncryptProvider::new(repo).with_key_algorithm(CertificateKeyAlgorithm::EcdsaP256);
+        assert_eq!(
+            provider.key_algorithm().await,
+            CertificateKeyAlgorithm::EcdsaP256
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_follows_the_settings_uses_the_stored_key() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({ "letsencrypt": { "key_algorithm": "ecdsa-p256" } }),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let config_service = temps_config::ConfigService::new(
+            Arc::new(shim_test_server_config(std::env::temp_dir())),
+            Arc::new(db),
+        );
+        let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
+            .with_settings(Arc::new(config_service));
         assert_eq!(
             provider.key_algorithm().await,
             CertificateKeyAlgorithm::EcdsaP256
