@@ -7,6 +7,9 @@ pub mod audit;
 pub mod handler;
 pub mod types;
 
+#[cfg(test)]
+mod project_role_tests;
+
 pub use audit::*;
 pub use handler::{configure_routes, BlobApiDoc};
 pub use types::*;
