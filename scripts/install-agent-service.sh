@@ -367,9 +367,9 @@ ${MANAGED_MARKER}
 [Unit]
 Description=Temps worker agent
 Documentation=https://temps.sh/docs/multi-node
-Wants=network-online.target
-After=network-online.target docker.service
-Requires=docker.service
+Wants=network-online.target docker.service
+After=network-online.target docker.service kiri.service podman.socket
+PartOf=docker.service
 
 [Service]
 Type=simple

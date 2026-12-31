@@ -73,6 +73,12 @@ assert_line "ExecStart=\"$(systemd_escape "${expected_binary}")\" agent"
 assert_absent "ExecStart=\"${fake_bin_dir}/temps\" agent"
 assert_line 'Restart=on-failure'
 assert_line 'UMask=0077'
+# Docker is wanted, not required: the agent also starts on a host that only has
+# Kiri or Podman, and still stops and restarts with Docker where that runs.
+assert_line 'Wants=network-online.target docker.service'
+assert_line 'After=network-online.target docker.service kiri.service podman.socket'
+assert_line 'PartOf=docker.service'
+assert_absent 'Requires='
 assert_contains 'agent data%%node'
 assert_absent 'TEMPS_AGENT_TOKEN'
 
