@@ -215,9 +215,10 @@ static site, and managed PostgreSQL and Redis.
 
 Temps finds the engine through `DOCKER_HOST` or the active Docker context; see
 [Docker is not reachable](/docs/troubleshooting#startup). A worker's
-`temps-agent` service does not need `docker.service`, but it connects to
-`/var/run/docker.sock` unless you set `DOCKER_HOST` with
-`sudo systemctl edit temps-agent`.
+`temps-agent` service does not need `docker.service`. It finds the engine the
+same way, from the active Docker context of the user it runs as (`root`), and
+falls back to `/var/run/docker.sock`. To choose the engine yourself, set
+`DOCKER_HOST` with `sudo systemctl edit temps-agent`.
 
 Podman does not let a container without extra capabilities listen on a port
 below 1024, which many images do (`listen tcp :80: bind: permission denied`).
