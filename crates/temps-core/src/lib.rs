@@ -17,6 +17,7 @@ pub mod analytics_series;
 pub mod api_problems;
 pub mod audit;
 pub mod certificate_names;
+pub mod certificate_trust;
 mod clickhouse_compression;
 pub mod client_ip;
 /// The seam the purchase-triggered Cloud telemetry activation crosses

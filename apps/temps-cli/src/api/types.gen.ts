@@ -6435,6 +6435,20 @@ export type CertStatusResponse = {
 };
 
 /**
+ * A certificate browsers refuse before its expiry date.
+ */
+export type CertificateEarlyDistrust = {
+    /**
+     * From when browsers refuse the certificate.
+     */
+    at: string;
+    /**
+     * The certificate authority browsers stop trusting.
+     */
+    authority: string;
+};
+
+/**
  * The private key Temps generates for a public certificate (ADR-129, D6).
  */
 export type CertificateKeyAlgorithm = 'ecdsa-p384' | 'ecdsa-p256';
@@ -16360,6 +16374,7 @@ export type DomainResponse = {
      * The id of the domain this one duplicates, while it exists.
      */
     duplicate_of_id?: number | null;
+    early_distrust?: CertificateEarlyDistrust | null;
     expiration_time?: string | null;
     failure_cause?: CertFailureCause | null;
     id: number;

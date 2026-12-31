@@ -2133,6 +2133,10 @@ impl SetupCommand {
                 "{} Certificate imported successfully",
                 "✓".bright_green()
             ));
+            if let Some(warning) = crate::commands::domain::early_distrust_warning(&certificate_pem)
+            {
+                print_substep(&format!("{} {}", "⚠".bright_yellow(), warning));
+            }
             println!();
 
             // Handle DNS records if not skipped

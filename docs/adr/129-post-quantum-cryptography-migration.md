@@ -595,7 +595,14 @@ for the test harness.
 
 This is separate from the browsers' decision to stop trusting P-256
 **certificate authorities** on 15 March 2027, which does not look at the leaf
-key. Let's Encrypt signs with P-384 and RSA authorities only.
+key. Let's Encrypt signs with P-384 and RSA authorities only, so it concerns
+certificates somebody imports. Temps reads the chain of every certificate it
+stores and of every site it watches (`temps_core::certificate_trust`). One
+that leads to a root browsers ship, through an authority with a P-256 key,
+and expires after that day counts as valid until that day: it is renewed or
+alerted about by it, and the console, the API and the import commands say
+why. A private authority is never reported, because browsers do not decide
+about it.
 
 Listeners. `temps-proxy` and `temps-edge` set TLS 1.2 as the oldest version
 they serve. The preset Pingora starts from already refused TLS 1.0 and 1.1;

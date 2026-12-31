@@ -385,3 +385,34 @@ async fn an_uploaded_private_key_is_not_saved_with_a_key_that_does_not_fit() {
     };
     repo.save_certificate(issued).await.expect("it is saved");
 }
+
+/// The page holds what browsers stop accepting in time, whatever the
+/// certificate's own date, and not its neighbour that expires the same day.
+#[tokio::test]
+async fn a_certificate_browsers_refuse_early_is_due_by_that_date() {
+    let _root = temps_core::certificate_trust::testing::trust_the_example_root();
+    let Some((test_db, encryption, repo)) = setup().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let mut refused = row(db, &encryption, "refused.example.com", 0, false)
+        .await
+        .into_active_model();
+    refused.certificate = Set(Some(
+        temps_core::certificate_trust::testing::P256_AUTHORITY_CERTIFICATE.to_string(),
+    ));
+    refused.expiration_time = Set(Some(Utc::now() + Duration::days(2000)));
+    let refused = refused.update(db).await.unwrap();
+    row(db, &encryption, "neighbour.example.com", 2000, false).await;
+
+    let refused_at: UtcDateTime = "2027-03-15T00:00:00Z".parse().unwrap();
+    let days = (refused_at - Utc::now()).num_days().max(0) + 1;
+    let page = repo
+        .expiring_certificate_page(i32::try_from(days).unwrap(), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.iter().map(|cert| cert.id).collect::<Vec<_>>(),
+        [refused.id]
+    );
+}

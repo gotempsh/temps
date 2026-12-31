@@ -16631,6 +16631,7 @@ name = "temps-uptime-probe"
 version = "0.1.0-beta.70"
 dependencies = [
  "async-trait",
+ "chrono",
  "hickory-resolver",
  "reqwest 0.12.28",
  "rustls",

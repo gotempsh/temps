@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use temps_core::certificate_trust::{early_distrust, EarlyDistrust};
 use temps_core::url_validation::{
     resolve_and_validate_domain, validate_outbound_ip, UrlValidationError,
 };
@@ -404,14 +405,38 @@ static TLS_CONFIG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> = LazyLoc
         .map_err(|e| e.to_string())
 });
 
-/// Judge a certificate that expires at `not_after` (unix seconds).
+/// Judge a certificate that expires at `not_after` (unix seconds), or that
+/// browsers refuse earlier because of the authority above it (`distrust`).
 pub fn judge_certificate(
     check: &TlsCheck,
     not_after: i64,
+    distrust: Option<&EarlyDistrust>,
     now: i64,
     elapsed: Duration,
 ) -> ProbeOutcome {
     let warn_days = i64::from(check.warn_days.unwrap_or(DEFAULT_TLS_WARN_DAYS));
+    if let Some(distrust) = distrust {
+        let days = (distrust.at.timestamp() - now).div_euclid(86_400);
+        if distrust.at.timestamp() <= now {
+            return ProbeOutcome::down(
+                Some(elapsed),
+                format!(
+                    "browsers refuse the certificate: {} has a P-256 key",
+                    distrust.authority
+                ),
+            );
+        }
+        if days < warn_days {
+            return ProbeOutcome::degraded(
+                elapsed,
+                format!(
+                    "browsers will refuse the certificate in {days} days (warning at \
+                     {warn_days}): {} has a P-256 key",
+                    distrust.authority
+                ),
+            );
+        }
+    }
     let left = not_after - now;
     let days = left.div_euclid(86_400);
     if left <= 0 {
@@ -470,18 +495,15 @@ async fn probe_tls(check: &TlsCheck, host: &str, port: u16, timeout: Duration) -
         }
     };
     let elapsed = started.elapsed();
-    let Some(leaf) = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certificates| certificates.first())
-    else {
+    let chain = tls.get_ref().1.peer_certificates().unwrap_or_default();
+    let Some(leaf) = chain.first() else {
         return ProbeOutcome::down(Some(elapsed), "the server sent no certificate");
     };
     match x509_parser::parse_x509_certificate(leaf.as_ref()) {
         Ok((_, certificate)) => judge_certificate(
             check,
             certificate.validity().not_after.timestamp(),
+            early_distrust(chain).as_ref(),
             unix_now(),
             elapsed,
         ),
@@ -734,19 +756,51 @@ mod tests {
         };
         let now = 1_800_000_000;
         assert_eq!(
-            judge_certificate(&check, now + 30 * 86_400, now, FAST).status,
+            judge_certificate(&check, now + 30 * 86_400, None, now, FAST).status,
             ProbeStatus::Operational
         );
-        let soon = judge_certificate(&check, now + 5 * 86_400 + 10, now, FAST);
+        let soon = judge_certificate(&check, now + 5 * 86_400 + 10, None, now, FAST);
         assert_eq!(soon.status, ProbeStatus::Degraded);
         assert_eq!(
             soon.message.as_deref(),
             Some("the certificate expires in 5 days (warning at 14)")
         );
         assert_eq!(
-            judge_certificate(&check, now - 1, now, FAST).status,
+            judge_certificate(&check, now - 1, None, now, FAST).status,
             ProbeStatus::Down
         );
+    }
+
+    /// Browsers refuse a certificate under a P-256 authority on a date of
+    /// their own, which then counts like its expiry.
+    #[test]
+    fn a_certificate_browsers_refuse_early_is_judged_by_that_date() {
+        let check = TlsCheck {
+            warn_days: Some(14),
+            timeout_ms: None,
+        };
+        let distrust = EarlyDistrust {
+            authority: "Example CA".to_string(),
+            at: chrono::DateTime::from_timestamp(1_805_068_800, 0).unwrap(),
+        };
+        let refused = distrust.at.timestamp();
+        let expires = refused + 200 * 86_400;
+        let judge = |now| judge_certificate(&check, expires, Some(&distrust), now, FAST);
+
+        assert_eq!(
+            judge(refused - 30 * 86_400).status,
+            ProbeStatus::Operational
+        );
+        let soon = judge(refused - 5 * 86_400);
+        assert_eq!(soon.status, ProbeStatus::Degraded);
+        assert_eq!(
+            soon.message.as_deref(),
+            Some(
+                "browsers will refuse the certificate in 5 days (warning at 14): Example CA has \
+                 a P-256 key"
+            )
+        );
+        assert_eq!(judge(refused).status, ProbeStatus::Down);
     }
 
     #[test]

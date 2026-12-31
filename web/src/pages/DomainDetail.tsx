@@ -21,7 +21,10 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { AddressRecordProvision } from '@/components/domains/AddressRecordProvision'
 import { DomainCertificateSettingsPanel } from '@/components/domains/DomainCertificateSettingsPanel'
-import type { DnsProviderResponse } from '@/api/client'
+import type {
+  CertificateEarlyDistrust,
+  DnsProviderResponse,
+} from '@/api/client'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   AlertDialog,
@@ -75,8 +78,10 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   formatExpiryRemaining,
+  formatLocalDate,
   formatLocalDateTime,
   formatUTCDate,
+  UTC_DAY,
 } from '@/lib/date'
 import {
   STATUS_ACTIVE_RENEWAL_FAILED,
@@ -1594,7 +1599,17 @@ export function DomainDetail() {
         </AlertDialog>
 
         {/* Alerts (shared across variants) */}
+        {isServingCert(domain.status) && domain.early_distrust && (
+          <EarlyDistrustAlert
+            distrust={domain.early_distrust}
+            canRenew={canRenew}
+            renewLabel={renewLabel}
+            onRenew={handleRenewDomain}
+            renewing={renewDomain.isPending}
+          />
+        )}
         {isServingCert(domain.status) &&
+          !domain.early_distrust &&
           isExpiringSoon(domain.expiration_time) && (
             <ExpiringSoonAlert
               expirationTime={domain.expiration_time}
@@ -1956,6 +1971,45 @@ type Domain = {
   last_error_type?: string | null
   created_at: string
   updated_at: string
+}
+
+/** Browsers refuse the certificate before it expires, because of its issuer. */
+function EarlyDistrustAlert({
+  distrust,
+  canRenew,
+  renewLabel,
+  onRenew,
+  renewing,
+}: {
+  distrust: CertificateEarlyDistrust
+  canRenew: boolean
+  renewLabel: string
+  onRenew: () => void
+  renewing: boolean
+}) {
+  const refused = formatExpiryRemaining(distrust.at)?.expired
+  return (
+    <Alert variant={refused ? 'destructive' : 'warning'}>
+      <AlertTriangle className="size-4" />
+      <AlertTitle>
+        {refused
+          ? 'Browsers refuse this certificate'
+          : `Browsers will refuse this certificate from ${formatLocalDate(distrust.at, UTC_DAY)}`}
+      </AlertTitle>
+      <AlertDescription className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <span>
+          {distrust.authority} issued it, and browsers stop trusting its key.
+          Replace it with one from Let&apos;s Encrypt or another authority.
+        </span>
+        {canRenew && (
+          <Button size="sm" onClick={onRenew} disabled={renewing}>
+            <RefreshCw className="mr-2 size-4" />
+            {renewLabel}
+          </Button>
+        )}
+      </AlertDescription>
+    </Alert>
+  )
 }
 
 function ExpiringSoonAlert({

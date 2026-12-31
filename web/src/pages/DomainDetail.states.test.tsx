@@ -586,3 +586,28 @@ for (const withReceipt of [false, true]) {
     client.clear()
   })
 }
+
+test('a certificate browsers refuse early says from when, why and what to do', () => {
+  const client = createClient()
+  const serving = {
+    ...domain,
+    status: 'active',
+    verification_method: 'manual',
+    expiration_time: '2028-01-01T00:00:00Z',
+  }
+  client.setQueryData(domainKey, {
+    ...serving,
+    early_distrust: {
+      authority: 'EX1 (Example Trust)',
+      at: '2027-03-15T00:00:00Z',
+    },
+  })
+  const html = render(client)
+  expect(html).toContain('refuse this certificate')
+  expect(html).toContain('EX1 (Example Trust)')
+  expect(html).toContain('with one from Let&#x27;s Encrypt')
+
+  client.setQueryData(domainKey, { ...serving, early_distrust: null })
+  expect(render(client)).not.toContain('refuse this certificate')
+  client.clear()
+})

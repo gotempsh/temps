@@ -13247,6 +13247,26 @@
         ],
         "type": "object"
       },
+      "CertificateEarlyDistrust": {
+        "description": "A certificate browsers refuse before its expiry date.",
+        "properties": {
+          "at": {
+            "description": "From when browsers refuse the certificate.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "authority": {
+            "description": "The certificate authority browsers stop trusting.",
+            "example": "WE1 (Google Trust Services)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authority",
+          "at"
+        ],
+        "type": "object"
+      },
       "CertificateKeyAlgorithm": {
         "description": "The private key Temps generates for a public certificate (ADR-129, D6).",
         "enum": [
@@ -33476,6 +33496,17 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "early_distrust": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CertificateEarlyDistrust",
+                "description": "Set when browsers stop accepting the certificate before it expires,\nbecause of the certificate authority that issued it."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "expiration_time": {
