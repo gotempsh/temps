@@ -161,6 +161,29 @@ impl ErrorTrackingPlugin {
         }
     }
 
+    /// Record the environments of the events the earlier release stored while
+    /// an upgrade to the one that records them was under way. Ends for good
+    /// once no such server can be left.
+    async fn reconcile_environments(tracking: Arc<ErrorTrackingService>) {
+        use crate::services::group_environments::{RECONCILE_DELAY, RECONCILE_INTERVAL};
+
+        tokio::time::sleep(RECONCILE_DELAY).await;
+        loop {
+            match tracking.workflow.reconcile_environments().await {
+                Ok(None) => return,
+                Ok(Some(0)) => {}
+                Ok(Some(added)) => tracing::info!(
+                    added,
+                    "recorded the environments of errors stored during the upgrade"
+                ),
+                Err(error) => tracing::error!(
+                    "recording the environments of errors stored during the upgrade failed: {error}"
+                ),
+            }
+            tokio::time::sleep(RECONCILE_INTERVAL).await;
+        }
+    }
+
     /// Periodically clean up old alert fire records
     async fn cleanup_loop(
         alert_service: Arc<ErrorAlertService>,
@@ -505,6 +528,8 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 tokio::spawn(async move {
                     Self::cleanup_loop(alert_service_for_cleanup, tracking_for_cleanup).await;
                 });
+
+                tokio::spawn(Self::reconcile_environments(error_tracking_service.clone()));
 
                 let tracking_for_auto_resolve = error_tracking_service.clone();
                 tokio::spawn(async move {

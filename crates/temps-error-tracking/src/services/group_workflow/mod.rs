@@ -12,6 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 use serde::{Deserialize, Serialize};
 
 use super::error_crud_service::validate_group_status;
+use super::group_environments::seen_in_sql;
 use super::types::ErrorTrackingError;
 
 pub mod activity;
@@ -101,9 +102,12 @@ impl BulkGroupAction {
 pub struct BulkGroupFilter {
     /// Only groups currently in this status.
     pub status: Option<String>,
-    /// Only groups first seen in this environment.
+    /// Only groups seen in this environment, first or later, themselves or
+    /// through a group merged into them. A group split from another one counts
+    /// as seen where that one was, also before it has events of its own.
     pub environment_id: Option<i32>,
-    /// With `end_date`: only groups with at least one event in the window.
+    /// With `end_date`: only groups with at least one event in the window,
+    /// their own or of a group merged into them.
     pub start_date: Option<DateTime<Utc>>,
     pub end_date: Option<DateTime<Utc>>,
     /// Case-insensitive substring of the title, error type or message.
@@ -147,6 +151,11 @@ struct FilterSql {
 }
 
 impl GroupWorkflowService {
+    /// See [`super::group_environments::reconcile`].
+    pub(crate) async fn reconcile_environments(&self) -> Result<Option<u64>, ErrorTrackingError> {
+        super::group_environments::reconcile(self.db.as_ref()).await
+    }
+
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
         Self { db }
     }
@@ -466,9 +475,12 @@ fn filter_sql(
         values.push(status.to_owned().into());
         conditions.push(format!("g.status = ${}", values.len()));
     }
-    if let Some(environment_id) = filter.environment_id {
+    let environment = filter.environment_id.map(|environment_id| {
         values.push(environment_id.into());
-        conditions.push(format!("g.environment_id = ${}", values.len()));
+        values.len()
+    });
+    if let Some(environment) = environment {
+        conditions.push(seen_in_sql("g.id", environment));
     }
     match (filter.start_date, filter.end_date) {
         (Some(start), Some(end)) => {
@@ -481,13 +493,14 @@ fn filter_sql(
             let start_index = values.len();
             values.push(end.into());
             let end_index = values.len();
-            let environment = filter
-                .environment_id
-                .map(|_| " AND e.environment_id = g.environment_id".to_string())
+            let environment = environment
+                .map(|environment| format!(" AND e.environment_id = ${environment}"))
                 .unwrap_or_default();
             // Always time-bounded: error_events is a hypertable.
             conditions.push(format!(
-                "EXISTS (SELECT 1 FROM error_events e WHERE e.error_group_id = g.id \
+                "EXISTS (SELECT 1 FROM error_events e WHERE e.error_group_id = ANY(ARRAY( \
+                   SELECT m.id FROM error_groups m \
+                   WHERE m.id = g.id OR m.merged_into_group_id = g.id)) \
                  AND e.project_id = g.project_id AND e.timestamp >= ${start_index} \
                  AND e.timestamp <= ${end_index}{environment})"
             ));
