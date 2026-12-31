@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { toast } from 'sonner'
@@ -303,6 +307,61 @@ test('does not request or show admin consent settings for non-administrators', a
   await new Promise((resolve) => setTimeout(resolve, 10))
   expect(view.queryByRole('button', trigger)).toBeNull()
   expect(requests).toBe(0)
+})
+
+test('a change is saved at once when the browser reports no connection', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  let submitted: unknown
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...settings, enabled: true }),
+    'PUT /x/plugins/reports/ai-tools': async (request) => {
+      submitted = await request.json()
+      return jsonResponse(settings)
+    },
+  })
+  onlineManager.setOnline(false)
+  try {
+    const view = mount()
+    // The instance answers all the same: it is on this machine.
+    const allow = await view.findByRole('checkbox', {
+      name: 'Allow AI to use these tools',
+    })
+    expect(allow.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(allow)
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    // Taking access away is not left waiting for the connection to return.
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1))
+    expect(submitted).toMatchObject({ enabled: false })
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
+test('what changed while there was no connection is read when it returns', async () => {
+  let enabled = false
+  let reads = 0
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      return jsonResponse({ ...settings, enabled })
+    },
+  })
+  const view = mount()
+  const allow = await view.findByRole('checkbox', {
+    name: 'Allow AI to use these tools',
+  })
+  expect(allow.getAttribute('aria-checked')).toBe('false')
+  try {
+    onlineManager.setOnline(false)
+    // Someone else allows it meanwhile.
+    enabled = true
+    onlineManager.setOnline(true)
+    await waitFor(() => expect(allow.getAttribute('aria-checked')).toBe('true'))
+    expect(reads).toBe(2)
+  } finally {
+    onlineManager.setOnline(true)
+  }
 })
 
 test('says coding agents use the tools too, and leads to connecting one', async () => {

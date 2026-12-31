@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { onlineManager, QueryClient } from '@tanstack/react-query'
+import {
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+} from '@tanstack/react-query'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import { pluginAiToolsOptions } from './usePluginAiTools'
 
@@ -44,6 +48,29 @@ test('the read is sent when the browser reports no connection', async () => {
     expect(api.calls).toHaveLength(1)
   } finally {
     onlineManager.setOnline(true)
+  }
+})
+
+test('the tools are read again when the connection returns', async () => {
+  const api = mockApi({
+    'GET /x/plugins/reports/ai-tools': () => jsonResponse(TOOLS),
+  })
+  // Mounted as the console's is, which is what tells it of the connection.
+  const client = queries()
+  client.mount()
+  const watching = new QueryObserver(client, pluginAiToolsOptions('reports'))
+  const leave = watching.subscribe(() => {})
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(api.calls).toHaveLength(1)
+    onlineManager.setOnline(false)
+    onlineManager.setOnline(true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(api.calls).toHaveLength(2)
+  } finally {
+    onlineManager.setOnline(true)
+    leave()
+    client.unmount()
   }
 })
 

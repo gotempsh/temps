@@ -32,5 +32,9 @@ export function pluginAiToolsOptions(
     // often on the same machine or network and answers regardless, so the
     // read is sent: one that cannot arrive fails like any other.
     networkMode: 'always',
+    // Sending it regardless would otherwise also stop reading it again when
+    // the connection returns: what someone else changed meanwhile is read
+    // then, as it was before.
+    refetchOnReconnect: true,
   })
 }

@@ -137,6 +137,10 @@ export function PluginAiTools({
       })
   }, [tools.data, dirty, form])
   const save = useMutation({
+    // Sent like the read it follows, whatever the browser reports of its
+    // connection: held back, it would stay on "Saving" and take effect
+    // some time later, when nobody is looking.
+    networkMode: 'always',
     mutationFn: async (body: z.infer<typeof consentSchema>) => {
       if (!tools.data)
         throw new Error('Load plugin settings before changing AI access.')

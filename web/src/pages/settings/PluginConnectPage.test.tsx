@@ -6,6 +6,7 @@ import {
   onlineManager,
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
 } from '@tanstack/react-query'
 import {
   cleanup,
@@ -506,13 +507,25 @@ test('a read the plugin page left held back does not hold this page', async () =
       pluginAiToolsOptions('reports').queryKey,
       AI_TOOLS as never
     )
-    const api = page({}, { client })
-    // What the plugin's header does when it shows: read its tools again.
-    void client.refetchQueries(pluginAiToolsOptions('reports'))
+    const slowly = {
+      'GET /x/plugins/reports/ai-tools': async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        return jsonResponse(AI_TOOLS)
+      },
+    }
+    // The plugin's header shows first and reads its tools again. That read
+    // is still under way when the reader goes on to connect an agent.
+    const sent = mockApi(slowly)
+    const header = new QueryObserver(client, pluginAiToolsOptions('reports'))
+    const leaveHeader = header.subscribe(() => {})
+    expect(client.isFetching(pluginAiToolsOptions('reports'))).toBe(1)
+    page(slowly, { client })
+    leaveHeader()
     expect(
       await screen.findByRole('radio', { name: 'Act on its own' })
     ).toBeTruthy()
-    expect(api.called('GET', '/x/plugins/reports/ai-tools')).toBe(true)
+    // It was the header's read, sent, that this page waited for.
+    expect(sent.called('GET', '/x/plugins/reports/ai-tools')).toBe(true)
   } finally {
     onlineManager.setOnline(true)
   }
