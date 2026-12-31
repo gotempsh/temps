@@ -30,6 +30,7 @@ use super::types::AppState;
 use crate::services::{ContainerExecResult, TerminalSession};
 
 mod access_record;
+pub(super) mod terminal_capability;
 
 /// Container exec and terminal, and whether this server refuses them.
 pub(super) fn routes() -> axum::Router<Arc<AppState>> {
@@ -46,6 +47,10 @@ pub(super) fn routes() -> axum::Router<Arc<AppState>> {
         .route(
             "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
             get(container_terminal),
+        )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal/capability",
+            get(terminal_capability::get_container_terminal_capability),
         )
 }
 
@@ -379,6 +384,11 @@ pub async fn exec_command(
 /// - Server sends binary frames -> raw PTY output for xterm.js
 /// - Client sends text `{"type":"resize","cols":N,"rows":N}` -> resize PTY
 /// - Server sends text `{"type":"exit","code":N}` when exec ends
+/// - Server sends text `{"type":"error","message":"..."}` when a worker
+///   accepted the terminal but could not start its shell
+///
+/// Sessions end after 15 minutes without client input. A shell whose client
+/// disconnects is hung up (SIGHUP), not left running.
 #[utoipa::path(
     tag = "Containers",
     get,
@@ -455,6 +465,9 @@ mod audit_tests;
 
 #[cfg(test)]
 mod availability_tests;
+
+#[cfg(test)]
+mod terminal_capability_tests;
 
 #[cfg(test)]
 mod terminal_tests;

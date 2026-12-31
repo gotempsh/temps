@@ -9801,6 +9801,30 @@ export type ContainerStatsSample = {
     unavailable_reason?: string | null;
 };
 
+/**
+ * Why a terminal cannot be opened on a container.
+ */
+export type ContainerTerminalBlocker = 'denied_by_host_policy' | 'permission_required' | 'instance_admin_required' | 'disabled_for_environment';
+
+/**
+ * Whether the caller can open a terminal on a container, and if not, why.
+ *
+ * A browser cannot read the status or body of a rejected WebSocket upgrade,
+ * so the console asks here before it connects.
+ */
+export type ContainerTerminalCapabilityResponse = {
+    available: boolean;
+    blocker?: ContainerTerminalBlocker | null;
+    /**
+     * Human-readable explanation, set when `available` is false
+     */
+    reason?: string | null;
+    /**
+     * Console path where this can be changed, when a setting is the blocker
+     */
+    setup_path?: string | null;
+};
+
 export type ContentPart = {
     /**
      * Prompt-cache breakpoint for providers that cache explicitly, e.g.
@@ -103361,6 +103385,54 @@ export type ContainerTerminalErrors = {
      */
     504: unknown;
 };
+
+export type GetContainerTerminalCapabilityData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal/capability';
+};
+
+export type GetContainerTerminalCapabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetContainerTerminalCapabilityResponses = {
+    /**
+     * Whether a terminal can be opened, and why not
+     */
+    200: ContainerTerminalCapabilityResponse;
+};
+
+export type GetContainerTerminalCapabilityResponse = GetContainerTerminalCapabilityResponses[keyof GetContainerTerminalCapabilityResponses];
 
 export type GetEnvironmentCredentialDeliveryData = {
     body?: never;

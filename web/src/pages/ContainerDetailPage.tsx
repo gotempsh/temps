@@ -6,9 +6,14 @@ import {
   listContainerHistoryOptions,
   listContainersOptions,
 } from '@/api/client/@tanstack/react-query.gen'
+import { containerRuntime } from '@/components/containers/container-runtime'
 import { ContainerActionDialog } from '@/components/containers/ContainerActionDialog'
 import { ContainerDetail } from '@/components/containers/ContainerDetail'
 import { ContainerHeaderBar } from '@/components/containers/ContainerHeaderBar'
+import {
+  resolveContainerTab,
+  type ContainerTab,
+} from '@/components/containers/container-tab'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
@@ -27,9 +32,7 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
 
   const environmentId = searchParams.get('env') || ''
   const deploymentId = Number(searchParams.get('deployment')) || null
-  const rawTab = searchParams.get('tab')
-  const selectedTab: 'logs' | 'configuration' =
-    rawTab === 'configuration' ? 'configuration' : 'logs'
+  const selectedTab = resolveContainerTab(searchParams.get('tab'))
 
   const [actionType, setActionType] = useState<
     'start' | 'stop' | 'restart' | null
@@ -80,7 +83,7 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
   const selectedContainer =
     containers.find((c) => c.container_id === containerId) ?? null
 
-  const handleTabChange = (tab: 'logs' | 'configuration') => {
+  const handleTabChange = (tab: ContainerTab) => {
     searchParams.set('tab', tab)
     setSearchParams(searchParams, { replace: true })
   }
@@ -162,23 +165,23 @@ export function ContainerDetailPage({ project }: ContainerDetailPageProps) {
       />
 
       <div className="flex-1 overflow-auto">
-        {selectedTab === 'logs' ? (
+        {/* Logs and terminal fill the page; configuration is a padded form. */}
+        <div
+          className={
+            selectedTab === 'configuration'
+              ? 'w-full px-4 py-6 sm:px-6 sm:py-8 lg:px-8'
+              : 'h-full'
+          }
+        >
           <ContainerDetail
             projectId={project.id.toString()}
             environmentId={environmentId}
             containerId={selectedContainer.container_id}
             tab={selectedTab}
+            isRunning={selectedContainer.status === 'running'}
+            runtime={containerRuntime(selectedContainer)}
           />
-        ) : (
-          <div className="w-full px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
-            <ContainerDetail
-              projectId={project.id.toString()}
-              environmentId={environmentId}
-              containerId={selectedContainer.container_id}
-              tab={selectedTab}
-            />
-          </div>
-        )}
+        </div>
       </div>
 
       {deploymentId === null && (

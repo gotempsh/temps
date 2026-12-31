@@ -27,6 +27,7 @@ use temps_deployer::{ContainerDeployer, DeployRequest, ImageBuilder};
 use temps_docker_util::image_reference::{
     digest_from_pull_status, digest_in_repository, ImageReference,
 };
+use temps_docker_util::terminal_session;
 use tokio::io::AsyncWriteExt;
 use utoipa::{OpenApi, ToSchema};
 
@@ -1634,6 +1635,8 @@ async fn exec_container_with_cleanup(
 ///   - client text frame `{"type":"resize","cols":N,"rows":N}` -> resize PTY
 ///   - client text frame `{"type":"input","data":"..."}` -> stdin (legacy)
 ///   - server text frame `{"type":"exit","code":N}` when exec ends
+///   - server text frame `{"type":"error","message":"..."}` when no shell
+///     could be started
 ///
 /// The control plane's terminal handler proxies bytes 1:1 between the
 /// browser WS and this WS, so exactly the same xterm.js client works
@@ -1692,6 +1695,15 @@ struct TerminalControl {
     data: Option<String>,
 }
 
+/// Tell the browser, through the control plane, why no shell was started. The
+/// upgrade already succeeded, so an HTTP status no longer can.
+async fn refuse_terminal(mut socket: WebSocket, message: String) {
+    let event = serde_json::json!({ "type": "error", "message": message }).to_string();
+    if socket.send(Message::Text(event.into())).await.is_ok() {
+        let _ = socket.close().await;
+    }
+}
+
 async fn handle_terminal_session(
     socket: WebSocket,
     docker: bollard::Docker,
@@ -1700,25 +1712,19 @@ async fn handle_terminal_session(
 ) {
     tracing::debug!(container_id = %container_id, "Agent terminal session started");
 
-    // Try bash, fall back to sh — same shape as the CP-local terminal so
-    // remote sessions feel identical.
-    let exec_config = bollard::models::ExecConfig {
-        attach_stdin: Some(true),
-        attach_stdout: Some(true),
-        attach_stderr: Some(true),
-        tty: Some(true),
-        cmd: Some(vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi".to_string(),
-        ]),
-        ..Default::default()
-    };
-
-    let exec = match docker.create_exec(&container_id, exec_config).await {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let exec = match docker
+        .create_exec(&container_id, terminal_session::exec_config(&session_id))
+        .await
+    {
         Ok(e) => e,
         Err(e) => {
             tracing::error!(error = %e, container_id = %container_id, "Failed to create exec for terminal");
+            refuse_terminal(
+                socket,
+                format!("Could not start a shell in container {container_id}: {e}"),
+            )
+            .await;
             return;
         }
     };
@@ -1727,11 +1733,21 @@ async fn handle_terminal_session(
         Ok(container_id) => container_id,
         Err(error) => {
             tracing::error!(reason = %error, container_id = %container_id, exec_id = %exec_id, "Failed to pin terminal exec container identity");
+            refuse_terminal(
+                socket,
+                format!("Could not verify the shell of container {container_id}: {error}"),
+            )
+            .await;
             return;
         }
     };
     if exec_container_id != container_id {
         tracing::error!(container_id = %container_id, exec_container_id = %exec_container_id, exec_id = %exec_id, "Terminal container identity changed before exec start");
+        refuse_terminal(
+            socket,
+            format!("Container {container_id} was replaced while the terminal was opening"),
+        )
+        .await;
         return;
     }
     let mut cleanup_guard = ExecCleanupGuard::new_without_capture(
@@ -1763,6 +1779,11 @@ async fn handle_terminal_session(
                 cleanup_guard.disarm();
             }
             tracing::error!(reason = %error, container_id = %container_id, exec_id = %exec_id, cleanup_scheduled, "Failed to start exec for terminal");
+            refuse_terminal(
+                socket,
+                format!("Could not start a shell in container {container_id}: {error}"),
+            )
+            .await;
             return;
         }
     };
@@ -1855,6 +1876,13 @@ async fn handle_terminal_session(
 
     let _ = docker_input.shutdown().await;
     output_task.abort();
+    // Without this the shell outlives its client and the monitor below holds
+    // the container's operation slot, refusing every later terminal and exec.
+    if let Err(error) =
+        terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await
+    {
+        tracing::warn!(reason = %error, container_id = %container_id, exec_id = %exec_id, "Could not hang up a closed terminal; its shell may still be running");
+    }
     monitor_exec_until_stopped(
         docker,
         exec_id,
@@ -1863,6 +1891,118 @@ async fn handle_terminal_session(
         cleanup_guard,
     );
     tracing::info!(container_id = %container_id, "Agent terminal session ended; lifecycle ownership retained until Docker confirms exec completion");
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use bollard::models::ContainerCreateBody;
+    use bollard::query_parameters::{
+        CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
+    };
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
+
+    /// Docker keeps a shell running after its client disconnects, and that
+    /// shell owns the container's only operation slot. A closed browser tab
+    /// must not refuse every later terminal on the container.
+    #[tokio::test]
+    async fn a_closed_terminal_releases_its_container() {
+        let docker = match bollard::Docker::connect_with_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                println!("Docker not available, skipping");
+                return;
+            }
+        };
+        temps_docker_util::pull_image(&docker, temps_docker_util::PullSpec::new("busybox:1.36"))
+            .await
+            .expect("pull the test image");
+        let container = docker
+            .create_container(
+                None::<CreateContainerOptions>,
+                ContainerCreateBody {
+                    image: Some("busybox:1.36".to_string()),
+                    cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create test container");
+        docker
+            .start_container(&container.id, None::<StartContainerOptions>)
+            .await
+            .expect("start test container");
+
+        let runtime = Arc::new(temps_deployer::docker::DockerRuntime::new(
+            Arc::new(docker.clone()),
+            false,
+            "temps-test".to_string(),
+        ));
+        let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
+            service_runtime: crate::test_engines::service_runtime(),
+            plugin_builder: crate::test_engines::plugin_builder(),
+            container_deployer: runtime.clone(),
+            image_builder: runtime,
+            docker: Some(docker.clone()),
+            overlay_bridge_address: Default::default(),
+            overlay_peers: Default::default(),
+            platform: Default::default(),
+            host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".to_string())),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/agent/containers/{id}/terminal",
+                axum::routing::get(terminal_container),
+            )
+            .layer(Extension(Arc::new(AgentResourceLimits::new())))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test agent");
+        let address = listener.local_addr().expect("test agent address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("ws://{address}/agent/containers/{}/terminal", container.id);
+
+        let (mut first, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("open the first terminal");
+        tokio::time::timeout(Duration::from_secs(10), first.next())
+            .await
+            .expect("first terminal shows a prompt");
+        first
+            .send(WsMessage::Binary("sleep 250\n".into()))
+            .await
+            .expect("start a long-running command");
+        let while_open = tokio_tungstenite::connect_async(&url).await;
+        drop(first);
+
+        let mut reopened = false;
+        for _ in 0..50 {
+            if tokio_tungstenite::connect_async(&url).await.is_ok() {
+                reopened = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        docker
+            .remove_container(
+                &container.id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove test container");
+
+        assert!(
+            matches!(while_open, Err(WsError::Http(ref response)) if response.status() == 429),
+            "the slot is held while a terminal is open"
+        );
+        assert!(reopened, "a closed terminal must give its container back");
+    }
 }
 
 /// Query parameters for the streaming logs endpoint. Mirrors the control

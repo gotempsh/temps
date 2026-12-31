@@ -24,12 +24,15 @@ use crate::handlers::deployments::tests::{
     create_test_app_state_with_host_policy, create_test_auth_context,
 };
 
-const CONTAINER_ID: &str = "replica-1";
+pub(super) const CONTAINER_ID: &str = "replica-1";
 const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worker-1"}"#;
 
 /// A control plane with one container placed on a worker whose agent is at
 /// `agent`, served on a local port.
-struct ControlPlane {
+pub(super) struct ControlPlane {
+    pub(super) state: Arc<crate::handlers::types::AppState>,
+    pub(super) project_id: i32,
+    pub(super) environment_id: i32,
     address: SocketAddr,
     terminal_path: String,
     exec_path: String,
@@ -40,7 +43,7 @@ struct ControlPlane {
 
 impl ControlPlane {
     /// `None` when no test database is available.
-    async fn start(
+    pub(super) async fn start(
         agent: SocketAddr,
         host_policy: LocalHostPolicy,
         exec_enabled: bool,
@@ -176,7 +179,7 @@ impl ControlPlane {
                     next.run(request).await
                 },
             ))
-            .with_state(state);
+            .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -185,6 +188,9 @@ impl ControlPlane {
             let _ = axum::serve(listener, app).await;
         });
         Some(Self {
+            state,
+            project_id: project.id,
+            environment_id: environment.id,
             address,
             terminal_path: format!(
                 "/projects/{}/environments/{}/containers/{CONTAINER_ID}/terminal",
@@ -305,14 +311,14 @@ async fn refusing_worker(
 }
 
 /// An address nothing listens on.
-async fn closed_port() -> SocketAddr {
+pub(super) async fn closed_port() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     listener.local_addr().expect("address")
 }
 
-fn control_plane_denying_exec() -> LocalHostPolicy {
+pub(super) fn control_plane_denying_exec() -> LocalHostPolicy {
     LocalHostPolicy::control_plane(Arc::new(temps_host_policy::HostPolicy::from_denials(
         [temps_host_policy::HostCapability::ContainerExec],
         temps_host_policy::ComposePins::default(),

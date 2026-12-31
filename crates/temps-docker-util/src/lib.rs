@@ -20,6 +20,8 @@
 //!   stopped, was created from them.
 //! - [`image_reference`]: the one spelling image references are compared by,
 //!   as Docker resolves them.
+//! - [`terminal_session`]: start an interactive shell in a container, and end
+//!   the one whose client is gone.
 //! - [`upload`]: stream a tar archive into a container, bounded by a stall
 //!   timeout rather than a total deadline.
 //! - [`image_user`]: resolve an image's `USER` against its own `/etc/passwd`
@@ -48,6 +50,7 @@ pub mod image_user;
 pub mod network;
 pub mod own_network;
 pub mod pull;
+pub mod terminal_session;
 pub mod upload;
 
 #[cfg(test)]

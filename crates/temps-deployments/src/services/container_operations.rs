@@ -13,6 +13,7 @@ use bollard::exec::StartExecResults;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
+use temps_docker_util::terminal_session;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 
@@ -72,6 +73,7 @@ struct LocalTerminal {
     docker: Arc<bollard::Docker>,
     container_id: String,
     exec_id: String,
+    session_id: String,
     output: std::pin::Pin<
         Box<
             dyn futures::Stream<
@@ -252,24 +254,10 @@ impl ContainerOperations for LocalContainerOperations {
         &self,
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
+        let session_id = uuid::Uuid::new_v4().to_string();
         let exec = self
             .docker
-            .create_exec(
-                &container_id,
-                bollard::models::ExecConfig {
-                    attach_stdin: Some(true),
-                    attach_stdout: Some(true),
-                    attach_stderr: Some(true),
-                    tty: Some(true),
-                    cmd: Some(vec![
-                        "/bin/sh".to_string(),
-                        "-c".to_string(),
-                        "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
-                            .to_string(),
-                    ]),
-                    ..Default::default()
-                },
-            )
+            .create_exec(&container_id, terminal_session::exec_config(&session_id))
             .await
             .map_err(|error| {
                 error!(container_id = %container_id, %error, "Failed to create terminal exec");
@@ -303,6 +291,7 @@ impl ContainerOperations for LocalContainerOperations {
                 docker: self.docker.clone(),
                 container_id,
                 exec_id: exec.id,
+                session_id,
                 output,
                 input,
             },
@@ -706,6 +695,7 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
         docker,
         container_id,
         exec_id,
+        session_id,
         output: mut docker_output,
         input: mut docker_input,
     } = terminal;
@@ -796,6 +786,12 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
         }
     }
     output_task.abort();
+    // Docker leaves the shell running when its client goes away.
+    if let Err(error) =
+        terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await
+    {
+        warn!(container_id = %container_id, exec_id = %exec_id, %error, "Could not hang up a closed terminal; its shell may still be running");
+    }
     info!(container_id = %container_id, "Terminal session ended");
 }
 
@@ -810,6 +806,132 @@ struct TerminalControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sleeping container for terminal tests, or `None` without Docker.
+    async fn sleeping_container(docker: &bollard::Docker) -> Option<String> {
+        const IMAGE: &str = "busybox:1.36";
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return None;
+        }
+        temps_docker_util::pull_image(docker, temps_docker_util::PullSpec::new(IMAGE))
+            .await
+            .expect("pull the test image");
+        let container = docker
+            .create_container(
+                None::<bollard::query_parameters::CreateContainerOptions>,
+                bollard::models::ContainerCreateBody {
+                    image: Some(IMAGE.to_string()),
+                    cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create the test container")
+            .id;
+        docker
+            .start_container(
+                &container,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .expect("start the test container");
+        Some(container)
+    }
+
+    /// Docker keeps an exec running when its client goes away, so a closed
+    /// browser tab would leave its shell and its commands in the container.
+    #[tokio::test]
+    async fn closing_a_local_terminal_ends_what_it_was_running() {
+        let Ok(docker) = bollard::Docker::connect_with_defaults() else {
+            println!("Docker client unavailable, skipping");
+            return;
+        };
+        let docker = Arc::new(docker);
+        let Some(container) = sleeping_container(&docker).await else {
+            return;
+        };
+        let operations = Arc::new(LocalContainerOperations::new(
+            docker.clone(),
+            Arc::new(temps_deployment_logs::DockerLogService::new(Arc::new(
+                temps_core::DockerHandle::available(docker.clone()),
+            ))),
+            Arc::new(temps_deployer::docker::DockerRuntime::new(
+                docker.clone(),
+                false,
+                "temps-test".to_string(),
+            )),
+        ));
+        let target = container.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+                let terminal = operations
+                    .open_terminal(target)
+                    .await
+                    .unwrap_or_else(|error| panic!("open the terminal: {error}"));
+                ws.on_upgrade(move |socket| terminal.serve(socket))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+            .await
+            .expect("connect");
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+            .await
+            .expect("the shell prints a prompt");
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                // By path: busybox runs a bare `sleep` inside the shell.
+                "/bin/sleep 251\n".into(),
+            ))
+            .await
+            .expect("type");
+        let running = || async {
+            docker
+                .top_processes(&container, None::<bollard::query_parameters::TopOptions>)
+                .await
+                .expect("list processes")
+                .processes
+                .unwrap_or_default()
+                .iter()
+                .any(|process| process.iter().any(|field| field.contains("sleep 251")))
+        };
+        let mut started = false;
+        for _ in 0..50 {
+            started = running().await;
+            if started {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        drop(client);
+        let mut ended = false;
+        for _ in 0..50 {
+            ended = !running().await;
+            if ended {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        docker
+            .remove_container(
+                &container,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove the test container");
+        assert!(started, "the command must run while the terminal is open");
+        assert!(ended, "the command must end with its terminal");
+    }
 
     /// A worker's agent that answers one terminal handshake with `status_line`
     /// and, when given, the host policy denial header. The body follows the

@@ -27,6 +27,7 @@ import {
   Settings2,
   ServerIcon,
   Square,
+  SquareTerminal,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useContainerMetricsStream } from './useContainerMetricsStream'
@@ -34,9 +35,9 @@ import { ContainerMetricHistory } from './ContainerMetricHistory'
 import { containerPublicUrls } from './container-public-urls'
 import { uptimeStart } from './container-uptime'
 import { displayUrl } from '@/lib/deployment-url'
+import type { ContainerTab } from './container-tab'
 
 type ContainerStatus = string
-type ContainerTab = 'logs' | 'configuration'
 
 interface ContainerHeaderBarProps {
   projectId: string
@@ -98,6 +99,7 @@ export function ContainerHeaderBar({
     icon: typeof FileText
   }[] = [
     { id: 'logs', title: 'Logs', icon: FileText },
+    { id: 'terminal', title: 'Terminal', icon: SquareTerminal },
     { id: 'configuration', title: 'Configuration', icon: Settings2 },
   ]
 
