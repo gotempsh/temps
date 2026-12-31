@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import {
+  ConnectAgentPanel,
+  type PluginToolCounts,
+} from '@/components/agent-handoff/ConnectAgentPanel'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import { ReadFailure } from '@/components/ui/read-failure'
+import { Skeleton } from '@/components/ui/skeleton'
+import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { usePluginsContext } from '@/contexts/PluginsContext-shared'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { usePageTitle } from '@/hooks/usePageTitle'
+import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
+import { pluginServesMcpOptions } from '@/hooks/usePluginServesMcp'
+import { PLUGINS_URL, RUNNING_PLUGINS_URL } from '@/lib/add-plugin-navigation'
+import { connectsDirectly } from '@/lib/agent-mcp-connect'
+import {
+  pluginAiToolSetting,
+  projectSettingUrl,
+} from '@/lib/project-settings-index'
+import { PageHeader } from '@temps-sdk/ds'
+import { useQuery } from '@tanstack/react-query'
+import { Puzzle } from 'lucide-react'
+import { useEffect } from 'react'
+import { Link, useParams } from 'react-router'
+
+/**
+ * Give a coding agent one plugin's tools: what the agent may do, what is
+ * missing on this instance for that, and the prompt that connects it.
+ */
+export function PluginConnectPage() {
+  const { name = '' } = useParams()
+  const { getPlugin, isLoading } = usePluginsContext()
+  const plugin = getPlugin(name)
+  const displayName = plugin?.display_name ?? name
+  const title = `Connect an agent to ${displayName}`
+  usePageTitle(title)
+  const { setBreadcrumbs } = useBreadcrumbs()
+  useEffect(() => {
+    setBreadcrumbs([
+      { label: 'Plugins', href: RUNNING_PLUGINS_URL },
+      { label: displayName, href: `/plugins/${encodeURIComponent(name)}` },
+      { label: 'Connect agent' },
+    ])
+  }, [setBreadcrumbs, name, displayName])
+  return (
+    <div className="w-full min-w-0 space-y-6">
+      <PageHeader title={title} />
+      {isLoading ? (
+        <div role="status" aria-label="Loading plugin">
+          <Skeleton className="h-64 w-full" />
+        </div>
+      ) : plugin ? (
+        // Keyed by plugin: a choice made for one is not carried to another.
+        <PluginConnect key={name} name={name} />
+      ) : (
+        <Alert>
+          <Puzzle className="size-4" />
+          <AlertTitle>Plugin isn&apos;t loaded</AlertTitle>
+          <AlertDescription>
+            <p>No plugin named {name} is added, or its service is not up.</p>
+            <Button asChild variant="outline" size="sm" className="mt-2">
+              <Link to={PLUGINS_URL}>Manage plugins</Link>
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+    </div>
+  )
+}
+
+function PluginConnect({ name }: { name: string }) {
+  const isAdmin = useIsInstanceAdmin()
+  // Administrators only: nobody else is told what the plugin's tools are,
+  // and for them the prompt itself says what an administrator has to allow.
+  const tools = useQuery({ ...pluginAiToolsOptions(name), enabled: isAdmin })
+  // Only a plugin that serves MCP itself gives an agent its tools directly.
+  const named = connectsDirectly(name)
+  const serves = useQuery({ ...pluginServesMcpOptions(name), enabled: named })
+  // The choice starts from what the plugin has, and is decided once, so it
+  // is not offered before both answered for the first time. Asking again
+  // after a failure leaves the choice where the reader put it.
+  if ((isAdmin && !tools.isFetched) || (named && !serves.isFetched))
+    return (
+      <div role="status" aria-label="Loading the plugin's tools">
+        <Skeleton className="h-64 w-full" />
+      </div>
+    )
+  const off = tools.data !== undefined && !tools.data.enabled
+  return (
+    <>
+      {serves.isError && (
+        <ReadFailure
+          resource="This plugin's own tools"
+          error={serves.error}
+          onRetry={() => void serves.refetch()}
+          retrying={serves.isFetching}
+        />
+      )}
+      <ConnectAgentPanel
+        // What is offered changed, so the choice starts again.
+        key={String(serves.data)}
+        plugin={name}
+        servesMcp={serves.data === true}
+        whole
+        tools={toolCounts(tools.data?.tools)}
+        aiAccessUnread={
+          tools.isError && tools.data === undefined ? (
+            <ReadFailure
+              resource="the plugin's AI access"
+              error={tools.error}
+              onRetry={() => void tools.refetch()}
+              retrying={tools.isFetching}
+            />
+          ) : undefined
+        }
+        aiAccessOff={
+          off ? (
+            <>
+              <p>
+                Agents see its tools marked disabled, and cannot run them until
+                it is allowed.
+              </p>
+              <Button asChild variant="outline" size="sm" className="mt-2">
+                <Link to={projectSettingUrl(pluginAiToolSetting(name))}>
+                  AI access
+                </Link>
+              </Button>
+            </>
+          ) : undefined
+        }
+      />
+    </>
+  )
+}
+
+/**
+ * The tools by what they do. Undefined when none are declared: the plugin
+ * may still serve tools of its own, which are not listed here.
+ */
+function toolCounts(
+  tools: readonly { access: string }[] | undefined
+): PluginToolCounts | undefined {
+  if (!tools || tools.length === 0) return undefined
+  const read = tools.filter((tool) => tool.access === 'read').length
+  return { read, write: tools.length - read }
+}

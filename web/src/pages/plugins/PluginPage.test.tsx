@@ -99,6 +99,8 @@ function page(
                     </>
                   }
                 />
+                {/* Anywhere a control of the plugin's header leads. */}
+                <Route path="*" element={<Address />} />
               </Routes>
             </MemoryRouter>
           </PluginsContext.Provider>
@@ -294,53 +296,30 @@ test('someone who cannot change AI access can still connect an agent', async () 
   await waitFor(() => expect(frameOf(container)).toBeTruthy())
   expect(screen.getByRole('heading', { name: 'reports' })).toBeTruthy()
   expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: 'Connect agent' }))
-  expect(
-    (await screen.findByTestId('connect-agent-prompt')).textContent
-  ).toContain('plugin.reports --help')
+  // A page of its own, not a dialog over the plugin.
+  fireEvent.click(screen.getByRole('link', { name: 'Connect agent' }))
+  await waitFor(() =>
+    expect(screen.getByTestId('address').textContent).toBe(
+      '/settings/plugins/reports/connect'
+    )
+  )
+  expect(screen.queryByRole('dialog')).toBeNull()
 })
 
-test('the prompt leads to AI access while the tools are not allowed', async () => {
+test('AI access leads to the page that connects an agent', async () => {
   page(
-    {
-      'GET /x/plugins/reports/ai-tools': () =>
-        jsonResponse({ ...AI_TOOLS, enabled: false }),
-    },
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
     '/plugins/reports',
     { role: 'admin' }
   )
-  fireEvent.click(await screen.findByRole('button', { name: 'Connect agent' }))
-  const off = await screen.findByText('AI access is off for this plugin')
-  const alert = off.closest('[role="alert"]') as HTMLElement
-  fireEvent.click(within(alert).getByRole('button', { name: 'AI access' }))
-  expect(
-    await screen.findByRole('checkbox', { name: /Allow AI to use these tools/ })
-  ).toBeTruthy()
-  expect(screen.queryByTestId('connect-agent-prompt')).toBeNull()
-})
-
-test('AI access that could not be read is said, and read again from the prompt', async () => {
-  let broken = true
-  page(
-    {
-      'GET /x/plugins/reports/ai-tools': () =>
-        broken
-          ? jsonResponse({ title: 'Broken' }, 500)
-          : jsonResponse({ ...AI_TOOLS, enabled: false }),
-    },
-    '/plugins/reports',
-    { role: 'admin' }
-  )
-  fireEvent.click(await screen.findByRole('button', { name: 'Connect agent' }))
+  fireEvent.click(await screen.findByRole('button', { name: /AI access/ }))
   const dialog = within(await screen.findByRole('dialog'))
-  const retry = await dialog.findByRole('button', { name: /retry/i })
-  expect(dialog.getByTestId('connect-agent-prompt')).toBeTruthy()
-  broken = false
-  fireEvent.click(retry)
-  expect(
-    await dialog.findByText('AI access is off for this plugin')
-  ).toBeTruthy()
-  expect(dialog.queryByRole('button', { name: /retry/i })).toBeNull()
+  fireEvent.click(await dialog.findByRole('button', { name: 'Connect agent' }))
+  await waitFor(() =>
+    expect(screen.getByTestId('address').textContent).toBe(
+      '/settings/plugins/reports/connect'
+    )
+  )
 })
 
 test('a plugin that draws its own header keeps its controls, and only those', async () => {
@@ -361,7 +340,7 @@ test('a plugin that draws its own header keeps its controls, and only those', as
   await waitFor(() => expect(frameOf(container)).toBeTruthy())
   expect(screen.queryByRole('heading')).toBeNull()
   expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
-  expect(screen.getByRole('button', { name: 'Connect agent' })).toBeTruthy()
+  expect(screen.getByRole('link', { name: 'Connect agent' })).toBeTruthy()
 })
 
 test('a version as long as a commit id leaves AI access on a narrow screen', async () => {

@@ -16,7 +16,7 @@ import type { UserResponse } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
-import { ConnectAgentPanel } from './ConnectAgentPanel'
+import { ConnectAgentPanel, type PluginToolCounts } from './ConnectAgentPanel'
 
 installBrowserWindow()
 afterEach(() => {
@@ -24,14 +24,16 @@ afterEach(() => {
   restoreAllMockApis()
 })
 
-function mount(
-  props: {
-    plugin?: string
-    aiAccessOff?: ReactNode
-    aiAccessUnread?: ReactNode
-  } = {},
-  { enabled = true, role = 'admin' } = {}
-) {
+type Props = {
+  plugin?: string
+  servesMcp?: boolean
+  tools?: PluginToolCounts
+  whole?: boolean
+  aiAccessOff?: ReactNode
+  aiAccessUnread?: ReactNode
+}
+
+function mount(props: Props = {}, { enabled = true, role = 'admin' } = {}) {
   const written: unknown[] = []
   mockApi({
     'GET /settings': () =>
@@ -45,12 +47,11 @@ function mount(
       return jsonResponse({})
     },
   })
-  render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const tree = (shown: Props) => (
+    <QueryClientProvider client={client}>
       <AuthContext.Provider
         value={{
           user: { role } as UserResponse,
@@ -61,101 +62,187 @@ function mount(
         }}
       >
         <MemoryRouter>
-          <ConnectAgentPanel {...props} />
+          <ConnectAgentPanel {...shown} />
         </MemoryRouter>
       </AuthContext.Provider>
     </QueryClientProvider>
   )
-  return written
+  const view = render(tree(props))
+  // The same panel with what was read since.
+  return Object.assign(written, {
+    shown: (next: Props) => view.rerender(tree(next)),
+  })
 }
 const text = async () =>
   (await screen.findByTestId('connect-agent-prompt')).textContent ?? ''
 
-test('starts read only, through Temps, at the public address', async () => {
-  mount({ plugin: 'reports' })
+const choice = (name: string) => screen.getByRole('radio', { name })
+const chosen = (name: string) => choice(name).getAttribute('aria-checked')
+
+test('a plugin that serves its own tools starts on them, at the public address', async () => {
+  mount({ plugin: 'reports', servesMcp: true })
   expect(await text()).toContain('Instance: https://temps.example.com')
-  expect(await text()).not.toContain('--write')
-  fireEvent.click(screen.getByRole('radio', { name: 'Read and write' }))
+  expect(chosen('Act on its own')).toBe('true')
+  expect(await text()).toContain('--plugin reports')
   expect(await text()).toContain('--write')
 })
 
-test('a plugin can be connected directly; the instance has no such choice', async () => {
+test('one choice says what the agent may do, and how it connects follows', async () => {
+  mount({ plugin: 'reports', servesMcp: true })
+  await text()
+  fireEvent.click(choice('Ask before each change'))
+  expect(await text()).toContain('--write')
+  expect(await text()).not.toContain('--plugin reports')
+  expect(await text()).toContain('wait for my yes before you call')
+  fireEvent.click(choice('Look only'))
+  expect(await text()).not.toContain('--write')
+  expect(await text()).not.toContain('--plugin reports')
+  fireEvent.click(choice('Act on its own'))
+  expect(await text()).toContain('change things at once')
+})
+
+test('a plugin that does not serve its own tools is not offered them', async () => {
   mount({ plugin: 'reports' })
-  fireEvent.click(await screen.findByRole('radio', { name: 'Plugin endpoint' }))
-  expect(await text()).toContain('--plugin reports')
+  expect(await text()).toContain('plugin.reports --help')
+  expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
+  expect(chosen('Look only')).toBe('true')
+  // Its name is not why, so nothing is said about the name.
+  expect(screen.queryByText(/has no connection of its own/)).toBeNull()
+})
+
+test('Temps as a whole starts on looking, and has no tools to act with directly', async () => {
+  mount()
+  expect(await text()).not.toContain('--write')
+  expect(chosen('Look only')).toBe('true')
+  expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
+  fireEvent.click(choice('Ask before each change'))
+  expect(await text()).toContain('--write')
+})
+
+test('looking only says how many of the tools it leaves', async () => {
+  mount({ plugin: 'reports', servesMcp: true, tools: { read: 5, write: 11 } })
+  await text()
+  expect(screen.getByText(/5 of its 16 tools/)).toBeTruthy()
+  // Tools that change something are what the direct choice is for.
+  expect(chosen('Act on its own')).toBe('true')
   cleanup()
   restoreAllMockApis()
-  mount()
+  mount({ plugin: 'reports', servesMcp: true, tools: { read: 0, write: 2 } })
   await text()
-  expect(screen.queryByRole('radio', { name: 'Plugin endpoint' })).toBeNull()
+  expect(screen.getByText(/no tool that only reads/)).toBeTruthy()
+})
+
+test('a plugin with nothing that changes starts on looking', async () => {
+  mount({ plugin: 'reports', servesMcp: true, tools: { read: 3, write: 0 } })
+  expect(await text()).not.toContain('--write')
+  expect(chosen('Look only')).toBe('true')
+  expect(screen.getByText(/Every tool of this plugin only reads/)).toBeTruthy()
+})
+
+test('tools read again do not move the choice, or the prompt', async () => {
+  const panel = mount({ plugin: 'reports', servesMcp: true })
+  expect(await text()).toContain('--plugin reports')
+  panel.shown({
+    plugin: 'reports',
+    servesMcp: true,
+    tools: { read: 3, write: 0 },
+  })
+  expect(screen.getByText(/Every tool of this plugin only reads/)).toBeTruthy()
+  expect(chosen('Act on its own')).toBe('true')
+  expect(await text()).toContain('--plugin reports')
 })
 
 test('a server that is off is turned on from here', async () => {
-  const written = mount({ plugin: 'reports' }, { enabled: false })
-  expect(await screen.findByText('The MCP server is off')).toBeTruthy()
+  const written = mount(
+    { plugin: 'reports', servesMcp: true },
+    { enabled: false }
+  )
+  await text()
   // The plugin's own endpoint does not need it.
-  fireEvent.click(screen.getByRole('radio', { name: 'Plugin endpoint' }))
   expect(screen.queryByText('The MCP server is off')).toBeNull()
-  fireEvent.click(screen.getByRole('radio', { name: 'Through Temps' }))
+  fireEvent.click(choice('Look only'))
+  expect(await screen.findByText('The MCP server is off')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Turn on' }))
   await waitFor(() => expect(written).toHaveLength(1))
   expect(written[0]).toMatchObject({ mcp_server: { enabled: true } })
 })
 
-test('AI access that is off is said for the route that needs it', async () => {
-  mount({ plugin: 'reports', aiAccessOff: 'allow it' })
+test('AI access that is off is said for the choices that need it', async () => {
+  mount({ plugin: 'reports', servesMcp: true, aiAccessOff: 'allow it' })
   await text()
-  expect(screen.getByText('AI access is off for this plugin')).toBeTruthy()
-  fireEvent.click(screen.getByRole('radio', { name: 'Plugin endpoint' }))
+  expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
+  for (const through of ['Ask before each change', 'Look only']) {
+    fireEvent.click(choice(through))
+    expect(screen.getByText('AI access is off for this plugin')).toBeTruthy()
+  }
+  fireEvent.click(choice('Act on its own'))
   expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
 })
 
-test('AI access that could not be read is said for the route that needs it', async () => {
-  mount({ plugin: 'reports', aiAccessUnread: 'not read' })
+test('AI access that could not be read is said for the choices that need it', async () => {
+  mount({ plugin: 'reports', servesMcp: true, aiAccessUnread: 'not read' })
   await text()
-  expect(screen.getByText('not read')).toBeTruthy()
-  fireEvent.click(screen.getByRole('radio', { name: 'Plugin endpoint' }))
   expect(screen.queryByText('not read')).toBeNull()
+  fireEvent.click(choice('Look only'))
+  expect(screen.getByText('not read')).toBeTruthy()
 })
 
 test('someone who cannot read settings gets a prompt all the same', async () => {
-  mount({ plugin: 'reports' }, { role: 'user', enabled: false })
+  mount(
+    { plugin: 'reports', servesMcp: true },
+    { role: 'user', enabled: false }
+  )
+  await text()
+  fireEvent.click(choice('Look only'))
   expect(await text()).toContain('plugin.reports --help')
   expect(screen.queryByText('The MCP server is off')).toBeNull()
 })
 
 test('a role that cannot create a key is told so, and gets nothing to copy', async () => {
-  mount({ plugin: 'reports' }, { role: 'reader' })
+  mount({ plugin: 'reports', servesMcp: true }, { role: 'reader' })
   await text()
   expect(screen.getByText('Your role cannot create API keys')).toBeTruthy()
   const copy = screen.getByRole('button', { name: 'Copy prompt' })
   expect((copy as HTMLButtonElement).disabled).toBe(true)
   cleanup()
   restoreAllMockApis()
-  mount({ plugin: 'reports' }, { role: 'user' })
+  mount({ plugin: 'reports', servesMcp: true }, { role: 'user' })
   await text()
   expect(screen.queryByText('Your role cannot create API keys')).toBeNull()
 })
 
-test('a platform administrator can connect read only, and is told why not more', async () => {
-  mount({ plugin: 'reports' }, { role: 'platform_admin' })
+test('a platform administrator starts on looking, and is told why not more', async () => {
+  mount({ plugin: 'reports', servesMcp: true }, { role: 'platform_admin' })
   await text()
   const copy = () =>
     screen.getByRole('button', { name: 'Copy prompt' }) as HTMLButtonElement
+  expect(chosen('Look only')).toBe('true')
   expect(copy().disabled).toBe(false)
-  for (const route of ['Through Temps', 'Plugin endpoint']) {
-    fireEvent.click(screen.getByRole('radio', { name: route }))
-    fireEvent.click(screen.getByRole('radio', { name: 'Read and write' }))
+  for (const changing of ['Act on its own', 'Ask before each change']) {
+    fireEvent.click(choice(changing))
     expect(copy().disabled).toBe(true)
     expect(screen.getByText('Your role cannot change projects')).toBeTruthy()
-    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }))
+    fireEvent.click(choice('Look only'))
     expect(copy().disabled).toBe(false)
   }
 })
 
 test('a plugin named temps offers no endpoint of its own, and says why', async () => {
-  mount({ plugin: 'temps' })
+  mount({ plugin: 'temps', servesMcp: true })
   expect(await text()).toContain('plugin.temps --help')
-  expect(screen.queryByRole('radio', { name: 'Plugin endpoint' })).toBeNull()
+  expect(screen.queryByRole('radio', { name: 'Act on its own' })).toBeNull()
   expect(screen.getByText(/has no connection of its own/)).toBeTruthy()
+})
+
+test('the prompt is cut short in a card, and whole on a page of its own', async () => {
+  mount({ plugin: 'reports', servesMcp: true })
+  expect((await screen.findByTestId('connect-agent-prompt')).className).toMatch(
+    /max-h-48/
+  )
+  cleanup()
+  restoreAllMockApis()
+  mount({ plugin: 'reports', servesMcp: true, whole: true })
+  expect(
+    (await screen.findByTestId('connect-agent-prompt')).className
+  ).not.toMatch(/max-h-/)
 })

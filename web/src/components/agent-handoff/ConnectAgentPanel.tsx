@@ -3,8 +3,8 @@
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { ChoiceList, type Choice } from '@/components/ui/choice-list'
 import { CopyButton } from '@/components/ui/copy-button'
-import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
@@ -17,31 +17,90 @@ import {
 } from '@/lib/agent-mcp-connect'
 import { canCreateApiKeys, canGrantProjectWrites } from '@/lib/instance-admin'
 import { TEMPS_CLI_VERSION } from '@/lib/ai-onboarding'
-import { Info, Loader2 } from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { Eye, Info, Loader2, ShieldCheck, Zap } from 'lucide-react'
 import { useContext, useId, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { resolveHandoffOrigin } from './handoff-origin'
 
-const ACCESS = [
-  { value: 'read', label: 'Read only' },
-  { value: 'write', label: 'Read and write' },
-] as const
+/**
+ * What the agent may do, which is the one thing asked. How it connects
+ * follows from the answer: only an agent that acts on its own uses the
+ * endpoint a plugin serves itself, where nothing asks first.
+ */
+type Way = 'direct' | 'approve' | 'look'
 
-const ROUTES = [
-  { value: 'temps', label: 'Through Temps' },
-  { value: 'plugin', label: 'Plugin endpoint' },
-] as const
+const WAYS: Record<Way, { route: McpRoute; access: McpAccess }> = {
+  direct: { route: 'plugin', access: 'write' },
+  approve: { route: 'temps', access: 'write' },
+  look: { route: 'temps', access: 'read' },
+}
 
-/** What the choices above lead to, in one line. */
-function routeLine(route: McpRoute, access: McpAccess): string {
-  if (route === 'plugin')
-    return access === 'write'
-      ? "The plugin's tools appear by name and change things at once. Only plugins that serve MCP themselves have this, and Codex cannot use it."
-      : "The plugin's tools appear by name. Only plugins that serve MCP themselves have this, and Codex cannot use it."
-  return access === 'write'
-    ? 'Every change is proposed first and runs after you confirm it.'
-    : 'The agent can look, and change nothing.'
+/** How many of a plugin's tools only read, and how many change something. */
+export interface PluginToolCounts {
+  read: number
+  write: number
+}
+
+/** What looking only leaves of a plugin's tools, when that is known. */
+function lookLine(tools: PluginToolCounts | undefined): string {
+  const through = 'Works through Temps and changes nothing'
+  if (!tools) return `${through}.`
+  if (tools.read === 0)
+    return `${through}. This plugin has no tool that only reads.`
+  if (tools.write === 0)
+    return `${through}. Every tool of this plugin only reads.`
+  return `${through}: ${tools.read} of its ${tools.read + tools.write} tools.`
+}
+
+function choices(
+  plugin: string | undefined,
+  direct: boolean,
+  tools: PluginToolCounts | undefined
+): Choice<Way>[] {
+  const approve: Choice<Way> = {
+    value: 'approve',
+    label: 'Ask before each change',
+    description: plugin
+      ? 'Works through Temps: it proposes a change, which runs after you confirm it.'
+      : 'It proposes a change, which runs after you confirm it.',
+    icon: ShieldCheck,
+  }
+  const look: Choice<Way> = {
+    value: 'look',
+    label: 'Look only',
+    description: plugin ? lookLine(tools) : 'It reads, and changes nothing.',
+    icon: Eye,
+  }
+  if (!direct) return [approve, look]
+  return [
+    {
+      value: 'direct',
+      label: 'Act on its own',
+      description:
+        "Gets this plugin's tools by name and runs them at once, changes included. Not in Codex.",
+      icon: Zap,
+    },
+    approve,
+    look,
+  ]
+}
+
+/**
+ * The choice a reader starts on. Temps as a whole starts on looking. A
+ * plugin that serves its own tools starts on them, which is what its page
+ * was opened for, unless the role cannot change anything or the plugin is
+ * known to have nothing that does.
+ */
+function startingWay(
+  direct: boolean,
+  role: string | null | undefined,
+  tools: PluginToolCounts | undefined
+): Way {
+  if (!direct || !canGrantProjectWrites(role) || tools?.write === 0)
+    return 'look'
+  return 'direct'
 }
 
 /**
@@ -51,10 +110,22 @@ function routeLine(route: McpRoute, access: McpAccess): string {
  */
 export function ConnectAgentPanel({
   plugin,
+  servesMcp = false,
+  tools,
+  whole = false,
   aiAccessOff,
   aiAccessUnread,
 }: {
   plugin?: string
+  /**
+   * Whether the plugin answered that it serves MCP itself. An agent acts on
+   * its own only there, so that choice is offered for no other plugin.
+   */
+  servesMcp?: boolean
+  /** The plugin's tools by what they do, when the reader may know. */
+  tools?: PluginToolCounts
+  /** The prompt at its whole length, for a page of its own. */
+  whole?: boolean
   /** Shown when the plugin's tools are not allowed yet: how to allow them. */
   aiAccessOff?: ReactNode
   /** Shown when that could not be read: not known is not allowed. */
@@ -66,10 +137,12 @@ export function ConnectAgentPanel({
   const canCreate = canCreateApiKeys(role)
   const settings = useSettings()
   const updateSettings = useUpdateSettings()
-  const [access, setAccess] = useState<McpAccess>('read')
-  const [chosenRoute, setRoute] = useState<McpRoute>('temps')
-  const direct = plugin !== undefined && connectsDirectly(plugin)
-  const route = direct ? chosenRoute : 'temps'
+  const named = plugin !== undefined && connectsDirectly(plugin)
+  const direct = named && servesMcp
+  // Decided once: tools read again later do not move a choice, and with it
+  // the prompt, that the reader did not move.
+  const [way, setWay] = useState<Way>(() => startingWay(direct, role, tools))
+  const { route, access } = WAYS[way]
   const allowed =
     canCreate && (access === 'read' || canGrantProjectWrites(role))
 
@@ -96,28 +169,19 @@ export function ConnectAgentPanel({
   return (
     <div className="min-w-0 space-y-4">
       <div className="space-y-2">
-        <div className="flex flex-wrap gap-2">
-          {direct && (
-            <SegmentedControl
-              label="Connection"
-              value={route}
-              onValueChange={setRoute}
-              options={ROUTES}
-            />
-          )}
-          <SegmentedControl
-            label="Access"
-            value={access}
-            onValueChange={setAccess}
-            options={ACCESS}
-          />
-        </div>
-        <p className="text-sm text-muted-foreground">
-          {routeLine(route, access)}
-          {plugin !== undefined &&
-            !direct &&
-            ` A plugin named ${plugin} has no connection of its own: apps use that name for Temps.`}
-        </p>
+        <p className="text-sm font-medium">What the agent may do</p>
+        <ChoiceList
+          label="What the agent may do"
+          value={way}
+          onValueChange={setWay}
+          choices={choices(plugin, direct, tools)}
+        />
+        {plugin !== undefined && !named && (
+          <p className="text-sm text-muted-foreground">
+            A plugin named {plugin} has no connection of its own: apps use that
+            name for Temps.
+          </p>
+        )}
       </div>
 
       {canCreate && !allowed && (
@@ -125,7 +189,7 @@ export function ConnectAgentPanel({
           <Info className="size-4" />
           <AlertTitle>Your role cannot change projects</AlertTitle>
           <AlertDescription>
-            A key you create cannot either. Choose Read only, or ask an
+            A key you create cannot either. Choose Look only, or ask an
             administrator for the User role.
           </AlertDescription>
         </Alert>
@@ -193,9 +257,13 @@ export function ConnectAgentPanel({
           <pre
             role="region"
             aria-labelledby={promptId}
-            tabIndex={0}
+            // Reached with the keyboard only where it scrolls.
+            tabIndex={whole ? undefined : 0}
             data-testid="connect-agent-prompt"
-            className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-md border bg-muted/40 p-3 font-mono text-xs [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={cn(
+              'whitespace-pre-wrap rounded-md border bg-muted/40 p-3 font-mono text-xs [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              !whole && 'max-h-48 overflow-y-auto'
+            )}
           >
             {prompt}
           </pre>
