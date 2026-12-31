@@ -398,13 +398,20 @@ impl WorkflowTask for PullExternalImageJob {
 
         // Podman sends neither line. It ends a pull with the ID of the image it
         // stored, so the pull is confirmed when the reference names that image.
+        // That inspection is kept: another pull may move the tag right after.
+        let mut confirmed = None;
         if let (false, None, Some(downloaded)) = (pull_succeeded, &last_error, &last_downloaded) {
-            pull_succeeded = docker
+            confirmed = docker
                 .inspect_image(&pull_reference)
                 .await
                 .ok()
-                .and_then(|image| image.id)
-                .is_some_and(|image_id| is_short_id_of(downloaded, &image_id));
+                .filter(|image| {
+                    image
+                        .id
+                        .as_deref()
+                        .is_some_and(|image_id| is_short_id_of(downloaded, image_id))
+                });
+            pull_succeeded = confirmed.is_some();
         }
 
         if !pull_succeeded {
@@ -440,7 +447,7 @@ impl WorkflowTask for PullExternalImageJob {
             None => None,
         };
         let known_by_digest = by_digest.is_some();
-        let image_inspect = match by_digest {
+        let image_inspect = match by_digest.or(confirmed) {
             Some(image) => image,
             None => docker.inspect_image(&pull_reference).await.map_err(|e| {
                 WorkflowError::JobExecutionFailed(format!(
@@ -540,23 +547,42 @@ mod tests {
     /// Run the job against an engine whose pull answers with `stream` and that
     /// holds the image `stored`.
     async fn pull_from_engine(stream: &'static str, stored: Option<&'static str>) -> JobResult {
+        pull_while_the_tag_moves(stream, stored, stored).await
+    }
+
+    /// The same, where the tag names `moved_to` from its second inspection on.
+    async fn pull_while_the_tag_moves(
+        stream: &'static str,
+        stored: Option<&'static str>,
+        moved_to: Option<&'static str>,
+    ) -> JobResult {
         use axum::http::StatusCode;
         use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        let app = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
-            if request.uri().path().ends_with("/images/create") {
-                return stream.into_response();
-            }
-            match stored {
-                Some(id) => {
-                    axum::Json(serde_json::json!({ "Id": format!("sha256:{id}"), "Size": 7 }))
-                        .into_response()
+        let inspected = Arc::new(AtomicBool::new(false));
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let inspected = inspected.clone();
+            async move {
+                if request.uri().path().ends_with("/images/create") {
+                    return stream.into_response();
                 }
-                None => (
-                    StatusCode::NOT_FOUND,
-                    axum::Json(serde_json::json!({ "message": "no such image" })),
-                )
-                    .into_response(),
+                let named = if inspected.swap(true, Ordering::SeqCst) {
+                    moved_to
+                } else {
+                    stored
+                };
+                match named {
+                    Some(id) => {
+                        axum::Json(serde_json::json!({ "Id": format!("sha256:{id}"), "Size": 7 }))
+                            .into_response()
+                    }
+                    None => (
+                        StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({ "message": "no such image" })),
+                    )
+                        .into_response(),
+                }
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -603,6 +629,23 @@ mod tests {
             "{:?}",
             result.message
         );
+    }
+
+    /// The outputs name the image that confirmed the pull, not the one another
+    /// pull moved the tag to since.
+    #[tokio::test]
+    async fn a_tag_moved_after_a_podman_pull_does_not_change_the_recorded_image() {
+        let stream = concat!(
+            r#"{"status":"Download complete","progressDetail":{},"id":"eb84fdc6f2a3"}"#,
+            "\n",
+        );
+        let other = "58dee6a49ef1a064445bb2a2fbc89c515666c428d6c96b6ab68a4cd218819600";
+        let result = pull_while_the_tag_moves(stream, Some(STORED), Some(other)).await;
+        let image_id: Option<String> = result
+            .context
+            .get_output("pull_external_image", "image_id")
+            .unwrap();
+        assert_eq!(image_id, Some(format!("sha256:{STORED}")));
     }
 
     /// A stream that ends early never passes off a cached copy as pulled.

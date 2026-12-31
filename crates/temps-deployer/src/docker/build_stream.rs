@@ -197,16 +197,18 @@ impl DockerRuntime {
     /// `log_callback`, running the build once more when the connection to Docker
     /// breaks before the result is known (see the module documentation).
     ///
-    /// `start_time` is the build's, for its step timings.
+    /// `use_buildkit` is whether the engine builds in BuildKit, whichever
+    /// request it takes. `start_time` is the build's, for its step timings.
     pub(super) async fn run_docker_build(
         &self,
-        docker: &Docker,
         options: BuildImageOptions,
+        use_buildkit: bool,
         request: &BuildRequest,
         output_secrets: &BuildOutputSecrets,
         log_callback: Option<LogCallback>,
         start_time: Instant,
     ) -> Result<(), BuilderError> {
+        let docker = &self.require_docker_for_build()?;
         // One snapshot for every run, so the second one finds the first one's
         // layers in the cache, taken before the build's log is opened: the log
         // may be inside the context.
@@ -238,7 +240,7 @@ impl DockerRuntime {
                 // A session ID belongs to one build request.
                 options.session = Some(uuid::Uuid::new_v4().to_string());
             }
-            if self.use_buildkit {
+            if use_buildkit {
                 history_cleanup
                     .get_or_insert_with(|| SecretHistoryCleanup::new(request, output_secrets));
             }
@@ -254,7 +256,7 @@ impl DockerRuntime {
             );
             let end = follow_build(
                 stream,
-                buildkit_request,
+                use_buildkit,
                 output,
                 &mut step_timer,
                 &mut dns_watch,
@@ -707,6 +709,49 @@ mod tests {
         assert!(query.contains("version=1"), "{query}");
         assert!(!query.contains("session="), "{query}");
         assert!(query.contains("networkmode=default"), "{query}");
+    }
+
+    /// Kiri reports the finished image although it was sent a classic request,
+    /// so a connection that breaks after that does not run the build again.
+    #[tokio::test]
+    async fn a_kiri_build_cut_after_its_image_is_reported_succeeds() {
+        let reported = format!("{{\"aux\":{{\"ID\":\"{BUILT}\"}}}}\r\n");
+        let cut = answer(vec![step(), reported], Ending::Cut, Some(BUILT));
+        let daemon = daemon(None, vec![cut]).await;
+        daemon.state.lock().unwrap().components = vec!["Engine", "Kiri"];
+        let outcome = build_on(daemon, true).await;
+        assert_eq!(outcome.image(), BUILT);
+        assert_eq!(outcome.builds.len(), 1, "{:?}", outcome.builds);
+    }
+
+    /// A worker node assumes BuildKit without asking the engine.
+    #[tokio::test]
+    async fn podman_is_never_sent_a_buildkit_request() {
+        let query = build_query(vec!["Podman Engine", "Conmon"], true).await;
+        assert!(query.contains("version=1"), "{query}");
+        assert!(!query.contains("session="), "{query}");
+        assert!(query.contains("networkmode=temps-test-network"), "{query}");
+    }
+
+    #[tokio::test]
+    async fn podman_refuses_secret_mounts_and_says_why() {
+        let daemon = daemon(None, Vec::new()).await;
+        daemon.state.lock().unwrap().components = vec!["Podman Engine", "Conmon"];
+        let context = tempfile::tempdir().unwrap();
+        let mut request = request(context.path());
+        request.build_secrets =
+            crate::BuildSecrets::new([("TOKEN".to_string(), "value".to_string())].into());
+        let error = runtime(&daemon.docker, true)
+            .build_image_with_callback(BuildRequestWithCallback {
+                request,
+                log_callback: None,
+                output_secrets: Default::default(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs BuildKit"), "{error}");
+        assert!(error.contains("Podman"), "{error}");
     }
 
     /// Podman answers a plain `extrahosts` value with a 400.

@@ -506,11 +506,12 @@ impl DockerRuntime {
     pub(super) async fn build_image_with_secret_mounts(
         &self,
         request: BuildRequest,
+        use_buildkit: bool,
         log_callback: Option<crate::LogCallback>,
         output_secrets: crate::BuildOutputSecrets,
         start_time: Instant,
     ) -> Result<BuildResult, BuilderError> {
-        if !self.use_buildkit {
+        if !use_buildkit {
             return Err(BuilderError::Other(format!(
                 "Cannot build image '{}': its Dockerfile uses RUN --mount=type=secret, which \
                  needs BuildKit, and this server's container engine builds without it (Podman uses \
