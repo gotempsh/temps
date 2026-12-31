@@ -152,7 +152,11 @@ export function PluginAiTools({
         })
       ).data
     },
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
+      // A read that began before the save answered may bring what was there
+      // before it (the one made when the connection returns, for one). It
+      // is ended first, so it cannot put that back over what was saved.
+      await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, data)
       form.reset({
         enabled: data.enabled,

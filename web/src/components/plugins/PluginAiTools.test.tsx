@@ -364,6 +364,47 @@ test('what changed while there was no connection is read when it returns', async
   }
 })
 
+test('a read that began before a save does not put back what the save replaced', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  let reads = 0
+  let answer: (response: Response) => void = () => {}
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () => {
+      reads++
+      if (reads === 1) return jsonResponse(settings)
+      // The read made when the connection returns is slow, and what it
+      // brings was read before the save.
+      return new Promise<Response>((resolve) => {
+        answer = resolve
+      })
+    },
+    'PUT /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...settings, enabled: true }),
+  })
+  const view = mount()
+  const allow = await view.findByRole('checkbox', {
+    name: 'Allow AI to use these tools',
+  })
+  try {
+    onlineManager.setOnline(false)
+    fireEvent.click(allow)
+    onlineManager.setOnline(true)
+    await waitFor(() => expect(reads).toBe(2))
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1))
+    answer(jsonResponse(settings))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // Access is on, and both the dialog and the control still say so.
+    expect(allow.getAttribute('aria-checked')).toBe('true')
+    expect(
+      view.getByRole('button', { ...trigger, hidden: true }).textContent
+    ).toContain('On')
+    expect(reads).toBe(2)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+})
+
 test('says coding agents use the tools too, and leads to connecting one', async () => {
   mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
   const view = mount(true, 'admin', false, '/connect/reports')

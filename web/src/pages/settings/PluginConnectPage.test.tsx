@@ -13,6 +13,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
@@ -507,25 +508,44 @@ test('a read the plugin page left held back does not hold this page', async () =
       pluginAiToolsOptions('reports').queryKey,
       AI_TOOLS as never
     )
-    const slowly = {
-      'GET /x/plugins/reports/ai-tools': async () => {
-        await new Promise((resolve) => setTimeout(resolve, 30))
-        return jsonResponse(AI_TOOLS)
-      },
-    }
     // The plugin's header shows first and reads its tools again. That read
-    // is still under way when the reader goes on to connect an agent.
-    const sent = mockApi(slowly)
-    const header = new QueryObserver(client, pluginAiToolsOptions('reports'))
-    const leaveHeader = header.subscribe(() => {})
-    expect(client.isFetching(pluginAiToolsOptions('reports'))).toBe(1)
-    page(slowly, { client })
+    // is still under way when the reader goes on to connect an agent, and
+    // what it brings is not what the console held: two tools read now.
+    let answer: (response: Response) => void = () => {}
+    const header = mockApi({
+      'GET /x/plugins/reports/ai-tools': () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+    })
+    const observer = new QueryObserver(client, pluginAiToolsOptions('reports'))
+    const leaveHeader = observer.subscribe(() => {})
+    await waitFor(() =>
+      expect(header.called('GET', '/x/plugins/reports/ai-tools')).toBe(true)
+    )
+    const api = page({}, { client })
     leaveHeader()
+    // The plugin has answered by now; the page still waits for the tools.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(screen.queryByRole('radio')).toBeNull()
+    answer(
+      jsonResponse({
+        ...AI_TOOLS,
+        tools: [
+          AI_TOOLS.tools[0],
+          { name: 'plugin.reports.show', access: 'read', description: 'Show' },
+          AI_TOOLS.tools[1],
+        ],
+      })
+    )
     expect(
       await screen.findByRole('radio', { name: 'Act on its own' })
     ).toBeTruthy()
-    // It was the header's read, sent, that this page waited for.
-    expect(sent.called('GET', '/x/plugins/reports/ai-tools')).toBe(true)
+    // It was the header's read that this page waited for and shows, with
+    // none of its own sent beside it.
+    expect(screen.getByText(/2 of its 3 tools/)).toBeTruthy()
+    expect(api.called('GET', '/x/plugins/reports/ai-tools')).toBe(false)
+    expect(api.called('POST', '/x/reports/mcp')).toBe(true)
   } finally {
     onlineManager.setOnline(true)
   }
