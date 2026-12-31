@@ -6336,7 +6336,9 @@ export type BulkErrorGroupFilter = {
      */
     end_date?: string | null;
     /**
-     * Only groups first seen in this environment.
+     * Only groups seen in this environment, themselves or through a group
+     * merged into them. A group split from another one inherits the
+     * environments of that one.
      */
     environment_id?: number | null;
     /**
