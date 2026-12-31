@@ -6,6 +6,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use sea_orm::{ActiveModelTrait, Set};
 use temps_auth::{AuthContext, Permission, RequireAuth};
 use temps_host_policy::LocalHostPolicy;
 
@@ -119,4 +120,46 @@ async fn a_host_policy_denial_is_reported_ahead_of_the_setting() {
     assert_eq!(answer.setup_path, None);
     let reason = answer.reason.expect("a reason");
     assert!(reason.contains("container_exec"), "{reason}");
+}
+
+/// The browser cannot read the worker's refusal of the WebSocket, so what the
+/// worker advertised is told before connecting, naming the worker.
+#[tokio::test]
+async fn a_denial_the_worker_advertised_names_the_worker() {
+    let Some(server) =
+        ControlPlane::start(closed_port().await, LocalHostPolicy::unrestricted(), true).await
+    else {
+        return;
+    };
+    let advertise = |denied: &'static [&'static str]| {
+        temps_entities::nodes::ActiveModel {
+            id: Set(server.node_id),
+            capacity: Set(serde_json::json!({ "host_policy": {
+                "denied_capabilities": denied, "pinned_compose_checks": []
+            } })),
+            ..Default::default()
+        }
+        .update(server.state.db.as_ref())
+    };
+
+    advertise(&["container_exec"]).await.expect("advertise");
+    let answer = ask(&server, CONTAINER_ID, operator())
+        .await
+        .expect("answer");
+    assert!(!answer.available);
+    assert_eq!(
+        answer.blocker,
+        Some(ContainerTerminalBlocker::DeniedByHostPolicy)
+    );
+    assert_eq!(answer.setup_path, None);
+    let reason = answer.reason.expect("a reason");
+    assert!(reason.contains("worker-row"), "{reason}");
+    assert!(reason.contains("container_exec"), "{reason}");
+
+    // Another denial does not concern terminals.
+    advertise(&["self_update"]).await.expect("advertise");
+    let answer = ask(&server, CONTAINER_ID, operator())
+        .await
+        .expect("answer");
+    assert!(answer.available);
 }

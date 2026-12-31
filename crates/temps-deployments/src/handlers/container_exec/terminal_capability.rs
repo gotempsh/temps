@@ -21,7 +21,8 @@ use crate::handlers::types::AppState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerTerminalBlocker {
-    /// This server's host policy file denies `container_exec` (ADR-135).
+    /// The host policy file of this server, or of the worker the container
+    /// runs on, denies `container_exec` (ADR-135).
     DeniedByHostPolicy,
     /// The caller lacks the `containers:exec` permission.
     PermissionRequired,
@@ -121,6 +122,21 @@ pub async fn get_container_terminal_capability(
             denied.to_string(),
             None,
         )));
+    }
+
+    // The worker decides by its own file; this is what it last reported.
+    if let Some(node_id) = container.node_id {
+        if let Some(denied) = state
+            .deployment_service
+            .advertised_container_exec_denial(node_id)
+            .await?
+        {
+            return Ok(Json(ContainerTerminalCapabilityResponse::blocked(
+                ContainerTerminalBlocker::DeniedByHostPolicy,
+                denied.to_string(),
+                None,
+            )));
+        }
     }
 
     let project_slug = state.deployment_service.project_slug(project_id).await?;

@@ -285,6 +285,34 @@ impl DeploymentService {
             .map_err(|source| DeploymentError::HostPolicyDenied { source })
     }
 
+    /// The refusal to expect from the worker `node_id` when the host policy it
+    /// last advertised denies `container_exec`, naming it as the worker does.
+    ///
+    /// Only for telling a user before they try: the worker enforces its own
+    /// file, and one that advertised nothing is unknown, not a refusal.
+    pub async fn advertised_container_exec_denial(
+        &self,
+        node_id: i32,
+    ) -> Result<Option<temps_host_policy::HostPolicyDenied>, DeploymentError> {
+        use temps_host_policy::{HostCapability, HostPolicyAdvertisement, HostPolicyDenied};
+
+        let node: Option<(String, serde_json::Value)> = nodes::Entity::find_by_id(node_id)
+            .select_only()
+            .column(nodes::Column::Name)
+            .column(nodes::Column::Capacity)
+            .into_tuple()
+            .one(self.db.as_ref())
+            .await?;
+        Ok(node.and_then(|(node, capacity)| {
+            HostPolicyAdvertisement::from_capacity(&capacity)?
+                .denies(HostCapability::ContainerExec)
+                .then_some(HostPolicyDenied {
+                    capability: HostCapability::ContainerExec,
+                    node,
+                })
+        }))
+    }
+
     pub async fn container_operations_for_node(
         &self,
         node_id: Option<i32>,

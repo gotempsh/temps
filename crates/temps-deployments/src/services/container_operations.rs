@@ -70,10 +70,7 @@ enum TerminalBackend {
 
 /// A shell started in a container of this server's Docker, attached.
 struct LocalTerminal {
-    docker: Arc<bollard::Docker>,
-    container_id: String,
-    exec_id: String,
-    session_id: String,
+    shell: LocalShell,
     output: std::pin::Pin<
         Box<
             dyn futures::Stream<
@@ -82,6 +79,40 @@ struct LocalTerminal {
         >,
     >,
     input: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+}
+
+/// A shell in a container, hung up when this is dropped. Docker leaves it
+/// running when its client goes away, and the client can go before its terminal
+/// is served: while the terminal opens, or during the WebSocket upgrade.
+struct LocalShell {
+    docker: Arc<bollard::Docker>,
+    container_id: String,
+    exec_id: String,
+    session_id: String,
+}
+
+impl Drop for LocalShell {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(container_id = %self.container_id, exec_id = %self.exec_id, "No runtime to hang up a closed terminal; its shell may still be running");
+            return;
+        };
+        let docker = self.docker.clone();
+        let container_id = std::mem::take(&mut self.container_id);
+        let exec_id = std::mem::take(&mut self.exec_id);
+        let session_id = std::mem::take(&mut self.session_id);
+        runtime.spawn(async move {
+            match terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(container_id = %container_id, exec_id = %exec_id, "A closed terminal's shell is still running after it was hung up");
+                }
+                Err(error) => {
+                    warn!(container_id = %container_id, exec_id = %exec_id, %error, "Could not hang up a closed terminal; its shell may still be running");
+                }
+            }
+        });
+    }
 }
 
 type AgentTerminalStream =
@@ -263,10 +294,17 @@ impl ContainerOperations for LocalContainerOperations {
                 error!(container_id = %container_id, %error, "Failed to create terminal exec");
                 Self::operation_error(&container_id, "terminal creation", error)
             })?;
+        // From here on, however this ends, the shell ends with it.
+        let shell = LocalShell {
+            docker: self.docker.clone(),
+            container_id: container_id.clone(),
+            exec_id: exec.id,
+            session_id,
+        };
         let started = self
             .docker
             .start_exec(
-                &exec.id,
+                &shell.exec_id,
                 Some(bollard::exec::StartExecOptions {
                     detach: false,
                     tty: true,
@@ -288,10 +326,7 @@ impl ContainerOperations for LocalContainerOperations {
         };
         Ok(TerminalSession(TerminalBackend::Local(Box::new(
             LocalTerminal {
-                docker: self.docker.clone(),
-                container_id,
-                exec_id: exec.id,
-                session_id,
+                shell,
                 output,
                 input,
             },
@@ -692,13 +727,16 @@ async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTer
 
 async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
     let LocalTerminal {
-        docker,
-        container_id,
-        exec_id,
-        session_id,
+        shell,
         output: mut docker_output,
         input: mut docker_input,
     } = terminal;
+    let LocalShell {
+        docker,
+        container_id,
+        exec_id,
+        ..
+    } = &shell;
     debug!(container_id = %container_id, "Terminal session started");
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
@@ -751,7 +789,7 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
                             if let (Some(cols), Some(rows)) = (control.cols, control.rows) {
                                 if let Err(error) = docker
                                     .resize_exec(
-                                        &exec_id,
+                                        exec_id,
                                         bollard::exec::ResizeExecOptions {
                                             width: cols,
                                             height: rows,
@@ -786,12 +824,6 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
         }
     }
     output_task.abort();
-    // Docker leaves the shell running when its client goes away.
-    if let Err(error) =
-        terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await
-    {
-        warn!(container_id = %container_id, exec_id = %exec_id, %error, "Could not hang up a closed terminal; its shell may still be running");
-    }
     info!(container_id = %container_id, "Terminal session ended");
 }
 
@@ -839,6 +871,55 @@ mod tests {
         Some(container)
     }
 
+    /// A browser that leaves while its terminal opens, or during the upgrade,
+    /// drops the session without ever serving it.
+    #[tokio::test]
+    async fn a_local_terminal_dropped_before_it_is_served_ends_its_shell() {
+        let Ok(docker) = bollard::Docker::connect_with_defaults() else {
+            println!("Docker client unavailable, skipping");
+            return;
+        };
+        let docker = Arc::new(docker);
+        let Some(container) = sleeping_container(&docker).await else {
+            return;
+        };
+        let terminal = local_operations(docker.as_ref().clone())
+            .open_terminal(container.clone())
+            .await
+            .unwrap_or_else(|error| panic!("open the terminal: {error}"));
+        let TerminalBackend::Local(local) = &terminal.0 else {
+            panic!("a local container opened a remote terminal");
+        };
+        let exec_id = local.shell.exec_id.clone();
+
+        drop(terminal);
+
+        // An exit code, not only "not running": the shell may be yet to start.
+        let mut exit_code = None;
+        for _ in 0..100 {
+            exit_code = docker
+                .inspect_exec(&exec_id)
+                .await
+                .expect("inspect the shell")
+                .exit_code;
+            if exit_code.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        docker
+            .remove_container(
+                &container,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove the test container");
+        assert!(exit_code.is_some(), "the shell must end with its terminal");
+    }
+
     /// Docker keeps an exec running when its client goes away, so a closed
     /// browser tab would leave its shell and its commands in the container.
     #[tokio::test]
@@ -851,17 +932,7 @@ mod tests {
         let Some(container) = sleeping_container(&docker).await else {
             return;
         };
-        let operations = Arc::new(LocalContainerOperations::new(
-            docker.clone(),
-            Arc::new(temps_deployment_logs::DockerLogService::new(Arc::new(
-                temps_core::DockerHandle::available(docker.clone()),
-            ))),
-            Arc::new(temps_deployer::docker::DockerRuntime::new(
-                docker.clone(),
-                false,
-                "temps-test".to_string(),
-            )),
-        ));
+        let operations = Arc::new(local_operations(docker.as_ref().clone()));
         let target = container.clone();
         let app = axum::Router::new().route(
             "/",

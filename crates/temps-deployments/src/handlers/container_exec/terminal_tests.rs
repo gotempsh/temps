@@ -37,7 +37,7 @@ pub(super) struct ControlPlane {
     terminal_path: String,
     exec_path: String,
     /// The worker's row id, which an answer names it by beside its name.
-    node_id: i32,
+    pub(super) node_id: i32,
     _database: temps_test_utils::TestDatabase,
 }
 

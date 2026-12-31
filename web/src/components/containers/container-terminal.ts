@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { client } from '@/api/client/client.gen'
 import type { TerminalEvent } from '@/components/ai/chat-terminal'
 
 interface TerminalTarget {
@@ -9,12 +10,22 @@ interface TerminalTarget {
   containerId: string
 }
 
+/** Where the shell is served: under the API base URL the console is using. */
 export function containerTerminalUrl(
   { projectId, environmentId, containerId }: TerminalTarget,
-  location: Pick<Location, 'protocol' | 'host'>
+  origin: string
 ): string {
-  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${protocol}//${location.host}/api/projects/${projectId}/environments/${environmentId}/containers/${encodeURIComponent(containerId)}/terminal`
+  const path = client.buildUrl({
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal',
+    path: {
+      project_id: projectId,
+      environment_id: environmentId,
+      container_id: containerId,
+    },
+  })
+  const url = new URL(path, origin)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.href
 }
 
 /** Why a session is over, given how its connection ended. */

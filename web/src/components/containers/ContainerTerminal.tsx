@@ -39,7 +39,7 @@ export function ContainerTerminal({
   runtime,
 }: ContainerTerminalProps) {
   const supported = runtime === 'docker'
-  const { data, error, isPending, refetch } = useQuery({
+  const { data, error, isPending, isLoadingError, refetch } = useQuery({
     ...getContainerTerminalCapabilityOptions({
       path: {
         project_id: parseInt(projectId),
@@ -70,7 +70,9 @@ export function ContainerTerminal({
 
   if (isPending) return <TerminalSkeleton />
 
-  if (error) {
+  // Only without an answer: a failed background refresh must not take down a
+  // shell that is in use.
+  if (isLoadingError) {
     return (
       <div className="px-4 py-6 sm:px-6 lg:px-8">
         <ErrorAlert

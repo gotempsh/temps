@@ -14,6 +14,7 @@
 use bollard::exec::StartExecOptions;
 use bollard::models::ExecConfig;
 use bollard::Docker;
+use std::time::Duration;
 
 /// Environment variable marking the processes of one terminal session.
 const SESSION_ENV: &str = "TEMPS_TERMINAL_SESSION";
@@ -39,19 +40,46 @@ pub fn exec_config(session_id: &str) -> ExecConfig {
     }
 }
 
+/// How often [`hang_up`] looks at the shell before it gives up, waiting
+/// [`HANG_UP_FIRST_WAIT`] and then twice as long each time: about 6 seconds.
+const HANG_UP_ATTEMPTS: u32 = 6;
+const HANG_UP_FIRST_WAIT: Duration = Duration::from_millis(100);
+
 /// End a session whose client is gone by sending its processes the SIGHUP a
 /// closed terminal window would. Processes that ignore it (`nohup`) keep
-/// running, as they would on any host. Does nothing if the shell already
-/// exited.
+/// running, as they would on any host.
+///
+/// Docker accepts the attachment before it has started the shell, so a client
+/// that leaves at once leaves a shell that is still to appear. This therefore
+/// repeats until Docker reports the shell's exit, and returns whether it did.
 pub async fn hang_up(
     docker: &Docker,
     container_id: &str,
     exec_id: &str,
     session_id: &str,
-) -> Result<(), bollard::errors::Error> {
-    if docker.inspect_exec(exec_id).await?.running == Some(false) {
-        return Ok(());
+) -> Result<bool, bollard::errors::Error> {
+    let mut wait = HANG_UP_FIRST_WAIT;
+    for _ in 0..HANG_UP_ATTEMPTS {
+        let shell = docker.inspect_exec(exec_id).await?;
+        // A shell that has not started is not running either, but has no exit
+        // code yet.
+        if shell.running != Some(true) && shell.exit_code.is_some() {
+            return Ok(true);
+        }
+        if shell.running == Some(true) {
+            signal_session(docker, container_id, session_id).await?;
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
     }
+    Ok(docker.inspect_exec(exec_id).await?.running != Some(true))
+}
+
+async fn signal_session(
+    docker: &Docker,
+    container_id: &str,
+    session_id: &str,
+) -> Result<(), bollard::errors::Error> {
     let exec = docker
         .create_exec(
             container_id,
@@ -99,7 +127,6 @@ mod tests {
     use crate::test_support::{docker_or_skip, remove_container, start_sleeping_container};
     use bollard::exec::StartExecResults;
     use futures::StreamExt;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     #[test]
@@ -194,9 +221,47 @@ mod tests {
             survived_disconnect,
             "Docker now ends abandoned execs itself; hang_up may be unnecessary"
         );
-        hang_up_result.expect("hang up the abandoned session");
+        assert!(hang_up_result.expect("hang up the abandoned session"));
         assert!(stopped, "the abandoned shell must exit");
         assert!(other_running, "other sessions must be left alone");
-        repeated.expect("hanging up an exited session is a no-op");
+        assert!(repeated.expect("hanging up an exited session is a no-op"));
+    }
+
+    /// Docker answers the attachment before the shell exists, so a client can
+    /// be gone before there is anything to signal.
+    #[tokio::test]
+    async fn hang_up_ends_a_shell_that_starts_after_its_client_left() {
+        let Some(docker) =
+            docker_or_skip("hang_up_ends_a_shell_that_starts_after_its_client_left").await
+        else {
+            return;
+        };
+        let container = start_sleeping_container(&docker, "hang-up-late").await;
+        let exec = docker
+            .create_exec(&container, exec_config("late"))
+            .await
+            .expect("create terminal exec");
+
+        let (hung_up, started) =
+            tokio::join!(hang_up(&docker, &container, &exec.id, "late"), async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                docker
+                    .start_exec(
+                        &exec.id,
+                        Some(StartExecOptions {
+                            detach: true,
+                            tty: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+            });
+        let running = is_running(&docker, &exec.id).await;
+
+        remove_container(&docker, &container).await;
+
+        started.expect("start terminal exec");
+        assert!(hung_up.expect("hang up the late session"));
+        assert!(!running, "the late shell must exit");
     }
 }

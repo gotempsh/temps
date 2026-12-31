@@ -1,15 +1,43 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, test } from 'bun:test'
 import type { ContainerTerminalCapabilityResponse } from '@/api/client'
 import { getContainerTerminalCapabilityOptions } from '@/api/client/@tanstack/react-query.gen'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen } from '@testing-library/react'
+import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { ContainerTerminal } from './ContainerTerminal'
 
-afterEach(cleanup)
+installBrowserWindow()
+
+/** Records every shell connection and whether the console closed it. */
+class FakeWebSocket {
+  static readonly OPEN = 1
+  static opened: FakeWebSocket[] = []
+  readyState = 1
+  closed = false
+  onopen: (() => void) | null = null
+  constructor(readonly url: string) {
+    FakeWebSocket.opened.push(this)
+  }
+  send() {}
+  close() {
+    this.closed = true
+  }
+}
+
+const realWebSocket = globalThis.WebSocket
+beforeEach(() => {
+  FakeWebSocket.opened = []
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+})
+afterEach(() => {
+  cleanup()
+  globalThis.WebSocket = realWebSocket
+})
 
 function renderTerminal(
   capability: ContainerTerminalCapabilityResponse | null,
@@ -38,6 +66,7 @@ function renderTerminal(
       </MemoryRouter>
     </QueryClientProvider>
   )
+  return client
 }
 
 test('links to the setting when container exec is off', () => {
@@ -77,4 +106,38 @@ test('a microVM says it cannot be entered', () => {
 
   expect(screen.getByText('Terminals need a Docker container')).toBeTruthy()
   expect(screen.getByText(/Firecracker microVM/)).toBeTruthy()
+})
+
+test('a failed background check leaves an open shell alone', async () => {
+  const api = mockApi({
+    'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
+      jsonResponse({ title: 'Internal Server Error' }, 500),
+  })
+  const client = renderTerminal({ available: true })
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  act(() => FakeWebSocket.opened[0].onopen?.())
+
+  await act(async () => {
+    await client.invalidateQueries()
+    // React Query tells its components on a later timer.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
+
+  expect(api.calls).toHaveLength(1)
+  expect(client.getQueryCache().getAll()[0].state.status).toBe('error')
+  expect(screen.getByText('Connected')).toBeTruthy()
+  expect(FakeWebSocket.opened[0].closed).toBe(false)
+})
+
+test('a first check that fails can be retried', async () => {
+  mockApi({
+    'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
+      jsonResponse({ title: 'Internal Server Error' }, 500),
+  })
+  renderTerminal(null)
+
+  expect(
+    await screen.findByText('Could not check terminal access')
+  ).toBeTruthy()
+  expect(FakeWebSocket.opened).toHaveLength(0)
 })
