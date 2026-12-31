@@ -574,23 +574,22 @@ impl LetsEncryptProvider {
     }
 
     /// The key for the certificate about to be ordered. A settings read
-    /// failure uses the default rather than failing the order.
-    pub async fn key_algorithm(&self) -> CertificateKeyAlgorithm {
+    /// failure fails the order, which is not finalized yet: the certificate
+    /// could not be stored either, and another key than the chosen one would
+    /// go unnoticed until the next renewal.
+    pub async fn key_algorithm(&self) -> Result<CertificateKeyAlgorithm, ProviderError> {
         match &self.environment {
-            AcmeEnvironmentSource::Fixed(_) => self.key_algorithm,
-            AcmeEnvironmentSource::Settings(config_service) => {
-                match config_service.get_settings().await {
-                    Ok(settings) => settings.letsencrypt.key_algorithm,
-                    Err(e) => {
-                        let default = CertificateKeyAlgorithm::default();
-                        error!(
-                            "Failed to read letsencrypt.key_algorithm; using {:?}: {}",
-                            default, e
-                        );
-                        default
-                    }
-                }
-            }
+            AcmeEnvironmentSource::Fixed(_) => Ok(self.key_algorithm),
+            AcmeEnvironmentSource::Settings(config_service) => config_service
+                .get_settings()
+                .await
+                .map(|settings| settings.letsencrypt.key_algorithm)
+                .map_err(|e| {
+                    ProviderError::Configuration(format!(
+                        "could not read letsencrypt.key_algorithm, so no certificate was \
+                         requested: {e}"
+                    ))
+                }),
         }
     }
 
@@ -746,7 +745,7 @@ impl LetsEncryptProvider {
         order: &mut Order,
         challenge_type: &str,
     ) -> Result<Certificate, ProviderError> {
-        let (private_key, csr) = certificate_request(domain, self.key_algorithm().await)?;
+        let (private_key, csr) = certificate_request(domain, self.key_algorithm().await?)?;
 
         // Finalize order. In instant-acme 0.8.5 the CSR-based finalize is
         // `finalize_csr` (`finalize` is the rcgen-convenience variant that
@@ -1509,13 +1508,13 @@ mod tests {
         let repo = Arc::new(MockCertificateRepository::new());
         let provider = LetsEncryptProvider::new(repo.clone()).with_environment("staging");
         assert_eq!(
-            provider.key_algorithm().await,
+            provider.key_algorithm().await.unwrap(),
             CertificateKeyAlgorithm::EcdsaP384
         );
         let provider =
             LetsEncryptProvider::new(repo).with_key_algorithm(CertificateKeyAlgorithm::EcdsaP256);
         assert_eq!(
-            provider.key_algorithm().await,
+            provider.key_algorithm().await.unwrap(),
             CertificateKeyAlgorithm::EcdsaP256
         );
     }
@@ -1539,9 +1538,27 @@ mod tests {
         let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
             .with_settings(Arc::new(config_service));
         assert_eq!(
-            provider.key_algorithm().await,
+            provider.key_algorithm().await.unwrap(),
             CertificateKeyAlgorithm::EcdsaP256
         );
+    }
+
+    /// The default is not used in place of a choice nobody could read.
+    #[tokio::test]
+    async fn no_key_is_picked_when_the_settings_cannot_be_read() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("connection lost".to_string())])
+            .into_connection();
+        let config_service = temps_config::ConfigService::new(
+            Arc::new(shim_test_server_config(std::env::temp_dir())),
+            Arc::new(db),
+        );
+        let provider = LetsEncryptProvider::new(Arc::new(MockCertificateRepository::new()))
+            .with_settings(Arc::new(config_service));
+        let error = provider.key_algorithm().await.unwrap_err();
+        assert!(matches!(error, ProviderError::Configuration(_)), "{error}");
+        assert!(error.to_string().contains("connection lost"), "{error}");
     }
 
     #[tokio::test]

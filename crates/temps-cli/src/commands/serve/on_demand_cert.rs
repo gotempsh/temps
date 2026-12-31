@@ -503,7 +503,7 @@ mod tests {
         ] {
             let settings = AppSettings::from_json(stored);
             let provider = certificate_provider(repository.clone(), &settings.letsencrypt);
-            assert_eq!(provider.key_algorithm().await, expected);
+            assert_eq!(provider.key_algorithm().await.unwrap(), expected);
         }
     }
 
