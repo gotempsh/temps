@@ -117,7 +117,8 @@ function eventData(text: string): string[] {
 async function readInitialized(response: Response): Promise<boolean> {
   const reader = response.body?.getReader()
   if (!reader) return false
-  const stream = response.headers.get('content-type')?.includes('text/event-stream') ?? false
+  // A media type is the same in any case. The console reads it this way before it offers this command.
+  const stream = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') ?? false
   const decoder = new TextDecoder()
   let text = ''
   try {
