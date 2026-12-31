@@ -4268,6 +4268,7 @@ mod tests {
                 letsencrypt: temps_config::LetsEncryptSettings {
                     email: Some("ops@example.com".to_string()),
                     environment: "production".to_string(),
+                    ..Default::default()
                 },
                 ..Default::default()
             })

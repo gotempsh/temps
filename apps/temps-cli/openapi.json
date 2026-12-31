@@ -7205,7 +7205,8 @@
             "$ref": "#/components/schemas/LetsEncryptSettings",
             "default": {
               "email": null,
-              "environment": "production"
+              "environment": "production",
+              "key_algorithm": "ecdsa-p384"
             }
           },
           "loopback_ja4_header": {
@@ -13245,6 +13246,14 @@
           "hostname"
         ],
         "type": "object"
+      },
+      "CertificateKeyAlgorithm": {
+        "description": "The private key Temps generates for a public certificate (ADR-129, D6).",
+        "enum": [
+          "ecdsa-p384",
+          "ecdsa-p256"
+        ],
+        "type": "string"
       },
       "CertificateMethods": {
         "description": "Which certificate methods, and which tunnels, fit a domain here.",
@@ -55678,6 +55687,11 @@
           "environment": {
             "default": "production",
             "type": "string"
+          },
+          "key_algorithm": {
+            "$ref": "#/components/schemas/CertificateKeyAlgorithm",
+            "default": "ecdsa-p384",
+            "description": "Private key of the certificates ordered from now on. A certificate\nalready issued keeps its key until it is renewed."
           }
         },
         "type": "object"

@@ -5,6 +5,7 @@ import { test, expect, describe } from 'bun:test'
 import {
   buildAutomationSettingsUpdate,
   describeGeoRefreshState,
+  letsEncryptRows,
   type GeoStatusSnapshot,
 } from './index.js'
 
@@ -169,6 +170,15 @@ describe('buildAutomationSettingsUpdate', () => {
       error: '--console-force-https must be auto, always or never, got "true"',
     })
   })
+})
+
+test("settings show names the key of new Let's Encrypt certificates", () => {
+  const shown = (key_algorithm?: string) =>
+    new Map(letsEncryptRows({ environment: 'production', key_algorithm })).get('Certificate key')
+  expect(shown('ecdsa-p256')).toBe('ECDSA P-256')
+  expect(shown('ecdsa-p384')).toBe('ECDSA P-384')
+  // A server from before the setting does not send it, and uses P-256.
+  expect(shown()).toBe('ECDSA P-256')
 })
 
 describe('describeGeoRefreshState', () => {

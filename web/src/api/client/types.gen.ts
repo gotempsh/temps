@@ -6555,6 +6555,11 @@ export type CertStatusResponse = {
 };
 
 /**
+ * The private key Temps generates for a public certificate (ADR-129, D6).
+ */
+export type CertificateKeyAlgorithm = 'ecdsa-p384' | 'ecdsa-p256';
+
+/**
  * Which certificate methods, and which tunnels, fit a domain here.
  */
 export type CertificateMethods = {
@@ -26609,6 +26614,11 @@ export type LemonSqueezyConfig = {
 export type LetsEncryptSettings = {
     email?: string | null;
     environment?: string;
+    /**
+     * Private key of the certificates ordered from now on. A certificate
+     * already issued keeps its key until it is renewed.
+     */
+    key_algorithm?: CertificateKeyAlgorithm;
 };
 
 /**

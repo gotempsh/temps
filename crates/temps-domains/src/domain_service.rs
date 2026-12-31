@@ -7351,8 +7351,8 @@ mod tests {
     }
 
     /// Parse `cert_pem` (may be a chain) and verify the leaf certificate is
-    /// signed by the CA in `ca_pem`.  Panics if the cert cannot be parsed or
-    /// does not chain to the given CA.
+    /// signed by the CA in `ca_pem`, for the key Temps asks for by default.
+    /// Panics if the cert cannot be parsed or does not chain to the given CA.
     pub(super) fn verify_cert_chains_to_ca(cert_pem: &str, ca_pem: &[u8]) {
         // Parse the CA cert.
         let (_, ca_pem_parsed) =
@@ -7387,6 +7387,14 @@ mod tests {
             chains_ok,
             "Leaf cert issuer '{leaf_issuer_str}' does not look like it chains to Pebble CA '{ca_subject_str}'"
         );
+
+        // No test chooses a key, so the CA has signed the default one.
+        match leaf_x509.public_key().parsed() {
+            Ok(x509_parser::public_key::PublicKey::EC(point)) => {
+                assert_eq!(point.key_size(), 384, "the certificate is for a P-384 key");
+            }
+            other => panic!("the certificate is not for an ECDSA key: {other:?}"),
+        }
 
         println!(
             "Certificate chain verified: leaf issuer = '{}', CA subject = '{}'",

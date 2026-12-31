@@ -72,6 +72,8 @@ temps-test-containers = { path = "../temps-test-containers" }
 anyhow = { workspace = true }
 temps-providers-core = { path = "../temps-providers-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
+# The permissions of the fixed project roles, for the access tests.
+temps-teams = { path = "../temps-teams" }
 tracing-subscriber = { workspace = true }
 # Paused-clock tests (`start_paused`, `time::advance`).
 tokio = { workspace = true, features = ["test-util"] }

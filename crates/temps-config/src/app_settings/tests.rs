@@ -1716,3 +1716,56 @@ fn an_agent_proxy_section_with_a_bad_bind_address_falls_back_to_off() {
     assert_eq!(stored.vault_agent_proxy, VaultAgentProxySettings::default());
     assert!(!stored.vault_agent_proxy.enabled);
 }
+
+/// Settings stored before the certificate key could be chosen order P-384,
+/// and the other key is only used when somebody asks for it.
+#[test]
+fn certificates_are_ordered_with_p384_unless_p256_was_chosen() {
+    let stored = |letsencrypt: serde_json::Value| -> CertificateKeyAlgorithm {
+        serde_json::from_value::<AppSettings>(serde_json::json!({ "letsencrypt": letsencrypt }))
+            .unwrap()
+            .letsencrypt
+            .key_algorithm
+    };
+    let before = serde_json::json!({ "email": "ops@example.com", "environment": "production" });
+    assert_eq!(stored(before), CertificateKeyAlgorithm::EcdsaP384);
+    assert_eq!(
+        AppSettings::default().letsencrypt.key_algorithm,
+        CertificateKeyAlgorithm::EcdsaP384
+    );
+    assert_eq!(
+        stored(serde_json::json!({ "key_algorithm": "ecdsa-p256" })),
+        CertificateKeyAlgorithm::EcdsaP256
+    );
+    assert_eq!(
+        serde_json::to_value(LetsEncryptSettings::default()).unwrap()["key_algorithm"],
+        "ecdsa-p384"
+    );
+    assert!(
+        serde_json::from_value::<LetsEncryptSettings>(serde_json::json!({
+            "key_algorithm": "rsa-1024"
+        }))
+        .is_err(),
+        "an unknown key type is refused, not replaced by another"
+    );
+}
+
+#[test]
+fn an_unrelated_bad_section_does_not_change_how_certificates_are_ordered() {
+    let document = serde_json::json!({
+        "monitoring": "not an object",
+        "letsencrypt": {
+            "email": "ops@example.com",
+            "environment": "staging",
+            "key_algorithm": "ecdsa-p256"
+        }
+    });
+    assert!(serde_json::from_value::<AppSettings>(document.clone()).is_err());
+    let letsencrypt = AppSettings::from_json(document).letsencrypt;
+    assert_eq!(
+        letsencrypt.key_algorithm,
+        CertificateKeyAlgorithm::EcdsaP256
+    );
+    assert_eq!(letsencrypt.environment, "staging");
+    assert_eq!(letsencrypt.email.as_deref(), Some("ops@example.com"));
+}

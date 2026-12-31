@@ -8,6 +8,7 @@ import {
   type HealthStatus,
   type ServiceHealthResponse,
 } from '@/lib/service-health'
+import { httpStatusOf } from '@/lib/http-error-status'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { TimeAgo } from '@/components/utils/TimeAgo'
@@ -115,8 +116,15 @@ export function ServiceHealthCard({ serviceId }: { serviceId: number }) {
       queryClient.invalidateQueries({ queryKey: ['service-health-batch'] })
       toast.success(manualCheckMessage(snapshot.status))
     },
+    // A refusal says nothing about the service, so it must not read as one
+    // that is down.
     onError: (err: Error) => {
-      toast.error('Health check failed', { description: err.message })
+      toast.error(
+        httpStatusOf(err) === 403
+          ? "You can't run a health check on this service"
+          : 'Health check failed',
+        { description: err.message }
+      )
     },
   })
 

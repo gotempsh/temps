@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use temps_core::telemetry::OperationFailureCode;
 
+use super::metrics_handlers::assert_service_permission_for_caller;
 use super::types::AppState;
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -13,10 +14,9 @@ use axum::{
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
-use temps_auth::RequireAuth;
 use temps_auth::{
     deny_deployment_token, permission_guard, project_access_guard, project_permission_guard,
-    project_scope_guard,
+    project_scope_guard, Permission, RequireAuth,
 };
 use temps_core::{
     error_builder::{
@@ -1523,7 +1523,8 @@ async fn update_service(
     Json(request): Json<UpdateExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     let service_config = crate::services::UpdateExternalServiceRequest {
         parameters: request.parameters.clone(),
@@ -1841,7 +1842,8 @@ async fn upgrade_service(
     Json(request): Json<UpgradeExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     match app_state
         .external_service_manager
@@ -1915,11 +1917,14 @@ async fn migrate_s3_service(
     Json(request): Json<MigrateS3ServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
-    super::metrics_handlers::assert_service_owned_by_caller(
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
+    // The copy only reads the source.
+    assert_service_permission_for_caller(
         request.source_service_id,
         &auth,
         &app_state,
+        Permission::ExternalServicesRead,
     )
     .await?;
 
@@ -2036,7 +2041,8 @@ async fn delete_service(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesDelete);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesDelete)
+        .await?;
 
     // Unlinking a project as part of the delete is authorized exactly like
     // `DELETE /external-services/{id}/projects/{project_id}`, for every
@@ -2487,7 +2493,10 @@ async fn trigger_service_health_check(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    // More than a read: it counts towards the alerts, and on a cluster it can
+    // start the monitor's repairs.
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     let Some(monitor) = app_state.health_monitor.as_ref() else {
         return Err(ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
@@ -2653,9 +2662,10 @@ async fn repoint_continuous_archive_source(
     Json(request): Json<RepointContinuousArchiveSourceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
-    // `assert_service_owned_by_caller` only proves the caller may manage
+    // `assert_service_permission_for_caller` only proves the caller may manage
     // `id` -- it says nothing about whether they may use
     // `request.new_s3_source_id`. Unlike `external_services`, `s3_sources`
     // carries no project scoping at all (see its entity definition), so
@@ -2851,7 +2861,8 @@ async fn start_service(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
     match app_state
         .external_service_manager
         .get_service_details(id)
@@ -2933,7 +2944,8 @@ async fn retry_cluster(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     let members: Vec<crate::services::ClusterMemberRequest> = request
         .members
@@ -3011,7 +3023,8 @@ async fn add_cluster_member(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     match app_state
         .external_service_manager
@@ -3142,7 +3155,8 @@ async fn remove_cluster_member(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     match app_state
         .external_service_manager
@@ -3221,7 +3235,8 @@ async fn promote_cluster_member(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     match app_state
         .external_service_manager
@@ -3293,7 +3308,8 @@ async fn stop_service(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
     match app_state
         .external_service_manager
         .get_service_details(id)
@@ -3840,12 +3856,19 @@ async fn issue_runtime_credentials(
 ) -> Result<impl IntoResponse, Problem> {
     // Same gate as the single-variable reveal, plus a write permission: this
     // one provisions. A caller that may only read must not be able to create
-    // a database by asking for its credentials.
-    permission_guard!(auth, ExternalServicesWrite);
+    // a database by asking for its credentials. The database is created for
+    // `project_id`, so the write has to be allowed in that project; another
+    // project the service is linked to does not count.
     permission_guard!(auth, SecretsRead);
+    project_permission_guard!(
+        auth,
+        ExternalServicesWrite,
+        project_id,
+        app_state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, app_state.project_access_checker);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     let variables = app_state
         .external_service_manager
@@ -4364,7 +4387,8 @@ async fn update_service_resources(
     Json(request): Json<crate::externalsvc::ServiceResourceLimits>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     match app_state
         .external_service_manager
@@ -4515,13 +4539,8 @@ async fn update_service_log_ingestion(
     permission_guard!(auth, ExternalServicesWrite);
     // Membership of a linked project is not enough to change its budget: the
     // caller's role in that project must grant the write as well.
-    super::metrics_handlers::assert_service_permission_for_caller(
-        id,
-        &auth,
-        &app_state,
-        temps_auth::Permission::ExternalServicesWrite,
-    )
-    .await?;
+    assert_service_permission_for_caller(id, &auth, &app_state, Permission::ExternalServicesWrite)
+        .await?;
 
     let update = app_state
         .external_service_manager
@@ -7092,8 +7111,8 @@ mod tests {
                 "{handler_name} must reject deployment tokens"
             );
             assert!(
-                body.contains("assert_service_owned_by_caller(id, &auth, &app_state)"),
-                "{handler_name} must verify the caller can access service {{id}}"
+                body.contains("assert_service_permission_for_caller(id, &auth, &app_state,"),
+                "{handler_name} must verify the caller may change service {{id}}"
             );
         }
     }

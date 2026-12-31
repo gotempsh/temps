@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use super::metrics_handlers::assert_service_permission_for_caller;
 use axum::Extension;
 use axum::{
     extract::{Path, Query, State},
@@ -26,7 +27,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use temps_auth::{permission_guard, RequireAuth};
+use temps_auth::{permission_guard, Permission, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use tracing::error;
@@ -355,7 +356,13 @@ async fn enable_pg_stat_statements(
     Path(service_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(service_id, &auth, &state).await?;
+    assert_service_permission_for_caller(
+        service_id,
+        &auth,
+        &state,
+        Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     let pg_stat_service = PgStatStatementsService::new(state.external_service_manager.clone());
 
@@ -429,7 +436,13 @@ async fn reset_pg_stat_statements(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     validate_reset_confirmation(&request).map_err(Problem::from)?;
-    super::metrics_handlers::assert_service_owned_by_caller(service_id, &auth, &state).await?;
+    assert_service_permission_for_caller(
+        service_id,
+        &auth,
+        &state,
+        Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     let pg_stat_service = PgStatStatementsService::new(state.external_service_manager.clone());
     pg_stat_service
