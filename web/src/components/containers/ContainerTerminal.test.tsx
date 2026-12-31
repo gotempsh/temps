@@ -9,7 +9,14 @@ import { client as apiClient } from '@/api/client/client.gen'
 import { restoreApiClient } from '@/test/api-client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { ContainerTerminal } from './ContainerTerminal'
 
@@ -30,6 +37,9 @@ class FakeWebSocket {
     this.closed = true
   }
 }
+
+const CAPABILITY =
+  'GET /projects/7/environments/3/containers/abc/terminal/capability'
 
 const realWebSocket = globalThis.WebSocket
 beforeEach(() => {
@@ -73,7 +83,7 @@ function renderTerminal(
 
 test('links to the setting when container exec is off', () => {
   const setupPath =
-    '/projects/app/environments?environment=3&view=settings#setting-environment-container-exec'
+    '/projects/app/environments?env=production&view=settings#setting-environment-container-exec'
   renderTerminal({
     available: false,
     blocker: 'disabled_for_environment',
@@ -82,7 +92,8 @@ test('links to the setting when container exec is off', () => {
   })
 
   expect(screen.getByText('Container exec is off')).toBeTruthy()
-  expect(screen.getByRole('link').getAttribute('href')).toBe(setupPath)
+  const link = screen.getByRole('link', { name: 'Open settings' })
+  expect(link.getAttribute('href')).toBe(setupPath)
 })
 
 test('explains a missing permission without offering a setting to change', () => {
@@ -120,8 +131,7 @@ async function refresh(client: QueryClient) {
 
 test('a failed background check leaves an open shell alone', async () => {
   const api = mockApi({
-    'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
-      jsonResponse({ title: 'Internal Server Error' }, 500),
+    [CAPABILITY]: () => jsonResponse({ title: 'Internal Server Error' }, 500),
   })
   const client = renderTerminal({ available: true })
   await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
@@ -135,36 +145,71 @@ test('a failed background check leaves an open shell alone', async () => {
   expect(FakeWebSocket.opened[0].closed).toBe(false)
 })
 
-test('a first check that fails can be retried', async () => {
-  mockApi({
-    'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
-      jsonResponse({ title: 'Internal Server Error' }, 500),
+test('a first check that fails can be retried, and shows that it is', async () => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
   })
+  const answers = [
+    () => jsonResponse({ title: 'Internal Server Error' }, 500),
+    async () => {
+      await held
+      return jsonResponse({ available: true })
+    },
+  ]
+  mockApi({ [CAPABILITY]: () => answers.shift()!() })
   renderTerminal(null)
-
-  expect(
-    await screen.findByText('Could not check terminal access')
-  ).toBeTruthy()
+  const retry = await screen.findByRole('button', { name: 'Try again' })
   expect(FakeWebSocket.opened).toHaveLength(0)
+
+  fireEvent.click(retry)
+
+  // The loading state takes the place of the failure.
+  await waitFor(() =>
+    expect(screen.queryByText('Could not check terminal access')).toBeNull()
+  )
+  expect(FakeWebSocket.opened).toHaveLength(0)
+  await act(async () => release())
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
 })
 
-test('a background check that refuses access closes the open shell', async () => {
-  mockApi({
-    'GET /projects/7/environments/3/containers/abc/terminal/capability': () =>
-      jsonResponse(
-        { title: 'Forbidden', detail: 'You no longer have this project.' },
-        403
-      ),
+for (const [status, title] of [
+  [401, 'Unauthorized'],
+  [403, 'Forbidden'],
+  [404, 'Not Found'],
+] as const) {
+  test(`a check answered ${status} closes the open shell until one succeeds`, async () => {
+    let answer = jsonResponse(
+      { title, detail: 'You lost this project.' },
+      status
+    )
+    mockApi({ [CAPABILITY]: () => answer })
+    const client = renderTerminal({ available: true })
+    await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+    act(() => FakeWebSocket.opened[0].onopen?.())
+
+    await refresh(client)
+    expect(FakeWebSocket.opened[0].closed).toBe(true)
+    expect(screen.getByText(/You lost this project\./)).toBeTruthy()
+
+    // Not knowing is no reason to give the terminal back.
+    answer = jsonResponse({ title: 'Internal Server Error' }, 500)
+    await refresh(client)
+    expect(screen.getByText(/You lost this project\./)).toBeTruthy()
+    expect(FakeWebSocket.opened).toHaveLength(1)
+
+    answer = jsonResponse({ available: true })
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+    await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(2))
   })
+}
+
+test('an open shell checks by itself that access still holds', async () => {
   const client = renderTerminal({ available: true })
   await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
-  act(() => FakeWebSocket.opened[0].onopen?.())
 
-  await refresh(client)
-
-  expect(FakeWebSocket.opened[0].closed).toBe(true)
-  expect(FakeWebSocket.opened).toHaveLength(1)
-  expect(screen.getByText('You no longer have this project.')).toBeTruthy()
+  const [observer] = client.getQueryCache().getAll()[0].observers
+  expect(observer.options.refetchInterval).toBe(30_000)
 })
 
 test('an API on another host is explained instead of failing to connect', async () => {

@@ -13,7 +13,11 @@ import { useEffect, useRef, useState } from 'react'
 import { Terminal } from 'xterm'
 import { FitAddon } from 'xterm-addon-fit'
 import 'xterm/css/xterm.css'
-import { containerTerminalUrl, describeSessionEnd } from './container-terminal'
+import {
+  containerTerminalUrl,
+  describeSessionEnd,
+  terminalOutputWriter,
+} from './container-terminal'
 
 // Dark in both console themes: programs pick ANSI colors for a dark background.
 const TERMINAL_THEME = {
@@ -91,6 +95,7 @@ export function ContainerTerminalSession({
     let opened = false
     let disposed = false
     let lastEvent: TerminalEvent | null = null
+    const writeOutput = terminalOutputWriter(terminal)
 
     const sendInput = (bytes: Uint8Array<ArrayBuffer>) => {
       if (socket.readyState === WebSocket.OPEN) socket.send(bytes)
@@ -119,7 +124,7 @@ export function ContainerTerminalSession({
       if (typeof data === 'string') {
         lastEvent = parseTerminalEvent(data) ?? lastEvent
       } else {
-        terminal.write(new Uint8Array(data))
+        writeOutput(new Uint8Array(data))
       }
     }
     socket.onclose = () => {

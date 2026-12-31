@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { getContainerTerminalCapability } from '@/api/client'
 import { getContainerTerminalCapabilityOptions } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -8,12 +9,16 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { problemDetail } from '@/lib/api-problem'
 import { httpStatusOf } from '@/lib/http-error-status'
-import { useQuery } from '@tanstack/react-query'
+import { queryOptions, useQuery } from '@tanstack/react-query'
 import { SquareTerminal } from 'lucide-react'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { containerRuntimeLabel } from './container-runtime'
-import { containerTerminalUrl, foreignApiHost } from './container-terminal'
+import {
+  containerTerminalUrl,
+  foreignApiHost,
+  refusalAnswer,
+} from './container-terminal'
 
 // xterm.js is large and only needed once a terminal is actually opened.
 const ContainerTerminalSession = lazy(() =>
@@ -25,8 +30,42 @@ const ContainerTerminalSession = lazy(() =>
 const PURPOSE =
   'A terminal runs commands in the live container, such as "env" to check its variables or "ls" to inspect its files.'
 
-/** Answers that end access, unlike a failure to get an answer. */
-const REFUSED_STATUSES = [401, 403, 404]
+/** How soon an open shell notices that its access was taken away. */
+const ACCESS_CHECK_INTERVAL_MS = 30_000
+
+/**
+ * The capability check, with a refusal kept as its answer. It then stays in
+ * force until a check succeeds: a later one that merely fails must not bring
+ * the terminal back.
+ */
+function terminalAccessOptions(path: {
+  project_id: number
+  environment_id: number
+  container_id: string
+}) {
+  const { queryKey } = getContainerTerminalCapabilityOptions({ path })
+  return queryOptions({
+    queryKey,
+    queryFn: async ({ client, signal }) => {
+      try {
+        const { data } = await getContainerTerminalCapability({
+          path,
+          signal,
+          throwOnError: true,
+        })
+        return data
+      } catch (error) {
+        const refusal = refusalAnswer(error)
+        if (!refusal) throw error
+        client.setQueryData(queryKey, refusal)
+        // The app takes the operator to sign in when a query fails with it.
+        if (httpStatusOf(error) === 401) throw error
+        return refusal
+      }
+    },
+    refetchInterval: ACCESS_CHECK_INTERVAL_MS,
+  })
+}
 
 interface ContainerTerminalProps {
   projectId: string
@@ -52,13 +91,11 @@ export function ContainerTerminal({
     ),
     window.location.host
   )
-  const { data, error, isPending, isLoadingError, refetch } = useQuery({
-    ...getContainerTerminalCapabilityOptions({
-      path: {
-        project_id: parseInt(projectId),
-        environment_id: parseInt(environmentId),
-        container_id: containerId,
-      },
+  const { data, error, isPending, isFetching, refetch } = useQuery({
+    ...terminalAccessOptions({
+      project_id: parseInt(projectId),
+      environment_id: parseInt(environmentId),
+      container_id: containerId,
     }),
     enabled: supported && isRunning && !apiHost,
   })
@@ -90,20 +127,16 @@ export function ContainerTerminal({
     )
   }
 
+  // Also while a failed first check is tried again.
   if (isPending) return <TerminalSkeleton />
 
-  // A failed background refresh must not take down a shell that is in use, but
-  // one that says access is gone must.
-  const refused = REFUSED_STATUSES.includes(httpStatusOf(error) ?? 0)
-  if (isLoadingError || refused) {
+  // Without an answer yet. A check that fails later leaves the last answer in
+  // force, so it does not take down a shell that is in use.
+  if (!data) {
     return (
       <div className="px-4 py-6 sm:px-6 lg:px-8">
         <ErrorAlert
-          title={
-            refused
-              ? 'Terminal not available'
-              : 'Could not check terminal access'
-          }
+          title="Could not check terminal access"
           description={problemDetail(
             error,
             error?.message ?? 'The server gave no reason.'
@@ -123,7 +156,24 @@ export function ContainerTerminal({
             : 'You cannot open a terminal here'
         }
         reason={data.reason ?? ''}
-        setupPath={data.setup_path}
+        action={
+          data.setup_path ? (
+            <Button asChild size="sm">
+              <Link to={data.setup_path}>Open settings</Link>
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-disabled={isFetching}
+              onClick={() => {
+                if (!isFetching) refetch()
+              }}
+            >
+              {isFetching ? 'Checking…' : 'Check again'}
+            </Button>
+          )
+        }
       />
     )
   }
@@ -144,11 +194,11 @@ export function ContainerTerminal({
 function TerminalUnavailable({
   title,
   reason,
-  setupPath,
+  action,
 }: {
   title: string
   reason: string
-  setupPath?: string | null
+  action?: ReactNode
 }) {
   return (
     <div className="px-4 py-6 sm:px-6 lg:px-8">
@@ -158,13 +208,7 @@ function TerminalUnavailable({
           icon={SquareTerminal}
           title={title}
           description={`${reason} ${PURPOSE}`}
-          action={
-            setupPath ? (
-              <Button asChild size="sm">
-                <Link to={setupPath}>Open container exec settings</Link>
-              </Button>
-            ) : undefined
-          }
+          action={action}
         />
       </div>
     </div>

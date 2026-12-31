@@ -8,6 +8,7 @@ import {
   containerTerminalUrl,
   describeSessionEnd,
   foreignApiHost,
+  terminalOutputWriter,
 } from './container-terminal'
 
 describe('containerTerminalUrl', () => {
@@ -75,5 +76,53 @@ describe('describeSessionEnd', () => {
   test('tells a failed connection from a dropped one', () => {
     expect(describeSessionEnd(false, null)).toContain('Could not connect')
     expect(describeSessionEnd(true, null)).toContain('15 minutes')
+  })
+})
+
+describe('terminalOutputWriter', () => {
+  /** A terminal that draws only when told to. */
+  function slowTerminal() {
+    const written: string[] = []
+    const drawn: (() => void)[] = []
+    return {
+      written,
+      write(data: Uint8Array | string, onParsed?: () => void) {
+        written.push(typeof data === 'string' ? data : `${data.length} bytes`)
+        if (onParsed) drawn.push(onParsed)
+      },
+      drawAll() {
+        while (drawn.length > 0) drawn.shift()!()
+      },
+    }
+  }
+
+  test('skips what the terminal cannot keep up with, and says so', () => {
+    const terminal = slowTerminal()
+    const write = terminalOutputWriter(terminal, 3000)
+
+    for (let i = 0; i < 5; i++) write(new Uint8Array(1024))
+    expect(terminal.written).toEqual(['1024 bytes', '1024 bytes'])
+
+    terminal.drawAll()
+    expect(terminal.written).toHaveLength(3)
+    expect(terminal.written[2]).toContain('3 KB of output skipped')
+
+    // Caught up: output is shown again, and the notice is not repeated.
+    write(new Uint8Array(10))
+    terminal.drawAll()
+    expect(terminal.written).toHaveLength(4)
+    expect(terminal.written[3]).toBe('10 bytes')
+  })
+
+  test('shows everything while the terminal keeps up', () => {
+    const terminal = slowTerminal()
+    const write = terminalOutputWriter(terminal, 3000)
+
+    // More than the limit, but never waiting together.
+    for (let i = 0; i < 5; i++) {
+      write(new Uint8Array(4000))
+      terminal.drawAll()
+    }
+    expect(terminal.written).toEqual(Array(5).fill('4000 bytes'))
   })
 })
