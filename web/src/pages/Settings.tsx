@@ -415,8 +415,8 @@ export function Settings() {
                 </Select>
                 <p className="text-sm text-muted-foreground">
                   Use Always only when Temps terminates TLS. Always never
-                  redirects while the installation is set to external TLS (a CDN
-                  or reverse proxy terminates it), which would loop.
+                  redirects while the installation is set to external TLS (a
+                  CDN or reverse proxy terminates it), which would loop.
                 </p>
                 <Disclosure label="How automatic redirects work">
                   <p>
@@ -571,10 +571,14 @@ export function Settings() {
                 </SelectContent>
               </Select>
               <p className="text-sm text-muted-foreground">
-                Used for certificates issued or renewed from now on. Existing
-                certificates keep their key until they renew. On-demand
-                certificates follow a change after Temps restarts.
+                The key of certificates issued or renewed from now on.
               </p>
+              <Disclosure label="When a change applies">
+                <p>
+                  Existing certificates keep their key until they renew.
+                  On-demand certificates follow a change after Temps restarts.
+                </p>
+              </Disclosure>
             </div>
 
             <SettingsSection title="Advanced DNS settings" icon={ShieldCheck}>
