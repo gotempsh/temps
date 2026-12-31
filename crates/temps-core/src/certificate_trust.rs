@@ -15,7 +15,6 @@
 //! private authority: the rule covers authorities the browsers ship.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use std::collections::VecDeque;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use x509_parser::x509::SubjectPublicKeyInfo;
 
@@ -107,66 +106,81 @@ fn der_sequence(contents: &[u8]) -> Vec<u8> {
     der
 }
 
-/// The name of an authority with a P-256 key that every way from the leaf of
-/// `chain` to a public root goes through. A bundle can offer several ways, with
-/// authorities signed by more than one root, and browsers take any they accept.
-/// Certificates of `chain` that are on no such way do not count.
+/// The name of an authority with a P-256 key that every lasting way from the
+/// leaf of `chain` to a public root goes through. A bundle can offer several
+/// ways, with authorities signed by more than one root, and browsers take any
+/// they accept. Certificates of `chain` that are on no way do not count.
 fn public_p256_authority<C: AsRef<[u8]>>(chain: &[C]) -> Option<String> {
     let certificates: Vec<X509Certificate<'_>> = chain
         .iter()
         .filter_map(|der| X509Certificate::from_der(der.as_ref()).ok())
         .map(|(_, certificate)| certificate)
         .collect();
-    if way_to_a_public_root(&certificates, false).is_some() {
+    let issuers: Vec<Vec<usize>> = certificates
+        .iter()
+        .map(|certificate| issuers_of(certificate, &certificates))
+        .collect();
+    let root_is_p256: Vec<Option<bool>> = certificates.iter().map(signed_by_public_root).collect();
+
+    // An authority that expires by then keeps nothing trusted.
+    let lasts = |index: usize| {
+        let authority = &certificates[index];
+        !is_p256(authority.public_key())
+            && authority.validity().not_after.timestamp() > P256_AUTHORITIES_DISTRUSTED_AT
+    };
+    if ways_up(&issuers, 0, lasts)
+        .iter()
+        .any(|index| root_is_p256[*index] == Some(false))
+    {
         return None;
     }
-    way_to_a_public_root(&certificates, true)?.p256_authority
+    ways_up(&issuers, 0, |_| true)
+        .into_iter()
+        .find_map(|index| {
+            let certificate = &certificates[index];
+            let leads_to_a_root = || {
+                ways_up(&issuers, index, |_| true)
+                    .iter()
+                    .any(|above| root_is_p256[*above].is_some())
+            };
+            if index != 0 && is_p256(certificate.public_key()) && leads_to_a_root() {
+                return Some(display_name(certificate.subject()));
+            }
+            (root_is_p256[index] == Some(true)).then(|| display_name(certificate.issuer()))
+        })
 }
 
-/// How the first of some certificates leads to a root browsers ship.
-struct WayToPublicRoot {
-    /// The authority with a P-256 key on it that is closest to the first
-    /// certificate.
-    p256_authority: Option<String>,
-}
-
-/// The shortest way from the first of `certificates` to a public root, using
-/// authorities with a P-256 key only if `through_p256`. Each certificate is
-/// visited once, because certificates can name each other as issuer.
-fn way_to_a_public_root(
+/// Where the authorities that signed `certificate` are in `certificates`,
+/// whose first is the site's own and signs nothing.
+fn issuers_of(
+    certificate: &X509Certificate<'_>,
     certificates: &[X509Certificate<'_>],
-    through_p256: bool,
-) -> Option<WayToPublicRoot> {
-    let mut to_visit = VecDeque::from([(certificates.first()?, None::<String>)]);
-    let mut unseen: Vec<&X509Certificate<'_>> = certificates.iter().skip(1).collect();
-    while let Some((current, p256_authority)) = to_visit.pop_front() {
-        match signed_by_public_root(current) {
-            Some(true) if through_p256 => {
-                return Some(WayToPublicRoot {
-                    p256_authority: p256_authority.or_else(|| Some(display_name(current.issuer()))),
-                });
-            }
-            Some(false) => return Some(WayToPublicRoot { p256_authority }),
-            Some(true) | None => {}
-        }
-        unseen.retain(|authority| {
-            let p256 = is_p256(authority.public_key());
-            if (p256 && !through_p256)
-                || authority.subject().as_raw() != current.issuer().as_raw()
-                || current
+) -> Vec<usize> {
+    (1..certificates.len())
+        .filter(|index| {
+            let authority = &certificates[*index];
+            authority.subject().as_raw() == certificate.issuer().as_raw()
+                && certificate
                     .verify_signature(Some(authority.public_key()))
-                    .is_err()
-            {
-                return true;
+                    .is_ok()
+        })
+        .collect()
+}
+
+/// `from` and every `allowed` authority above it, nearest first. Each is there
+/// once, because certificates can name each other as issuer.
+fn ways_up(issuers: &[Vec<usize>], from: usize, allowed: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut found = vec![from];
+    let mut next = 0;
+    while next < found.len() {
+        for issuer in issuers.get(found[next]).into_iter().flatten() {
+            if !found.contains(issuer) && allowed(*issuer) {
+                found.push(*issuer);
             }
-            let found = p256_authority
-                .clone()
-                .or_else(|| p256.then(|| display_name(authority.subject())));
-            to_visit.push_back((*authority, found));
-            false
-        });
+        }
+        next += 1;
     }
-    None
+    found
 }
 
 fn is_p256(key: &SubjectPublicKeyInfo<'_>) -> bool {
@@ -430,7 +444,18 @@ mod tests {
         key: &KeyPair,
         issuer: &Issuer<'_, KeyPair>,
     ) -> (Vec<u8>, Issuer<'static, KeyPair>) {
-        let certificate = authority(named(name)).signed_by(key, issuer).unwrap();
+        issued_until(after_the_date(365), name, key, issuer)
+    }
+
+    fn issued_until(
+        expires: time::OffsetDateTime,
+        name: &str,
+        key: &KeyPair,
+        issuer: &Issuer<'_, KeyPair>,
+    ) -> (Vec<u8>, Issuer<'static, KeyPair>) {
+        let mut params = authority(named(name));
+        params.not_after = expires;
+        let certificate = params.signed_by(key, issuer).unwrap();
         let key = KeyPair::try_from(key.serialize_der()).unwrap();
         (
             certificate.der().to_vec(),
@@ -490,6 +515,33 @@ mod tests {
         let distrust = early_distrust(&only_way).expect("refused before it expires");
         assert_eq!(distrust.authority, "Old Authority");
         assert_eq!(early_distrust(&[leaf, through_old, old, direct]), None);
+    }
+
+    /// A way that has expired by the date does not keep the certificate
+    /// accepted, wherever it is in the bundle.
+    #[test]
+    fn a_second_way_that_expires_first_does_not_keep_the_trust() {
+        let (public, public_root) = root("Public Root");
+        let shared_key = KeyPair::generate_for(P384).unwrap();
+        let (shared, shared_authority) = issued("Shared", &shared_key, &public_root);
+        let old_key = KeyPair::generate_for(P256).unwrap();
+        let (old, old_authority) = issued("Old Authority", &old_key, &shared_authority);
+        let key = KeyPair::generate_for(P384).unwrap();
+        let (through_old, _) = issued("EX1", &key, &old_authority);
+        let (direct, ex1) = issued_until(after_the_date(-1), "EX1", &key, &shared_authority);
+        let leaf = site(&ex1);
+        let _root = testing::trust(&public);
+
+        let orders = [
+            [&leaf, &direct, &through_old, &old, &shared],
+            [&leaf, &through_old, &old, &shared, &direct],
+        ];
+        for bundle in orders {
+            let distrust = early_distrust(&bundle).expect("refused before it expires");
+            assert_eq!(distrust.authority, "Old Authority");
+        }
+        // Without the other way it expires, but no P-256 authority is to blame.
+        assert_eq!(early_distrust(&[&leaf, &direct, &shared]), None);
     }
 
     /// Certificates that signed each other lead nowhere, and end the search.
