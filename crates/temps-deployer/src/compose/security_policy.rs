@@ -1829,7 +1829,7 @@ impl ComposeExecutor {
         sockets
     }
 
-    pub(super) fn engine_sockets(
+    fn engine_sockets(
         home: Option<&Path>,
         runtime_dir: Option<&Path>,
         user_runtime_root: &Path,
