@@ -506,6 +506,16 @@ impl DeploymentService {
         Ok(container_infos)
     }
 
+    /// The caller of a request that was authenticated at `since`, as the same
+    /// credential would be authenticated now.
+    pub async fn refresh_caller(
+        &self,
+        caller: &temps_auth::AuthContext,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<temps_auth::AuthContext, temps_auth::CallerRefreshError> {
+        temps_auth::refresh_caller(self.db.as_ref(), caller, since).await
+    }
+
     /// Get detailed information about a specific container
     pub async fn get_container_detail(
         &self,

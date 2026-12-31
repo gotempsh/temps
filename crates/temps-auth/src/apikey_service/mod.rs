@@ -1522,14 +1522,7 @@ impl ApiKeyService {
             .await?
             .ok_or_else(|| ApiKeyServiceError::Unauthorized("Invalid API key".to_string()))?;
 
-        let scope = temps_authz::ApiKeyScope::from_ids(
-            api_key_model.project_id,
-            api_key_model.environment_id,
-        )
-        .map_err(|error| {
-            ApiKeyServiceError::Unauthorized(format!("API key {}: {error}", api_key_model.id))
-        })?;
-        if api_key.starts_with("tkp_") != scope.is_some()
+        if api_key.starts_with("tkp_") != api_key_model.project_id.is_some()
             || api_key.starts_with(AGENT_KEY_PREFIX) != api_key_model.bundle_id.is_some()
             || api_key_model.bundle_id.is_some()
                 != (api_key_model.role_type == Role::VaultLauncher.to_string())
@@ -1539,8 +1532,31 @@ impl ApiKeyService {
                 api_key_model.id
             )));
         }
+        let validated = Self::current_grant(self.db.as_ref(), &api_key_model, source).await?;
+        self.record_last_used(&api_key_model).await;
+        Ok(validated)
+    }
+
+    /// What the stored key `api_key_model` grants right now to a request from
+    /// `source`: refused once it expired, its scope or its owner is gone, or
+    /// `source` is outside its networks, and capped by its owner's role.
+    ///
+    /// The caller has established that the key is active and that it is this
+    /// key the request presented. Nothing is recorded as a use of the key.
+    pub(crate) async fn current_grant(
+        db: &sea_orm::DatabaseConnection,
+        api_key_model: &temps_entities::api_keys::Model,
+        source: Option<std::net::IpAddr>,
+    ) -> Result<ValidatedApiKey, ApiKeyServiceError> {
+        let scope = temps_authz::ApiKeyScope::from_ids(
+            api_key_model.project_id,
+            api_key_model.environment_id,
+        )
+        .map_err(|error| {
+            ApiKeyServiceError::Unauthorized(format!("API key {}: {error}", api_key_model.id))
+        })?;
         Self::validate_scope(
-            self.db.as_ref(),
+            db,
             &api_key_model.name,
             api_key_model.project_id,
             api_key_model.environment_id,
@@ -1576,7 +1592,7 @@ impl ApiKeyService {
         // Get user, excluding soft-deleted users
         let user = users::Entity::find_by_id(api_key_model.user_id)
             .filter(users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
+            .one(db)
             .await?
             .ok_or_else(|| ApiKeyServiceError::NotFound("User not found or deleted".to_string()))?;
 
@@ -1613,7 +1629,7 @@ impl ApiKeyService {
 
         // Bound the stored grant by what the owner holds now, not what they
         // held when the key was minted.
-        let owner_role = current_owner_role(self.db.as_ref(), user.id).await?;
+        let owner_role = current_owner_role(db, user.id).await?;
         let (role, permissions) = if role == Some(Role::VaultLauncher) {
             // Vault management is admin-only (ADR-103), so an agent key
             // speaks for its issuer only while that issuer is still an admin.
@@ -1628,7 +1644,6 @@ impl ApiKeyService {
             cap_api_key_grant(role, permissions, &owner_role)
         };
 
-        self.record_last_used(&api_key_model).await;
         let credential = api_key_model
             .bundle_id
             .as_ref()
@@ -1638,10 +1653,10 @@ impl ApiKeyService {
             user,
             role,
             permissions,
-            name: api_key_model.name,
+            name: api_key_model.name.clone(),
             id: api_key_model.id,
             scope,
-            bundle_id: api_key_model.bundle_id,
+            bundle_id: api_key_model.bundle_id.clone(),
             credential,
             source_ip: source,
         })

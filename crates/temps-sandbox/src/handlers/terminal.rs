@@ -188,9 +188,9 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(100);
 /// Authorization is evaluated once, at upgrade, and never revalidated — so a
 /// logout, an account deactivation, a password change with
 /// `revoke_other_sessions`, or a deleted API key leave this shell working.
-/// (The container-exec terminal has the same shape.) Bounding the session
-/// bounds that window: the client reconnects transparently and is
-/// re-authorized when it does.
+/// (The container-exec terminal checks its caller again while it is open, with
+/// `temps_auth::refresh_caller`.) Bounding the session bounds that window: the
+/// client reconnects transparently and is re-authorized when it does.
 const MAX_SESSION_DURATION: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// Longest accepted `tab` identifier, and the character set.

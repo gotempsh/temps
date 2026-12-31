@@ -290,6 +290,60 @@ pub(crate) fn stored_session_token(presented: &str) -> String {
     temps_core::crypto::sha256_hex(presented)
 }
 
+/// The one place a session is verified, whatever names it.
+pub(crate) async fn verify_session_on(
+    db: &DatabaseConnection,
+    which: sea_orm::sea_query::SimpleExpr,
+    usage: SessionUse,
+) -> Result<VerifiedSession, AuthError> {
+    let session = temps_entities::sessions::Entity::find()
+        .filter(which)
+        .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+        // A first-factor-only MFA challenge row must never authenticate a
+        // real request. Only `verify_mfa_challenge` may consume those.
+        .filter(temps_entities::sessions::Column::MfaPending.eq(false))
+        .one(db)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Session not found or expired".to_string()))?;
+
+    let user = temps_entities::users::Entity::find_by_id(session.user_id)
+        .filter(temps_entities::users::Column::DeletedAt.is_null())
+        .one(db)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("User not found or deleted".to_string()))?;
+
+    // Checked here because every way of using a session comes through
+    // here.
+    let rules = session_rules_on(db).await?;
+    // A session without a second factor ends when everybody needs one:
+    // its owner signs in again and sets one up.
+    if !user.mfa_enabled && rules.second_factor_for_everybody {
+        return Err(AuthError::MfaEnrolmentRequired { user_id: user.id });
+    }
+    let now = Utc::now();
+    let idle = rules
+        .idle_limit()
+        .is_some_and(|limit| session.last_seen_at <= now - limit);
+    let session = if idle {
+        session_idle::end_if_idle(db, session.id, now)
+            .await?
+            .ok_or(AuthError::SessionIdle {
+                session_id: session.id,
+                user_id: user.id,
+            })?
+    } else {
+        session
+    };
+    if usage == SessionUse::Person {
+        session_idle::note_use(db, &session, now).await;
+    }
+
+    Ok(VerifiedSession {
+        user,
+        session_id: session.id,
+    })
+}
+
 pub struct AuthService {
     db: Arc<DatabaseConnection>,
     email_service: AuthEmailService,
@@ -438,8 +492,12 @@ impl AuthService {
         session_id: i32,
         usage: SessionUse,
     ) -> Result<VerifiedSession, AuthError> {
-        self.verify_session_where(temps_entities::sessions::Column::Id.eq(session_id), usage)
-            .await
+        verify_session_on(
+            self.db.as_ref(),
+            temps_entities::sessions::Column::Id.eq(session_id),
+            usage,
+        )
+        .await
     }
 
     async fn verify_session_where(
@@ -447,52 +505,7 @@ impl AuthService {
         which: sea_orm::sea_query::SimpleExpr,
         usage: SessionUse,
     ) -> Result<VerifiedSession, AuthError> {
-        let session = temps_entities::sessions::Entity::find()
-            .filter(which)
-            .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
-            // A first-factor-only MFA challenge row must never authenticate a
-            // real request. Only `verify_mfa_challenge` may consume those.
-            .filter(temps_entities::sessions::Column::MfaPending.eq(false))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| AuthError::NotFound("Session not found or expired".to_string()))?;
-
-        let user = temps_entities::users::Entity::find_by_id(session.user_id)
-            .filter(temps_entities::users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| AuthError::NotFound("User not found or deleted".to_string()))?;
-
-        // Checked here because every way of using a session comes through
-        // here.
-        let rules = session_rules_on(self.db.as_ref()).await?;
-        // A session without a second factor ends when everybody needs one:
-        // its owner signs in again and sets one up.
-        if !user.mfa_enabled && rules.second_factor_for_everybody {
-            return Err(AuthError::MfaEnrolmentRequired { user_id: user.id });
-        }
-        let now = Utc::now();
-        let idle = rules
-            .idle_limit()
-            .is_some_and(|limit| session.last_seen_at <= now - limit);
-        let session = if idle {
-            session_idle::end_if_idle(self.db.as_ref(), session.id, now)
-                .await?
-                .ok_or(AuthError::SessionIdle {
-                    session_id: session.id,
-                    user_id: user.id,
-                })?
-        } else {
-            session
-        };
-        if usage == SessionUse::Person {
-            session_idle::note_use(self.db.as_ref(), &session, now).await;
-        }
-
-        Ok(VerifiedSession {
-            user,
-            session_id: session.id,
-        })
+        verify_session_on(self.db.as_ref(), which, usage).await
     }
 
     fn generate_session_token(&self) -> String {

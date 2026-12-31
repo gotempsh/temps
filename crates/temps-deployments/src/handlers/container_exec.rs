@@ -27,9 +27,10 @@ use utoipa::ToSchema;
 
 use super::audit::{ContainerAccessAudit, ContainerAccessKind};
 use super::types::AppState;
-use crate::services::{ContainerExecResult, TerminalSession};
+use crate::services::{ContainerExecResult, DeploymentError, TerminalSession};
 
 mod access_record;
+mod terminal_access;
 pub(super) mod terminal_capability;
 
 /// Container exec and terminal, and whether this server refuses them.
@@ -54,15 +55,27 @@ pub(super) fn routes() -> axum::Router<Arc<AppState>> {
         )
 }
 
-/// Check that this caller may use the container `record` is about, and name
-/// the container found in `record`.
+/// A container as a request names it.
+#[derive(Clone)]
+struct RequestedContainer {
+    project_id: i32,
+    environment_id: i32,
+    container_id: String,
+}
+
+/// Check that this caller may use the container `requested`. `found` is told
+/// which one that is as soon as it is known, before the checks about it.
 async fn verify_container_exec_access(
     state: &AppState,
     auth: &temps_auth::AuthContext,
-    container_id: String,
-    record: &mut ContainerAccessAudit,
+    requested: RequestedContainer,
+    found: impl FnOnce(&temps_entities::deployment_containers::Model),
 ) -> Result<temps_entities::deployment_containers::Model, Problem> {
-    let (project_id, environment_id) = (record.project_id, record.environment_id);
+    let RequestedContainer {
+        project_id,
+        environment_id,
+        container_id,
+    } = requested;
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
@@ -83,15 +96,16 @@ async fn verify_container_exec_access(
         .deployment_service
         .get_container_detail(project_id, environment_id, container_id.clone())
         .await
-        .map_err(|_| {
-            problemdetails::new(StatusCode::NOT_FOUND)
+        .map_err(|error| match error {
+            DeploymentError::NotFound(_) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Container Not Found")
                 .with_detail(format!(
                     "Container {} not found in project {} environment {}",
                     container_id, project_id, environment_id
-                ))
+                )),
+            error => Problem::from(error),
         })?;
-    record.found(&container_record);
+    found(&container_record);
 
     // ADR 045, before the caller-supplied container id touches any Docker
     // daemon: a running container of a project this control plane declares
@@ -148,13 +162,14 @@ async fn verify_container_exec_access(
         .deployment_service
         .is_container_exec_enabled(project_id, environment_id)
         .await
-        .map_err(|_| {
-            problemdetails::new(StatusCode::NOT_FOUND)
+        .map_err(|error| match error {
+            DeploymentError::NotFound(_) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Environment Not Found")
                 .with_detail(format!(
                     "Environment {} was not found in project {}",
                     environment_id, project_id
-                ))
+                )),
+            error => Problem::from(error),
         })?;
 
     if !exec_enabled {
@@ -264,7 +279,13 @@ async fn run_command(
             .with_title("Invalid Command")
             .with_detail("Command cannot be empty"));
     }
-    let container = verify_container_exec_access(state, auth, container_id, record).await?;
+    let requested = RequestedContainer {
+        project_id: record.project_id,
+        environment_id: record.environment_id,
+        container_id,
+    };
+    let container =
+        verify_container_exec_access(state, auth, requested, |found| record.found(found)).await?;
     let operations = state
         .deployment_service
         .container_exec_operations(container.node_id)
@@ -287,7 +308,13 @@ async fn open_terminal(
     container_id: String,
     record: &mut ContainerAccessAudit,
 ) -> Result<TerminalSession, Problem> {
-    let container = verify_container_exec_access(state, auth, container_id, record).await?;
+    let requested = RequestedContainer {
+        project_id: record.project_id,
+        environment_id: record.environment_id,
+        container_id,
+    };
+    let container =
+        verify_container_exec_access(state, auth, requested, |found| record.found(found)).await?;
     let operations = state
         .deployment_service
         .container_exec_operations(container.node_id)
@@ -418,6 +445,7 @@ pub async fn container_terminal(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Problem> {
+    let authenticated_at = chrono::Utc::now();
     // Checked before any work; a refusal is recorded below like any other.
     let origin = validate_websocket_origin(&headers);
     permission_guard!(auth, ContainersExec);
@@ -430,6 +458,16 @@ pub async fn container_terminal(
         environment_id,
         &container_id,
     );
+    let access = terminal_access::TerminalAccess {
+        state: state.clone(),
+        caller: auth.clone(),
+        authenticated_at,
+        requested: RequestedContainer {
+            project_id,
+            environment_id,
+            container_id: container_id.clone(),
+        },
+    };
     // Before the upgrade: a worker whose own host policy denies
     // `container_exec` (ADR-135), or one that cannot be reached, is answered
     // with a typed error instead of a WebSocket that opens and closes. On a
@@ -457,7 +495,7 @@ pub async fn container_terminal(
     )
     .await?;
 
-    Ok(ws.on_upgrade(move |socket| terminal.serve(socket)))
+    Ok(ws.on_upgrade(move |socket| terminal.serve(socket, access.ended())))
 }
 
 #[cfg(test)]
@@ -465,6 +503,9 @@ mod audit_tests;
 
 #[cfg(test)]
 mod availability_tests;
+
+#[cfg(test)]
+mod terminal_access_tests;
 
 #[cfg(test)]
 mod terminal_capability_tests;

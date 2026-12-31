@@ -12,6 +12,7 @@ use axum::extract::ws::{Message, WebSocket};
 use bollard::exec::StartExecResults;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
+use std::future::Future;
 use std::sync::Arc;
 use temps_core::{HandoffGates, ReleaseHold};
 use temps_docker_util::terminal_session;
@@ -82,18 +83,18 @@ struct LocalTerminal {
     input: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
 }
 
-/// A shell in a container, hung up when this is dropped. Docker leaves it
-/// running when its client goes away, and the client can go before its terminal
-/// is served: while the terminal opens, or during the WebSocket upgrade.
+/// A shell in a container. It is hung up when this is dropped or when this
+/// process is about to exit, whichever comes first: Docker leaves it running
+/// when its client goes away, and either can happen before the terminal is
+/// served, while it opens or during the WebSocket upgrade.
 struct LocalShell {
     docker: Arc<bollard::Docker>,
     container_id: String,
     exec_id: String,
-    session_id: String,
     /// Ends the terminal when this process is about to exit.
     exit: HandoffGates,
-    /// Makes that exit wait until the shell is hung up.
-    holds: Option<[ReleaseHold; 2]>,
+    /// Dropped with the shell, which tells the task that hangs it up.
+    _open: tokio::sync::oneshot::Sender<std::convert::Infallible>,
 }
 
 /// What an exit that waits for a terminal says it is waiting for.
@@ -107,19 +108,42 @@ async fn exiting(exit: &HandoffGates) {
     }
 }
 
-impl Drop for LocalShell {
-    fn drop(&mut self) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            warn!(container_id = %self.container_id, exec_id = %self.exec_id, "No runtime to hang up a closed terminal; its shell may still be running");
-            return;
+/// Keeps this process from exiting before a shell it starts is hung up, or
+/// `None` once it has begun to: an exit that found nothing to wait for may be
+/// over at any moment.
+fn hold_exit(exit: &HandoffGates) -> Option<[ReleaseHold; 2]> {
+    let holds = [
+        exit.stop.hold(TERMINAL_HOLD),
+        exit.drain.hold(TERMINAL_HOLD),
+    ];
+    // Held first: an exit that begins after this look waits for the hold.
+    let exiting = exit.stop.is_fired() || exit.drain.is_fired();
+    (!exiting).then_some(holds)
+}
+
+impl LocalShell {
+    fn new(
+        docker: Arc<bollard::Docker>,
+        container_id: String,
+        exec_id: String,
+        session_id: String,
+        exit: HandoffGates,
+        holds: [ReleaseHold; 2],
+    ) -> Self {
+        let (open, closed) = tokio::sync::oneshot::channel();
+        let shell = Self {
+            docker: docker.clone(),
+            container_id: container_id.clone(),
+            exec_id: exec_id.clone(),
+            exit: exit.clone(),
+            _open: open,
         };
-        let docker = self.docker.clone();
-        let container_id = std::mem::take(&mut self.container_id);
-        let exec_id = std::mem::take(&mut self.exec_id);
-        let session_id = std::mem::take(&mut self.session_id);
-        let holds = self.holds.take();
-        runtime.spawn(async move {
+        tokio::spawn(async move {
             let _holds = holds;
+            tokio::select! {
+                _ = closed => {}
+                () = exiting(&exit) => {}
+            }
             match terminal_session::hang_up(&docker, &container_id, &exec_id, &session_id).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -130,6 +154,7 @@ impl Drop for LocalShell {
                 }
             }
         });
+        shell
     }
 }
 
@@ -137,11 +162,16 @@ type AgentTerminalStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl TerminalSession {
-    /// Relay between `socket` and the container until either side ends.
-    pub async fn serve(self, socket: WebSocket) {
+    /// Relay between `socket` and the container until either side ends, or
+    /// until `access_ended` resolves with why the caller may not go on.
+    pub async fn serve(self, socket: WebSocket, access_ended: impl Future<Output = String>) {
         match self.0 {
-            TerminalBackend::Local(terminal) => serve_local_terminal(socket, *terminal).await,
-            TerminalBackend::Remote(agent) => relay_remote_terminal(socket, *agent).await,
+            TerminalBackend::Local(terminal) => {
+                serve_local_terminal(socket, *terminal, access_ended).await;
+            }
+            TerminalBackend::Remote(agent) => {
+                relay_remote_terminal(socket, *agent, access_ended).await;
+            }
         }
     }
 }
@@ -313,6 +343,13 @@ impl ContainerOperations for LocalContainerOperations {
         &self,
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
+        let holds = hold_exit(&self.exit).ok_or_else(|| {
+            Self::operation_error(
+                &container_id,
+                "terminal creation",
+                "the server is stopping; try again once it is back",
+            )
+        })?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let exec = self
             .docker
@@ -323,17 +360,14 @@ impl ContainerOperations for LocalContainerOperations {
                 Self::operation_error(&container_id, "terminal creation", error)
             })?;
         // From here on, however this ends, the shell ends with it.
-        let shell = LocalShell {
-            docker: self.docker.clone(),
-            container_id: container_id.clone(),
-            exec_id: exec.id,
+        let shell = LocalShell::new(
+            self.docker.clone(),
+            container_id.clone(),
+            exec.id,
             session_id,
-            exit: self.exit.clone(),
-            holds: Some([
-                self.exit.stop.hold(TERMINAL_HOLD),
-                self.exit.drain.hold(TERMINAL_HOLD),
-            ]),
-        };
+            self.exit.clone(),
+            holds,
+        );
         let started = self
             .docker
             .start_exec(
@@ -713,38 +747,53 @@ async fn connect_agent_terminal(
     Ok(agent_stream)
 }
 
-async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTerminalStream) {
+/// How long the far ends of a terminal get to take what closes it.
+const TERMINAL_FAREWELL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The last message of a terminal that is closed for `reason`.
+fn terminal_closed(reason: &str) -> Message {
+    let event = serde_json::json!({ "type": "error", "message": reason });
+    Message::Text(event.to_string().into())
+}
+
+/// The reason sent through `told`, and nothing else: a terminal that ends in
+/// any other way drops the sender.
+async fn told_reason(told: tokio::sync::oneshot::Receiver<String>) -> String {
+    match told.await {
+        Ok(reason) => reason,
+        Err(_) => std::future::pending().await,
+    }
+}
+
+async fn relay_remote_terminal(
+    browser_socket: WebSocket,
+    agent_stream: AgentTerminalStream,
+    access_ended: impl Future<Output = String>,
+) {
     use tokio_tungstenite::tungstenite::protocol::Message as AgentMessage;
 
     let (mut agent_tx, mut agent_rx) = agent_stream.split();
     let (mut browser_tx, mut browser_rx) = browser_socket.split();
-    let browser_to_agent = tokio::spawn(async move {
-        while let Some(Ok(message)) = browser_rx.next().await {
-            let message = match message {
-                Message::Binary(value) => AgentMessage::Binary(value),
-                Message::Text(value) => AgentMessage::Text(value.to_string().into()),
-                Message::Close(_) => AgentMessage::Close(None),
-                Message::Ping(value) => AgentMessage::Ping(value),
-                Message::Pong(value) => AgentMessage::Pong(value),
-            };
-            if agent_tx.send(message).await.is_err() {
-                break;
-            }
-        }
-        let _ = agent_tx.close().await;
-    });
-    let agent_to_browser = tokio::spawn(async move {
-        while let Some(Ok(message)) = agent_rx.next().await {
-            let message = match message {
-                AgentMessage::Binary(value) => Message::Binary(value.to_vec().into()),
-                AgentMessage::Text(value) => Message::Text(value.to_string().into()),
-                AgentMessage::Close(_) => {
-                    let _ = browser_tx.close().await;
-                    return;
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let mut to_browser = tokio::spawn(async move {
+        let told = told_reason(told);
+        tokio::pin!(told);
+        loop {
+            let message = tokio::select! {
+                biased;
+                reason = &mut told => {
+                    let _ = browser_tx.send(terminal_closed(&reason)).await;
+                    break;
                 }
-                AgentMessage::Ping(value) => Message::Ping(value.to_vec().into()),
-                AgentMessage::Pong(value) => Message::Pong(value.to_vec().into()),
-                AgentMessage::Frame(_) => continue,
+                message = agent_rx.next() => message,
+            };
+            let message = match message {
+                Some(Ok(AgentMessage::Binary(value))) => Message::Binary(value.to_vec().into()),
+                Some(Ok(AgentMessage::Text(value))) => Message::Text(value.to_string().into()),
+                Some(Ok(AgentMessage::Ping(value))) => Message::Ping(value.to_vec().into()),
+                Some(Ok(AgentMessage::Pong(value))) => Message::Pong(value.to_vec().into()),
+                Some(Ok(AgentMessage::Frame(_))) => continue,
+                Some(Ok(AgentMessage::Close(_)) | Err(_)) | None => break,
             };
             if browser_tx.send(message).await.is_err() {
                 break;
@@ -752,13 +801,47 @@ async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTer
         }
         let _ = browser_tx.close().await;
     });
+    let to_agent = async {
+        while let Some(Ok(message)) = browser_rx.next().await {
+            let message = match message {
+                Message::Binary(value) => AgentMessage::Binary(value),
+                Message::Text(value) => AgentMessage::Text(value.to_string().into()),
+                Message::Close(_) => break,
+                Message::Ping(value) => AgentMessage::Ping(value),
+                Message::Pong(value) => AgentMessage::Pong(value),
+            };
+            if agent_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
     tokio::select! {
-        _ = browser_to_agent => {}
-        _ = agent_to_browser => {}
+        () = to_agent => {}
+        _ = &mut to_browser => {}
+        reason = access_ended => {
+            let _ = tell.send(reason);
+        }
     }
+    // The worker hangs the shell up once its connection closes. What the
+    // browser still sends is read and dropped, or closing its connection would
+    // discard the messages it has not taken yet.
+    let _ = tokio::time::timeout(TERMINAL_FAREWELL, async {
+        tokio::join!(agent_tx.close(), async {
+            if !to_browser.is_finished() {
+                let _ = (&mut to_browser).await;
+            }
+            while let Some(Ok(_)) = browser_rx.next().await {}
+        })
+    })
+    .await;
+    to_browser.abort();
 }
 
-async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
+async fn serve_local_terminal(
+    socket: WebSocket,
+    terminal: LocalTerminal,
+    access_ended: impl Future<Output = String>,
+) {
     let LocalTerminal {
         shell,
         output: mut docker_output,
@@ -776,8 +859,25 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let output_exec_id = exec_id.clone();
     let output_docker = docker.clone();
-    let output_task = tokio::spawn(async move {
-        while let Some(Ok(message)) = docker_output.next().await {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let mut output_task = tokio::spawn(async move {
+        let told = told_reason(told);
+        tokio::pin!(told);
+        let last = loop {
+            let message = tokio::select! {
+                biased;
+                reason = &mut told => break terminal_closed(&reason),
+                message = docker_output.next() => message,
+            };
+            let Some(Ok(message)) = message else {
+                let exit_code = output_docker
+                    .inspect_exec(&output_exec_id)
+                    .await
+                    .ok()
+                    .and_then(|inspection| inspection.exit_code)
+                    .unwrap_or(-1);
+                break Message::Text(format!(r#"{{"type":"exit","code":{exit_code}}}"#).into());
+            };
             let bytes: Bytes = match message {
                 bollard::container::LogOutput::StdOut { message }
                 | bollard::container::LogOutput::StdErr { message }
@@ -789,20 +889,10 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
                 .await
                 .is_err()
             {
-                break;
+                return;
             }
-        }
-        let exit_code = output_docker
-            .inspect_exec(&output_exec_id)
-            .await
-            .ok()
-            .and_then(|inspection| inspection.exit_code)
-            .unwrap_or(-1);
-        let _ = ws_sender
-            .send(Message::Text(
-                format!(r#"{{"type":"exit","code":{exit_code}}}"#).into(),
-            ))
-            .await;
+        };
+        let _ = ws_sender.send(last).await;
         let _ = ws_sender.close().await;
     });
 
@@ -859,14 +949,27 @@ async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
             }
         }
     };
-    tokio::select! {
-        () = relay_input => {}
+    let closed_because = tokio::select! {
+        () = relay_input => None,
+        reason = access_ended => Some(reason),
         () = exiting(exit) => {
-            info!(container_id = %container_id, "Closing a terminal because this process is stopping");
+            Some("The server is stopping. Open a new terminal once it is back.".to_string())
         }
+    };
+    info!(container_id = %container_id, reason = ?closed_because, "Terminal session ended");
+    if let Some(reason) = closed_because {
+        // Told before the shell ends, or its exit would be the reason given.
+        let _ = tell.send(reason);
+        drop(shell);
+        // What the browser still sends is read and dropped, or closing its
+        // connection would discard the reason before it is taken.
+        let _ = tokio::time::timeout(TERMINAL_FAREWELL, async {
+            let _ = (&mut output_task).await;
+            while let Some(Ok(_)) = ws_receiver.next().await {}
+        })
+        .await;
     }
     output_task.abort();
-    info!(container_id = %container_id, "Terminal session ended");
 }
 
 #[derive(serde::Deserialize)]
@@ -924,17 +1027,20 @@ mod tests {
             .exit_code
     }
 
-    /// A browser with a terminal open, its shell showing a prompt.
+    /// A browser with a terminal open, its shell showing a prompt. Its access
+    /// ends when `access_ended` says so.
     async fn open_in_browser(
         terminal: TerminalSession,
+        access_ended: impl Future<Output = String> + Send + 'static,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
-        let terminal = Arc::new(std::sync::Mutex::new(Some(terminal)));
+        let terminal = Arc::new(std::sync::Mutex::new(Some((terminal, access_ended))));
         let app = axum::Router::new().route(
             "/",
             axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
-                let terminal = terminal.lock().expect("lock").take().expect("one browser");
-                ws.on_upgrade(move |socket| terminal.serve(socket))
+                let (terminal, access_ended) =
+                    terminal.lock().expect("lock").take().expect("one browser");
+                ws.on_upgrade(move |socket| terminal.serve(socket, access_ended))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -945,9 +1051,17 @@ mod tests {
         let (mut browser, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
             .await
             .expect("connect");
-        tokio::time::timeout(std::time::Duration::from_secs(10), browser.next())
+        // Bytes: a shell that is already over is told in text.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), browser.next())
             .await
             .expect("the shell prints a prompt");
+        assert!(
+            matches!(
+                first,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))
+            ),
+            "{first:?}"
+        );
         browser
     }
 
@@ -991,10 +1105,13 @@ mod tests {
             let gates = HandoffGates::standalone();
             let operations = local_operations(docker.as_ref().clone()).with_exit(gates.clone());
             let (open, open_exec) = open_local_terminal(&operations, container.id()).await;
-            let _browser = open_in_browser(open).await;
+            let mut browser = open_in_browser(open, std::future::pending()).await;
+            // Open and never served, as while its audit record is written.
+            let (_unserved, unserved_exec) = open_local_terminal(&operations, container.id()).await;
             // Closed a moment earlier, its hang-up still under way.
             let (closed, closed_exec) = open_local_terminal(&operations, container.id()).await;
             drop(closed);
+            assert_eq!(exit_code(&docker, &open_exec).await, None, "{exit}");
 
             let outstanding = signal(&gates).release(EXIT_WAITS).await;
 
@@ -1007,7 +1124,70 @@ mod tests {
                 exit_code(&docker, &closed_exec).await.is_some(),
                 "{exit}: a hang-up under way must finish"
             );
+            assert!(
+                exit_code(&docker, &unserved_exec).await.is_some(),
+                "{exit}: a shell must not have to be served to be ended"
+            );
+            assert!(last_text(&mut browser).await.contains("server is stopping"));
+
+            // Nothing waits for it any more, so nothing new is started.
+            let Err(error) = operations.open_terminal(container.id().to_string()).await else {
+                panic!("{exit}: a shell was started during the exit");
+            };
+            assert!(error.to_string().contains("stopping"), "{error}");
         }
+    }
+
+    /// The last text a terminal sent before its connection was closed.
+    async fn last_text(
+        browser: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> String {
+        let mut last = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(Ok(message)) = browser.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    last = text.to_string();
+                }
+            }
+        })
+        .await
+        .expect("the terminal is closed");
+        last
+    }
+
+    /// Whoever loses access is told so and loses the shell with it, however
+    /// their client behaves.
+    #[tokio::test]
+    async fn a_local_terminal_ends_with_its_caller_s_access() {
+        let Some((docker, container)) = sleeping_container().await else {
+            return;
+        };
+        let operations = local_operations(docker.as_ref().clone());
+        let (terminal, exec_id) = open_local_terminal(&operations, container.id()).await;
+        let (revoke, revoked) = tokio::sync::oneshot::channel::<String>();
+        let mut browser =
+            open_in_browser(terminal, async { revoked.await.expect("a reason") }).await;
+        assert_eq!(exit_code(&docker, &exec_id).await, None);
+
+        revoke
+            .send("Exec was turned off.".to_string())
+            .expect("revoke");
+
+        let event: serde_json::Value =
+            serde_json::from_str(&last_text(&mut browser).await).expect("an event");
+        assert_eq!(event["type"], "error", "{event}");
+        assert_eq!(event["message"], "Exec was turned off.", "{event}");
+        let mut ended = false;
+        for _ in 0..50 {
+            ended = exit_code(&docker, &exec_id).await.is_some();
+            if ended {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(ended, "the shell must end with the caller's access");
     }
 
     /// Docker keeps an exec running when its client goes away, so a closed
@@ -1019,7 +1199,7 @@ mod tests {
         };
         let operations = local_operations(docker.as_ref().clone());
         let (terminal, _) = open_local_terminal(&operations, container.id()).await;
-        let mut browser = open_in_browser(terminal).await;
+        let mut browser = open_in_browser(terminal, std::future::pending()).await;
         browser
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 // By path: busybox runs a bare `sleep` inside the shell.
