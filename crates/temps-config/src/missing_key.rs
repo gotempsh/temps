@@ -76,6 +76,7 @@ const ENCRYPTED: &[(&str, &str, Sealed)] = &[
         "sealed_details_encrypted",
         Sealed::Whole,
     ),
+    ("audit_chain_state", "signing_key_encrypted", Sealed::Whole),
     ("ci_build_executor", "config_encrypted", Sealed::Whole),
     ("ci_builds", "executor_encrypted", Sealed::Whole),
     ("ci_builds", "spec_encrypted", Sealed::Whole),

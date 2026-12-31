@@ -122,6 +122,11 @@ test('refresh failure preserves cached audit rows', () => {
 test('successful empty query offers recovery', () => {
   expect(renderPage()).toContain('No audit logs in this selection')
 })
+test('administrators can verify and export the log', () => {
+  const markup = renderPage()
+  expect(markup).toContain('Verify log')
+  expect(markup).toContain('/audit/logs/export')
+})
 test('invalid URL pages normalize to the first page', () => {
   expect(renderPage({ page: '-2' })).toContain(
     'No audit logs in this selection'
@@ -131,6 +136,7 @@ test('non-admin users cannot render audit content', () => {
   const markup = renderPage({ role: 'viewer', cached: true })
   expect(markup).not.toContain('Logged in successfully')
   expect(markup).not.toContain('Audit log filters')
+  expect(markup).not.toContain('Verify log')
 })
 
 test('resource scope reaches every audit page and can be explicitly removed', async () => {

@@ -58,6 +58,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         &["analytics_identity_salts.salt"],
     ),
     (
+        "temps-audit/src/chain/sealer.rs",
+        &["audit_chain_state.signing_key_encrypted"],
+    ),
+    (
         "temps-auth/src/approvals/service/mod.rs",
         &[
             "approval_requests.request_body_encrypted",
@@ -679,6 +683,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "installation_key_is_recorded(",
     ),
     (
+        "temps-audit/src/chain/sealer.rs",
+        "installation_key_is_doubted(",
+    ),
+    (
         "temps-auth/src/mfa_guard.rs",
         "installation_key_is_recorded(",
     ),
@@ -747,6 +755,7 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-ai-chat/src/sensitive.rs", 1),
     ("temps-ai-gateway/src/services/provider_key_service.rs", 3),
     ("temps-analytics/src/cookieless.rs", 1),
+    ("temps-audit/src/chain/sealer.rs", 1),
     ("temps-auth/src/approvals/service/mod.rs", 2),
     ("temps-auth/src/cli_device_handler.rs", 1),
     ("temps-auth/src/mfa_guard.rs", 1),
