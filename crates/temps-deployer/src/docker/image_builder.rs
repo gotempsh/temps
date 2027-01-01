@@ -6,6 +6,7 @@
 
 use super::build_limits::describe_build_memory_request;
 use super::guards::{combine_extraction_and_cleanup, DockerContainerCleanupGuard};
+use super::podman_build::{ContextFile, PodmanBuild};
 use super::static_archive::{
     static_archive_root, unpack_static_archive_stream, MAX_STATIC_ARCHIVE_STREAM_BYTES,
 };
@@ -349,11 +350,13 @@ impl DockerRuntime {
 
     /// The build context as a tar, in a file without a name: the kernel frees
     /// its space when the last descriptor closes, even if this process is
-    /// killed. Positioned at its start.
+    /// killed. Positioned at its start. `extra` files are added last, so one
+    /// with the name of a file in the context replaces it.
     pub(super) async fn write_tar_context_file(
         &self,
         context_path: PathBuf,
         dockerfile_path: Option<PathBuf>,
+        extra: Vec<ContextFile>,
     ) -> Result<std::fs::File, BuilderError> {
         let scratch_dir = self.scratch_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -365,6 +368,14 @@ impl DockerRuntime {
             let filter = crate::remote::load_context_filter(&context_path, dockerfile)?;
             let mut archive = tar::Builder::new(file);
             append_local_build_context(&mut archive, &context_path, Path::new(""), &filter)?;
+            for file in extra {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(file.contents.len() as u64);
+                header.set_mode(file.mode);
+                archive
+                    .append_data(&mut header, file.path, file.contents.as_slice())
+                    .map_err(BuilderError::IoError)?;
+            }
             let mut file = archive.into_inner().map_err(BuilderError::IoError)?;
             std::io::Seek::rewind(&mut file).map_err(BuilderError::IoError)?;
             Ok::<_, BuilderError>(file)
@@ -459,7 +470,11 @@ impl DockerRuntime {
         let api = BuildApi::of(&docker).await;
         // Worker nodes and CI runners do not probe the engine at startup and
         // assume BuildKit, which Podman does not have.
-        let use_buildkit = self.use_buildkit && api != BuildApi::Podman;
+        let podman = match api {
+            BuildApi::Podman { major } => Some(PodmanBuild::new(&request, major)?),
+            BuildApi::Docker | BuildApi::Kiri => None,
+        };
+        let use_buildkit = self.use_buildkit && podman.is_none();
         info!(
             "Building image {} (BuildKit: {})",
             request.image_name,
@@ -498,7 +513,7 @@ impl DockerRuntime {
             request.image_name, request.context_path
         );
 
-        if !request.build_secrets.is_empty() {
+        if podman.is_none() && !request.build_secrets.is_empty() {
             return self
                 .build_image_with_secret_mounts(
                     request,
@@ -570,7 +585,7 @@ impl DockerRuntime {
 
         self.run_docker_build(
             build_options,
-            use_buildkit,
+            podman,
             &request,
             &output_secrets,
             log_callback,
@@ -1101,7 +1116,9 @@ enum BuildApi {
     /// Refuses `version=2` and runs a `version=1` request in BuildKit.
     Kiri,
     /// Builds without BuildKit and reads `extrahosts` as a JSON array.
-    Podman,
+    Podman {
+        major: u32,
+    },
 }
 
 impl BuildApi {
@@ -1115,11 +1132,15 @@ impl BuildApi {
                 return Self::Docker;
             }
         };
-        let named = |name: &str| components.iter().any(|component| component.name == name);
-        if named("Kiri") {
+        let named = |name: &str| components.iter().find(|component| component.name == name);
+        if named("Kiri").is_some() {
             Self::Kiri
-        } else if named("Podman Engine") {
-            Self::Podman
+        } else if let Some(podman) = named("Podman Engine") {
+            let major = podman.version.split('.').next().unwrap_or_default();
+            Self::Podman {
+                // One that cannot be read is treated as too old.
+                major: major.parse().unwrap_or_default(),
+            }
         } else {
             Self::Docker
         }
@@ -1128,7 +1149,7 @@ impl BuildApi {
     fn extra_hosts(self) -> String {
         match self {
             Self::Docker | Self::Kiri => BUILD_EXTRA_HOSTS.to_string(),
-            Self::Podman => format!("[\"{BUILD_EXTRA_HOSTS}\"]"),
+            Self::Podman { .. } => format!("[\"{BUILD_EXTRA_HOSTS}\"]"),
         }
     }
 }

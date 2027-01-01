@@ -11,6 +11,7 @@ mod autopack_poetry;
 mod autopack_preset;
 pub mod build_secrets;
 mod build_system;
+pub mod cache_mounts;
 mod compiled_workspace;
 pub mod compose_check;
 pub mod compose_security;
