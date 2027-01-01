@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 const css = readFileSync(path.resolve(import.meta.dir, 'globals.css'), 'utf8')
@@ -18,4 +18,137 @@ test('native controls follow the active console theme, not the OS', () => {
   expect(ruleBody('\\.dark')).toContain('color-scheme: dark;')
   // Equal specificity: `.dark` must come later to win on <html class="dark">.
   expect(css.indexOf('\n.dark {')).toBeGreaterThan(css.indexOf('\n:root {'))
+})
+
+const webRoot = path.resolve(import.meta.dir, '..')
+const withoutComments = (source: string) =>
+  source.replace(/\/\*[\s\S]*?\*\//g, '')
+const isAnotherHost = (target: string) =>
+  /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(target)
+const importsOf = (source: string) =>
+  [
+    ...withoutComments(source).matchAll(
+      /@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)/g
+    ),
+  ].map((match) => match[1])
+
+/** Stylesheets written in this repository: the console's and its packages'. */
+const authoredStylesheets = (dir: string): string[] =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const file = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      return ['node_modules', 'dist'].includes(entry.name)
+        ? []
+        : authoredStylesheets(file)
+    }
+    return entry.name.endsWith('.css') ? [file] : []
+  })
+
+/** `globals.css` and every local stylesheet it pulls in, as the bundler sees them. */
+const consoleStylesheets = (
+  file = path.resolve(import.meta.dir, 'globals.css'),
+  seen = new Map<string, string>()
+) => {
+  if (seen.has(file)) return seen
+  const source = readFileSync(file, 'utf8')
+  seen.set(file, source)
+  for (const target of importsOf(source)) {
+    if (target.startsWith('.')) {
+      consoleStylesheets(path.resolve(path.dirname(file), target), seen)
+    }
+  }
+  return seen
+}
+
+const fontFaces = () =>
+  [...consoleStylesheets()].flatMap(([file, source]) =>
+    [...withoutComments(source).matchAll(/@font-face\s*\{([^}]*)\}/g)].map(
+      (match) => ({
+        file,
+        body: match[1],
+        family: match[1].match(/font-family:\s*['"]?([^'";]+)/)?.[1].trim(),
+        sources: [...match[1].matchAll(/url\(\s*['"]?([^'")]+)/g)].map(
+          (url) => url[1]
+        ),
+      })
+    )
+  )
+
+// A stylesheet `@import` (or `<link>`) blocks the first paint until its host
+// answers or the connection fails. On a server whose network drops outbound
+// traffic that was a blank console for more than a minute.
+test('no stylesheet is loaded from another host', () => {
+  const offenders = [
+    ...authoredStylesheets(path.join(webRoot, 'src')),
+    ...authoredStylesheets(path.join(webRoot, 'packages')),
+  ].flatMap((file) =>
+    importsOf(readFileSync(file, 'utf8'))
+      .filter(isAnotherHost)
+      .map((target) => `${path.relative(webRoot, file)}: @import ${target}`)
+  )
+  expect(offenders).toEqual([])
+
+  const shell = readFileSync(path.join(webRoot, 'index.html'), 'utf8')
+  const links = [...shell.matchAll(/<link\b[^>]*>/gi)].map((match) => match[0])
+  expect(
+    links.filter((link) =>
+      isAnotherHost(link.match(/href=["']?([^"'\s>]+)/i)?.[1] ?? '')
+    )
+  ).toEqual([])
+})
+
+test('the console serves the typefaces its tokens name', () => {
+  const faces = fontFaces()
+  const firstFamily = (token: string) =>
+    ruleBody(':root')
+      .match(new RegExp(`${token}:\\s*([^,;]+)`))?.[1]
+      .replace(/['"]/g, '')
+      .trim()
+
+  for (const token of ['--font-sans', '--font-mono']) {
+    const family = firstFamily(token)
+    expect(family).toBeTruthy()
+    // The full variable weight range, as the third-party stylesheet declared.
+    expect(
+      faces.filter(
+        (face) =>
+          face.family === family && /font-weight:\s*100 900/.test(face.body)
+      ).length
+    ).toBeGreaterThan(0)
+  }
+})
+
+test('every font face is same-origin, on disk, and never hides text', () => {
+  const faces = fontFaces()
+  expect(faces.length).toBeGreaterThan(0)
+  for (const face of faces) {
+    expect(face.sources.length).toBeGreaterThan(0)
+    for (const source of face.sources) {
+      // Relative, so the bundler emits it next to the console's own assets.
+      expect(source.startsWith('./') || source.startsWith('../')).toBe(true)
+      expect(existsSync(path.resolve(path.dirname(face.file), source))).toBe(
+        true
+      )
+    }
+    // Text paints at once in the fallback face and swaps when the font lands.
+    expect(face.body).toMatch(/font-display:\s*swap/)
+  }
+})
+
+// The fonts are third-party (SIL Open Font License 1.1), which asks for the
+// licence to travel with every copy.
+test('font files keep their licence next to them', () => {
+  const directories = new Set(
+    fontFaces().flatMap((face) =>
+      face.sources.map((source) =>
+        path.dirname(path.resolve(path.dirname(face.file), source))
+      )
+    )
+  )
+  expect(directories.size).toBeGreaterThan(0)
+  for (const directory of directories) {
+    const licence = path.join(directory, 'OFL.txt')
+    expect(existsSync(licence)).toBe(true)
+    expect(readFileSync(licence, 'utf8')).toContain('SIL Open Font License')
+  }
 })
