@@ -1925,7 +1925,8 @@ jobs:
   # uses what the unit groups produce; it starts after them so that the
   # required checks get runners first (see `if:` below).
   integration-tests:
-    name: "Integration Tests (${{ matrix.group }})"
+    # A group split over several runners names its shard: `(migrations 1/2)`.
+    name: "Integration Tests (${{ matrix.group }}${{ matrix.shards > 1 && format(' {0}/{1}', matrix.shard, matrix.shards) || '' }})"
     runs-on: ubuntu-latest
     needs: [changes, build-test-binaries, unit-a, unit-b, unit-integration]
     # Not the implicit success(): a failed `changes` must still run these,
@@ -1948,11 +1949,43 @@ jobs:
     # orchestrator tests recover serially. Other groups still finish well
     # under that — the timeout only kicks in for true outliers.
     timeout-minutes: 90
+    env:
+      # What tells a shard's report and artifact from its siblings'; empty for
+      # a group on one runner, so those keep the names they had.
+      GROUP_SHARD: ${{ matrix.shards > 1 && format('-{0}', matrix.shard) || '' }}
+    # The three slowest groups are split over runners (`shards`). This suite
+    # ends when its slowest group does, and that was docker-deployments at 32
+    # minutes (median; docker-providers 27, migrations 18) of which all but
+    # four were tests: 118, 48 and 29 minutes of test time, which one runner
+    # can only overlap so far (4 vCPUs, and Docker contention caps the other
+    # two groups at two tests at once). Each shard is a runner with its own
+    # Docker daemon and TimescaleDB, so shards overlap without contending.
+    #
+    # `--partition hash:` assigns a test by its name alone: a shard's tests do
+    # not move when another test is added, so a test CI has seen flake stays
+    # where its history is, and the pull-request filter narrows every shard
+    # without reshuffling them.
+    #
+    # The matrix is groups x shards, minus the shards a group does not have
+    # (`exclude`); each `include` entry then describes one group and is added
+    # to every shard of it. Keep `shards` and `exclude` in step:
+    # test-classify-ci-changes.py fails when a group would lose or repeat a
+    # shard. A shard costs about four minutes of setup, so a group is worth
+    # splitting only while its tests take well over that.
     strategy:
       fail-fast: false
       matrix:
+        group: [docker-providers, docker-serial, docker-deployments, migrations, otel-clickhouse]
+        shard: [1, 2, 3]
+        exclude:
+          - { group: docker-serial, shard: 2 }
+          - { group: docker-serial, shard: 3 }
+          - { group: migrations, shard: 3 }
+          - { group: otel-clickhouse, shard: 2 }
+          - { group: otel-clickhouse, shard: 3 }
         include:
           - group: docker-providers
+            shards: 3
             # temps-providers and its engine crates with Docker tests enabled.
             # NOTE: orchestrator_* and *_backup_and_restore_to_s3 tests run in
             # the `docker-serial` group (serial, long-running, container-heavy).
@@ -1973,6 +2006,8 @@ jobs:
             # Creates Redis services from the default image.
             redis_image: true
           - group: docker-serial
+            # One runner: four minutes of tests, serial by design.
+            shards: 1
             # The two suites that must not share Docker with anything, one test
             # at a time (--test-threads=1). They had a runner each
             # (`docker-backups`, `postgres-upgrades`) for 2.5 and 1.6 minutes of
@@ -2007,6 +2042,7 @@ jobs:
             test_threads: "1"
             redis_image: true
           - group: docker-deployments
+            shards: 3
             # Crates that use TestDatabase and/or Docker, fanned out across one
             # shared TimescaleDB server. Parallel: these deadlocked (40P01) at
             # any concurrency while every test migrated a schema inside one
@@ -2066,6 +2102,7 @@ jobs:
               and not binary(golden_container_create)
             test_threads: num-cpus
           - group: migrations
+            shards: 2
             # temps-migrations' up()/down() tests guard on
             # TEMPS_TEST_DATABASE_URL and skip-as-pass when it's set (a full
             # migration cycle would destroy a shared database). Inside the
@@ -2091,6 +2128,8 @@ jobs:
           # TestDatabase-backed siblings run in docker-deployments above. The
           # other crates' ClickHouse integration binaries work the same way.
           - group: otel-clickhouse
+            # One runner: five minutes of tests.
+            shards: 1
             archive: default
             filter: >-
               (package(temps-otel) and kind(=test) and
@@ -2250,6 +2289,7 @@ jobs:
           cargo nextest run --profile ci --no-tests=pass
           --archive-file test-binaries-${{ matrix.archive }}.tar.zst --workspace-remap .
           -E '(${{ matrix.filter }}) and (${{ needs.changes.outputs.tests || 'all()' }})'
+          --partition hash:${{ matrix.shard }}/${{ matrix.shards }}
           --test-threads=${{ matrix.test_threads }} ${{ matrix.extra_args }}
 
       - name: Report flaky tests
@@ -2260,13 +2300,13 @@ jobs:
         run: |
           junit=$(find . -path '*/nextest/ci/junit.xml' -print -quit)
           if [[ -n "$junit" ]]; then cp "$junit" nextest-junit.xml; fi
-          python3 .github/scripts/nextest-flaky.py report --group "${{ matrix.group }}" nextest-junit.xml
+          python3 .github/scripts/nextest-flaky.py report --group "${{ matrix.group }}${{ env.GROUP_SHARD }}" nextest-junit.xml
 
       - name: Upload JUnit report
         if: ${{ !cancelled() && env.GROUP_RUNS == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nextest-junit-${{ matrix.group }}
+          name: nextest-junit-${{ matrix.group }}${{ env.GROUP_SHARD }}
           path: nextest-junit.xml
           if-no-files-found: ignore
           retention-days: 14
