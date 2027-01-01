@@ -73,7 +73,10 @@ pub const EVENT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// lock and its connection are never held into the next pass.
 const PASS_TIMEOUT: Duration = Duration::from_secs(25);
 const PRUNE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// Most addresses one pass promotes, the most exploit hits first.
+/// Most addresses one pass promotes: those with an exploit attempt first,
+/// then the most signature hits. A probe for leaked secrets is no exploit
+/// attempt, so a flood of probing addresses that fills a pass does not keep
+/// out the address that sent one exploit, and with it its proposal and ban.
 const MAX_ADDRESSES: i64 = 10_000;
 /// Most fingerprints one pass considers, the most addresses first.
 const MAX_FINGERPRINTS: i64 = 100;
@@ -747,11 +750,11 @@ impl ShieldLearning {
         };
         let (addresses, sightings) = match &self.events {
             EvidenceStore::Postgres => (
-                postgres::addresses(&txn, &since(ObservedKind::Ip), window).await?,
+                postgres::addresses(&txn, &since(ObservedKind::Ip), window, MAX_ADDRESSES).await?,
                 postgres::sightings(&txn, &since(ObservedKind::Ja4), window).await?,
             ),
             EvidenceStore::ClickHouse(client) => (
-                ch::addresses(client, &since(ObservedKind::Ip), window).await?,
+                ch::addresses(client, &since(ObservedKind::Ip), window, MAX_ADDRESSES).await?,
                 ch::sightings(client, &since(ObservedKind::Ja4), window).await?,
             ),
         };
@@ -1029,11 +1032,16 @@ mod postgres {
         serde_json::to_value(rows).map_err(|e| DbErr::Custom(e.to_string()))
     }
 
+    /// The window's evidence for at most `limit` addresses, those with an
+    /// exploit attempt first ([`MAX_ADDRESSES`]).
     pub(super) async fn addresses(
         txn: &DatabaseTransaction,
         since: &[(String, i64)],
         window: Window,
+        limit: i64,
     ) -> Result<Vec<AddressEvidence>, DbErr> {
+        let probes = serde_json::to_value(auto_ban::probe_signatures())
+            .map_err(|e| DbErr::Custom(e.to_string()))?;
         let rows = txn
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -1043,6 +1051,9 @@ mod postgres {
                      SELECT e.ip, e.signature, \
                          floor(extract(epoch FROM e.timestamp) * 1000)::bigint AS ms, \
                          (e.kind = 'verdict' AND COALESCE(e.signature, '') <> '') AS exploit, \
+                         (e.kind = 'verdict' AND COALESCE(e.signature, '') <> '' \
+                             AND e.signature NOT IN (SELECT jsonb_array_elements_text($6::jsonb))) \
+                             AS attempt, \
                          e.kind = 'challenge_failed' AS failed, \
                          (e.kind = 'challenge_issued' \
                              AND e.timestamp <= to_timestamp(0) + $3 * interval '1 millisecond' \
@@ -1067,13 +1078,15 @@ mod postgres {
                  FROM events GROUP BY ip \
                  HAVING count(*) FILTER (WHERE exploit) > 0 \
                      OR count(*) FILTER (WHERE failed OR abandoned) >= $4 \
-                 ORDER BY count(*) FILTER (WHERE exploit) DESC, ip LIMIT $5",
+                 ORDER BY count(*) FILTER (WHERE attempt) > 0 DESC, \
+                     count(*) FILTER (WHERE exploit) DESC, ip LIMIT $5",
                 [
                     since_json(since)?.into(),
                     window.start_ms.into(),
                     window.judged_before_ms.into(),
                     (CHALLENGE_FAILURES as i64).into(),
-                    MAX_ADDRESSES.into(),
+                    limit.into(),
+                    probes.into(),
                 ],
             ))
             .await?;
@@ -1315,20 +1328,23 @@ mod ch {
         last_seen_ms: i64,
     }
 
+    /// [`super::postgres::addresses`] against ClickHouse.
     pub(super) async fn addresses(
         client: &::clickhouse::Client,
         since: &[(String, i64)],
         window: Window,
+        limit: i64,
     ) -> Result<Vec<AddressEvidence>, LearningError> {
         let (subjects, at) = since_arrays(since, true);
         let exploit = "(kind = 'verdict' AND signature != '')";
         let direct = format!("(kind = 'challenge_failed' OR {exploit})");
         let sql = format!(
-            "WITH ? AS since_subjects, ? AS since_ms, ? AS judged_before \
+            "WITH ? AS since_subjects, ? AS since_ms, ? AS judged_before, \
+                 ? AS probe_signatures \
              SELECT address, exploits, last_signature, failed, abandoned, new_hits, \
                  first_seen_ms, last_seen_ms \
              FROM ( \
-             SELECT address, exploits, last_signature, failed, \
+             SELECT address, exploits, attempts, last_signature, failed, \
                  arrayFilter(t -> t <= judged_before \
                      AND NOT arrayExists(s -> s >= t AND s <= t + {abandon_ms}, solved), issued) \
                      AS abandoned_at, \
@@ -1340,6 +1356,8 @@ mod ch {
                  SELECT IPv6NumToString(ip) AS address, \
                      since_ms[indexOf(since_subjects, IPv6NumToString(ip))] AS since, \
                      countIf({exploit}) AS exploits, \
+                     countIf({exploit} AND NOT has(probe_signatures, toString(signature))) \
+                         AS attempts, \
                      toString(argMaxIf(signature, timestamp, {exploit})) AS last_signature, \
                      countIf(kind = 'challenge_failed') AS failed, \
                      countIf({direct} AND toUnixTimestamp64Milli(timestamp) > since) AS new_direct, \
@@ -1359,7 +1377,7 @@ mod ch {
              ) \
              ) \
              WHERE exploits > 0 OR failed + abandoned >= ? \
-             ORDER BY exploits DESC, address \
+             ORDER BY attempts > 0 DESC, exploits DESC, address \
              LIMIT ?",
             abandon_ms = millis(ABANDONED_AFTER),
             max_challenges = MAX_CHALLENGES_PER_ADDRESS,
@@ -1368,9 +1386,10 @@ mod ch {
             .bind(subjects)
             .bind(at)
             .bind(window.judged_before_ms)
+            .bind(auto_ban::probe_signatures())
             .bind(window.start_ms)
             .bind(CHALLENGE_FAILURES)
-            .bind(MAX_ADDRESSES)
+            .bind(limit)
             .fetch_all::<AddressRow>()
             .await
             .map_err(error("address evidence"))?;
@@ -2014,7 +2033,7 @@ mod tests {
             judged_before_ms: now_ms - millis(ABANDONED_AFTER),
         };
         let txn = db.begin().await?;
-        let addresses = postgres::addresses(&txn, &[], window).await?;
+        let addresses = postgres::addresses(&txn, &[], window, MAX_ADDRESSES).await?;
         let sightings = postgres::sightings(&txn, &[], window).await?;
         txn.commit().await?;
         let promoted = promotions(&addresses, &fingerprints(&sightings));
@@ -2688,6 +2707,53 @@ mod tests {
         );
     }
 
+    /// A pass with room for fewer addresses than have evidence takes those
+    /// with an exploit attempt first: one exploit outranks any number of
+    /// probes for leaked secrets, so a flood of probing addresses does not
+    /// keep the exploiting one from being proposed and banned.
+    #[tokio::test]
+    async fn a_full_pass_takes_exploit_attempts_before_probes() -> anyhow::Result<()> {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield learning integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let mut events = vec![exploit(600, "45.33.45.9", None)];
+        for prober in ["45.33.45.1", "45.33.45.2", "45.33.45.3"] {
+            events.extend((0..5).map(|n| probe(300 + n, prober)));
+        }
+        insert_postgres(&db, &events).await;
+        let now_ms = Utc::now().timestamp_millis();
+        let window = Window {
+            start_ms: now_ms - millis(WINDOW),
+            judged_before_ms: now_ms - millis(ABANDONED_AFTER),
+        };
+        let txn = db.begin().await?;
+        let full = postgres::addresses(&txn, &[], window, 3).await?;
+        let everyone = postgres::addresses(&txn, &[], window, MAX_ADDRESSES).await?;
+        txn.commit().await?;
+
+        let taken: Vec<(String, u64)> = full
+            .iter()
+            .map(|a| (a.ip.to_string(), a.exploits))
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                ("45.33.45.9".to_string(), 1),
+                ("45.33.45.1".to_string(), 5),
+                ("45.33.45.2".to_string(), 5),
+            ]
+        );
+        // With room for all, nobody is left out.
+        assert_eq!(everyone.len(), 4);
+        Ok(())
+    }
+
     /// While the evidence for a ban is being read, however slowly, the lock
     /// is free for the other control plane and no transaction is open.
     #[tokio::test]
@@ -2942,7 +3008,7 @@ mod tests {
             start_ms: now_ms - millis(WINDOW),
             judged_before_ms: now_ms - millis(ABANDONED_AFTER),
         };
-        let addresses = ch::addresses(&client, &[], window).await?;
+        let addresses = ch::addresses(&client, &[], window, MAX_ADDRESSES).await?;
         let sightings = ch::sightings(&client, &[], window).await?;
         let mut promoted = promotions(&addresses, &fingerprints(&sightings));
         promoted.retain(|p| !p.subject.starts_with("45.33.50."));
@@ -2957,9 +3023,24 @@ mod tests {
             .find(|f| f.ja4 == SCANNER_JA4)
             .unwrap();
         let since_ip = [("45.33.40.7".to_string(), blocked.last_seen_ms)];
-        let again = ch::addresses(&client, &since_ip, window).await?;
+        let again = ch::addresses(&client, &since_ip, window, MAX_ADDRESSES).await?;
         let again = again.iter().find(|a| a.ip == blocked.ip).unwrap();
         assert_eq!((again.exploits, again.new_hits), (1, 0));
+
+        // A pass with room for fewer addresses than have evidence takes the
+        // ones with an exploit attempt first, however hard the others probe.
+        let full = ch::addresses(&client, &[], window, 2).await?;
+        let taken: Vec<(String, u64, Option<&str>)> = full
+            .iter()
+            .map(|a| (a.ip.to_string(), a.exploits, a.signature.as_deref()))
+            .collect();
+        assert_eq!(taken.len(), 2, "{taken:?}");
+        assert!(
+            taken
+                .iter()
+                .all(|(_, _, signature)| *signature == Some("CVE-2021-41773")),
+            "an exploit attempt outranks the addresses with five probes each: {taken:?}"
+        );
         let since_ja4 = [(SCANNER_JA4.to_string(), scanner.last_seen_ms)];
         let again = fingerprints(&ch::sightings(&client, &since_ja4, window).await?);
         let again = again.iter().find(|f| f.ja4 == SCANNER_JA4).unwrap();
