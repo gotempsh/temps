@@ -47,6 +47,45 @@ fn ses_attachment(file: &EmailAttachment, has_html: bool) -> Result<Attachment, 
         .map_err(|e| EmailError::AwsSes(format!("Failed to build an attachment: {e}")))
 }
 
+/// The headers `email` adds, as SES takes them.
+///
+/// SES refuses the whole email when a header has no value, so one without is
+/// left out. It also refuses one that is too long, with an error that does not
+/// say which; that is checked here, before any request.
+fn ses_headers(email: &SendEmailRequest) -> Result<Vec<MessageHeader>, EmailError> {
+    email
+        .header_list("ses")?
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| {
+            if name.len() > MAX_SES_HEADER_NAME_CHARS
+                || name.len() + value.len() > MAX_SES_HEADER_CHARS
+            {
+                let shown: String = name.chars().take(MAX_SES_HEADER_NAME_CHARS).collect();
+                return Err(EmailError::SendFailed {
+                    provider: "ses".to_string(),
+                    retryable: false,
+                    message: format!(
+                        "The header {shown} is too long for Amazon SES, which accepts \
+                         {MAX_SES_HEADER_NAME_CHARS} characters for a name and \
+                         {MAX_SES_HEADER_CHARS} for a name and its value together"
+                    ),
+                });
+            }
+            MessageHeader::builder()
+                .name(&name)
+                .value(value)
+                .build()
+                .map_err(|e| EmailError::AwsSes(format!("Failed to build the {name} header: {e}")))
+        })
+        .collect()
+}
+
+/// Longest header name SES accepts.
+const MAX_SES_HEADER_NAME_CHARS: usize = 126;
+/// Longest header SES accepts, name and value together.
+const MAX_SES_HEADER_CHARS: usize = 996;
+
 /// AWS error codes that mean the credentials themselves are wrong, so no retry
 /// and no later call can ever succeed with them.
 ///
@@ -770,19 +809,7 @@ impl EmailProvider for SesProvider {
                 })?);
         }
 
-        let reply_headers = email
-            .reply_headers()
-            .into_iter()
-            .map(|(name, value)| {
-                MessageHeader::builder()
-                    .name(name)
-                    .value(value)
-                    .build()
-                    .map_err(|e| {
-                        EmailError::AwsSes(format!("Failed to build the {name} header: {e}"))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let headers = ses_headers(email)?;
 
         let attachments = email
             .attachments
@@ -792,7 +819,7 @@ impl EmailProvider for SesProvider {
 
         // Build the message
         let message = Message::builder()
-            .set_headers((!reply_headers.is_empty()).then_some(reply_headers))
+            .set_headers((!headers.is_empty()).then_some(headers))
             .set_attachments((!attachments.is_empty()).then_some(attachments))
             .subject(
                 Content::builder()
@@ -1037,6 +1064,57 @@ mod tests {
                 { "Name": "References", "Value": "<first@example.net> <second@example.net>" },
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn custom_headers_are_sent_after_the_reply_headers() {
+        let (result, body) = capture_send(&SendEmailRequest {
+            in_reply_to: Some("<first@example.net>".to_string()),
+            headers: Some(std::collections::HashMap::from([
+                ("X-Temps-Order".to_string(), "42".to_string()),
+                ("X-Temps-Campaign".to_string(), "été".to_string()),
+                ("X-Temps-Empty".to_string(), String::new()),
+            ])),
+            ..text_email()
+        })
+        .await;
+
+        assert_eq!(result.expect("sent").message_id, "ses-1");
+        assert_eq!(
+            body["Content"]["Simple"]["Headers"],
+            serde_json::json!([
+                { "Name": "In-Reply-To", "Value": "<first@example.net>" },
+                { "Name": "X-Temps-Campaign", "Value": "=?utf-8?b?w6l0w6k=?=" },
+                { "Name": "X-Temps-Order", "Value": "42" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_header_ses_would_refuse_is_named_before_any_request() {
+        let with = |name: &str, value: String| SendEmailRequest {
+            headers: Some(std::collections::HashMap::from([(name.to_string(), value)])),
+            ..text_email()
+        };
+        let name = "X-Temps-Trace";
+        assert!(ses_headers(&with(name, "x".repeat(996 - name.len()))).is_ok());
+        for (email, expected) in [
+            (with(name, "x".repeat(997 - name.len())), name),
+            (
+                with(&format!("X-Temps-{}", "a".repeat(119)), "1".to_string()),
+                "X-Temps-aaa",
+            ),
+            (with("Bcc", "victim@example.net".to_string()), "not allowed"),
+        ] {
+            match ses_headers(&email) {
+                Err(EmailError::SendFailed {
+                    retryable: false,
+                    message,
+                    ..
+                }) => assert!(message.contains(expected), "{message}"),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

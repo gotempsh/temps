@@ -222,7 +222,7 @@ impl ScalewayProvider {
             html: email.html.clone(),
             text: email.text.clone(),
             additional_headers: email
-                .reply_headers()
+                .header_list("scaleway")?
                 .into_iter()
                 .map(|(key, value)| ScalewayHeader { key, value })
                 .collect(),
@@ -436,7 +436,7 @@ struct ScalewayAttachment {
 
 #[derive(Debug, Serialize)]
 struct ScalewayHeader {
-    key: &'static str,
+    key: String,
     value: String,
 }
 
@@ -1049,6 +1049,52 @@ mod tests {
             ])
         );
         assert!(sent_body(&text_email()).get("additional_headers").is_none());
+    }
+
+    #[test]
+    fn custom_headers_are_sent_after_the_reply_headers() {
+        let body = sent_body(&SendEmailRequest {
+            in_reply_to: Some("<first@example.net>".to_string()),
+            headers: Some(std::collections::HashMap::from([
+                ("X-Temps-Order".to_string(), "42".to_string()),
+                ("X-Temps-Campaign".to_string(), "été".to_string()),
+            ])),
+            ..text_email()
+        });
+        assert_eq!(
+            body["additional_headers"],
+            serde_json::json!([
+                { "key": "In-Reply-To", "value": "<first@example.net>" },
+                { "key": "X-Temps-Campaign", "value": "=?utf-8?b?w6l0w6k=?=" },
+                { "key": "X-Temps-Order", "value": "42" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_header_that_changes_who_receives_the_email_is_refused() {
+        let provider = ScalewayProvider::new(
+            &ScalewayCredentials {
+                api_key: "key".to_string(),
+                project_id: "project".to_string(),
+            },
+            "fr-par",
+        )
+        .unwrap();
+        let result = provider.send_request(&SendEmailRequest {
+            headers: Some(std::collections::HashMap::from([(
+                "Bcc".to_string(),
+                "victim@example.net".to_string(),
+            )])),
+            ..text_email()
+        });
+        assert!(matches!(
+            result.err(),
+            Some(EmailError::SendFailed {
+                retryable: false,
+                ..
+            })
+        ));
     }
 
     #[test]
