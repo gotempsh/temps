@@ -10,7 +10,9 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Extension;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
+};
 use temps_authz::AuthContext;
 use temps_entities::ai_usage_logs;
 use temps_entities::deployment_tokens::DeploymentTokenPermission;
@@ -20,9 +22,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::handlers::types::{test_app_state_with_usage, AiGatewayAppState};
-use crate::services::budget_reservation::SpendLedger;
+use crate::services::usage_recording::record_usage;
 use crate::services::usage_replay::{KeptRow, UsageEntry, UsageRecord, WaitingUsage};
-use crate::services::usage_service::{AiRequestContext, UsageService};
+use crate::services::usage_service::{usage_row_insert, AiRequestContext, UsageService};
 use crate::services::{NewProviderKey, TrustRequest};
 
 const PROJECT: i32 = 7;
@@ -253,10 +255,10 @@ async fn rows_kept_before_a_restart_are_counted_again_and_written_once() {
     drop(before_restart);
 
     refuse_usage_rows(&db).await;
-    let ledger = Arc::new(SpendLedger::default());
     let usage =
         UsageService::new(db.connection_arc()).with_unwritten_usage_journal(journal.clone());
-    assert_eq!(usage.resume_unwritten(&ledger), 1);
+    let ledger = usage.spend_ledger();
+    assert_eq!(usage.resume_unwritten(), 1);
     // Until it is written, the row's cost counts and its project's paid
     // requests wait, as before the restart.
     assert_eq!(ledger.awaiting_rows_of(PROJECT), 1);
@@ -276,4 +278,177 @@ async fn rows_kept_before_a_restart_are_counted_again_and_written_once() {
         !journal.exists()
     })
     .await;
+}
+
+/// The first write's reply is lost while its insert is still running, so a
+/// retry finds no row yet. It must not add a second row, then or once the
+/// first write lands.
+#[tokio::test]
+async fn a_retry_racing_the_first_write_of_a_row_counts_it_once() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let conn = db.connection_arc();
+    let usage = UsageService::new(conn.clone());
+    let record = kept_row(5_000).record;
+    let first_write = conn.begin().await.unwrap();
+    let row = ai_usage_logs::ActiveModel {
+        timestamp: Set(record.at),
+        provider: Set("openai".to_string()),
+        model: Set("gpt-4o-mini".to_string()),
+        estimated_cost_microcents: Set(4_321),
+        project_id: Set(Some(PROJECT)),
+        write_id: Set(Some(record.write_id.clone())),
+        ..Default::default()
+    };
+    let inserted = first_write
+        .query_one(usage_row_insert(&row, record.at, &record.write_id))
+        .await
+        .unwrap();
+    assert!(inserted.is_some());
+
+    let refused = usage.write_record(&record, true).await.unwrap_err();
+    assert!(refused.to_string().contains("still running"), "{refused}");
+    // Another row is not held up by it.
+    usage.write_record(&kept_row(0).record, true).await.unwrap();
+    first_write.commit().await.unwrap();
+
+    let cost = usage.write_record(&record, true).await.unwrap();
+    assert_eq!(cost, 4_321, "what the row that was written records");
+    assert_eq!(usage_rows(&db).await.len(), 2);
+}
+
+/// A retry whose earlier write commits after the retry looked for its row, and
+/// before it locked it, finds the row under the lock.
+#[tokio::test]
+async fn a_row_written_while_its_retry_was_under_way_is_not_written_again() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let conn = db.connection_arc();
+    let usage = UsageService::new(conn.clone());
+    let record = kept_row(0).record;
+    usage.write_record(&record, false).await.unwrap();
+    let row = ai_usage_logs::ActiveModel {
+        timestamp: Set(record.at),
+        provider: Set("openai".to_string()),
+        model: Set("gpt-4o-mini".to_string()),
+        write_id: Set(Some(record.write_id.clone())),
+        ..Default::default()
+    };
+    let inserted = conn
+        .query_one(usage_row_insert(&row, record.at, &record.write_id))
+        .await
+        .unwrap();
+    assert!(inserted.is_none());
+    assert_eq!(usage_rows(&db).await.len(), 1);
+}
+
+/// A row refused over another's id (a sequence behind its table after a
+/// restore) was not written, and must not be taken for written.
+#[tokio::test]
+async fn a_conflict_with_another_row_is_not_a_written_row() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let usage = UsageService::new(db.connection_arc());
+    usage
+        .write_record(&kept_row(0).record, false)
+        .await
+        .unwrap();
+    db.connection_arc()
+        .execute_unprepared(
+            "SELECT setval(pg_get_serial_sequence('ai_usage_logs', 'id'), \
+             (SELECT max(id) FROM ai_usage_logs), false)",
+        )
+        .await
+        .unwrap();
+    let second = kept_row(0).record;
+    assert!(usage.write_record(&second, false).await.is_err());
+    assert_eq!(usage_rows(&db).await.len(), 1);
+    usage.write_record(&second, true).await.unwrap();
+    assert_eq!(usage_rows(&db).await.len(), 2);
+}
+
+/// An unlisted model of a self-hosted provider costs nothing, also when its
+/// row cannot be written and the request names its key rather than its
+/// provider.
+#[tokio::test]
+async fn usage_that_cannot_be_written_is_priced_as_its_provider() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let key = temps_entities::ai_provider_keys::ActiveModel {
+        provider: Set("openai_compatible".to_string()),
+        display_name: Set("Self-hosted".to_string()),
+        api_key_encrypted: Set("unused".to_string()),
+        is_active: Set(true),
+        ..Default::default()
+    }
+    .insert(db.connection_arc().as_ref())
+    .await
+    .unwrap();
+    refuse_usage_rows(&db).await;
+    let usage = UsageService::new(db.connection_arc());
+    let mut entry = kept_row(0).record.entry;
+    entry.provider = format!("gateway_key:{}", key.id);
+    entry.model = "house-model".to_string();
+    record_usage(&usage, None, entry).await;
+    assert_eq!(usage.waiting_rows(), 1);
+    assert_eq!(usage.spend_ledger().unrecorded_of(PROJECT), 0);
+}
+
+/// A row whose content the database can never store is given up on at once:
+/// it neither waits nor pauses its project, and its cost still counts.
+#[tokio::test]
+async fn a_row_the_database_can_never_store_is_given_up_on_at_once() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let usage = UsageService::new(db.connection_arc());
+    let mut entry = kept_row(0).record.entry;
+    entry.model = "m".repeat(200);
+    record_usage(&usage, None, entry.clone()).await;
+    let ledger = usage.spend_ledger();
+    assert_eq!(usage.waiting_rows(), 0);
+    assert_eq!(ledger.awaiting_rows_of(PROJECT), 0);
+    let counted = ledger.unrecorded_of(PROJECT);
+    assert!(counted > 0, "the cost is counted");
+    let status = usage.unwritten_usage();
+    assert_eq!(
+        (status.given_up_requests, status.given_up_cost_microcents),
+        (1, counted)
+    );
+
+    // One kept by an earlier release goes the same way when it is replayed.
+    usage.keep_unwritten(UsageRecord::now(entry), 50, None);
+    until("the unwritable row leaving the queue", || {
+        usage.waiting_rows() == 0
+    })
+    .await;
+    assert_eq!(usage.unwritten_usage().given_up_requests, 2);
+    assert!(usage_rows(&db).await.is_empty());
+}
+
+/// A request on the operator's key that held no budget (none was set, or a
+/// signed-in user made it) counts all the same while its row waits; one made
+/// with the caller's own key costs the operator nothing.
+#[tokio::test(start_paused = true)]
+async fn usage_waiting_to_be_written_counts_without_a_reservation() {
+    // Every query fails.
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let usage = UsageService::new(db);
+    let ledger = usage.spend_ledger();
+    let mut byok = kept_row(0).record.entry;
+    byok.is_byok = true;
+    record_usage(&usage, None, byok).await;
+    assert_eq!(usage.waiting_rows(), 1);
+    assert_eq!(ledger.awaiting_rows_of(PROJECT), 0);
+    assert_eq!(ledger.unrecorded_of(PROJECT), 0);
+
+    record_usage(&usage, None, kept_row(0).record.entry).await;
+    assert_eq!(usage.waiting_rows(), 2);
+    assert_eq!(ledger.awaiting_rows_of(PROJECT), 1);
+    assert!(ledger.unrecorded_of(PROJECT) > 0);
 }

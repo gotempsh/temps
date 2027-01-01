@@ -442,19 +442,40 @@ struct ProjectSpend {
     /// counted as spent until that month ends.
     unrecorded: i64,
     unrecorded_month: i32,
-    /// Usage rows of this project waiting to be written. While any wait, the
-    /// rows read are known to be short of what was spent, so no new request
-    /// is admitted on the operator's money.
+    /// Usage rows of this project waiting to be written, of requests made in
+    /// `unrecorded_month`. While any wait, the rows read are known to be short
+    /// of what was spent that month, so no new request is admitted on the
+    /// operator's money until they are written or the month ends.
     awaiting_rows: usize,
 }
 
 impl ProjectSpend {
-    /// The unrecorded spend that still counts this month.
-    fn unrecorded_now(&self) -> i64 {
-        if self.unrecorded_month == month_index(chrono::Utc::now()) {
+    /// The unrecorded spend that counts in `month`.
+    fn unrecorded_in(&self, month: i32) -> i64 {
+        if self.unrecorded_month == month {
             self.unrecorded
         } else {
             0
+        }
+    }
+
+    /// The waiting rows that pause requests in `month`: a row of an earlier
+    /// month says nothing about what is left of this month's budget.
+    fn awaiting_rows_in(&self, month: i32) -> usize {
+        if self.unrecorded_month == month {
+            self.awaiting_rows
+        } else {
+            0
+        }
+    }
+
+    /// Start counting unrecorded spend of `month`, forgetting an earlier
+    /// month's: its rows no longer bear on the budget.
+    fn enter_month(&mut self, month: i32) {
+        if self.unrecorded_month != month {
+            self.unrecorded = 0;
+            self.awaiting_rows = 0;
+            self.unrecorded_month = month;
         }
     }
 }
@@ -483,7 +504,7 @@ pub(crate) enum Refused {
 /// Spend of every project with a budget that used the gateway. One small entry
 /// per project, so its size is bounded by the number of projects.
 #[derive(Debug, Default)]
-pub(crate) struct SpendLedger {
+pub struct SpendLedger {
     projects: Mutex<HashMap<i32, ProjectSpend>>,
 }
 
@@ -496,16 +517,18 @@ impl SpendLedger {
 
     /// Usage rows of a project's paid requests waiting to be written.
     pub(crate) fn awaiting_rows_of(&self, project_id: i32) -> usize {
+        let month = month_index(chrono::Utc::now());
         self.lock()
             .get(&project_id)
-            .map_or(0, |spend| spend.awaiting_rows)
+            .map_or(0, |spend| spend.awaiting_rows_in(month))
     }
 
     /// A project's spend that no usage row records yet, in microcents.
     pub(crate) fn unrecorded_of(&self, project_id: i32) -> i64 {
+        let month = month_index(chrono::Utc::now());
         self.lock()
             .get(&project_id)
-            .map_or(0, ProjectSpend::unrecorded_now)
+            .map_or(0, |spend| spend.unrecorded_in(month))
     }
 
     /// Called before recorded spend is read: the settled cost the read will
@@ -533,15 +556,25 @@ impl SpendLedger {
         budget: i64,
         estimate: i64,
     ) -> Result<BudgetReservation, Refused> {
+        self.reserve_at(project_id, budget, estimate, chrono::Utc::now())
+    }
+
+    fn reserve_at(
+        self: &Arc<Self>,
+        project_id: i32,
+        budget: i64,
+        estimate: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<BudgetReservation, Refused> {
         let estimate = estimate.max(0);
+        let month = month_index(now);
         let mut projects = self.lock();
         let spend = projects.entry(project_id).or_default();
-        if spend.awaiting_rows > 0 {
-            return Err(Refused::Unrecorded {
-                awaiting_rows: spend.awaiting_rows,
-            });
+        let awaiting_rows = spend.awaiting_rows_in(month);
+        if awaiting_rows > 0 {
+            return Err(Refused::Unrecorded { awaiting_rows });
         }
-        let used = spend.recorded.saturating_add(spend.unrecorded_now());
+        let used = spend.recorded.saturating_add(spend.unrecorded_in(month));
         if used >= budget {
             return Err(Refused::Spent { used });
         }
@@ -586,21 +619,31 @@ impl BudgetReservation {
         // The lock is released here, before `self` drops and takes it again.
     }
 
-    /// The request cost `cost_microcents` but its usage row could not be
-    /// written yet. No read of the rows includes it, so it counts as spent,
-    /// and the project's paid requests wait, until the returned handle says
-    /// the row was written. Dropped unwritten, the cost stays counted for the
-    /// rest of the month, so the project cannot spend it twice.
-    pub(crate) fn keep_unrecorded(self, cost_microcents: i64) -> UnrecordedSpend {
-        self.ledger
-            .unrecorded(self.project_id, cost_microcents, chrono::Utc::now())
+    /// The request, recorded at `at`, cost `cost_microcents` but its usage
+    /// row could not be written yet. No read of the rows includes it, so it
+    /// counts as spent, and the project's paid requests wait, until the
+    /// returned handle says the row was written. Dropped unwritten, the cost
+    /// stays counted for the rest of the month, so the project cannot spend it
+    /// twice.
+    pub(crate) fn keep_unrecorded_at(
+        self,
+        cost_microcents: i64,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> UnrecordedSpend {
+        self.ledger.unrecorded(self.project_id, cost_microcents, at)
         // The hold is released when `self` drops, after the cost is counted.
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_unrecorded(self, cost_microcents: i64) -> UnrecordedSpend {
+        self.keep_unrecorded_at(cost_microcents, chrono::Utc::now())
     }
 }
 
 impl SpendLedger {
     /// Count `cost_microcents` of a usage row recorded at `at` that waits to
-    /// be written: what [`BudgetReservation::keep_unrecorded`] does, and what
+    /// be written: what [`BudgetReservation::keep_unrecorded_at`] does, what
+    /// an operator-funded request that held no budget is counted as, and what
     /// a row kept across a restart is counted as again. A row of an earlier
     /// month no longer bears on the budget, so it neither counts nor pauses
     /// the project's requests.
@@ -610,14 +653,24 @@ impl SpendLedger {
         cost_microcents: i64,
         at: chrono::DateTime<chrono::Utc>,
     ) -> UnrecordedSpend {
+        self.unrecorded_as_of(project_id, cost_microcents, at, chrono::Utc::now())
+    }
+
+    fn unrecorded_as_of(
+        self: &Arc<Self>,
+        project_id: i32,
+        cost_microcents: i64,
+        at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> UnrecordedSpend {
         let cost = cost_microcents.max(0);
         let month = month_index(at);
-        let this_month = month == month_index(chrono::Utc::now());
+        let this_month = month == month_index(now);
         if this_month {
             let mut projects = self.lock();
             let spend = projects.entry(project_id).or_default();
-            spend.unrecorded = spend.unrecorded_now().saturating_add(cost);
-            spend.unrecorded_month = month;
+            spend.enter_month(month);
+            spend.unrecorded = spend.unrecorded.saturating_add(cost);
             spend.awaiting_rows = spend.awaiting_rows.saturating_add(1);
         }
         UnrecordedSpend {
@@ -632,7 +685,7 @@ impl SpendLedger {
 }
 
 /// The cost of a request whose usage row waits to be written. See
-/// [`BudgetReservation::keep_unrecorded`].
+/// [`BudgetReservation::keep_unrecorded_at`].
 #[derive(Debug)]
 pub(crate) struct UnrecordedSpend {
     ledger: Arc<SpendLedger>,
@@ -647,19 +700,27 @@ pub(crate) struct UnrecordedSpend {
 impl UnrecordedSpend {
     /// The row was written at `cost_microcents`: the next read of the rows
     /// includes it, so it stops counting apart and paid requests resume.
-    pub(crate) fn written(mut self, cost_microcents: i64) {
+    pub(crate) fn written(self, cost_microcents: i64) {
+        self.written_at(cost_microcents, chrono::Utc::now());
+    }
+
+    fn written_at(mut self, cost_microcents: i64, now: chrono::DateTime<chrono::Utc>) {
         self.written = true;
         if !self.counted {
             return;
         }
         let mut projects = self.ledger.lock();
         let spend = projects.entry(self.project_id).or_default();
-        if spend.unrecorded_month == self.month {
-            spend.unrecorded = spend.unrecorded.saturating_sub(self.amount).max(0);
-            // Until the next read of the rows, which includes it.
+        if spend.unrecorded_month != self.month {
+            // Another month is counted now, which this row is no part of.
+            return;
+        }
+        spend.unrecorded = spend.unrecorded.saturating_sub(self.amount).max(0);
+        spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
+        if self.month == month_index(now) {
+            // Until the next read of this month's rows, which includes it.
             spend.settled = spend.settled.saturating_add(cost_microcents.max(0));
         }
-        spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
     }
 }
 
@@ -672,7 +733,9 @@ impl Drop for UnrecordedSpend {
         // longer pauses the project's requests.
         let mut projects = self.ledger.lock();
         if let Some(spend) = projects.get_mut(&self.project_id) {
-            spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
+            if spend.unrecorded_month == self.month {
+                spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
+            }
         }
     }
 }
@@ -769,6 +832,39 @@ mod tests {
             },
         );
         assert!(ledger.reserve(1, 100, 10).is_ok());
+    }
+
+    /// A row still waiting when the month ends stops pausing the project: the
+    /// new month's budget has nothing to do with it. Written or given up on
+    /// later, it leaves the new month's count alone.
+    #[test]
+    fn rows_waiting_at_the_end_of_a_month_stop_pausing_requests() {
+        use chrono::TimeZone as _;
+        let ledger = Arc::new(SpendLedger::default());
+        let december = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 31, 23, 59, 59)
+            .unwrap();
+        let january = december + chrono::Duration::seconds(1);
+        let written_late = ledger.unrecorded_as_of(1, 100, december, december);
+        let given_up_late = ledger.unrecorded_as_of(1, 100, december, december);
+        assert_eq!(
+            ledger.reserve_at(1, 1_000, 10, december).unwrap_err(),
+            Refused::Unrecorded { awaiting_rows: 2 }
+        );
+        assert!(ledger.reserve_at(1, 1_000, 10, january).is_ok());
+
+        // A January row pauses January, by itself.
+        let waiting = ledger.unrecorded_as_of(1, 40, january, january);
+        written_late.written_at(100, january);
+        drop(given_up_late);
+        assert_eq!(
+            ledger.reserve_at(1, 1_000, 10, january).unwrap_err(),
+            Refused::Unrecorded { awaiting_rows: 1 }
+        );
+        assert_eq!(ledger.spend_of(1).2, 0, "December's cost is not January's");
+        waiting.written_at(40, january);
+        assert_eq!(ledger.spend_of(1).2, 40);
+        assert!(ledger.reserve_at(1, 1_000, 10, january).is_ok());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use temps_core::AuditLogger;
 
 use super::provider_status::AiProviderStatusCache;
+use crate::services::budget_reservation::SpendLedger;
 use crate::services::{
     AiLimitsService, AnthropicMessagesService, CodingAgentService, GatewayService,
     ModelCatalogService, NativeApiService, ProviderKeyService, ProviderModelService,
@@ -42,6 +43,7 @@ pub async fn create_ai_gateway_app_state(
     model_catalog_service: Arc<ModelCatalogService>,
     coding_agent_service: Arc<CodingAgentService>,
     usage_service: Arc<UsageService>,
+    spend_ledger: Arc<SpendLedger>,
     audit_service: Arc<dyn AuditLogger>,
     telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
     structured_output_service: Arc<StructuredOutputService>,
@@ -55,7 +57,11 @@ pub async fn create_ai_gateway_app_state(
     NativeApiService::start_reconciler(&native_api_service);
     let anthropic_messages_service =
         Arc::new(AnthropicMessagesService::new(gateway_service.clone()));
-    let limits_service = Arc::new(AiLimitsService::new(db.clone(), usage_service.clone()));
+    let limits_service = Arc::new(AiLimitsService::new(
+        db.clone(),
+        usage_service.clone(),
+        spend_ledger,
+    ));
     let resumed = limits_service.resume_unwritten_usage();
     if resumed > 0 {
         tracing::warn!(
@@ -138,7 +144,11 @@ pub(crate) fn test_app_state_with_usage(
         model_catalog_service,
         coding_agent_service,
         usage_service: usage_service.clone(),
-        limits_service: Arc::new(AiLimitsService::new(db.clone(), usage_service.clone())),
+        limits_service: Arc::new(AiLimitsService::new(
+            db.clone(),
+            usage_service.clone(),
+            usage_service.spend_ledger(),
+        )),
         audit_service: audit,
         telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
         provider_status_cache: Arc::new(AiProviderStatusCache::default()),

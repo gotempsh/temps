@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { UnwrittenUsageStatus } from '@/api/client/types.gen'
 import { z } from 'zod'
 
 /**
@@ -229,4 +230,31 @@ export function monthStartIso(now: Date): string {
  */
 export function pageAfterRemoval(page: number, rowsOnPage: number): number {
   return rowsOnPage <= 1 ? Math.max(1, page - 1) : page
+}
+
+/**
+ * What to tell an operator about usage the database has not stored: requests
+ * waiting to be written, and requests given up on. Empty when every request is
+ * recorded.
+ */
+export function unwrittenUsageLines(usage: UnwrittenUsageStatus): string[] {
+  const requests = (count: number) =>
+    `${count.toLocaleString('en-US')} ${count === 1 ? 'request' : 'requests'}`
+  const lines: string[] = []
+  if (usage.waiting_requests > 0) {
+    lines.push(
+      `${requests(usage.waiting_requests)} (about ${formatMicrocents(usage.waiting_cost_microcents)}) ${usage.waiting_requests === 1 ? 'waits' : 'wait'} to be written to the database, of at most ${usage.max_waiting_requests.toLocaleString('en-US')}. Until then, a project with a monthly budget has its requests on the shared keys refused if any of these are its own, made on a shared key this month (UTC).`
+    )
+    if (!usage.survives_restart) {
+      lines.push(
+        'This usage is in memory only for now and is lost if Temps restarts. If this message stays, the server log says why it cannot be kept on disk.'
+      )
+    }
+  }
+  if (usage.given_up_requests > 0) {
+    lines.push(
+      `${requests(usage.given_up_requests)} (about ${formatMicrocents(usage.given_up_cost_microcents)}) could not be recorded since Temps started. The server log lists ${usage.given_up_requests === 1 ? 'it' : 'each one'}; what a project spent of it on the shared keys counts against its budget until the month (UTC) ends or Temps restarts.`
+    )
+  }
+  return lines
 }

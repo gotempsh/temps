@@ -24,7 +24,20 @@ function render(seed: (client: QueryClient) => void) {
   )
 }
 
-function seedOverview(client: QueryClient, overrides: unknown[]) {
+const allRecorded = {
+  waiting_requests: 0,
+  max_waiting_requests: 4096,
+  waiting_cost_microcents: 0,
+  given_up_requests: 0,
+  given_up_cost_microcents: 0,
+  survives_restart: true,
+}
+
+function seedOverview(
+  client: QueryClient,
+  overrides: unknown[],
+  unwrittenUsage = allRecorded
+) {
   client.setQueryData(['aiLimits', 'overview', 1], {
     instance: {
       max_requests_per_minute: null,
@@ -35,6 +48,7 @@ function seedOverview(client: QueryClient, overrides: unknown[]) {
     total_project_overrides: overrides.length,
     page: 1,
     page_size: 20,
+    unwritten_usage: unwrittenUsage,
   })
   client.setQueryData(['aiLimits', 'projects'], {
     projects: [{ id: 7, name: 'Storefront', slug: 'storefront' }],
@@ -116,4 +130,67 @@ test('a forbidden read explains the access denial instead of showing an empty li
   expect(markup).toContain('AI limits: access denied')
   expect(markup).not.toContain('No project overrides')
   expect(markup).not.toContain('Add override')
+})
+
+test('warns about usage the database has not stored, and only then', () => {
+  const withUsage = (usage: typeof allRecorded) =>
+    render((client) => {
+      seedOverview(client, [], usage)
+      client.setQueryData(['aiLimits', 'spend'], [])
+    })
+  expect(withUsage(allRecorded)).not.toContain('is not recorded')
+
+  const waiting = withUsage({
+    ...allRecorded,
+    waiting_requests: 3,
+    waiting_cost_microcents: usdToMicrocents(1.5),
+  })
+  expect(waiting).toContain('Some AI usage is not recorded')
+  expect(waiting).toContain(
+    '3 requests (about $1.50) wait to be written to the database, of at most 4,096.'
+  )
+  expect(waiting).not.toContain('memory only')
+  expect(waiting).not.toContain('could not be recorded')
+
+  const full = withUsage({
+    ...allRecorded,
+    waiting_requests: 4096,
+    given_up_requests: 1,
+    given_up_cost_microcents: usdToMicrocents(0.25),
+    survives_restart: false,
+  })
+  expect(full).toContain('memory only')
+  expect(full).toContain(
+    '1 request (about $0.25) could not be recorded since Temps started.'
+  )
+})
+
+test('opens on a server that does not report unwritten usage yet', () => {
+  const markup = render((client) => {
+    seedOverview(client, [])
+    client.setQueryData(
+      ['aiLimits', 'overview', 1],
+      (overview: Record<string, unknown> | undefined) => ({
+        ...overview,
+        unwritten_usage: undefined,
+      })
+    )
+  })
+  expect(markup).toContain('Instance defaults')
+  expect(markup).not.toContain('is not recorded')
+})
+
+test('keeps the usage it reports current while the page stays open', () => {
+  let client: QueryClient | undefined
+  render((created) => {
+    client = created
+  })
+  for (const queryKey of [
+    ['aiLimits', 'overview', 1],
+    ['aiLimits', 'spend'],
+  ]) {
+    const options = client?.getQueryCache().find({ queryKey })?.options as
+      { refetchInterval?: number } | undefined
+    expect(options?.refetchInterval).toBe(30_000)
+  }
 })

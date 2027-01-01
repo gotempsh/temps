@@ -3,8 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
-    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, FromQueryResult, IdenStatic, Iterable, QueryFilter, QueryOrder, QuerySelect, Set,
+    Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -14,7 +15,10 @@ use utoipa::ToSchema;
 use crate::error::AiGatewayError;
 use crate::services::budget_reservation::SpendLedger;
 use crate::services::budget_reservation::UnrecordedSpend;
-use crate::services::usage_replay::{KeptRow, UsageRecord, WaitingUsage, FAILURES_ENDING_A_PASS};
+use crate::services::usage_recording::refused_for_good;
+use crate::services::usage_replay::{
+    KeptRow, UnwrittenUsageStatus, UsageRecord, WaitingUsage, FAILURES_ENDING_A_PASS,
+};
 use crate::types::{ModelDetails, PromptTokensDetails};
 
 /// How many catalogue rows for one model id are inspected for a price. The
@@ -528,6 +532,48 @@ struct ConversationSummaryRow {
     last_at: Option<String>,
 }
 
+/// SQL that takes the lock on writing the usage row whose write id is `$1`,
+/// held until the transaction ends, and says whether it was free.
+const WRITE_LOCK: &str = "pg_try_advisory_xact_lock(hashtextextended('ai-usage-row:' || $1, 0))";
+
+/// Insert `row`, recorded at `at` under `write_id`, unless it is there
+/// already. Returns its id if it was inserted.
+///
+/// A write whose reply was lost may still be running, unseen, when the row is
+/// written again. Every write therefore holds a lock on the row's write id
+/// while it inserts: the next one finds the lock taken and inserts nothing.
+/// The lock needs no index on the write id, which an install that already
+/// holds one id twice could not build, and which a server that has just been
+/// upgraded does not have yet.
+pub(crate) fn usage_row_insert(
+    row: &ai_usage_logs::ActiveModel,
+    at: DateTime<Utc>,
+    write_id: &str,
+) -> Statement {
+    let mut values: Vec<sea_orm::Value> = vec![write_id.into(), at.into()];
+    let mut columns = Vec::new();
+    let mut selected = Vec::new();
+    for column in ai_usage_logs::Column::iter() {
+        if let Some(value) = row.get(column).into_value() {
+            values.push(value);
+            columns.push(format!("\"{}\"", column.as_str()));
+            selected.push(format!("${}", values.len()));
+        }
+    }
+    Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        format!(
+            "INSERT INTO \"ai_usage_logs\" ({}) SELECT {} WHERE {WRITE_LOCK} \
+             AND NOT EXISTS (SELECT 1 FROM \"ai_usage_logs\" \
+                             WHERE \"timestamp\" = $2 AND \"write_id\" = $1) \
+             RETURNING \"id\"",
+            columns.join(", "),
+            selected.join(", ")
+        ),
+        values,
+    )
+}
+
 // ============================================================================
 // Service
 // ============================================================================
@@ -537,6 +583,8 @@ pub struct UsageService {
     db: Arc<DatabaseConnection>,
     /// Rows the database refused, waiting to be written.
     waiting: Arc<WaitingUsage>,
+    /// What each project spent that no row read so far shows.
+    ledger: Arc<SpendLedger>,
 }
 
 impl UsageService {
@@ -544,6 +592,7 @@ impl UsageService {
         Self {
             db,
             waiting: Arc::new(WaitingUsage::default()),
+            ledger: Arc::new(SpendLedger::default()),
         }
     }
 
@@ -562,13 +611,38 @@ impl UsageService {
 
     #[cfg(test)]
     pub(crate) fn with_waiting(db: Arc<DatabaseConnection>, waiting: Arc<WaitingUsage>) -> Self {
-        Self { db, waiting }
+        Self {
+            waiting,
+            ..Self::new(db)
+        }
+    }
+
+    /// Count what could not be written in `ledger`, the one the project
+    /// budgets are checked against ([`crate::services::AiLimitsService::new`]
+    /// takes it as well).
+    pub fn with_spend_ledger(mut self, ledger: Arc<SpendLedger>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spend_ledger(&self) -> Arc<SpendLedger> {
+        self.ledger.clone()
+    }
+
+    /// How much usage waits to be written, and how much was given up on.
+    pub fn unwritten_usage(&self) -> UnwrittenUsageStatus {
+        self.waiting.status()
     }
 
     /// Write `record`'s row and return the cost it records. `retried` is set
     /// when an earlier write of it may have committed without saying so: the
     /// row is then looked up by its write id first, and not written again if
-    /// it is there.
+    /// it is there. While an earlier write is still on its way this one fails,
+    /// to be tried again later (see [`usage_row_insert`]).
+    ///
+    /// The provider may be a route (`gateway_key:7`): the row carries the
+    /// provider it names, so totals and filters group with other calls.
     pub(crate) async fn write_record(
         &self,
         record: &UsageRecord,
@@ -576,41 +650,117 @@ impl UsageService {
     ) -> Result<i64, AiGatewayError> {
         let entry = &record.entry;
         if retried {
-            if let Some(cost) = self.recorded_cost_of(record).await? {
+            let recorded = self
+                .recorded_cost_of(self.db.as_ref(), record.at, &record.write_id)
+                .await?;
+            if let Some(cost) = recorded {
                 return Ok(cost);
             }
         }
-        self.insert_usage_row(
-            self.db.as_ref(),
-            record.at,
-            Some(record.write_id.clone()),
-            entry.user_id,
-            &entry.provider,
-            &entry.model,
-            entry.input_tokens,
-            entry.output_tokens,
-            entry.latency_ms,
-            0,
-            entry.status,
-            entry.is_streaming,
-            entry.is_byok,
-            entry.cache,
-            UsageCount::OneRequest,
-            &entry.ai_context,
-        )
-        .await
+        let provider = self.provider_name_for_route(&entry.provider).await;
+        let (mut row, cost) = self
+            .usage_row(
+                self.db.as_ref(),
+                record.at,
+                entry.user_id,
+                &provider,
+                &entry.model,
+                entry.input_tokens,
+                entry.output_tokens,
+                entry.latency_ms,
+                0,
+                entry.status,
+                entry.is_streaming,
+                entry.is_byok,
+                entry.cache,
+                UsageCount::OneRequest,
+                &entry.ai_context,
+            )
+            .await;
+        row.write_id = Set(Some(record.write_id.clone()));
+        let insert = usage_row_insert(&row, record.at, &record.write_id);
+        if !retried {
+            // No other write of this row was ever sent, so nothing holds its
+            // lock and no row has its id.
+            if self.db.query_one(insert).await?.is_some() {
+                return Ok(cost);
+            }
+            return Err(AiGatewayError::Internal {
+                message: format!(
+                    "AI usage row with write id {} recorded at {} was not inserted",
+                    record.write_id, record.at
+                ),
+            });
+        }
+        let txn = self.db.begin().await?;
+        // Taken by a statement of its own, so that the insert sees what was
+        // committed before the lock was granted.
+        let held = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("SELECT {WRITE_LOCK} AS held"),
+                [record.write_id.as_str().into()],
+            ))
+            .await?
+            .map(|row| row.try_get::<bool>("", "held"))
+            .transpose()?
+            .unwrap_or(false);
+        if !held {
+            return Err(AiGatewayError::Internal {
+                message: format!(
+                    "An earlier write of the AI usage row with write id {} recorded at {} is \
+                     still running",
+                    record.write_id, record.at
+                ),
+            });
+        }
+        if txn.query_one(insert).await?.is_some() {
+            txn.commit().await?;
+            return Ok(cost);
+        }
+        // Written between the lookup above and the lock.
+        self.recorded_cost_of(&txn, record.at, &record.write_id)
+            .await?
+            .ok_or_else(|| AiGatewayError::Internal {
+                message: format!(
+                    "AI usage row with write id {} recorded at {} was neither inserted nor found",
+                    record.write_id, record.at
+                ),
+            })
     }
 
-    /// The cost of `record`'s row if it was already written. Looked up by its
-    /// write id and exact timestamp, which the timestamp index narrows to a
-    /// handful of rows.
-    async fn recorded_cost_of(&self, record: &UsageRecord) -> Result<Option<i64>, AiGatewayError> {
+    /// The cost of the row written under `write_id` at `at`, if there is one.
+    /// The exact timestamp narrows it to a handful of rows by the timestamp
+    /// index.
+    async fn recorded_cost_of<C: sea_orm::ConnectionTrait>(
+        &self,
+        connection: &C,
+        at: DateTime<Utc>,
+        write_id: &str,
+    ) -> Result<Option<i64>, AiGatewayError> {
         let row = ai_usage_logs::Entity::find()
-            .filter(ai_usage_logs::Column::Timestamp.eq(record.at))
-            .filter(ai_usage_logs::Column::WriteId.eq(record.write_id.as_str()))
-            .one(self.db.as_ref())
+            .filter(ai_usage_logs::Column::Timestamp.eq(at))
+            .filter(ai_usage_logs::Column::WriteId.eq(write_id))
+            .one(connection)
             .await?;
         Ok(row.map(|row| row.estimated_cost_microcents))
+    }
+
+    /// Count `cost_microcents` of `record`, whose row could not be written and
+    /// for which no budget was held, against its project's budget. `None` when
+    /// its row would not count either: made with the caller's own key, or for
+    /// no project.
+    pub(crate) fn unrecorded_spend(
+        &self,
+        record: &UsageRecord,
+        cost_microcents: i64,
+    ) -> Option<UnrecordedSpend> {
+        let entry = &record.entry;
+        let project_id = entry.ai_context.project_id.filter(|_| !entry.is_byok)?;
+        Some(
+            self.ledger
+                .unrecorded(project_id, cost_microcents, record.at),
+        )
     }
 
     /// Keep `record`, whose row could not be written and which was priced at
@@ -633,26 +783,30 @@ impl UsageService {
         }
     }
 
+    /// Give up on `record`, which the database can never store: it is logged
+    /// in full and `spend` stays counted for the month.
+    pub(crate) fn give_up_unwritable(
+        &self,
+        record: UsageRecord,
+        cost_microcents: i64,
+        spend: Option<UnrecordedSpend>,
+        write_error: &AiGatewayError,
+    ) {
+        self.waiting.give_up(
+            &record,
+            cost_microcents,
+            spend,
+            &format!("the database cannot store the row: {write_error}"),
+        );
+    }
+
     /// Queue again the rows kept in the journal by an earlier run, their
-    /// spend held in `ledger` again, and start writing them. Called once at
-    /// startup.
-    pub(crate) fn resume_unwritten(&self, ledger: &Arc<SpendLedger>) -> usize {
-        let rows: Vec<_> = self
+    /// spend counted again, and start writing them. Called once at startup.
+    pub(crate) fn resume_unwritten(&self) -> usize {
+        let (resumed, start) = self
             .waiting
-            .kept_in_journal()
-            .into_iter()
-            .map(|kept| {
-                let spend = match (kept.counted, kept.record.entry.ai_context.project_id) {
-                    (true, Some(project_id)) => {
-                        Some(ledger.unrecorded(project_id, kept.cost_microcents, kept.record.at))
-                    }
-                    _ => None,
-                };
-                (kept, spend)
-            })
-            .collect();
-        let resumed = rows.len();
-        if self.waiting.restore(rows) {
+            .resume(|kept| self.unrecorded_spend(&kept.record, kept.cost_microcents));
+        if start {
             self.start_replay();
         }
         resumed
@@ -682,6 +836,9 @@ impl UsageService {
                     Ok(cost) => {
                         self.waiting.written(&write_id, cost);
                         written += 1;
+                    }
+                    Err(write_error) if refused_for_good(&write_error) => {
+                        self.waiting.cannot_be_written(&write_id, &write_error);
                     }
                     Err(write_error) => {
                         refused.push(write_id);
@@ -903,36 +1060,38 @@ impl UsageService {
         count: UsageCount,
         context: &AiRequestContext,
     ) -> Result<i64, AiGatewayError> {
-        self.insert_usage_row(
-            connection,
-            chrono::Utc::now(),
-            None,
-            user_id,
-            provider,
-            model,
-            input_tokens,
-            output_tokens,
-            latency_ms,
-            estimated_cost_microcents,
-            status,
-            is_streaming,
-            is_byok,
-            cache,
-            count,
-            context,
-        )
-        .await
+        let (row, cost) = self
+            .usage_row(
+                connection,
+                chrono::Utc::now(),
+                user_id,
+                provider,
+                model,
+                input_tokens,
+                output_tokens,
+                latency_ms,
+                estimated_cost_microcents,
+                status,
+                is_streaming,
+                is_byok,
+                cache,
+                count,
+                context,
+            )
+            .await;
+        row.insert(connection).await?;
+        Ok(cost)
     }
 
+    /// The row that records a request, and the cost it records.
     #[allow(
         clippy::too_many_arguments,
         reason = "every column of a usage row, and the time it is recorded at"
     )]
-    async fn insert_usage_row<C: sea_orm::ConnectionTrait>(
+    async fn usage_row<C: sea_orm::ConnectionTrait>(
         &self,
         connection: &C,
         at: DateTime<Utc>,
-        write_id: Option<String>,
         user_id: Option<i32>,
         provider: &str,
         model: &str,
@@ -946,7 +1105,7 @@ impl UsageService {
         cache: PromptTokensDetails,
         count: UsageCount,
         context: &AiRequestContext,
-    ) -> Result<i64, AiGatewayError> {
+    ) -> (ai_usage_logs::ActiveModel, i64) {
         // Callers that already priced the request keep their figure. Everything
         // else is priced here, once, so every path records the same estimate
         // and spend caps and per-project reports have a cost to work with:
@@ -993,12 +1152,10 @@ impl UsageService {
             project_id: Set(context.project_id),
             token_id: Set(context.token_id),
             price_known: Set(Some(price_known)),
-            write_id: Set(write_id),
             ..Default::default()
         };
 
-        record.insert(connection).await?;
-        Ok(estimated_cost_microcents)
+        (record, estimated_cost_microcents)
     }
 
     /// What a request `provider` serves would be recorded at if it used these

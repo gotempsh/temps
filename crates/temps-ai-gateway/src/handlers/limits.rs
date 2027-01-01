@@ -29,6 +29,7 @@ use crate::handlers::types::AiGatewayAppState;
 use crate::services::limits_service::{
     EffectiveLimits, LimitScope, LimitSettings, DEFAULT_MAX_REQUESTS_PER_MINUTE,
 };
+use crate::services::usage_replay::UnwrittenUsageStatus;
 
 // ============================================================================
 // OpenAPI schema
@@ -49,6 +50,7 @@ use crate::services::limits_service::{
         ProjectLimitOverride,
         ProjectLimitsResponse,
         EffectiveLimits,
+        UnwrittenUsageStatus,
         crate::services::limits_service::LimitSource,
     )),
     info(
@@ -126,6 +128,9 @@ pub struct LimitsOverviewResponse {
     pub project_overrides: Vec<ProjectLimitOverride>,
     /// Total number of projects with overrides, across all pages
     pub total_project_overrides: u64,
+    /// Usage of finished requests the database has not stored. Anything here
+    /// means the spend shown may be short of what was spent.
+    pub unwritten_usage: UnwrittenUsageStatus,
     pub page: u64,
     pub page_size: u64,
 }
@@ -273,6 +278,7 @@ async fn get_limits_overview(
             })
             .collect(),
         total_project_overrides: total,
+        unwritten_usage: app_state.usage_service.unwritten_usage(),
         page,
         page_size,
     }))
@@ -518,5 +524,52 @@ mod tests {
                 .expect_err("limits and spend span every project");
             assert_eq!(err.status_code, StatusCode::FORBIDDEN);
         }
+    }
+
+    /// A queue of unwritten usage that fills up is visible to administrators,
+    /// not only in the log.
+    #[tokio::test]
+    async fn the_overview_reports_usage_the_database_has_not_stored() {
+        use tower::ServiceExt as _;
+        let none = Vec::<temps_entities::ai_gateway_config::Model>::new;
+        let count = std::collections::BTreeMap::from([(
+            "num_items".to_string(),
+            sea_orm::Value::BigInt(Some(0)),
+        )]);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([none()])
+                .append_query_results([vec![count]])
+                .append_query_results([none()])
+                .into_connection(),
+        );
+        let state =
+            crate::handlers::types::test_app_state(db, Arc::new(temps_core::NoopAuditLogger));
+        let response = configure_limits_routes()
+            .with_state(state)
+            .layer(axum::Extension(test_auth(Role::Admin)))
+            .oneshot(
+                axum::http::Request::get("/ai/limits")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["unwritten_usage"],
+            serde_json::json!({
+                "waiting_requests": 0,
+                "max_waiting_requests": 4096,
+                "waiting_cost_microcents": 0,
+                "given_up_requests": 0,
+                "given_up_cost_microcents": 0,
+                "survives_restart": false,
+            })
+        );
     }
 }

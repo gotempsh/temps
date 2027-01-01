@@ -56032,6 +56032,10 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "unwritten_usage": {
+            "$ref": "#/components/schemas/UnwrittenUsageStatus",
+            "description": "Usage of finished requests the database has not stored. Anything here\nmeans the spend shown may be short of what was spent."
           }
         },
         "required": [
@@ -56039,6 +56043,7 @@
           "built_in_max_requests_per_minute",
           "project_overrides",
           "total_project_overrides",
+          "unwritten_usage",
           "page",
           "page_size"
         ],
@@ -102415,6 +102420,52 @@
         "required": [
           "feature",
           "reason"
+        ],
+        "type": "object"
+      },
+      "UnwrittenUsageStatus": {
+        "description": "Usage of finished requests that the database has not stored.",
+        "properties": {
+          "given_up_cost_microcents": {
+            "description": "Estimated cost of those, in microcents. What a project spent of it on\na shared key counts against its budget until the month ends or Temps\nrestarts.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "given_up_requests": {
+            "description": "Requests whose usage was given up on since Temps started: the queue\nwas full, or the database refuses the row. Each is in the server log.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_waiting_requests": {
+            "description": "Requests kept waiting at most. Usage that arrives beyond it, or beyond\nthe size kept on disk, is given up on.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "survives_restart": {
+            "description": "Whether the waiting usage is also kept on disk, so a restart does not\nlose it. False while a write to the disk is under way or has failed.",
+            "type": "boolean"
+          },
+          "waiting_cost_microcents": {
+            "description": "Estimated cost of the waiting requests, in microcents (1 USD =\n1,000,000 microcents)",
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting_requests": {
+            "description": "Requests whose usage waits to be written once the database takes it.\nUntil then a project with a monthly budget has its requests on the\nshared keys refused, if any of these are its own, made on a shared key\nthis month (UTC).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "waiting_requests",
+          "max_waiting_requests",
+          "waiting_cost_microcents",
+          "given_up_requests",
+          "given_up_cost_microcents",
+          "survives_restart"
         ],
         "type": "object"
       },

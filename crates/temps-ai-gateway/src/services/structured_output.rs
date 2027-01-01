@@ -23,6 +23,8 @@ use temps_ai::{AiRequest, AiService};
 
 use crate::error::AiGatewayError;
 use crate::services::budget_reservation::BudgetReservation;
+use crate::services::usage_recording::record_usage;
+use crate::services::usage_replay::UsageEntry;
 use crate::services::{AiLimitsService, AiRequestContext, UsageService};
 
 const CACHE_CAPACITY: u64 = 512;
@@ -159,11 +161,15 @@ fn estimate_tokens(bytes: usize) -> i64 {
 /// it is dropped: on completion, on a provider failure, and when the client
 /// disconnects early (the provider still bills what it generated). Without
 /// it these calls would spend the operator's money but never reach a
-/// project's monthly budget.
+/// project's monthly budget. A row the database refuses is kept and written
+/// later, like every other route's ([`record_usage`]).
 struct UsageRecorder {
     usage: Arc<UsageService>,
     user_id: Option<i32>,
     context: AiRequestContext,
+    /// The provider's name, or its route (`gateway_key:7`) if the name could
+    /// not be looked up; the row then resolves it
+    /// ([`UsageService::write_record`]).
     provider: String,
     model: String,
     input_tokens: i64,
@@ -180,50 +186,21 @@ impl Drop for UsageRecorder {
             return;
         };
         let usage = self.usage.clone();
-        let user_id = self.user_id;
-        let context = self.context.clone();
-        let provider = std::mem::take(&mut self.provider);
-        let model = std::mem::take(&mut self.model);
-        let (input_tokens, output_tokens) = (self.input_tokens, estimate_tokens(self.output_bytes));
-        let latency_ms = i32::try_from(self.started.elapsed().as_millis()).unwrap_or(i32::MAX);
-        let status = self.status;
         let reservation = self.reservation.take();
-        runtime.spawn(async move {
-            // `provider` is a route such as `gateway_key:7`; usage rows carry
-            // the provider name so totals and filters group with other calls.
-            let provider = usage.provider_name_for_route(&provider).await;
-            // Cost 0 asks the usage service to price it from the catalog.
-            match usage
-                .log_usage_with_context(
-                    user_id,
-                    &provider,
-                    &model,
-                    input_tokens,
-                    output_tokens,
-                    latency_ms,
-                    0,
-                    status,
-                    true,
-                    false,
-                    crate::types::PromptTokensDetails::default(),
-                    &context,
-                )
-                .await
-            {
-                Ok(cost) => {
-                    if let Some(reservation) = reservation {
-                        reservation.settle(cost);
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    project_id = ?context.project_id,
-                    provider,
-                    model,
-                    %error,
-                    "Failed to record structured AI usage"
-                ),
-            }
-        });
+        let entry = UsageEntry {
+            user_id: self.user_id,
+            provider: std::mem::take(&mut self.provider),
+            model: std::mem::take(&mut self.model),
+            input_tokens: self.input_tokens,
+            output_tokens: estimate_tokens(self.output_bytes),
+            latency_ms: i32::try_from(self.started.elapsed().as_millis()).unwrap_or(i32::MAX),
+            status: self.status,
+            is_streaming: true,
+            is_byok: false,
+            cache: crate::types::PromptTokensDetails::default(),
+            ai_context: self.context.clone(),
+        };
+        runtime.spawn(async move { record_usage(&usage, reservation, entry).await });
     }
 }
 
@@ -367,10 +344,11 @@ impl StructuredOutputService {
             SYSTEM_PROMPT.len() + request.prompt.len() + request.schema.to_string().len(),
         );
 
+        // Usage is recorded and priced by provider name, not by route. Looked
+        // up now, since the database may not answer once the reply is paid for.
+        let provider_name = self.usage.provider_name_for_route(&provider).await;
         let reservation = match limits {
             Some(limits) => {
-                // Usage is priced by provider name, not by route.
-                let provider_name = self.usage.provider_name_for_route(&provider).await;
                 limits
                     .hold_request(
                         request.project_id,
@@ -422,7 +400,7 @@ impl StructuredOutputService {
                 token_id: request.token_id,
                 ..AiRequestContext::default()
             },
-            provider: provider.clone(),
+            provider: provider_name,
             model: model.clone(),
             input_tokens,
             output_bytes: 0,
@@ -1230,7 +1208,7 @@ mod tests {
                 ])
                 .into_connection(),
         );
-        AiLimitsService::new(db.clone(), Arc::new(UsageService::new(db)))
+        AiLimitsService::over(db)
     }
 
     /// Two at once on a budget with room for one: the second is refused before
@@ -1278,6 +1256,8 @@ mod tests {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![provider_key()]])
+                // No catalogue price, then the row as it was inserted.
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
                 .append_query_results([vec![usage_row()]])
                 .into_connection(),
         );
@@ -1328,11 +1308,56 @@ mod tests {
         assert!(!log.contains("gateway_key:1\"))"), "route leaked: {log}");
     }
 
+    /// The database fails while a paid stream's usage is recorded: the row is
+    /// kept to be written later and its cost counts against the project's
+    /// budget meanwhile, whether the stream held part of it or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_whose_usage_cannot_be_written_keeps_its_row_and_its_cost() {
+        for with_budget in [true, false] {
+            let limits = with_budget.then(|| limits_with_budget(1_000_000_000));
+            // Every query of the usage service fails.
+            let usage = Arc::new(UsageService::new(Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            )));
+            let service = StructuredOutputService::new(
+                Arc::new(StreamingAi {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+                usage.clone(),
+            );
+            let events: Vec<_> = service
+                .stream_within_budget(request(false), limits.as_ref())
+                .await
+                .expect("stream should start")
+                .collect()
+                .await;
+            assert!(matches!(
+                events.last(),
+                Some(StructuredOutputEvent::Complete { .. })
+            ));
+            for _ in 0..100 {
+                if usage.waiting_rows() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(usage.waiting_rows(), 1, "the row is kept");
+            let ledger = match &limits {
+                Some(limits) => limits.ledger(),
+                None => usage.spend_ledger(),
+            };
+            assert!(ledger.unrecorded_of(7) > 0, "the charge was lost");
+            assert_eq!(ledger.awaiting_rows_of(7), 1);
+        }
+    }
+
     #[tokio::test]
     async fn recorded_latency_includes_the_wait_for_the_provider_to_start() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![provider_key()]])
+                // No catalogue price, then the row as it was inserted.
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
                 .append_query_results([vec![usage_row()]])
                 .into_connection(),
         );
@@ -1392,7 +1417,11 @@ mod tests {
         let log = Arc::try_unwrap(db)
             .expect("nothing is left holding the connection")
             .into_transaction_log();
-        assert!(log.is_empty(), "a refused request was charged: {log:?}");
+        // Its provider's name was looked up, and nothing was recorded.
+        assert!(
+            !format!("{log:?}").contains("ai_usage_logs"),
+            "a refused request was charged: {log:?}"
+        );
     }
 
     #[tokio::test]

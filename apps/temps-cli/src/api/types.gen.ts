@@ -26664,6 +26664,11 @@ export type LimitsOverviewResponse = {
      * Total number of projects with overrides, across all pages
      */
     total_project_overrides: number;
+    /**
+     * Usage of finished requests the database has not stored. Anything here
+     * means the spend shown may be short of what was spent.
+     */
+    unwritten_usage: UnwrittenUsageStatus;
 };
 
 /**
@@ -48650,6 +48655,45 @@ export type UnsupportedFeature = {
      * Why it can't be migrated
      */
     reason: string;
+};
+
+/**
+ * Usage of finished requests that the database has not stored.
+ */
+export type UnwrittenUsageStatus = {
+    /**
+     * Estimated cost of those, in microcents. What a project spent of it on
+     * a shared key counts against its budget until the month ends or Temps
+     * restarts.
+     */
+    given_up_cost_microcents: number;
+    /**
+     * Requests whose usage was given up on since Temps started: the queue
+     * was full, or the database refuses the row. Each is in the server log.
+     */
+    given_up_requests: number;
+    /**
+     * Requests kept waiting at most. Usage that arrives beyond it, or beyond
+     * the size kept on disk, is given up on.
+     */
+    max_waiting_requests: number;
+    /**
+     * Whether the waiting usage is also kept on disk, so a restart does not
+     * lose it. False while a write to the disk is under way or has failed.
+     */
+    survives_restart: boolean;
+    /**
+     * Estimated cost of the waiting requests, in microcents (1 USD =
+     * 1,000,000 microcents)
+     */
+    waiting_cost_microcents: number;
+    /**
+     * Requests whose usage waits to be written once the database takes it.
+     * Until then a project with a monthly budget has its requests on the
+     * shared keys refused, if any of these are its own, made on a shared key
+     * this month (UTC).
+     */
+    waiting_requests: number;
 };
 
 export type UpdateAdminGateRequest = {

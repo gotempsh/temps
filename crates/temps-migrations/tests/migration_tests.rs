@@ -15301,6 +15301,104 @@ async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
     Ok(())
 }
 
+/// Every AI usage row's model, cost and `write_id` (an expression, since the
+/// column may not exist), by model.
+async fn ai_usage_rows(
+    db: &DatabaseConnection,
+    write_id: &str,
+) -> Result<Vec<(String, i64, Option<String>)>, sea_orm::DbErr> {
+    db.query_all(sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        format!(
+            "SELECT model, estimated_cost_microcents, {write_id} AS write_id \
+             FROM ai_usage_logs ORDER BY model"
+        ),
+    ))
+    .await?
+    .iter()
+    .map(|row| {
+        Ok((
+            row.try_get("", "model")?,
+            row.try_get("", "estimated_cost_microcents")?,
+            row.try_get("", "write_id")?,
+        ))
+    })
+    .collect()
+}
+
+/// `ai_usage_logs.write_id` on a database that already has usage rows: the
+/// upgrade keeps them, without an id, and the rollback drops the column and
+/// keeps every row, those written with an id included.
+#[tokio::test]
+async fn test_ai_usage_logs_write_id_keeps_existing_rows_both_ways() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261218_000001_ai_usage_logs_write_id";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping AI usage write id migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "ai_usage_logs", "write_id").await?);
+    db.execute_unprepared(
+        "INSERT INTO ai_usage_logs (provider, model, input_tokens, estimated_cost_microcents) \
+         VALUES ('openai', 'before-1', 10, 100), ('openai', 'before-2', 20, 200)",
+    )
+    .await?;
+    Migrator::up(&db, None).await?;
+    let existing = || {
+        vec![
+            ("before-1".to_string(), 100, None),
+            ("before-2".to_string(), 200, None),
+        ]
+    };
+    assert_eq!(ai_usage_rows(&db, "write_id").await?, existing());
+    db.execute_unprepared(
+        "INSERT INTO ai_usage_logs (provider, model, estimated_cost_microcents, write_id) \
+         VALUES ('openai', 'since', 300, 'one')",
+    )
+    .await?;
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "ai_usage_logs", "write_id").await?);
+    let mut all = existing();
+    all.push(("since".to_string(), 300, None));
+    assert_eq!(
+        ai_usage_rows(&db, "NULL::text").await?,
+        all,
+        "the rollback keeps every row"
+    );
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "ai_usage_logs", "write_id").await?);
+    Ok(())
+}
+
 /// `log_chunks.merged_from` is added as a nullable column: a chunk stored
 /// before it reads as no unfinished merge, a merged chunk can record its
 /// sources, and `down` drops the column and keeps every chunk. `down` is
