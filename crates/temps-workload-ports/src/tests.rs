@@ -44,6 +44,8 @@ struct Answers {
     republish_fails: bool,
     pinned: Vec<(i64, Option<i32>)>,
     republished: Vec<i64>,
+    /// A deployment that is under way.
+    deploying: Option<i32>,
 }
 
 struct FakeEnvironments {
@@ -97,6 +99,14 @@ impl WorkloadPortsAdapter for FakeEnvironments {
     ) -> Result<(), PublicPortError> {
         self.answers.lock().unwrap().pinned.push((id, node));
         Ok(())
+    }
+    async fn is_deploying(
+        &self,
+        _txn: &DatabaseTransaction,
+        _id: i64,
+        deployment_id: i32,
+    ) -> Result<bool, PublicPortError> {
+        Ok(self.answers.lock().unwrap().deploying == Some(deployment_id))
     }
     async fn republish(&self, id: i64) -> Result<Republish, PublicPortError> {
         let mut answers = self.answers.lock().unwrap();
@@ -292,6 +302,7 @@ fn code(error: &PublicPortError) -> &'static str {
         PublicPortError::InvalidPool { .. } => "invalid_pool",
         PublicPortError::PoolExhausted { .. } => "exhausted",
         PublicPortError::RepublishFailed { .. } => "republish",
+        PublicPortError::StillDeploying { .. } => "deploying",
         PublicPortError::WorkloadNotFound { .. }
         | PublicPortError::ClaimNotFound { .. }
         | PublicPortError::ServerNotFound { .. }
@@ -702,6 +713,50 @@ async fn a_port_stays_held_until_nothing_publishes_it() {
         .claim(f.second, ask(&[UDP], 1, Some(7777)))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_port_its_own_deployment_is_opening_cannot_be_removed_yet() {
+    let Some(f) = fixture().await else { return };
+    f.open(None, &[(7777, 7779)]).await;
+    let id = f
+        .service
+        .claim(f.first, ask(&[UDP], 7777, None))
+        .await
+        .unwrap()[0]
+        .id;
+    f.service.take_up(f.first, 10).await.unwrap();
+    {
+        // The first deployment ever: nothing serves, so nothing would be
+        // redeployed, and its container has the port.
+        let mut answers = f.adapter.answers.lock().unwrap();
+        answers.deploying = Some(10);
+        answers.nothing_running = true;
+    }
+    let error = f.service.remove(f.first, id).await.unwrap_err();
+    assert_eq!(code(&error), "deploying");
+    assert!(error.to_string().contains("deployment 10"), "{error}");
+    assert_eq!(
+        f.states(f.first).await,
+        [(7777, PublicPortState::Pending, Some(10))],
+        "still held, and by nothing but that deployment"
+    );
+    assert!(f.adapter.answers.lock().unwrap().republished.is_empty());
+
+    // Live, it can go like any other.
+    f.service
+        .settle(f.first, 10, &Outcome::Published)
+        .await
+        .unwrap();
+    {
+        let mut answers = f.adapter.answers.lock().unwrap();
+        answers.deploying = None;
+        answers.nothing_running = false;
+    }
+    assert!(matches!(
+        f.service.remove(f.first, id).await.unwrap(),
+        Removal::Releasing(_)
+    ));
 }
 
 #[tokio::test]

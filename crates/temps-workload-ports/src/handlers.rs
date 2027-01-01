@@ -109,6 +109,10 @@ impl From<PublicPortError> for Problem {
                 .with_type("https://temps.sh/probs/public-port-still-open")
                 .with_title("Public Port Still Open")
                 .with_detail(detail),
+            PublicPortError::StillDeploying { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/public-port-deploying")
+                .with_title("Deployment In Progress")
+                .with_detail(detail),
             PublicPortError::Database { operation, source } => {
                 tracing::error!(operation, error = %source, "public ports: database error");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

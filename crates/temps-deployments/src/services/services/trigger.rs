@@ -49,6 +49,7 @@ impl DeploymentService {
                 rollback_from_deployment_id: None,
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 clearance: temps_core::QueuedClearance::NotAsked,
             },
         )
@@ -160,6 +161,7 @@ impl DeploymentService {
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: options.recovery_of_deployment_id,
             continues_deployment_id: options.continues_deployment_id,
+            yields_to_newer: options.yields_to_newer,
             commits: Vec::new(),
             clearance: options.clearance,
         };
@@ -236,13 +238,14 @@ impl DeploymentService {
             command,
             None,
             None,
+            false,
             caller,
         )
         .await
     }
 
     // One argument over the lint's threshold, and the one that pushed it over
-    // is `caller` (ADR 045). Bundling the rest into a struct to satisfy the
+    // is `caller` (ADR 045), later joined by `yields_to_newer`. Bundling the rest into a struct to satisfy the
     // count would move five positional `Option`s into a struct literal that
     // the two call sites would then have to keep in sync by name — no clearer,
     // and a larger diff on a security fix.
@@ -256,6 +259,7 @@ impl DeploymentService {
         command: Option<Vec<String>>,
         recovery_of_deployment_id: Option<i32>,
         continues_deployment_id: Option<i32>,
+        yields_to_newer: bool,
         caller: temps_core::docker_socket_grant::DeployCaller,
     ) -> Result<(), DeploymentError> {
         let project = projects::Entity::find_by_id(project_id)
@@ -298,6 +302,7 @@ impl DeploymentService {
                     command,
                     recovery_of_deployment_id,
                     continues_deployment_id,
+                    yields_to_newer,
                     // ADR 045: carried on the job because the consumer plans
                     // the deployment with no request to re-derive it from.
                     docker_socket_authorized: caller.may_deploy_granted_project(),

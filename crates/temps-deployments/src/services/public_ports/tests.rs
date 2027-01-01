@@ -177,8 +177,18 @@ impl Fixture {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    /// Make the deployment of PRODUCTION's seeded container the current one.
+    /// Make the deployment of PRODUCTION's seeded container the current one,
+    /// with no other under way.
     async fn run_production(&self) -> deployment_containers::Model {
+        deployments::Entity::update_many()
+            .col_expr(
+                deployments::Column::State,
+                sea_orm::sea_query::Expr::value("completed"),
+            )
+            .filter(deployments::Column::EnvironmentId.eq(PRODUCTION))
+            .exec(self.db().as_ref())
+            .await
+            .unwrap();
         let container = deployment_containers::Entity::find()
             .filter(deployment_containers::Column::ContainerId.eq("container-0"))
             .one(self.db().as_ref())
@@ -539,4 +549,109 @@ async fn removing_an_open_port_redeploys_what_runs() {
         Republish::Started
     );
     jobs.try_recv().expect("a deployment was asked for");
+}
+
+impl Fixture {
+    /// Another deployment of PRODUCTION, in `state`.
+    async fn another(&self, state: &str) -> i32 {
+        let now = chrono::Utc::now();
+        deployments::ActiveModel {
+            project_id: Set(PROJECT),
+            environment_id: Set(PRODUCTION),
+            slug: Set(format!("another-{}", uuid::Uuid::new_v4().simple())),
+            state: Set(state.to_string()),
+            metadata: Set(Some(Default::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(self.db().as_ref())
+        .await
+        .unwrap()
+        .id
+    }
+}
+
+/// Redeploying what runs would cancel the push that is being built, and put
+/// the version before it live.
+#[tokio::test]
+async fn removing_a_port_leaves_a_newer_deployment_alone() {
+    let Some(f) = fixture().await else { return };
+    let serving = f.run_production().await.deployment_id;
+    let path = url(PROJECT, PRODUCTION);
+    let (status, body) = f.send("POST", &path, game(), as_role(Role::User)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let of = workload(PRODUCTION);
+    f.ports.take_up(of, serving).await.unwrap();
+    let published = temps_workload_ports::Outcome::Published;
+    f.ports.settle(of, serving, &published).await.unwrap();
+
+    let pushed = f.another("running").await;
+    let mut jobs = f.jobs.resubscribe();
+    let id = body["ports"][0]["id"].as_i64().unwrap();
+    let port = format!("{path}/{id}");
+    let (status, body) = f.send("DELETE", &port, None, as_role(Role::User)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"], false, "what runs still publishes it");
+    assert!(jobs.try_recv().is_err(), "nothing else may be deployed");
+
+    // The newer deployment does not take it up, and closes it.
+    let taken = f.ports.take_up(of, pushed).await.unwrap();
+    assert!(taken.iter().all(|taken| taken.claim_id != id));
+    f.ports.settle(of, pushed, &published).await.unwrap();
+    let left = f.ports.status(of).await.unwrap().claims;
+    assert!(left.iter().all(|claim| claim.id != id), "{left:?}");
+}
+
+/// The first deployment has created its container, and nothing serves yet:
+/// nothing would be redeployed, and the port would stay open unclaimed.
+#[tokio::test]
+async fn a_port_its_deployment_is_opening_cannot_be_removed() {
+    let Some(f) = fixture().await else { return };
+    let path = url(PROJECT, PRODUCTION);
+    let (status, body) = f.send("POST", &path, game(), as_role(Role::User)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["ports"][0]["id"].as_i64().unwrap();
+    let first = f.another("running").await;
+    f.ports.take_up(workload(PRODUCTION), first).await.unwrap();
+
+    let port = format!("{path}/{id}");
+    let (status, body) = f.send("DELETE", &port, None, as_role(Role::User)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains(&format!("deployment {first}")), "{detail}");
+    let claims = f.ports.status(workload(PRODUCTION)).await.unwrap().claims;
+    assert_eq!(claims.len(), 2, "still held");
+
+    // Just failed: its container may still be there. Long ago: it is not.
+    let ended = |ago: i64| {
+        let db = f.db();
+        async move {
+            deployments::ActiveModel {
+                id: Set(first),
+                state: Set("failed".to_string()),
+                finished_at: Set(Some(chrono::Utc::now() - chrono::Duration::seconds(ago))),
+                ..Default::default()
+            }
+            .update(db.as_ref())
+            .await
+            .unwrap();
+        }
+    };
+    ended(1).await;
+    let (status, body) = f.send("DELETE", &port, None, as_role(Role::User)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    ended(3600).await;
+    let (status, body) = f.send("DELETE", &port, None, as_role(Role::User)).await;
+    assert_eq!((status, &body["freed"]), (StatusCode::OK, &true.into()));
+}
+
+#[test]
+fn a_deployment_that_cannot_publish_its_ports_is_refused_before_the_stop() {
+    use EnvironmentWorkloadMode::{Enforce, Legacy, Shadow};
+    assert_eq!(publishing_blocker(Legacy, 1), None);
+    assert_eq!(publishing_blocker(Shadow, 1), None);
+    let says = |mode, replicas| publishing_blocker(mode, replicas).unwrap();
+    assert!(says(Legacy, 2).contains("2 replicas"));
+    assert!(says(Enforce, 1).contains("workload_mode"));
 }

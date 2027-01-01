@@ -110,7 +110,8 @@ pub struct Interrupted {
 /// them. `$1` is the latest end that counts, so a deployment that is still
 /// cleaning up after itself is left to it. A handover from before `$2`, when
 /// this process started, has nobody left to finish it, whatever its
-/// deployment says.
+/// deployment says. A port being closed waits for whichever deployment ends
+/// next, so the last one that did is its, once none is under way.
 const INTERRUPTED_SQL: &str = r#"
 SELECT DISTINCT ON (t.deployment_id) t.deployment_id, t.node_id
 FROM (
@@ -123,6 +124,19 @@ FROM (
     WHERE c.workload_kind = 'deployment'
       AND (c.state IN ('pending', 'failed')
            OR e.current_deployment_id IS DISTINCT FROM c.deployment_id)
+    UNION ALL
+    SELECT MAX(later.id), c.node_id, NULL
+    FROM workload_public_ports c
+    JOIN environments e
+      ON e.id = c.environment_id AND e.current_deployment_id = c.deployment_id
+    JOIN deployments later
+      ON later.environment_id = e.id AND later.id > c.deployment_id
+    WHERE c.workload_kind = 'deployment'
+      AND c.state = 'releasing'
+      AND c.state_reason IS NULL
+    GROUP BY c.id, c.node_id, c.updated_at
+    HAVING bool_and(later.state NOT IN ('pending', 'running', 'deploying', 'built'))
+       AND MAX(COALESCE(later.finished_at, later.updated_at)) >= c.updated_at
 ) t
 JOIN deployments d ON d.id = t.deployment_id
 WHERE (d.state NOT IN ('pending', 'running')

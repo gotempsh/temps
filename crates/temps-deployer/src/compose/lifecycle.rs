@@ -392,6 +392,7 @@ impl ComposeExecutor {
                 &redact_values,
                 request.ready_timeout.unwrap_or(COMPOSE_READY_TIMEOUT),
                 &expectations,
+                &request.public_ports,
             )
             .await
         {

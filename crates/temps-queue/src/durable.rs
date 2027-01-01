@@ -436,6 +436,7 @@ mod tests {
             command: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             docker_socket_authorized: false,
             image_automation: None,
         });
@@ -477,6 +478,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 docker_socket_authorized: false,
                 image_automation: None,
             }))
@@ -530,6 +532,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 docker_socket_authorized: false,
                 image_automation: None,
             }))
@@ -601,6 +604,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 docker_socket_authorized: false,
                 image_automation: None,
             }))
@@ -674,6 +678,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 docker_socket_authorized: false,
                 image_automation: None,
             }))

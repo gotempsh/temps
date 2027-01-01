@@ -5631,6 +5631,86 @@ async fn failed_rollback_keeps_current_deployment_active() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// The version rolled back to ran three replicas; the environment has claimed
+/// a public port since, and only one container can publish that.
+#[tokio::test]
+async fn a_rollback_of_an_environment_with_a_public_port_runs_one_replica(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::workload_public_ports::{self, PublicPortState, PublicPortTransport};
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, target) = setup_test_data(&db).await?;
+    let mut target: deployments::ActiveModel = target.into();
+    target.deployment_config = Set(Some(
+        temps_entities::deployment_config::DeploymentConfigSnapshot {
+            replicas: 3,
+            ..Default::default()
+        },
+    ));
+    let target = target.update(db.as_ref()).await?;
+    let now = Utc::now();
+    workload_public_ports::ActiveModel {
+        workload_kind: Set("deployment".to_string()),
+        workload_id: Set(i64::from(environment.id)),
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        node_id: Set(None),
+        transport: Set(PublicPortTransport::Udp),
+        public_port: Set(7777),
+        container_port: Set(7777),
+        service_name: Set(None),
+        name: Set("game".to_string()),
+        state: Set(PublicPortState::Pending),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let mut deployer = MockContainerDeployer::new();
+    let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let names = started.clone();
+    deployer
+        .expect_deploy_container()
+        .returning(move |request| {
+            names.lock().unwrap().push(request.container_name);
+            Err(temps_deployer::DeployerError::DeploymentFailed(
+                "far enough for this test".to_string(),
+            ))
+        });
+    expect_control_plane_images(&mut deployer, ControlPlaneImages::Held);
+    let mut service = create_deployment_service_for_test(db.clone());
+    service.deployer = Arc::new(deployer);
+    let result = service.rollback_to_deployment(project.id, target.id).await;
+    assert!(result.is_err());
+    let rollback = deployments::Entity::find()
+        .filter(deployments::Column::EnvironmentId.eq(environment.id))
+        .order_by_desc(deployments::Column::Id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("no rollback deployment")?;
+    assert_ne!(rollback.id, target.id);
+    assert_eq!(
+        *started.lock().unwrap(),
+        [rollback.slug.as_str()],
+        "the only replica, so its name has no number"
+    );
+    assert_eq!(
+        rollback.deployment_config.map(|config| config.replicas),
+        Some(1),
+        "and the deployment records what it runs"
+    );
+
+    // Without the port, the version comes back as it was.
+    workload_public_ports::Entity::delete_many()
+        .exec(db.as_ref())
+        .await?;
+    let config = service.rollback_config(&target).await?;
+    assert_eq!(config.map(|config| config.replicas), Some(3));
+    Ok(())
+}
+
 /// A plugin's deployment check that gives the same answer about every image.
 struct AnswersEveryImage(Result<ImageAdmissionDecision, &'static str>);
 

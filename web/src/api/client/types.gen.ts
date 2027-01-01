@@ -105282,7 +105282,7 @@ export type DeleteEnvironmentPublicPortErrors = {
      */
     404: ProblemDetails;
     /**
-     * The redeploy that closes it could not start, so it is still open
+     * A deployment is opening it now, or the redeploy that closes it could not start: it is still held
      */
     409: ProblemDetails;
     /**

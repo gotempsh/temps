@@ -45,6 +45,7 @@ mod job_registry;
 mod recorded_failure;
 mod superseded_cleanup;
 
+pub(crate) use abandoned_cleanup::SETTLE_SECS as ABANDONED_SETTLE_SECS;
 pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
 pub use superseded_cleanup::{
     SupersededCleanupPass, MAX_ENVIRONMENTS_PER_PASS, SUPERSEDED_CLEANUP_SETTLE_SECS,

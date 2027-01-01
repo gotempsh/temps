@@ -135,6 +135,8 @@ Two containers cannot hold one port, and two game servers must not share one wor
 4. Start the new container and run its health check.
 5. On success, remove the old container. On failure, remove the new one and start the old one again.
 
+A rollback brings back the settings of the version it returns to, except that it runs one replica while the environment has a claim.
+
 Compose already works this way. **Image deployments do not**, and this is the largest piece of work in phase 1.
 
 **Recovery.** What was stopped is written to `public_port_handovers` before it is stopped. When a deployment fails, or a restarted control plane finds a switch that nobody finished, Temps starts the recorded containers again, unless a later deployment has taken over. If they do not start, the record stays, the claim says why, and each recovery pass tries again. Only containers of the environment's current deployment are ever started.
@@ -151,6 +153,7 @@ The existing kinds are enough: `http`, `tcp`, `process` and `exec`.
 
 - With an HTTP port, nothing changes.
 - With only claimed ports, the default is `process`: the container must stay up for `stable_for` seconds.
+- A Compose service without a health check has to answer on the ports its file publishes. Its claimed ports are not asked: they are not on loopback, and the control plane may not be able to reach the address they are on.
 - `exec` is recommended for a real check, such as a query tool in the image.
 - There is no UDP check. A server that ignores an unknown packet looks the same as one that is down.
 - `tcp` on a claimed port is weak where Docker's userspace relay accepts connections before the process listens. The form says so.
@@ -182,7 +185,7 @@ The proxy's protections **do not apply**: TLS, password, sign-in, IP rules, rate
 Docker fixes bindings when it creates a container, so:
 
 - **Adding or changing** a claim takes effect at the next deployment. It is `pending` until then, and the console offers to redeploy.
-- **Removing** a claim must close the port, not wait. Temps deploys the environment's current version again without the binding. A claim that no container publishes is freed at once. The claim is `releasing`, and the port cannot be reused, until the server confirms the binding is gone.
+- **Removing** a claim must close the port, not wait. Temps deploys the environment's current version again without the binding, unless a newer deployment is already under way: that one leaves the port out, and is not cancelled to repeat the version before it. A claim that the deployment under way is itself opening cannot be removed until it ends. A claim that no container publishes is freed at once. The claim is `releasing`, and the port cannot be reused, until the server confirms the binding is gone.
 
 ### D10. What the user sees
 

@@ -282,6 +282,33 @@ test('a suggestion fills the form and the port is claimed', async () => {
   await view.findByText('Port added')
 })
 
+test('before the first deployment the Compose service is typed', async () => {
+  const sent: { service_name?: string }[] = []
+  const api = mockApi({
+    [`GET ${PORTS}`]: () => jsonResponse(response({ services: [] })),
+    [`POST ${PORTS}`]: async (request) => {
+      sent.push(await request.json())
+      return jsonResponse({ ports: [port({ state: 'pending' })] }, 201)
+    },
+  })
+  const view = renderCard('user', { current_deployment_id: null })
+  fireEvent.click(await view.findByRole('button', { name: 'Add port' }))
+  const dialog = within(await view.findByRole('dialog'))
+  fireEvent.change(dialog.getByLabelText('Container port'), {
+    target: { value: '7777' },
+  })
+  fireEvent.click(dialog.getByRole('button', { name: 'Add port' }))
+  await dialog.findByText('Name the service that listens on this port.')
+  expect(api.called('POST', PORTS)).toBe(false)
+
+  fireEvent.change(dialog.getByLabelText('Service'), {
+    target: { value: ' game ' },
+  })
+  fireEvent.click(dialog.getByRole('button', { name: 'Add port' }))
+  await waitFor(() => expect(sent.length).toBe(1))
+  expect(sent[0].service_name).toBe('game')
+})
+
 test('protections that will not apply are acknowledged before anything is sent', async () => {
   const sent: { acknowledge_unprotected?: boolean }[] = []
   const api = mockApi({

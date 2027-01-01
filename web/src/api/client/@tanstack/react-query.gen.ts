@@ -25488,9 +25488,11 @@ export const createEnvironmentPublicPortMutation = (options?: Partial<Options<Cr
  * Close a public port
  *
  * A port no container publishes is free at once (`freed: true`). One that is
- * open is closed by redeploying the version that runs now without it: the
- * port is `releasing`, and nobody else can claim it, until that is done. The
- * environment stays on its server.
+ * open is closed by the deployment that is under way, or else by redeploying
+ * the version that runs now without it: the port is `releasing`, and nobody
+ * else can claim it, until that is done. While a deployment is opening the
+ * port it cannot be closed: wait for that one, or cancel it. The environment
+ * stays on its server.
  */
 export const deleteEnvironmentPublicPortMutation = (options?: Partial<Options<DeleteEnvironmentPublicPortData>>): UseMutationOptions<DeleteEnvironmentPublicPortResponse, DeleteEnvironmentPublicPortError, Options<DeleteEnvironmentPublicPortData>> => {
     const mutationOptions: UseMutationOptions<DeleteEnvironmentPublicPortResponse, DeleteEnvironmentPublicPortError, Options<DeleteEnvironmentPublicPortData>> = {

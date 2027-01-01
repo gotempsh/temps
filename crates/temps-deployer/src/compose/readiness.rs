@@ -168,6 +168,7 @@ impl ComposeExecutor {
         redact_values: &[String],
         timeout: std::time::Duration,
         expectations: &ReadinessExpectations,
+        claimed: &ClaimedPorts,
     ) -> Result<(), ComposeError> {
         let start = std::time::Instant::now();
         let mut observed_ready_once = false;
@@ -191,8 +192,12 @@ impl ComposeExecutor {
                     // here instead: for services without a healthcheck,
                     // require their published TCP ports to actually accept
                     // a connection before calling the stack ready.
-                    let unreachable =
-                        Self::unreachable_published_ports(&entries, self.published_host_ip).await;
+                    let unreachable = Self::unreachable_published_ports(
+                        &entries,
+                        self.published_host_ip,
+                        claimed,
+                    )
+                    .await;
                     if unreachable.is_empty() {
                         // Docker may briefly report a just-started container as
                         // running before its health state is populated (or
@@ -474,10 +479,13 @@ impl ComposeExecutor {
     /// commonly takes a few seconds after process start to bind its port,
     /// and without this check that gap was invisible to the deploy job.
     /// Services with no published ports (workers, internal-only sidecars)
-    /// have nothing to probe and are left as-is.
+    /// have nothing to probe and are left as-is. Nor is a claimed public port
+    /// probed: it is not published on `host_ip`, and its own address need not
+    /// be one this process can connect to.
     async fn unreachable_published_ports(
         entries: &[ComposePsEntry],
         host_ip: std::net::IpAddr,
+        claimed: &ClaimedPorts,
     ) -> Vec<String> {
         let mut reasons = Vec::new();
         for entry in entries {
@@ -492,6 +500,7 @@ impl ComposeExecutor {
                 .filter(|publisher| {
                     publisher.published_port > 0
                         && (publisher.protocol.is_empty() || publisher.protocol == "tcp")
+                        && !claimed.publishes_tcp(publisher.published_port, publisher.target_port)
                 })
                 .map(|publisher| publisher.published_port)
                 .collect();
@@ -1091,7 +1100,12 @@ mod tests {
         // reproducing a service whose process started but whose app hasn't
         // opened its port yet.
         let entries = [entry_with_publisher("web", 18291)];
-        let reasons = ComposeExecutor::unreachable_published_ports(&entries, LOOPBACK).await;
+        let reasons = ComposeExecutor::unreachable_published_ports(
+            &entries,
+            LOOPBACK,
+            &ClaimedPorts::default(),
+        )
+        .await;
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("web"));
         assert!(reasons[0].contains("18291"));
@@ -1105,7 +1119,12 @@ mod tests {
             let _ = listener.accept();
         });
         let entries = [entry_with_publisher("web", port)];
-        let reasons = ComposeExecutor::unreachable_published_ports(&entries, LOOPBACK).await;
+        let reasons = ComposeExecutor::unreachable_published_ports(
+            &entries,
+            LOOPBACK,
+            &ClaimedPorts::default(),
+        )
+        .await;
         assert!(reasons.is_empty());
     }
 
@@ -1120,15 +1139,60 @@ mod tests {
             target_port: 18292,
             protocol: "tcp".to_string(),
         });
-        let reasons = ComposeExecutor::unreachable_published_ports(&[e], LOOPBACK).await;
+        let reasons =
+            ComposeExecutor::unreachable_published_ports(&[e], LOOPBACK, &ClaimedPorts::default())
+                .await;
         assert!(reasons.is_empty());
+    }
+
+    /// A game server whose only TCP port is its public one: that is on the
+    /// server's public address, and nothing answers for it on loopback.
+    #[tokio::test]
+    async fn a_claimed_public_port_is_not_looked_for_on_loopback() {
+        let claimed = ClaimedPorts {
+            ports: vec![crate::compose::public_ports::ClaimedPort {
+                service: "game".into(),
+                protocol: "tcp".into(),
+                container_port: 18293,
+                public_port: 18293,
+                address: std::net::Ipv4Addr::new(203, 0, 113, 7),
+            }],
+            stop_timeout_seconds: None,
+        };
+        let mut game = entry_with_publisher("game", 18293);
+        let reasons = ComposeExecutor::unreachable_published_ports(
+            std::slice::from_ref(&game),
+            LOOPBACK,
+            &claimed,
+        )
+        .await;
+        assert!(reasons.is_empty(), "{reasons:?}");
+
+        // The author's own port still has to answer, on its own account.
+        game.publishers.push(ComposePsPublisher {
+            published_port: 18294,
+            target_port: 8080,
+            protocol: "tcp".to_string(),
+        });
+        let reasons =
+            ComposeExecutor::unreachable_published_ports(&[game], LOOPBACK, &claimed).await;
+        assert_eq!(reasons.len(), 1);
+        assert!(
+            reasons[0].contains("18294") && !reasons[0].contains("18293"),
+            "{reasons:?}"
+        );
     }
 
     #[tokio::test]
     async fn unreachable_published_ports_with_no_published_ports_is_skipped() {
         // A worker/internal-only service has nothing to probe.
         let entries = [entry("worker", "running", "")];
-        let reasons = ComposeExecutor::unreachable_published_ports(&entries, LOOPBACK).await;
+        let reasons = ComposeExecutor::unreachable_published_ports(
+            &entries,
+            LOOPBACK,
+            &ClaimedPorts::default(),
+        )
+        .await;
         assert!(reasons.is_empty());
     }
 

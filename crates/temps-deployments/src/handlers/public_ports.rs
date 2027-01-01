@@ -244,9 +244,11 @@ pub async fn create_environment_public_port(
 /// Close a public port
 ///
 /// A port no container publishes is free at once (`freed: true`). One that is
-/// open is closed by redeploying the version that runs now without it: the
-/// port is `releasing`, and nobody else can claim it, until that is done. The
-/// environment stays on its server.
+/// open is closed by the deployment that is under way, or else by redeploying
+/// the version that runs now without it: the port is `releasing`, and nobody
+/// else can claim it, until that is done. While a deployment is opening the
+/// port it cannot be closed: wait for that one, or cancel it. The environment
+/// stays on its server.
 #[utoipa::path(
     tag = "Environments",
     delete,
@@ -261,7 +263,7 @@ pub async fn create_environment_public_port(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Environment or port not found", body = ProblemDetails),
-        (status = 409, description = "The redeploy that closes it could not start, so it is still open", body = ProblemDetails),
+        (status = 409, description = "A deployment is opening it now, or the redeploy that closes it could not start: it is still held", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))

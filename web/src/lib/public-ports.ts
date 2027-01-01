@@ -208,7 +208,7 @@ export function addPortSchema({
   return z
     .object({
       serverId: z.number(),
-      serviceName: z.string(),
+      serviceName: z.string().trim(),
       transport: z.enum(['tcp', 'udp', 'both']),
       containerPort: portNumber('Enter the port your server listens on.'),
       // An empty number input reads as NaN: Temps picks a free port.
@@ -229,7 +229,7 @@ export function addPortSchema({
         context.addIssue({
           code: 'custom',
           path: ['serviceName'],
-          message: 'Choose the service that listens on this port.',
+          message: 'Name the service that listens on this port.',
         })
       }
       const server = servers.find((s) => s.nodeId === values.serverId)
@@ -268,7 +268,8 @@ export function addPortBody(
     transport: values.transport,
     container_port: values.containerPort,
   }
-  if (data.compose && values.serviceName) body.service_name = values.serviceName
+  const service = values.serviceName.trim()
+  if (data.compose && service) body.service_name = service
   if (values.publicPort !== undefined && !Number.isNaN(values.publicPort)) {
     body.public_port = values.publicPort
   }

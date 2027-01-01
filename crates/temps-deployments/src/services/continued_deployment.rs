@@ -82,6 +82,7 @@ mod tests {
             recovery_of_deployment_id: None,
             image_automation: None,
             continues_deployment_id: continues,
+            yields_to_newer: false,
             docker_socket_authorized: false,
         }
     }

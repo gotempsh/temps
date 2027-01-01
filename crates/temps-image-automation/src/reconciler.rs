@@ -412,6 +412,7 @@ impl ImageReconciler {
             command: target.command,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             // Nobody is behind this deployment, so it carries no authority
             // to deploy a project that holds host Docker access (ADR 045).
             docker_socket_authorized: false,

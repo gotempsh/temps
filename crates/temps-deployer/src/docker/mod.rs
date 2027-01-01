@@ -37,6 +37,7 @@ mod static_archive;
 mod test_support;
 
 pub use build_limits::BuildResourceLimits;
+pub(crate) use deployer::stop_request_client;
 pub use image_builder::possible_build_args;
 pub(crate) use static_archive::unpack_static_archive_stream;
 

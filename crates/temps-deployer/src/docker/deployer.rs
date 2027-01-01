@@ -48,7 +48,10 @@ fn stop_grace_seconds(grace: std::time::Duration) -> i32 {
 /// two-minute default: without a longer timeout the request would fail while
 /// the container is still draining. Only this request gets it, so a hung daemon
 /// still fails every other call in two minutes.
-fn stop_request_client(docker: &bollard::Docker, grace: std::time::Duration) -> bollard::Docker {
+pub(crate) fn stop_request_client(
+    docker: &bollard::Docker,
+    grace: std::time::Duration,
+) -> bollard::Docker {
     let needed = grace.saturating_add(STOP_REQUEST_MARGIN);
     docker
         .clone()

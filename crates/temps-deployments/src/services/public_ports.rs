@@ -30,7 +30,7 @@ use temps_core::public_ports::STOP_TIMEOUT_WITH_PORT_SECONDS;
 use temps_entities::environment_workload_mode::EnvironmentWorkloadMode;
 use temps_entities::preset::Preset;
 use temps_entities::{
-    compose_placements, deployment_containers, environments, ingress_access_policies,
+    compose_placements, deployment_containers, deployments, environments, ingress_access_policies,
     ingress_endpoints, nodes, project_ip_access_rules, projects,
     workload_public_ports::{self, PublicPortTransport},
 };
@@ -44,6 +44,7 @@ use temps_workload_ports::{
 };
 
 use super::egress_recording::running_container;
+use super::job_processor::supersede::{self, SUPERSEDABLE_STATES};
 use super::services::DeploymentService;
 
 mod rollout;
@@ -91,6 +92,26 @@ async fn project_of<C: sea_orm::ConnectionTrait>(
             noun: NOUN,
             id: i64::from(environment.id),
         })
+}
+
+/// Why a deployment of an image cannot publish the public ports its
+/// environment holds. The settings are checked when a port is claimed and
+/// when they are saved; a deployment planned before that may have others.
+pub(crate) fn publishing_blocker(mode: EnvironmentWorkloadMode, replicas: u32) -> Option<String> {
+    if mode == EnvironmentWorkloadMode::Enforce {
+        return Some(
+            "This environment has public ports, which its workload_mode (enforce) cannot publish \
+             yet. Set workload_mode to legacy or shadow, or remove the ports"
+                .to_string(),
+        );
+    }
+    (replicas > 1).then(|| {
+        format!(
+            "This environment has public ports, and one port can only reach one container, but \
+             this deployment was to start {replicas} replicas. Set its replicas to 1 and deploy \
+             again, or remove the ports"
+        )
+    })
 }
 
 /// The settings of `environment` that a public port does not work with.
@@ -664,6 +685,35 @@ impl WorkloadPortsAdapter for EnvironmentPortsAdapter {
         Ok(())
     }
 
+    async fn is_deploying(
+        &self,
+        txn: &DatabaseTransaction,
+        id: i64,
+        deployment_id: i32,
+    ) -> Result<bool, PublicPortError> {
+        let environment = live_environment(txn, id, false).await?;
+        if environment.current_deployment_id == Some(deployment_id) {
+            return Ok(false);
+        }
+        let settled_by = chrono::Utc::now()
+            - chrono::Duration::seconds(super::workflow_execution_service::ABANDONED_SETTLE_SECS);
+        Ok(deployments::Entity::find_by_id(deployment_id)
+            .filter(
+                deployments::Column::State
+                    .is_in(SUPERSEDABLE_STATES)
+                    .or(deployments::Column::FinishedAt.gt(settled_by)),
+            )
+            .select_only()
+            .column(deployments::Column::Id)
+            .into_tuple::<i32>()
+            .one(txn)
+            .await
+            .map_err(PublicPortError::db(
+                "reading the deployment that opens a public port",
+            ))?
+            .is_some())
+    }
+
     async fn republish(&self, id: i64) -> Result<Republish, PublicPortError> {
         let environment = live_environment(self.db.as_ref(), id, false).await?;
         // A stopped container of the current deployment counts: started
@@ -683,6 +733,18 @@ impl WorkloadPortsAdapter for EnvironmentPortsAdapter {
             .map_err(PublicPortError::db("reading an environment's containers"))?;
         if exists.is_none() {
             return Ok(Republish::NothingRunning);
+        }
+        // It did not take the port up, or the removal would have been
+        // refused, and it replaces the container that has it. Repeating the
+        // running version now would cancel it. One that starts in between is
+        // seen when the redeploy is created.
+        let newer = supersede::newer_under_way(self.db.as_ref(), environment.id, deployment_id)
+            .await
+            .map_err(PublicPortError::db(
+                "looking for a deployment that is under way",
+            ))?;
+        if newer.is_some() {
+            return Ok(Republish::Started);
         }
         self.deployments
             .redeploy_environment(environment.project_id, environment.id, deployment_id)

@@ -33,6 +33,7 @@ mod tests {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -94,6 +95,7 @@ mod tests {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -141,6 +143,7 @@ mod tests {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };

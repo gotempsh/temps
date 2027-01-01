@@ -519,7 +519,7 @@ impl PublicPortService {
     ) -> Result<Removal, PublicPortError> {
         let adapter = self.adapter(workload)?;
         let claim = self
-            .start_removal(adapter.noun(), workload, port_id)
+            .start_removal(adapter.as_ref(), workload, port_id)
             .await?;
         let Some(claim) = claim.releasing else {
             return Ok(Removal::Freed(claim.row));
@@ -557,10 +557,11 @@ impl PublicPortService {
 
     async fn start_removal(
         &self,
-        noun: &'static str,
+        adapter: &dyn WorkloadPortsAdapter,
         workload: WorkloadRef,
         port_id: i64,
     ) -> Result<StartedRemoval, PublicPortError> {
+        let noun = adapter.noun();
         let txn = self
             .db
             .begin()
@@ -577,6 +578,23 @@ impl PublicPortService {
                 id: workload.id,
                 port_id,
             })?;
+        // That one's container has the port. Freeing it would leave it open
+        // with nobody holding it, and a redeploy of what serves now would
+        // cancel that deployment. `take_up` waits for this row, so no other
+        // deployment can publish it from here on.
+        if let Some(deployment_id) = claim.deployment_id {
+            if adapter
+                .is_deploying(&txn, workload.id, deployment_id)
+                .await?
+            {
+                return Err(PublicPortError::StillDeploying {
+                    noun,
+                    id: workload.id,
+                    port: claim.public_port,
+                    deployment_id,
+                });
+            }
+        }
         let started = if claim.deployment_id.is_none() {
             claims::Entity::delete_by_id(port_id)
                 .exec(&txn)

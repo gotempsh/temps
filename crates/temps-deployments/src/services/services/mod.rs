@@ -119,6 +119,8 @@ struct PipelineTriggerOptions {
     recovery_of_deployment_id: Option<i32>,
     /// The deployment whose running workload is moved to another node.
     continues_deployment_id: Option<i32>,
+    /// See [`temps_core::GitPushEventJob::yields_to_newer`].
+    yields_to_newer: bool,
     /// What the approval gate answered, for the queue's consumer to confirm.
     clearance: temps_core::QueuedClearance,
 }

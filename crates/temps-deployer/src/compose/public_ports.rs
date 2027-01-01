@@ -65,6 +65,15 @@ impl ClaimedPorts {
         })
     }
 
+    /// Whether the TCP binding `host_port` -> `container_port` was claimed.
+    pub(super) fn publishes_tcp(&self, host_port: u16, container_port: u16) -> bool {
+        self.holds(&ComposePortBinding {
+            host_port,
+            container_port,
+            protocol: "tcp".to_string(),
+        })
+    }
+
     /// Takes the claimed bindings out of what a service publishes. What is
     /// left is for the proxy: a route must not go through a public port.
     pub(super) fn strip_from(&self, bindings: &mut Vec<ComposePortBinding>) {

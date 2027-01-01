@@ -48,6 +48,37 @@ impl DeploymentService {
         Ok((port, replicas))
     }
 
+    /// The settings `target` ran with, for a deployment of its environment
+    /// now. They come back as they were, except that an environment that has
+    /// claimed a public port since runs one replica: two containers cannot
+    /// publish one port (ADR-142).
+    pub(super) async fn rollback_config(
+        &self,
+        target: &deployments::Model,
+    ) -> Result<Option<temps_entities::deployment_config::DeploymentConfigSnapshot>, DeploymentError>
+    {
+        let Some(mut config) = target.deployment_config.clone() else {
+            return Ok(None);
+        };
+        if config.replicas > 1
+            && temps_entities::workload_public_ports::environment_claim_node(
+                self.db.as_ref(),
+                target.environment_id,
+            )
+            .await?
+            .is_some()
+        {
+            info!(
+                deployment_id = target.id,
+                environment_id = target.environment_id,
+                replicas = config.replicas,
+                "Rollback: running one replica, because the environment has a public port"
+            );
+            config.replicas = 1;
+        }
+        Ok(Some(config))
+    }
+
     /// Whether this control plane's image store answers that `image` is no
     /// longer there. A failed or slow check answers `false`: the rollback
     /// then reuses the image as recorded, as it did before the check.
@@ -121,6 +152,7 @@ impl DeploymentService {
                 rollback_from_deployment_id: Some(deployment_id),
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 clearance,
             },
         )
@@ -417,6 +449,8 @@ impl DeploymentService {
         let rollback_metadata =
             Self::rollback_metadata(target_deployment.metadata.as_ref(), deployment_id);
 
+        let rollback_config = self.rollback_config(&target_deployment).await?;
+
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
             project_id: Set(project_id),
@@ -444,7 +478,7 @@ impl DeploymentService {
                 "source_deployment_slug": rollback_asset_origin.slug.clone(),
                 "source_environment_id": rollback_asset_origin.environment_id,
             }))),
-            deployment_config: Set(target_deployment.deployment_config.clone()),
+            deployment_config: Set(rollback_config.clone()),
             promoted_from_deployment_id: Set(None),
             upload_request_id: Set(None),
             docker_socket_mounted: Set(false),
@@ -638,7 +672,7 @@ impl DeploymentService {
             // Step 1: Execute DeployImageJob with external image
             // Use the NEW rollback slug as the container name (not the old deployment's slug)
             let (configured_port, rollback_replicas, rollback_resources) =
-                if let Some(snapshot) = target_deployment.deployment_config.as_ref() {
+                if let Some(snapshot) = rollback_config.as_ref() {
                     let (port, replicas) =
                         Self::rollback_snapshot_port_and_replicas(snapshot, deployment_id)?;
                     (port, replicas, Self::resource_usage_from_snapshot(snapshot))

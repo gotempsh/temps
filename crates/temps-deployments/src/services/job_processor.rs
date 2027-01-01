@@ -35,7 +35,7 @@ use git_refusal::{record_refused_git_deployment, GitRefusal};
 pub(crate) use git_refusal::{REFUSED_DEPLOYMENT_CONTEXT_KEY, REFUSED_INSTANCE_ADMIN_REQUIRED};
 
 mod push_targets;
-mod supersede;
+pub(crate) mod supersede;
 use push_targets::resolve_target_environments;
 
 pub use super::job_processor_error::JobProcessorError;
@@ -113,6 +113,22 @@ pub(super) enum DeploymentCreationOutcome {
         current_deployment_id: Option<i32>,
         newer_deployment_id: Option<i32>,
     },
+    /// It was only to repeat the version that served when it was asked for.
+    Yielded {
+        repeated_deployment_id: i32,
+        current_deployment_id: Option<i32>,
+        newer_deployment_id: Option<i32>,
+    },
+}
+
+/// What a new deployment stands in for, when it is not just the next one.
+#[derive(Debug, Default, Clone, Copy)]
+struct Replaces {
+    /// The deployment it recovers after its node was lost.
+    recovery_of: Option<i32>,
+    /// The deployment it repeats and that has to be the current and latest
+    /// one still (`yields_to_newer` of its job).
+    only_while_current: Option<i32>,
 }
 
 pub(crate) const SERVER_RESTART_CANCELLED_REASON: &str = "Server restarted";
@@ -284,9 +300,55 @@ impl JobProcessorService {
             .then_some(newer_deployment_id))
     }
 
+    /// Why a deployment that replaces another must not be created, read in
+    /// `transaction` with `environment`'s row locked: a recovery whose source
+    /// is stale, or a repeated deployment that something newer overtook.
+    async fn overtaken(
+        transaction: &sea_orm::DatabaseTransaction,
+        project_id: i32,
+        environment: &environments::Model,
+        replaces: &Replaces,
+    ) -> Result<Option<DeploymentCreationOutcome>, (&'static str, sea_orm::DbErr)> {
+        let current_deployment_id = environment.current_deployment_id;
+        if let Some(source_deployment_id) = replaces.recovery_of {
+            if let Some(newer_deployment_id) = Self::stale_recovery(
+                transaction,
+                project_id,
+                environment.id,
+                environment,
+                source_deployment_id,
+            )
+            .await?
+            {
+                return Ok(Some(DeploymentCreationOutcome::StaleRecovery {
+                    source_deployment_id,
+                    current_deployment_id,
+                    newer_deployment_id,
+                }));
+            }
+        }
+        if let Some(repeated_deployment_id) = replaces.only_while_current {
+            let newer_deployment_id =
+                supersede::newer_under_way(transaction, environment.id, repeated_deployment_id)
+                    .await
+                    .map_err(|error| ("check for a newer deployment before repeating", error))?;
+            if newer_deployment_id.is_some()
+                || current_deployment_id != Some(repeated_deployment_id)
+            {
+                return Ok(Some(DeploymentCreationOutcome::Yielded {
+                    repeated_deployment_id,
+                    current_deployment_id,
+                    newer_deployment_id,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Serialize deployment generation changes on the environment row. Every
     /// caller, including ordinary webhooks and manual deploys, takes the same
     /// lock so the order in which jobs supersede each other is deterministic.
+    #[cfg(test)]
     pub(super) async fn create_deployment_with_generation_fence(
         db: &DbConnection,
         project_id: i32,
@@ -299,7 +361,10 @@ impl JobProcessorService {
             db,
             project_id,
             environment_id,
-            recovery_of_deployment_id,
+            Replaces {
+                recovery_of: recovery_of_deployment_id,
+                only_while_current: None,
+            },
             duplicate_key,
             new_deployment,
             &temps_core::QueuedClearance::Settled,
@@ -339,7 +404,7 @@ impl JobProcessorService {
         db: &DbConnection,
         project_id: i32,
         environment_id: i32,
-        recovery_of_deployment_id: Option<i32>,
+        replaces: Replaces,
         duplicate_key: DeploymentDuplicateKey,
         mut new_deployment: deployments::ActiveModel,
         clearance: &temps_core::QueuedClearance,
@@ -352,6 +417,8 @@ impl JobProcessorService {
                 reason: error.to_string(),
             }
         };
+
+        let recovery_of_deployment_id = replaces.recovery_of;
 
         // Taken before the transaction, so nothing waits for it while holding
         // a row lock.
@@ -371,27 +438,17 @@ impl JobProcessorService {
         .await
         .map_err(|error| creation_error("lock environment before creating", error))?;
 
-        if let Some(source_deployment_id) = recovery_of_deployment_id {
-            if let Some(newer_deployment_id) = Self::stale_recovery(
-                &transaction,
-                project_id,
-                environment_id,
-                &environment,
-                source_deployment_id,
-            )
+        // Under the same lock as every other deployment that could overtake
+        // it, and before it cancels any of them.
+        if let Some(outcome) = Self::overtaken(&transaction, project_id, &environment, &replaces)
             .await
             .map_err(|(operation, error)| creation_error(operation, error))?
-            {
-                let current_deployment_id = environment.current_deployment_id;
-                transaction.commit().await.map_err(|error| {
-                    creation_error("finish stale recovery validation for", error)
-                })?;
-                return Ok(DeploymentCreationOutcome::StaleRecovery {
-                    source_deployment_id,
-                    current_deployment_id,
-                    newer_deployment_id,
-                });
-            }
+        {
+            transaction
+                .commit()
+                .await
+                .map_err(|error| creation_error("finish overtaken validation for", error))?;
+            return Ok(outcome);
         }
 
         let transaction =
@@ -1315,76 +1372,93 @@ WHERE d.id = a.deployment_id
                 ..Default::default()
             };
 
-            let (deployment, mut post_commit_events) =
-                match Self::create_deployment_with_generation_fence(
-                    db.as_ref(),
-                    project.id,
-                    environment.id,
-                    job.recovery_of_deployment_id,
-                    super::image_attempt::duplicate_key(&job, durable_job_id),
-                    new_deployment,
-                )
-                .await
-                {
-                    Err(JobProcessorError::ImageAttemptSuperseded {
+            let (deployment, mut post_commit_events) = match Self::create_cleared_deployment(
+                db.as_ref(),
+                project.id,
+                environment.id,
+                Replaces {
+                    recovery_of: job.recovery_of_deployment_id,
+                    only_while_current: job.continues_deployment_id.filter(|_| job.yields_to_newer),
+                },
+                super::image_attempt::duplicate_key(&job, durable_job_id),
+                new_deployment,
+                &temps_core::QueuedClearance::Settled,
+            )
+            .await
+            {
+                Err(JobProcessorError::ImageAttemptSuperseded {
+                    source_id,
+                    attempt,
+                    reason,
+                    ..
+                }) => {
+                    info!(
+                        project_id = project.id,
+                        environment_id = environment.id,
                         source_id,
                         attempt,
-                        reason,
-                        ..
-                    }) => {
-                        info!(
-                            project_id = project.id,
-                            environment_id = environment.id,
-                            source_id,
-                            attempt,
-                            image_ref = %job.image_ref,
-                            reason = %reason,
-                            "Image deployment asked for by a scan was superseded; nothing created"
-                        );
-                        continue;
-                    }
-                    Ok(DeploymentCreationOutcome::Created {
-                        deployment,
-                        cancellation_events,
-                    }) => (*deployment, cancellation_events),
-                    Ok(DeploymentCreationOutcome::Duplicate {
+                        image_ref = %job.image_ref,
+                        reason = %reason,
+                        "Image deployment asked for by a scan was superseded; nothing created"
+                    );
+                    continue;
+                }
+                Ok(DeploymentCreationOutcome::Created {
+                    deployment,
+                    cancellation_events,
+                }) => (*deployment, cancellation_events),
+                Ok(DeploymentCreationOutcome::Duplicate {
+                    deployment_id,
+                    state,
+                }) => {
+                    info!(
+                        project_id = project.id,
+                        environment_id = environment.id,
                         deployment_id,
                         state,
-                    }) => {
-                        info!(
-                            project_id = project.id,
-                            environment_id = environment.id,
-                            deployment_id,
-                            state,
-                            image_ref = %job.image_ref,
-                            "Image deployment already exists; skipping duplicate"
-                        );
-                        continue;
-                    }
-                    Ok(DeploymentCreationOutcome::StaleRecovery {
-                        source_deployment_id,
+                        image_ref = %job.image_ref,
+                        "Image deployment already exists; skipping duplicate"
+                    );
+                    continue;
+                }
+                Ok(DeploymentCreationOutcome::Yielded {
+                    repeated_deployment_id,
+                    current_deployment_id,
+                    newer_deployment_id,
+                }) => {
+                    log_yielded(
+                        project.id,
+                        environment.id,
+                        repeated_deployment_id,
                         current_deployment_id,
                         newer_deployment_id,
-                    }) => {
-                        info!(
-                            project_id = project.id,
-                            environment_id = environment.id,
-                            source_deployment_id,
-                            current_deployment_id = ?current_deployment_id,
-                            newer_deployment_id = ?newer_deployment_id,
-                            recovery_kind = "image",
-                            "Skipping stale failover recovery generation"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        error!(
+                    );
+                    continue;
+                }
+                Ok(DeploymentCreationOutcome::StaleRecovery {
+                    source_deployment_id,
+                    current_deployment_id,
+                    newer_deployment_id,
+                }) => {
+                    info!(
+                        project_id = project.id,
+                        environment_id = environment.id,
+                        source_deployment_id,
+                        current_deployment_id = ?current_deployment_id,
+                        newer_deployment_id = ?newer_deployment_id,
+                        recovery_kind = "image",
+                        "Skipping stale failover recovery generation"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    error!(
                         "DeployImageRequested: failed to create deployment for project {} env {}: {}",
                         project.id, environment.id, e
                     );
-                        return Err(e);
-                    }
-                };
+                    return Err(e);
+                }
+            };
 
             info!(
                 "Created deployment {} for project {} env {} from DeployImageRequested (image {})",
@@ -1580,58 +1654,75 @@ WHERE d.id = a.deployment_id
             ..Default::default()
         };
 
-        let (deployment, mut post_commit_events) =
-            match Self::create_deployment_with_generation_fence(
-                db.as_ref(),
-                project.id,
-                environment.id,
-                job.recovery_of_deployment_id,
-                durable_job_id.map_or_else(
-                    || DeploymentDuplicateKey::SourceBundle(bundle_path.clone()),
-                    |job_id| DeploymentDuplicateKey::DurableSourceBundle {
-                        job_id,
-                        bundle_path: bundle_path.clone(),
-                    },
-                ),
-                new_deployment,
-            )
-            .await?
-            {
-                DeploymentCreationOutcome::Created {
-                    deployment,
-                    cancellation_events,
-                } => (*deployment, cancellation_events),
-                DeploymentCreationOutcome::Duplicate {
+        let (deployment, mut post_commit_events) = match Self::create_cleared_deployment(
+            db.as_ref(),
+            project.id,
+            environment.id,
+            Replaces {
+                recovery_of: job.recovery_of_deployment_id,
+                only_while_current: job.yields_to_newer.then_some(job.source_deployment_id),
+            },
+            durable_job_id.map_or_else(
+                || DeploymentDuplicateKey::SourceBundle(bundle_path.clone()),
+                |job_id| DeploymentDuplicateKey::DurableSourceBundle {
+                    job_id,
+                    bundle_path: bundle_path.clone(),
+                },
+            ),
+            new_deployment,
+            &temps_core::QueuedClearance::Settled,
+        )
+        .await?
+        {
+            DeploymentCreationOutcome::Created {
+                deployment,
+                cancellation_events,
+            } => (*deployment, cancellation_events),
+            DeploymentCreationOutcome::Duplicate {
+                deployment_id,
+                state,
+            } => {
+                info!(
+                    project_id = project.id,
+                    environment_id = environment.id,
                     deployment_id,
                     state,
-                } => {
-                    info!(
-                        project_id = project.id,
-                        environment_id = environment.id,
-                        deployment_id,
-                        state,
-                        source_deployment_id = job.source_deployment_id,
-                        "Uploaded-source redeploy already exists; skipping duplicate"
-                    );
-                    return Ok(());
-                }
-                DeploymentCreationOutcome::StaleRecovery {
-                    source_deployment_id,
+                    source_deployment_id = job.source_deployment_id,
+                    "Uploaded-source redeploy already exists; skipping duplicate"
+                );
+                return Ok(());
+            }
+            DeploymentCreationOutcome::Yielded {
+                repeated_deployment_id,
+                current_deployment_id,
+                newer_deployment_id,
+            } => {
+                log_yielded(
+                    project.id,
+                    environment.id,
+                    repeated_deployment_id,
                     current_deployment_id,
                     newer_deployment_id,
-                } => {
-                    info!(
-                        project_id = project.id,
-                        environment_id = environment.id,
-                        source_deployment_id,
-                        current_deployment_id = ?current_deployment_id,
-                        newer_deployment_id = ?newer_deployment_id,
-                        recovery_kind = "source_bundle",
-                        "Skipping stale failover recovery generation"
-                    );
-                    return Ok(());
-                }
-            };
+                );
+                return Ok(());
+            }
+            DeploymentCreationOutcome::StaleRecovery {
+                source_deployment_id,
+                current_deployment_id,
+                newer_deployment_id,
+            } => {
+                info!(
+                    project_id = project.id,
+                    environment_id = environment.id,
+                    source_deployment_id,
+                    current_deployment_id = ?current_deployment_id,
+                    newer_deployment_id = ?newer_deployment_id,
+                    recovery_kind = "source_bundle",
+                    "Skipping stale failover recovery generation"
+                );
+                return Ok(());
+            }
+        };
 
         info!(
             deployment_id = deployment.id,
@@ -2724,7 +2815,10 @@ async fn process_git_push_event(
                 db.as_ref(),
                 project.id,
                 environment.id,
-                job.recovery_of_deployment_id,
+                Replaces {
+                    recovery_of: job.recovery_of_deployment_id,
+                    only_while_current: job.continues_deployment_id.filter(|_| job.yields_to_newer),
+                },
                 git_deployment_duplicate_key(&job, durable_job_id),
                 new_deployment.clone(),
                 &job.clearance,
@@ -2758,6 +2852,20 @@ async fn process_git_push_event(
                         state,
                         commit = %job.commit,
                         "Git deployment already exists; skipping duplicate"
+                    );
+                    continue;
+                }
+                Ok(DeploymentCreationOutcome::Yielded {
+                    repeated_deployment_id,
+                    current_deployment_id,
+                    newer_deployment_id,
+                }) => {
+                    log_yielded(
+                        project.id,
+                        environment.id,
+                        repeated_deployment_id,
+                        current_deployment_id,
+                        newer_deployment_id,
                     );
                     continue;
                 }
@@ -2860,6 +2968,23 @@ async fn process_git_push_event(
         }
     } // end for environment in environments
     Ok(())
+}
+
+fn log_yielded(
+    project_id: i32,
+    environment_id: i32,
+    repeated_deployment_id: i32,
+    current_deployment_id: Option<i32>,
+    newer_deployment_id: Option<i32>,
+) {
+    info!(
+        project_id,
+        environment_id,
+        repeated_deployment_id,
+        ?current_deployment_id,
+        ?newer_deployment_id,
+        "Not repeating the running version: a newer deployment took over"
+    );
 }
 
 /// Cancel all in-flight deployments for the given environment.
@@ -3257,6 +3382,95 @@ mod tests {
         assert_eq!(rows[0].state, "paused");
     }
 
+    /// A push that arrives after the repetition was asked for is not its to
+    /// cancel, and neither is one that went live meanwhile its to undo.
+    #[tokio::test]
+    async fn a_repeated_deployment_yields_to_a_newer_one() {
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping the repeated deployment test");
+            return;
+        }
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("create test database");
+        let db = test_db.connection_arc();
+        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
+            .await
+            .expect("seed project and environment");
+        let now = Utc::now();
+        let model = |slug: &str, state: &str| {
+            generation_model(project_id, environment_id, slug, state, slug, now)
+        };
+        let serving = model("serving", "completed")
+            .insert(db.as_ref())
+            .await
+            .expect("insert the serving deployment");
+        set_current_deployment(db.as_ref(), environment_id, serving.id).await;
+        let pushed = model("pushed", "running")
+            .insert(db.as_ref())
+            .await
+            .expect("insert the pushed deployment");
+        let repeat = |slug: &'static str| {
+            JobProcessorService::create_cleared_deployment(
+                db.as_ref(),
+                project_id,
+                environment_id,
+                Replaces {
+                    recovery_of: None,
+                    only_while_current: Some(serving.id),
+                },
+                DeploymentDuplicateKey::Manual,
+                model(slug, "pending"),
+                &temps_core::QueuedClearance::Settled,
+            )
+        };
+        let state = |id: i32| {
+            let db = db.clone();
+            async move {
+                deployments::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("reload a deployment")
+                    .expect("deployment exists")
+                    .state
+            }
+        };
+
+        let outcome = repeat("while-pushing").await.expect("yielding succeeds");
+        assert!(
+            matches!(
+                outcome,
+                DeploymentCreationOutcome::Yielded { newer_deployment_id: Some(id), .. }
+                    if id == pushed.id
+            ),
+            "the push is under way"
+        );
+        assert_eq!(state(pushed.id).await, "running");
+
+        // The push failed: nothing else replaces what runs.
+        let mut ended: deployments::ActiveModel = pushed.clone().into();
+        ended.state = Set("failed".to_string());
+        ended.update(db.as_ref()).await.expect("end the push");
+        let outcome = repeat("after-a-failure").await.expect("creation succeeds");
+        let DeploymentCreationOutcome::Created { deployment, .. } = outcome else {
+            panic!("the serving version is the latest again");
+        };
+
+        // That one is live now, so the version before it must not come back.
+        let mut live: deployments::ActiveModel = (*deployment).into();
+        live.state = Set("completed".to_string());
+        let live = live.update(db.as_ref()).await.expect("finish it");
+        set_current_deployment(db.as_ref(), environment_id, live.id).await;
+        let outcome = repeat("too-late").await.expect("yielding succeeds");
+        assert!(matches!(
+            outcome,
+            DeploymentCreationOutcome::Yielded {
+                newer_deployment_id: None,
+                ..
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn test_create_deployment_stale_recovery_preserves_newer_in_flight_generation() {
         if !database_integration_tests_available().await {
@@ -3407,7 +3621,8 @@ mod tests {
             DeploymentCreationOutcome::Duplicate { deployment_id, .. } => panic!(
                 "routed source deployment {deployment_id} must not self-match duplicate detection"
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("current recovery source must not be stale")
             }
         };
@@ -3488,7 +3703,8 @@ mod tests {
             DeploymentCreationOutcome::Duplicate { deployment_id, .. } => panic!(
                 "routed source deployment {deployment_id} must not self-match duplicate detection"
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("current recovery source must not be stale")
             }
         };
@@ -3799,7 +4015,8 @@ mod tests {
             DeploymentCreationOutcome::Duplicate { deployment_id, .. } => panic!(
                 "explicit image redeploy must create a fresh generation, not reuse {deployment_id}"
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("ordinary image redeploy cannot be stale recovery")
             }
         };
@@ -4029,7 +4246,8 @@ mod tests {
                 "ordinary Git same-commit delivery must reuse {}, created {}",
                 existing.id, deployment.id
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("ordinary Git delivery cannot be stale recovery")
             }
         }
@@ -4114,7 +4332,8 @@ mod tests {
             } => {
                 panic!("interrupted deployment {deployment_id} in {state} must not consume replay")
             }
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
         };
@@ -4153,7 +4372,8 @@ mod tests {
                 "active durable retry must prevent a second workflow, created {}",
                 deployment.id
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
         }
@@ -4352,7 +4572,8 @@ mod tests {
             } => panic!(
                 "restart-failed deployment {deployment_id} in {state} must not consume replay"
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
         }
@@ -4444,7 +4665,8 @@ mod tests {
                     "stale durable command must not supersede newer {blocking_state} generation {}, created {}",
                     newer.id, deployment.id
                 ),
-                DeploymentCreationOutcome::StaleRecovery { .. } => {
+                DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                     panic!("ordinary durable replay cannot be failover recovery")
                 }
             }
@@ -4535,7 +4757,8 @@ mod tests {
                 } => panic!(
                     "newer {terminal_state} deployment {deployment_id} in {state} must not consume interrupted replay"
                 ),
-                DeploymentCreationOutcome::StaleRecovery { .. } => {
+                DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                     panic!("ordinary durable replay cannot be failover recovery")
                 }
             }
@@ -4608,7 +4831,8 @@ mod tests {
                 "completed durable delivery must be reused, created {}",
                 deployment.id
             ),
-            DeploymentCreationOutcome::StaleRecovery { .. } => {
+            DeploymentCreationOutcome::StaleRecovery { .. }
+            | DeploymentCreationOutcome::Yielded { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
         }
@@ -5091,6 +5315,7 @@ mod tests {
             target_environment_id: asked_for.as_ref().map(|_| environment.id),
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: asked_for
                 .as_ref()
@@ -5386,7 +5611,7 @@ mod tests {
             db.as_ref(),
             project_id,
             environment_id,
-            None,
+            Replaces::default(),
             DeploymentDuplicateKey::Commit("unasked-commit".to_string()),
             model("unasked", "pending", "unasked-commit"),
             &temps_core::QueuedClearance::NotAsked,
@@ -6084,6 +6309,7 @@ mod tests {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -6549,6 +6775,7 @@ mod tests {
             target_environment_id: target,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -7062,6 +7289,7 @@ mod tests {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };

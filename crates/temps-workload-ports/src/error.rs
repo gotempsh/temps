@@ -113,6 +113,17 @@ pub enum PublicPortError {
         reason: String,
     },
 
+    #[error(
+        "Port {port} of {noun} {id} cannot be removed now: deployment {deployment_id} is opening \
+         it. Wait for that deployment to finish, or cancel it, then remove the port"
+    )]
+    StillDeploying {
+        noun: &'static str,
+        id: i64,
+        port: i32,
+        deployment_id: i32,
+    },
+
     #[error("database error while {operation}: {source}")]
     Database {
         operation: &'static str,

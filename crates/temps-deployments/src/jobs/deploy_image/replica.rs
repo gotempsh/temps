@@ -580,12 +580,14 @@ impl DeployImageJob {
             .take_up(context.environment_id, context.deployment_id)
             .await
             .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?;
-        if !claimed.is_empty() && self.config.workload_mode == EnvironmentWorkloadMode::Enforce {
-            return Err(WorkflowError::JobExecutionFailed(
-                "This environment has public ports, which its workload_mode (enforce) cannot \
-                 publish yet. Set workload_mode to legacy or shadow, or remove the ports"
-                    .to_string(),
-            ));
+        if !claimed.is_empty() {
+            // Now, while the running version has not been stopped.
+            if let Some(blocker) = crate::services::public_ports::publishing_blocker(
+                self.config.workload_mode,
+                self.config.replicas,
+            ) {
+                return Err(WorkflowError::JobExecutionFailed(blocker));
+            }
         }
         let mut mappings = Vec::with_capacity(claimed.len());
         for port in claimed {

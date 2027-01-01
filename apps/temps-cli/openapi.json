@@ -197216,7 +197216,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/public-ports/{port_id}": {
       "delete": {
-        "description": "A port no container publishes is free at once (`freed: true`). One that is\nopen is closed by redeploying the version that runs now without it: the\nport is `releasing`, and nobody else can claim it, until that is done. The\nenvironment stays on its server.",
+        "description": "A port no container publishes is free at once (`freed: true`). One that is\nopen is closed by the deployment that is under way, or else by redeploying\nthe version that runs now without it: the port is `releasing`, and nobody\nelse can claim it, until that is done. While a deployment is opening the\nport it cannot be closed: wait for that one, or cancel it. The environment\nstays on its server.",
         "operationId": "delete_environment_public_port",
         "parameters": [
           {
@@ -197299,7 +197299,7 @@
                 }
               }
             },
-            "description": "The redeploy that closes it could not start, so it is still open"
+            "description": "A deployment is opening it now, or the redeploy that closes it could not start: it is still held"
           },
           "500": {
             "content": {

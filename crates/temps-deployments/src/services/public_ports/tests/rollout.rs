@@ -473,6 +473,47 @@ async fn a_port_given_up_while_open_is_free_once_nothing_publishes_it() {
     assert!(rig.ports().await.is_empty());
 }
 
+/// A deployment that was to close a port can end with nobody to settle it:
+/// cancelled before it began, or cut off by a restart.
+#[tokio::test]
+async fn a_port_nothing_closes_any_more_says_so() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let earlier = rig.begin().await;
+    rig.state(earlier, "failed").await;
+    workload_public_ports::Entity::update_many()
+        .col_expr(
+            workload_public_ports::Column::State,
+            sea_orm::sea_query::Expr::value(PublicPortState::Releasing.as_str()),
+        )
+        .col_expr(
+            workload_public_ports::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+        )
+        .filter(workload_public_ports::Column::DeploymentId.eq(first))
+        .exec(rig.f.db().as_ref())
+        .await
+        .unwrap();
+    assert!(
+        rig.interrupted().await.is_empty(),
+        "one that ended before the removal was not to close it"
+    );
+    let second = rig.begin().await;
+    assert!(rig.interrupted().await.is_empty(), "this one still may");
+    rig.state(second, "cancelled").await;
+    assert_eq!(rig.interrupted().await, [second]);
+    rig.rollout.finish(second, Some("interrupted".into())).await;
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Releasing, Some(first))]
+    );
+    let reason = rig.claims().await[0].state_reason.clone().unwrap();
+    assert!(reason.contains("Still open"), "{reason}");
+    assert_eq!(rig.runtime.running(), ["first"]);
+    assert!(rig.interrupted().await.is_empty(), "said once");
+}
+
 #[tokio::test]
 async fn a_torn_down_environment_keeps_its_ports_closed() {
     let Some((rig, first)) = Rig::serving().await else {

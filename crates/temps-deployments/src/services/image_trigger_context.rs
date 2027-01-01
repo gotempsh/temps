@@ -118,6 +118,7 @@ mod tests {
             command: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             docker_socket_authorized: false,
             image_automation: None,
         }
@@ -186,6 +187,7 @@ mod tests {
             target_environment_id: Some(2),
             recovery_of_deployment_id: None,
             continues_deployment_id: continues,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -205,6 +207,7 @@ mod tests {
                 environment_id: 2,
                 source_deployment_id: 6,
                 recovery_of_deployment_id: None,
+                yields_to_newer: false,
             },
             Some(41),
             None,

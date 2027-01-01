@@ -107,7 +107,7 @@ function AddPublicPortForm({
     () =>
       addPortSchema({
         servers,
-        needsService: data.compose && data.services.length > 1,
+        needsService: data.compose && data.services.length !== 1,
         needsAcknowledgement,
       }),
     [servers, data.compose, data.services.length, needsAcknowledgement]
@@ -202,6 +202,28 @@ function AddPublicPortForm({
                     ))}
                   </SelectContent>
                 </Select>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        ) : null}
+
+        {/* Services are read from what runs, so before the first deployment
+            only the user knows their names. */}
+        {data.compose && data.services.length === 0 ? (
+          <FormField
+            control={form.control}
+            name="serviceName"
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>Service</FormLabel>
+                <FormControl>
+                  <Input placeholder="server" autoComplete="off" {...field} />
+                </FormControl>
+                <FormDescription>
+                  The service that listens on the port, by its name in your
+                  Compose file.
+                </FormDescription>
                 <FormMessage />
               </FormItem>
             )}

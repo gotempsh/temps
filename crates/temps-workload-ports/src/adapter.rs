@@ -79,7 +79,7 @@ pub struct PortsWorkload {
 /// What came of asking for a container without a released port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Republish {
-    /// A redeploy started; the claim is freed when it settles.
+    /// A deployment is on its way; the claim is freed when it settles.
     Started,
     /// Nothing of the workload runs, so nothing publishes the port.
     NothingRunning,
@@ -109,7 +109,19 @@ pub trait WorkloadPortsAdapter: Send + Sync {
         node: Option<i32>,
     ) -> Result<(), PublicPortError>;
 
+    /// Whether `deployment_id`, which took the workload's ports up, may still
+    /// publish them without serving yet: it is under way, or ended so recently
+    /// that its container may be there. Asked in the removal's own
+    /// transaction, which holds the port's row.
+    async fn is_deploying(
+        &self,
+        txn: &DatabaseTransaction,
+        id: i64,
+        deployment_id: i32,
+    ) -> Result<bool, PublicPortError>;
+
     /// Recreates the workload's container from what it runs now, without the
-    /// ports being released.
+    /// ports being released. A deployment that is under way and did not take
+    /// them up does the same, and is left to it.
     async fn republish(&self, id: i64) -> Result<Republish, PublicPortError>;
 }
