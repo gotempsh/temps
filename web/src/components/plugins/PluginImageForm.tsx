@@ -184,13 +184,30 @@ export function PluginImageForm({
   const database =
     made ?? chosenDatabase(databaseChoice, existingService, linkable)
   // What the form would do, for a terminal: the same service name, port and
-  // database, or, once the service exists, the image deployed to it.
+  // database, or, once the service exists, the image deployed to it, with a
+  // port that was corrected since.
   const command = pluginImageCommand(
     image,
     created?.projectId !== undefined
-      ? { project: created.projectId }
+      ? {
+          port,
+          service: {
+            id: created.projectId,
+            name: name.trim(),
+            port: created.port,
+          },
+        }
       : { name, port, database }
   )
+  // The deployment Try again goes on with: one of this image, routed to
+  // this port, that has not failed. The command knows of none, and deploys
+  // the image again.
+  const resumed =
+    created?.deploymentId !== undefined &&
+    created.image === image.trim() &&
+    created.port === port
+      ? created.deploymentId
+      : undefined
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
   // Said while it is true: once a service is chosen, or listed again, what
@@ -397,6 +414,12 @@ export function PluginImageForm({
             className="size-7 shrink-0 rounded-md text-muted-foreground"
           />
         </div>
+        {resumed !== undefined && (
+          <p className="text-xs text-muted-foreground">
+            This command deploys the image again. Try again continues with
+            deployment {resumed}.
+          </p>
+        )}
       </SettingsGroup>
       <div className="flex min-w-0 flex-col gap-4 border-t pt-6">
         <PluginImageSteps

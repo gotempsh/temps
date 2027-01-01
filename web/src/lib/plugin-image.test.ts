@@ -440,22 +440,55 @@ test('the terminal command carries the database the form would set up', () => {
 })
 
 test('the command for a service that exists deploys to it and creates nothing', () => {
-  // A name, a port and a database are set when a service is created: the
-  // command refuses them for one that exists, and to create it again.
+  // A database is set when a service is created: the command refuses one
+  // for a service that exists, and to create it again.
   expect(
     pluginImageCommand(IMAGE, {
-      project: 7,
+      service: { id: 7, name: 'audit', port: 9000 },
       name: 'audit',
       port: 9000,
       database: { kind: 'new', engine: 'postgres' },
     })
-  ).toBe(`temps plugin add --image ${IMAGE} --project 7`)
+  ).toBe(`temps plugin add --image ${IMAGE} --project 7 --name audit`)
   expect(
     pluginImageCommand(IMAGE, {
-      project: 7,
+      service: { id: 7, name: 'reports' },
       database: { kind: 'existing', serviceId: 4, name: 'main-cluster' },
     })
-  ).toBe(`temps plugin add --image ${IMAGE} --project 7`)
+  ).toBe(`temps plugin add --image ${IMAGE} --project 7 --name reports`)
+})
+
+test('the command for a service that exists says which service it was made for', () => {
+  // An id is one service on one server: the name goes with it even when it
+  // is the one the image would be given, so another server's service of
+  // that id is refused by the command.
+  expect(
+    pluginImageCommand(IMAGE, { service: { id: 7, name: 'reports' } })
+  ).toBe(`temps plugin add --image ${IMAGE} --project 7 --name reports`)
+})
+
+test('a port corrected since the service was set to one is passed to the command', () => {
+  const service = { id: 7, name: 'reports', port: 8080 }
+  // The port the service has is not set again.
+  expect(pluginImageCommand(IMAGE, { service, port: 8080 })).toBe(
+    `temps plugin add --image ${IMAGE} --project 7 --name reports`
+  )
+  expect(pluginImageCommand(IMAGE, { service, port: 9090 })).toBe(
+    `temps plugin add --image ${IMAGE} --project 7 --name reports --port 9090`
+  )
+  // Back to the default from another: it is a change all the same.
+  expect(
+    pluginImageCommand(IMAGE, {
+      service: { ...service, port: 9090 },
+      port: 8080,
+    })
+  ).toBe(
+    `temps plugin add --image ${IMAGE} --project 7 --name reports --port 8080`
+  )
+  // What cannot be a port is not passed.
+  expect(pluginImageCommand(IMAGE, { service, port: Number.NaN })).toBe(
+    `temps plugin add --image ${IMAGE} --project 7 --name reports`
+  )
 })
 
 test('the first step says what it sets up for the plugin data', () => {

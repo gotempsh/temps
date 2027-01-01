@@ -551,7 +551,9 @@ test('the name of the service that was created is that service again, with its d
   // The command for a terminal goes on with the service too: the one that
   // creates it with its database would stop at a service that exists.
   expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --project 7`)
+    view.getByText(
+      `temps plugin add --image ${IMAGE} --project 7 --name reports`
+    )
   ).toBeTruthy()
   expect(view.queryByText(/--database postgres/)).toBeNull()
   const before = deployments()
@@ -631,7 +633,9 @@ test('a service that has its database is tried again without the services being 
   expect(view.queryByText('The services could not be listed.')).toBeNull()
   // Linking is done with the service: the command only deploys to it.
   expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --project 7`)
+    view.getByText(
+      `temps plugin add --image ${IMAGE} --project 7 --name reports`
+    )
   ).toBeTruthy()
   expect(view.queryByText(/--database-service/)).toBeNull()
 
@@ -640,6 +644,66 @@ test('a service that has its database is tried again without the services being 
   expect(view.queryByText(/No service is chosen/)).toBeNull()
   expect(projects).toHaveLength(1)
   expect(listings()).toBe(listed)
+  api.restore()
+})
+
+test('the command for a service whose deployment failed sets the port that was corrected', async () => {
+  // The image listens on 9090, not on the 8080 the service was created
+  // with: its deployment fails.
+  const { api } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByRole('button', { name: 'Try again' })
+  // The service is named with its id: on another server that id is
+  // another service, which the command refuses by its name.
+  expect(
+    view.getByText(
+      `temps plugin add --image ${IMAGE} --project 7 --name reports`
+    )
+  ).toBeTruthy()
+  // A deployment that failed is not continued with: nothing says it is.
+  expect(view.queryByText(/Try again continues with deployment/)).toBeNull()
+
+  // Try again would set the service to the corrected port before it
+  // deploys, and so does the command.
+  fireEvent.change(view.getByLabelText('Port'), { target: { value: '9090' } })
+  expect(
+    view.getByText(
+      `temps plugin add --image ${IMAGE} --project 7 --name reports --port 9090`
+    )
+  ).toBeTruthy()
+  fireEvent.change(view.getByLabelText('Port'), { target: { value: '8080' } })
+  expect(
+    view.getByText(
+      `temps plugin add --image ${IMAGE} --project 7 --name reports`
+    )
+  ).toBeTruthy()
+  api.restore()
+})
+
+test('the command is said to deploy again while a deployment can be continued with', async () => {
+  // The image is live: only adding the service as a plugin was refused.
+  const { api } = temps({ refuseAdd: true })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  expect(view.queryByText(/This command deploys the image again/)).toBeNull()
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByRole('button', { name: 'Try again' })
+  const said =
+    'This command deploys the image again. Try again continues with deployment 42.'
+  expect(view.getByText(said)).toBeTruthy()
+
+  // Another port or another image is another deployment from the form
+  // too: there is none to continue with.
+  fireEvent.change(view.getByLabelText('Port'), { target: { value: '9090' } })
+  expect(view.queryByText(said)).toBeNull()
+  fireEvent.change(view.getByLabelText('Port'), { target: { value: '8080' } })
+  expect(view.getByText(said)).toBeTruthy()
+  fireEvent.change(view.getByLabelText('Image'), {
+    target: { value: `${IMAGE}-rc1` },
+  })
+  expect(view.queryByText(said)).toBeNull()
   api.restore()
 })
 

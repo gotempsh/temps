@@ -102,9 +102,12 @@ function databaseInWords(database: PluginDatabase, serviceName: string) {
  * is passed to it, so it adds the plugin a form with these choices would. A
  * choice that is not a valid one yet is left out.
  *
- * A service that was created already is named by its id, and nothing else
- * is passed: a name, a port and a database are set when a service is
- * created, and the command refuses to create one that exists.
+ * A service that was created already is named by its id, with the name it
+ * must have: an id is one service on one server, and a terminal may be
+ * connected to another, where the same id is another service. The command
+ * refuses a service of another name. A database is set when a service is
+ * created and is not passed again. A port is passed only when it is not the
+ * one the service was last set to, and the command sets the service to it.
  */
 export function pluginImageCommand(
   image?: string,
@@ -112,14 +115,21 @@ export function pluginImageCommand(
     name?: string
     port?: number
     database?: PluginDatabase
-    /** The id of the service the image is deployed to, once it exists. */
-    project?: number
+    /** The service the image is deployed to, once it exists. */
+    service?: { id: number; name: string; port?: number }
   } = {}
 ): string {
   const named = image?.trim()
   const command = [`temps plugin add --image ${named ? named : '<image>'}`]
-  if (choices.project !== undefined)
-    return [...command, `--project ${choices.project}`].join(' ')
+  const port = choices.port
+  const portGiven =
+    port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535
+  const service = choices.service
+  if (service !== undefined) {
+    command.push(`--project ${service.id}`, `--name ${service.name}`)
+    if (portGiven && port !== service.port) command.push(`--port ${port}`)
+    return command.join(' ')
+  }
   const name = choices.name?.trim() ?? ''
   if (
     name.length <= PLUGIN_SERVICE_NAME_MAX &&
@@ -127,15 +137,7 @@ export function pluginImageCommand(
     name !== pluginServiceName(named ?? '')
   )
     command.push(`--name ${name}`)
-  const port = choices.port
-  if (
-    port !== undefined &&
-    Number.isInteger(port) &&
-    port >= 1 &&
-    port <= 65535 &&
-    port !== PLUGIN_DEFAULT_PORT
-  )
-    command.push(`--port ${port}`)
+  if (portGiven && port !== PLUGIN_DEFAULT_PORT) command.push(`--port ${port}`)
   const database = choices.database
   if (database?.kind === 'new') command.push(`--database ${database.engine}`)
   // By id: a service's name is not what the command looks it up by.

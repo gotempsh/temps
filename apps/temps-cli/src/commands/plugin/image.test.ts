@@ -92,6 +92,10 @@ const waiting = plugin({
 interface Fake {
   /** The service found by slug or id, if any. */
   existing?: boolean;
+  /** What the service found is named, when not reports. */
+  existingName?: string;
+  /** The server does not change the port of the service. */
+  refusePort?: boolean;
   /** What the plugin list answers, call after call; the last one repeats. */
   lists?: ServicePlugin[][];
   live?: boolean;
@@ -190,7 +194,11 @@ function server(fake: Fake) {
     async (image) => (fake.localImages ?? []).includes(image),
   );
   let listed = 0;
-  const project = { id: 7, name: "reports", slug: "reports" };
+  const project = {
+    id: 7,
+    name: fake.existingName ?? "reports",
+    slug: fake.existingName ?? "reports",
+  };
   const fetch = spyOn(globalThis, "fetch").mockImplementation((async (
     input,
     init,
@@ -198,7 +206,10 @@ function server(fake: Fake) {
     const request = new Request(input, init);
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api/, "");
-    const body = request.method === "POST" ? await request.json() : null;
+    const body =
+      request.method === "POST" || request.method === "PATCH"
+        ? await request.json()
+        : null;
     requests.push({ method: request.method, path, query: url.search, body });
     if (request.method === "GET" && path === "/x/plugins/services") {
       const lists = fake.lists ?? [[]];
@@ -224,6 +235,10 @@ function server(fake: Fake) {
       return fake.existing
         ? Response.json(project)
         : problem(404, "No such project");
+    if (request.method === "PATCH" && path === "/projects/7/deployment-config")
+      return fake.refusePort
+        ? problem(403, "Changing a service needs the projects write permission")
+        : Response.json({});
     if (
       fake.environmentsDown &&
       request.method === "GET" &&
@@ -481,6 +496,123 @@ test("an existing service that is not a plugin yet is set aside before the image
     ]);
   } finally {
     api.restore();
+  }
+});
+
+test("a command made for a service of one name changes nothing in a service of another", async () => {
+  // The id a console gave is another service on the server this terminal
+  // is connected to.
+  const other = server({ existing: true, existingName: "shop" });
+  try {
+    const error = (await run([
+      "--image",
+      IMAGE,
+      "--project",
+      "7",
+      "--name",
+      "reports",
+      "--port",
+      "9090",
+    ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
+    expect(error).toBeInstanceOf(PluginCommandError);
+    expect(error.message).toBe(
+      "The service 7 on this server is named shop, not reports, so it is not the service this command was made for. Nothing was changed. See which server the CLI is connected to with temps context current; to deploy the image to shop all the same, leave --name out.",
+    );
+    // Not set aside, not set to another port, not deployed to.
+    expect(
+      other.requests.filter(({ method }) => method !== "GET"),
+    ).toHaveLength(0);
+  } finally {
+    other.restore();
+  }
+
+  // The service it was made for is gone on with.
+  const same = server({ existing: true });
+  try {
+    await run(["--image", IMAGE, "--project", "7", "--name", "reports"]);
+    expect(same.posts()).toEqual([
+      "/x/plugins/services/reserve",
+      "/projects/7/environments/9/deploy/image",
+      "/x/plugins/services",
+    ]);
+  } finally {
+    same.restore();
+  }
+});
+
+test("a port named for a service that exists is set on it before the image is deployed", async () => {
+  const api = server({ existing: true });
+  try {
+    await run(["--image", IMAGE, "--project", "7", "--port", "9090"]);
+    const changes = api.requests
+      .filter(({ method }) => method !== "GET")
+      .map(({ method, path }) => `${method} ${path}`);
+    expect(changes).toEqual([
+      "PATCH /projects/7/deployment-config",
+      "POST /x/plugins/services/reserve",
+      "POST /projects/7/environments/9/deploy/image",
+      "POST /x/plugins/services",
+    ]);
+    expect(api.requests.find(({ method }) => method === "PATCH")?.body).toEqual(
+      { exposedPort: 9090 },
+    );
+    expect(api.printed()).toContain(
+      "The service reports is set to port 9090: this deployment is routed to it.",
+    );
+  } finally {
+    api.restore();
+  }
+
+  // With no port named, the service keeps the one it has.
+  const kept = server({ existing: true });
+  try {
+    await run(["--image", IMAGE, "--project", "7"]);
+    expect(kept.requests.some(({ method }) => method === "PATCH")).toBe(false);
+  } finally {
+    kept.restore();
+  }
+
+  // A port that cannot be set deploys nothing to the old one.
+  const refused = server({ existing: true, refusePort: true });
+  try {
+    const error = (await run([
+      "--image",
+      IMAGE,
+      "--project",
+      "7",
+      "--port",
+      "9090",
+    ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
+    expect(error.message).toContain(
+      "The service reports could not be set to port 9090, so nothing was deployed: ",
+    );
+    expect(error.message).toContain("projects write permission");
+    expect(refused.posts()).toEqual([]);
+  } finally {
+    refused.restore();
+  }
+
+  // A port that is none is refused before the server is asked anything.
+  const bad = server({ existing: true });
+  try {
+    await expect(
+      run(["--image", IMAGE, "--project", "7", "--port", "70000"]),
+    ).rejects.toThrow("--port is the port the plugin listens on");
+    expect(bad.requests).toHaveLength(0);
+  } finally {
+    bad.restore();
+  }
+
+  // A service that is created has its port from the request that made it.
+  const made = server({});
+  try {
+    await run(["--image", IMAGE, "--port", "9090"]);
+    expect(made.requests.some(({ method }) => method === "PATCH")).toBe(false);
+    expect(
+      made.requests.find(({ path }) => path === "/projects")?.body,
+    ).toMatchObject({ exposed_port: 9090 });
+  } finally {
+    made.restore();
   }
 });
 
@@ -1076,16 +1208,26 @@ describe("a database for the plugin's data", () => {
         expect(error.message).toContain(
           "look for the service with temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2; --json gives a long id in full) and for the database with temps services list.",
         );
-        // What to do goes by what is there, and a database beside its
-        // service is not called a leftover.
+        // The server may not be done, and a list does not say what this
+        // run made: the service is gone on with once the database is seen
+        // linked to it.
         expect(error.message).toContain(
-          "With both there, continue with --project <the service's id>.",
+          "The server goes on creating after a reply is lost, so delete nothing on what a list shows now: wait a few minutes, then look",
         );
         expect(error.message).toContain(
-          "With the service there and reports-db not, the server did not finish undoing it: delete the service, then run this again.",
+          "Continue with --project <the service's id> once temps services projects --id <the database's id> lists the service",
+        );
+        // A service alone may still be getting its database, and a
+        // database alone may be one that was there before, which the
+        // server refused: neither is told to be deleted.
+        expect(error.message).toContain(
+          "A service that stays without a database is not deleted either: link one to it with temps services link --id <service-id> --project <the service's slug>, then continue.",
         );
         expect(error.message).toContain(
-          "With only reports-db there, it is left over and has to be deleted first.",
+          "A reports-db that the service is not linked to may be older than this run, and the reason nothing was created: give the plugin's service another name with --name, or link that database with --database-service.",
+        );
+        expect(error.message).not.toMatch(
+          /delete the service|has to be deleted|left over/,
         );
         // By its id: a name may not be the slug it was given, and a name
         // of digits is the id of another service.
@@ -1138,7 +1280,7 @@ describe("a database for the plugin's data", () => {
         "Whether the service reports was created is not known",
       );
       expect(error.message).toContain(
-        "look for it with temps projects list --per-page 100",
+        "delete nothing on what a list shows now: wait a few minutes, then look for it with temps projects list --per-page 100",
       );
       expect(error.message).toContain(
         "If it is there, continue with --project <its id>.",
@@ -1148,6 +1290,28 @@ describe("a database for the plugin's data", () => {
       expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
     } finally {
       plain.restore();
+    }
+
+    // A service is made before it is linked: one that is to be linked to a
+    // database that exists is gone on with once that link is seen.
+    const linking = server({
+      services: [{ id: 3, name: "main-cluster", service_type: "postgres" }],
+      createAnswer: () => problem(504, "Gateway Timeout"),
+    });
+    try {
+      const error = (await run([
+        "--image",
+        IMAGE,
+        "--database-service",
+        "main-cluster",
+      ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
+      expect(error.message).toContain(
+        "If it is there, continue with --project <its id> once temps services projects --id 3 lists it: it is then linked to main-cluster. If it stays unlinked, link it with temps services link --id 3 --project <its slug>, then continue.",
+      );
+      expect(error.message).not.toMatch(/delet(e|ed) (the|it)/);
+      expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
+    } finally {
+      linking.restore();
     }
   });
 

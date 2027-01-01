@@ -26137,9 +26137,9 @@ Deploy a plugin's image as a service and add it as a plugin, in one step; for a 
 | `--dockerfile <path>` | Dockerfile that --build builds (default: Dockerfile in the context) | - | No |
 | `--context <path>` | Directory that --build builds from (default: the current directory) | - | No |
 | `-p, --project <project>` | Slug or id of an existing service to deploy the image to; without it a new service is created | - | No |
-| `--name <name>` | Name of the service to create (default: taken from the image, or from the directory that is built) | - | No |
+| `--name <name>` | Name of the service to create (default: taken from the image, or from the directory that is built); with --project, the name that service must have, so a command made for one server changes nothing on another | - | No |
 | `-e, --environment <env>` | Environment name | `production` | No |
-| `--port <port>` | Port the plugin listens on, for a service that is created | `8080` | No |
+| `--port <port>` | Port the plugin listens on (default: 8080 for a service that is created); with --project, the service is set to it before the image is deployed | - | No |
 | `--database <engine>` | Create a database with the new service and link it, so the plugin's data outlives its updates: postgres, mariadb, mongodb or redis | - | No |
 | `--database-service <service>` | Link the new service to a database service that exists (a cluster, a service on another node), by id or slug; a number that is both is refused | - | No |
 | `--health-check-path <path>` | Path the deployment is checked on; a plugin answers /health unless its manifest says otherwise | `/health` | No |
