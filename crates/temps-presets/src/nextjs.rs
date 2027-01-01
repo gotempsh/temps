@@ -199,13 +199,16 @@ impl Preset for NextJs {
         // downloaded first. Both run in one step: a failed download leaves the
         // verdict to the build, and is never cached as a finished step that
         // later builds would reuse without the modules.
-        let go_mod_download: String = go_modules
+        let go_module_paths: Vec<String> = go_modules
             .iter()
             .filter_map(|module| module.strip_prefix(image_root).ok()?.to_str())
             .map(|module| {
-                go_module_download(format!("/{project_slug}/{module}").trim_end_matches('/'))
+                format!("/{project_slug}/{module}")
+                    .trim_end_matches('/')
+                    .to_string()
             })
             .collect();
+        let go_mod_download = go_modules_download(&go_module_paths);
 
         // Determine cache path based on whether it's a monorepo subproject
         let cache_path = if !relative_path.is_empty() {
@@ -655,21 +658,31 @@ fn go_module_dirs(handlers: &[PathBuf], image_root: &Path) -> Vec<PathBuf> {
 }
 
 /// Shell prefix for the build command that downloads the dependencies of the Go
-/// module at `module_dir`, a path in the image.
+/// modules at `module_dirs`, paths in the image. Each module adds only its path,
+/// so that hundreds of them still fit in one command.
 ///
 /// `next build` maps `nextjs.org/go` to the SDK inside the installed `next`
-/// package, and corrects that entry when an upgrade has moved the folder. Until
-/// then the outdated path stops `go mod download` before it fetches anything,
-/// so the download reads a copy of `go.mod` without that entry. Workspace mode
-/// is off because Go refuses such a copy in it, and Next.js turns it off too.
-fn go_module_download(module_dir: &str) -> String {
-    let module_dir = module_dir.replace('\'', r"'\''");
+/// package, and corrects that entry when an upgrade has moved the folder, as it
+/// does for `next/go`, an earlier name of the SDK. Until then the outdated path
+/// stops `go mod download` before it fetches anything, so the download reads a
+/// copy of `go.mod` without those entries. Workspace mode is off because Go
+/// refuses such a copy in it, and Next.js turns it off too.
+fn go_modules_download(module_dirs: &[String]) -> String {
+    if module_dirs.is_empty() {
+        return String::new();
+    }
+    let dirs: Vec<String> = module_dirs
+        .iter()
+        .map(|dir| format!("'{}'", dir.replace('\'', r"'\''")))
+        .collect();
     format!(
-        "(cd '{module_dir}' && export GOWORK=off && \
+        "for dir in {}; do (cd \"$dir\" && export GOWORK=off && \
          {{ cat go.sum 2>/dev/null > /tmp/next-go.sum; \
-         go mod edit -print -droprequire=nextjs.org/go -dropreplace=nextjs.org/go > /tmp/next-go.mod && \
+         go mod edit -print -droprequire=nextjs.org/go -dropreplace=nextjs.org/go \
+         -droprequire=next/go -dropreplace=next/go > /tmp/next-go.mod && \
          go mod download -modfile=/tmp/next-go.mod; }} || \
-         echo 'warning: go mod download failed; next build reports any missing module' >&2); "
+         echo \"warning: go mod download failed in $dir; next build reports any missing module\" >&2); done; ",
+        dirs.join(" ")
     )
 }
 
@@ -1378,7 +1391,10 @@ mod tests {
 
         assert!(dockerfile.contains("FROM golang:1.24-bookworm AS go-tooling"));
         assert!(dockerfile.contains("COPY --from=go-tooling /usr/local/go /usr/local/go"));
-        assert!(dockerfile.contains("RUN (cd '/test_project' && "), "{dockerfile}");
+        assert!(
+            dockerfile.contains("RUN for dir in '/test_project'; do (cd "),
+            "{dockerfile}"
+        );
         assert!(!dockerfile.contains("--mount=type=cache"));
     }
 
@@ -1476,13 +1492,15 @@ mod tests {
                 "{dockerfile}"
             );
             // The build runs, and decides the result, whatever the download did.
-            let (download, build) = build_step.split_once("); ").expect("two commands");
+            let (download, build) = build_step.split_once("; done; ").expect("two commands");
             assert!(download.contains("go mod download"), "{build_step}");
             // An outdated SDK folder in go.mod must not stop the download.
-            assert!(
-                download.contains("-droprequire=nextjs.org/go -dropreplace=nextjs.org/go"),
-                "{build_step}"
-            );
+            for sdk in ["nextjs.org/go", "next/go"] {
+                assert!(
+                    download.contains(&format!("-droprequire={sdk} -dropreplace={sdk} ")),
+                    "{build_step}"
+                );
+            }
             assert_eq!(build, "npm run build", "{build_step}");
             assert_eq!(
                 download.contains("target=/root/go/pkg/mod"),
@@ -1520,7 +1538,7 @@ mod tests {
             "{dockerfile}"
         );
         assert!(
-            dockerfile.contains(r"(cd '/test_project/app/(it'\''s)' && "),
+            dockerfile.contains(r"for dir in '/test_project/app/(it'\''s)'; do (cd "),
             "{dockerfile}"
         );
         assert_eq!(dockerfile.matches("go mod download -modfile").count(), 1);
@@ -1542,7 +1560,7 @@ mod tests {
         let dockerfile = for_web().await;
         assert!(dockerfile.contains("FROM golang:1.25.1-"), "{dockerfile}");
         assert!(
-            dockerfile.contains("(cd '/test_project' && "),
+            dockerfile.contains("for dir in '/test_project'; do "),
             "{dockerfile}"
         );
 
@@ -1550,18 +1568,110 @@ mod tests {
         let dockerfile = for_web().await;
         assert!(dockerfile.contains("FROM golang:1.26.0-"), "{dockerfile}");
         assert!(
-            dockerfile.contains("(cd '/test_project/apps/web' && "),
+            dockerfile.contains("for dir in '/test_project/apps/web'; do "),
             "{dockerfile}"
         );
         assert_eq!(dockerfile.matches("go mod download -modfile").count(), 1);
     }
 
+    /// Every module that owns a handler is downloaded, in one step, with the
+    /// newest Go version any of them asks for.
+    #[tokio::test]
+    async fn each_go_module_with_a_handler_is_downloaded() {
+        let app = tempfile::tempdir().unwrap();
+        write(app.path(), "package.json", "{}");
+        write(
+            app.path(),
+            "go.mod",
+            "module example.com/site\n\ngo 1.25.1\n",
+        );
+        write(app.path(), "proxy.go", "package proxy\n");
+        write(
+            app.path(),
+            "app/api/go.mod",
+            "module example.com/api\n\ngo 1.26.2\n",
+        );
+        write(app.path(), "app/api/hello/route.go", "package route\n");
+        write(app.path(), "app/api/bye/route.go", "package route\n");
+        let dockerfile = generate(app.path(), true).await;
+        assert!(dockerfile.contains("FROM golang:1.26.2-"), "{dockerfile}");
+        assert!(
+            dockerfile.contains("for dir in '/test_project' '/test_project/app/api'; do "),
+            "{dockerfile}"
+        );
+        assert_eq!(dockerfile.matches("go mod download -modfile").count(), 1);
+    }
+
+    /// Linux refuses a command argument of 128 KiB, which is what the shell gets
+    /// the whole build step as.
+    #[test]
+    fn many_go_modules_fit_in_one_command() {
+        let dirs: Vec<String> = (0..1_000)
+            .map(|n| format!("/test_project/apps/website/app/api/service-{n}/[id]"))
+            .collect();
+        let command = go_modules_download(&dirs);
+        assert!(command.len() < 100_000, "{}", command.len());
+        assert_eq!(go_modules_download(&[]), "");
+    }
+
+    /// The download as the image's shell runs it: one module that fails stops
+    /// neither the others nor the build. `go` is a stand-in that prints the
+    /// folder it downloads in.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_go_module_does_not_stop_the_others_or_the_build() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let image = tempfile::tempdir().unwrap();
+        write(
+            image.path(),
+            "bin/go",
+            "#!/bin/sh\n\
+             [ \"$GOWORK\" = off ] || exit 9\n\
+             case \"$2\" in\n\
+             edit) echo \"$*\" ;;\n\
+             download) [ -f broken ] && exit 1; echo \"downloaded $(basename \"$PWD\")\" ;;\n\
+             esac\n",
+        );
+        let go = image.path().join("bin/go");
+        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write(image.path(), "first/broken", "");
+        write(image.path(), "it's $HOME (x)/go.mod", "");
+        let dirs: Vec<String> = ["first", "it's $HOME (x)", "missing"]
+            .iter()
+            .map(|dir| image.path().join(dir).to_str().unwrap().to_string())
+            .collect();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{}echo built", go_modules_download(&dirs)))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", image.path().join("bin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "downloaded it's $HOME (x)\nbuilt\n"
+        );
+        let warnings = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            warnings.matches("warning: go mod download failed").count(),
+            2,
+            "{warnings}"
+        );
+    }
+
     /// A `go.work` above the module makes Go refuse the `-modfile` copy.
     #[test]
     fn go_modules_are_downloaded_outside_workspace_mode() {
-        let command = go_module_download("/app");
+        let command = go_modules_download(&["/app".to_string()]);
         let off = command.find("export GOWORK=off").expect("workspace off");
-        assert!(off < command.find("go mod").expect("go command"), "{command}");
+        assert!(
+            off < command.find("go mod").expect("go command"),
+            "{command}"
+        );
     }
 
     /// Any folder name Next.js routes is a URL segment, `target` and `vendor`
@@ -1584,7 +1694,11 @@ mod tests {
         ] {
             let app = tempfile::tempdir().unwrap();
             write(app.path(), path, "package route\n");
-            assert_eq!(!next_go_handler_dirs(app.path()).is_empty(), found, "{path}");
+            assert_eq!(
+                !next_go_handler_dirs(app.path()).is_empty(),
+                found,
+                "{path}"
+            );
         }
 
         // `src/app` is ignored when the app has an `app` directory.
@@ -1695,7 +1809,10 @@ mod tests {
             "module example.com/site\n\ngo 1.27.4/RUN touch /pwned\n",
         );
         write(app.path(), "app/route.go", "package route\n");
-        assert_eq!(next_go_version(&[app.path().to_path_buf()]), MIN_NEXT_GO_VERSION);
+        assert_eq!(
+            next_go_version(&[app.path().to_path_buf()]),
+            MIN_NEXT_GO_VERSION
+        );
     }
 
     #[tokio::test]
