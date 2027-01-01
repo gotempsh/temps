@@ -1238,11 +1238,13 @@ impl ApprovalService {
             rights: now.rights(),
             role,
         };
-        // An administrator is not restricted by team membership.
         let (Some(project_id), Some(checker)) = (row.project_id, self.project_access.get()) else {
             return Ok(standing);
         };
-        if standing.role == Role::Admin {
+        // Team membership does not restrict an administrator, when they asked as
+        // one: a key of theirs with fewer rights is held to it, as it is on a
+        // request of its own.
+        if standing.role == Role::Admin && standing.rights.administers {
             return Ok(standing);
         }
         let unavailable =
@@ -1251,8 +1253,11 @@ impl ApprovalService {
                 project_id,
                 reason: error.to_string(),
             };
+        // Read now, not remembered: asking for the change is what put their
+        // role then in the cache, and a demotion made on another server does not
+        // clear it here.
         let allowed = match checker
-            .effective_project_permissions(user_id, project_id)
+            .current_project_permissions(user_id, project_id)
             .await
             .map_err(unavailable)?
         {
