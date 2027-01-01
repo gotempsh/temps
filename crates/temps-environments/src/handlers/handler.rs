@@ -1637,6 +1637,16 @@ pub async fn update_environment_settings(
             project_id,
             state.project_access_checker
         );
+        // An approved save runs as its approver, so that guard asked about
+        // them. Whoever asked can have lost the role since.
+        if let Some(approved) = approved.as_deref() {
+            super::approval_gates::require_requester_container_exec(
+                approved,
+                project_id,
+                state.project_access_checker.as_deref(),
+            )
+            .await?;
+        }
     }
     // ADR 045: `branch` is the environment-scoped twin of the project-level
     // `main_branch` field `update_project_settings_as` already gates, and
@@ -5001,6 +5011,191 @@ mod tests {
                     .expect("environment row");
                 assert_eq!(stored.branch.as_deref(), branch);
             }
+        }
+
+        /// Knows one member, `REQUESTER`, and what their project role allows.
+        struct RequesterRole(Result<Option<temps_entities::TeamRole>, ()>);
+        const REQUESTER: i32 = 404;
+
+        #[temps_core::async_trait::async_trait]
+        impl temps_core::ProjectAccessChecker for RequesterRole {
+            async fn user_can_access_project(
+                &self,
+                user_id: i32,
+                _project_id: i32,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(user_id == REQUESTER)
+            }
+
+            async fn effective_project_permissions(
+                &self,
+                user_id: i32,
+                _project_id: i32,
+            ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+                if user_id != REQUESTER {
+                    return Ok(Some(Vec::new()));
+                }
+                match self.0 {
+                    Ok(role) => Ok(role.map(|role| {
+                        temps_teams::fixed_role_permissions(role)
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect()
+                    })),
+                    Err(()) => Err("membership lookup failed".into()),
+                }
+            }
+        }
+
+        /// An approved save runs as the approver, an administrator who may
+        /// turn exec on. They were asked about the branch: whoever asked must
+        /// still be a project admin or owner for the exec setting beside it. A
+        /// save refused for that leaves the branch as it was too.
+        #[tokio::test]
+        async fn an_approved_save_turns_exec_on_only_if_whoever_asked_still_may() {
+            use temps_entities::TeamRole;
+
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let exec = temps_auth::Permission::ContainersExec;
+            let write = temps_auth::Permission::EnvironmentsWrite;
+            let on = serde_json::json!(true);
+            let forbidden = StatusCode::FORBIDDEN;
+            let failed = StatusCode::INTERNAL_SERVER_ERROR;
+
+            for (case, role, held, administers, setting, expected) in [
+                (
+                    "still admin",
+                    Ok(Some(TeamRole::Admin)),
+                    vec![write, exec],
+                    false,
+                    &on,
+                    StatusCode::OK,
+                ),
+                (
+                    "demoted",
+                    Ok(Some(TeamRole::Deployer)),
+                    vec![write, exec],
+                    false,
+                    &on,
+                    forbidden,
+                ),
+                (
+                    "demoted, null",
+                    Ok(Some(TeamRole::Deployer)),
+                    vec![write, exec],
+                    false,
+                    &serde_json::Value::Null,
+                    forbidden,
+                ),
+                (
+                    "no team",
+                    Ok(None),
+                    vec![write, exec],
+                    false,
+                    &on,
+                    StatusCode::OK,
+                ),
+                (
+                    "key without exec",
+                    Ok(Some(TeamRole::Owner)),
+                    vec![write],
+                    false,
+                    &on,
+                    forbidden,
+                ),
+                (
+                    "instance admin",
+                    Ok(Some(TeamRole::Viewer)),
+                    vec![write, exec],
+                    true,
+                    &on,
+                    StatusCode::OK,
+                ),
+                (
+                    "unreadable role",
+                    Err(()),
+                    vec![write, exec],
+                    false,
+                    &on,
+                    failed,
+                ),
+            ] {
+                // Each case starts from an environment nothing was saved to.
+                environments::Entity::delete_many()
+                    .exec(test_db.connection())
+                    .await
+                    .unwrap();
+                let env_id = insert_environment(&test_db, project_id).await;
+                let approved = temps_core::ApprovedChange::new(41, "change_project_source")
+                    .with_requested_by(Some(REQUESTER))
+                    .with_requester_rights(temps_core::RequesterRights {
+                        administers,
+                        permissions: held.iter().map(ToString::to_string).collect(),
+                    });
+                let audit = Arc::new(RecordingAuditLogger::default());
+                let (status, headers, body) = put_settings(
+                    app(
+                        test_db.connection_arc(),
+                        audit.clone(),
+                        Some(Arc::new(RequesterRole(role))),
+                    )
+                    .layer(axum::Extension(approved)),
+                    project_id,
+                    env_id,
+                    serde_json::json!({ "branch": "release", "container_exec_enabled": setting }),
+                    Some(test_auth_context(temps_auth::Role::Admin)),
+                )
+                .await;
+
+                assert_eq!(status, expected, "{case}: {body}");
+                let saved = expected == StatusCode::OK;
+                let stored = environments::Entity::find_by_id(env_id)
+                    .one(test_db.connection())
+                    .await
+                    .unwrap()
+                    .expect("environment row");
+                assert_eq!(stored.branch.as_deref() == Some("release"), saved, "{case}");
+                assert_eq!(stored_exec_setting(&test_db, env_id).await, saved, "{case}");
+                assert_eq!(
+                    audit.serialized_operations.lock().unwrap().is_empty(),
+                    !saved,
+                    "{case}"
+                );
+                if !saved {
+                    assert!(is_problem(&headers), "{case}: must be Problem Details");
+                    assert!(
+                        body.to_string().contains("containers:exec"),
+                        "{case}: {body}"
+                    );
+                }
+            }
+
+            // A demotion leaves the rest of what they asked for to be approved.
+            let env_id = environments::Entity::find()
+                .one(test_db.connection())
+                .await
+                .unwrap()
+                .expect("environment row")
+                .id;
+            let approved = temps_core::ApprovedChange::new(42, "change_project_source")
+                .with_requested_by(Some(REQUESTER));
+            let (status, _, body) = put_settings(
+                app(
+                    test_db.connection_arc(),
+                    Arc::new(RecordingAuditLogger::default()),
+                    Some(Arc::new(RequesterRole(Ok(Some(TeamRole::Deployer))))),
+                )
+                .layer(axum::Extension(approved)),
+                project_id,
+                env_id,
+                serde_json::json!({ "branch": "release" }),
+                Some(test_auth_context(temps_auth::Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
         }
 
         /// A settings save that does not mention exec leaves it as it was and

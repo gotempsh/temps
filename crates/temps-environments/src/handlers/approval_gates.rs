@@ -9,7 +9,9 @@
 //! project's source, and waits for a second person when the policy wants
 //! one. Every other environment setting is untouched by this gate.
 
+use axum::http::StatusCode;
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
+use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::{
     ApprovalDetail, ApprovedChange, Clearance, ReplayableRequest, RequestMetadata, SensitiveAction,
@@ -128,6 +130,85 @@ pub(super) async fn environment_settings(
             settings.branch.as_ref(),
         )
         .await
+    }
+}
+
+/// An approved save runs as its approver, who was asked about the branch or the
+/// protection, not about the "Container exec" setting saved along with it. So
+/// whoever asked must still be allowed to change that one: by their instance
+/// role or API key, and by their role on the project, which can have been
+/// lowered while the save waited and which the approvals service only asks for
+/// the permission of the approved action.
+///
+/// The guard of a direct request has the same rules; it cannot ask about
+/// somebody who is not the caller.
+pub(super) async fn require_requester_container_exec(
+    approved: &ApprovedChange,
+    project_id: i32,
+    checker: Option<&dyn temps_core::ProjectAccessChecker>,
+) -> Result<(), Problem> {
+    let required = Permission::ContainersExec.to_string();
+    let rights = approved.requester_rights();
+    let refused = || {
+        ErrorBuilder::new(StatusCode::FORBIDDEN)
+            .type_("https://temps.sh/probs/project-permission-denied")
+            .title("Project Permission Denied")
+            .detail(format!(
+                "Whoever asked for change request {} no longer has the {required} permission on \
+                 project {project_id}, which its container exec setting requires. Nothing was \
+                 saved; ask for the change again without that setting",
+                approved.request_id()
+            ))
+            .value("required_permission", required.clone())
+            .build()
+    };
+    if !rights.permissions.contains(&required) {
+        return Err(refused());
+    }
+    // Team membership does not restrict an instance administrator.
+    if rights.administers {
+        return Ok(());
+    }
+    let Some(checker) = checker else {
+        return Ok(());
+    };
+    let Some(user_id) = approved.requested_by() else {
+        return Err(refused());
+    };
+    let unavailable = |error: Box<dyn std::error::Error + Send + Sync>| {
+        tracing::error!(
+            request_id = approved.request_id(),
+            user_id,
+            project_id,
+            %error,
+            "Could not check the project role of an approved change's requester; refusing it"
+        );
+        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .type_("https://temps.sh/probs/project-access-check-failed")
+            .title("Project Access Check Failed")
+            .detail(format!(
+                "Could not verify that whoever asked for change request {} still has the \
+                 {required} permission on project {project_id}. Nothing was saved",
+                approved.request_id()
+            ))
+            .build()
+    };
+    let allowed = match checker
+        .effective_project_permissions(user_id, project_id)
+        .await
+        .map_err(unavailable)?
+    {
+        Some(permissions) => permissions.contains(&required),
+        // No roles on this project: who may enter it may do this.
+        None => checker
+            .user_can_access_project(user_id, project_id)
+            .await
+            .map_err(unavailable)?,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(refused())
     }
 }
 
