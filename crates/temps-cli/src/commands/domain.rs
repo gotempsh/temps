@@ -2037,6 +2037,10 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
             .bright_cyan()
     );
     println!("  {} {}", "Status:".bright_white(), "active".bright_green());
+    if let Some(warning) = early_distrust_warning(&certificate_pem) {
+        println!();
+        println!("  {} {}", "⚠".bright_yellow(), warning);
+    }
     println!();
 
     Ok(())
@@ -2146,6 +2150,19 @@ fn validate_and_parse_certificate(
     Ok(expiration_time)
 }
 
+/// What to tell somebody who imports a certificate browsers stop accepting
+/// before it expires.
+pub(crate) fn early_distrust_warning(certificate_pem: &str) -> Option<String> {
+    let distrust = temps_core::certificate_trust::pem_early_distrust(certificate_pem)?;
+    Some(format!(
+        "Browsers refuse this certificate from {}, before it expires: {} has a P-256 key, which \
+         Chrome, Edge, Firefox and Safari no longer accept in a certificate authority. Replace \
+         it before then, with one from another authority or from Let's Encrypt.",
+        distrust.at.format("%-d %B %Y"),
+        distrust.authority
+    ))
+}
+
 fn validate_private_key(key_pem: &str) -> anyhow::Result<()> {
     // Basic PEM format validation
     if !key_pem.contains("-----BEGIN") || !key_pem.contains("-----END") {
@@ -2176,6 +2193,17 @@ fn validate_private_key(key_pem: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn importing_a_certificate_browsers_refuse_early_warns() {
+        use temps_core::certificate_trust::testing;
+        let _root = testing::trust_the_example_root();
+        let warning =
+            early_distrust_warning(testing::P256_AUTHORITY_CERTIFICATE).expect("a warning");
+        assert!(warning.contains("15 March 2027"), "{warning}");
+        assert!(warning.contains("EX1 (Example Trust)"), "{warning}");
+        assert_eq!(early_distrust_warning("not a certificate"), None);
+    }
 
     #[test]
     fn an_imported_name_is_stored_normalized_and_ascii_only() {

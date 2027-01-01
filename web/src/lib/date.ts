@@ -30,6 +30,12 @@ export const formatLocalDate = (
   return new Intl.DateTimeFormat(undefined, options).format(date)
 }
 
+/** For a date set in UTC, such as a deadline: the same day for every reader. */
+export const UTC_DAY: Intl.DateTimeFormatOptions = {
+  dateStyle: 'medium',
+  timeZone: 'UTC',
+}
+
 export const formatLocalDateTime = (
   input: string | number | Date,
   options: Intl.DateTimeFormatOptions = {

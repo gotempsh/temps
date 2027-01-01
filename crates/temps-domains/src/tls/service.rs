@@ -49,8 +49,10 @@ fn preview_of_hostname(hostname: &str) -> Option<(String, u16)> {
 }
 
 /// Even a large configured window must not immediately renew a fresh certificate.
-/// Cap it at one third of the actual lifetime (renew after two thirds elapsed).
+/// Cap it at one third of the time browsers accept it for (renew after two
+/// thirds elapsed).
 fn certificate_renewal_window(cert: &Certificate, configured_days: i32) -> chrono::Duration {
+    let accepted_until = cert.accepted_until();
     let configured = chrono::Duration::days(i64::from(configured_days));
     let issued = x509_parser::pem::parse_x509_pem(cert.certificate_pem.as_bytes())
         .ok()
@@ -61,9 +63,7 @@ fn certificate_renewal_window(cert: &Certificate, configured_days: i32) -> chron
         })
         .or(cert.last_renewed);
     match issued {
-        Some(issued) if issued < cert.expiration_time => {
-            configured.min((cert.expiration_time - issued) / 3)
-        }
+        Some(issued) if issued < accepted_until => configured.min((accepted_until - issued) / 3),
         _ => configured,
     }
 }
@@ -622,19 +622,21 @@ impl TlsService {
                     .and_then(|p| p.alerts_enabled)
                     .unwrap_or(preferences.ssl_expiration_enabled);
                 let now = Utc::now();
+                // Browsers can stop accepting a certificate before it expires.
+                let accepted_until = cert.accepted_until();
                 // One without its private key cannot be served, however long it
                 // is valid.
                 let has_no_key = cert.has_lost_its_key();
                 let failed_before = report.renewal_failed.len();
                 let (renew_due, alert_due) = certificate_policy_due(
-                    cert.expiration_time,
+                    accepted_until,
                     now,
                     renewal_days,
                     alert_days,
                     alerts_enabled,
                 );
                 let automatic_renewal_due = has_no_key
-                    || cert.expiration_time.signed_duration_since(now)
+                    || accepted_until.signed_duration_since(now)
                         <= certificate_renewal_window(&cert, renewal_days);
                 if !renew_due && !has_no_key {
                     if alert_due {
@@ -701,8 +703,8 @@ impl TlsService {
                         self.send_manual_renewal_notification(&cert).await;
                         report.manual_action_needed.push(ManualRenewalNeeded {
                             domain: cert.domain.clone(),
-                            expires_at: cert.expiration_time,
-                            days_remaining: cert.days_until_expiry(),
+                            expires_at: accepted_until,
+                            days_remaining: (accepted_until - now).num_days(),
                         });
                     }
                     "manual" => {}
@@ -975,16 +977,17 @@ impl TlsService {
         if !alert_due {
             return;
         }
-        let days_remaining = cert.days_until_expiry();
+        let accepted_until = cert.accepted_until();
+        let days_remaining = (accepted_until - Utc::now()).num_days();
 
         info!(
-            "⚠️  DNS-01 certificate for {} needs manual renewal (expires in {} days)",
+            "⚠️  DNS-01 certificate for {} needs manual renewal (accepted for {} more days)",
             cert.domain, days_remaining
         );
 
         report.manual_action_needed.push(ManualRenewalNeeded {
             domain: cert.domain.clone(),
-            expires_at: cert.expiration_time,
+            expires_at: accepted_until,
             days_remaining,
         });
 
@@ -1103,10 +1106,7 @@ impl TlsService {
                 report.manual_action_needed.len()
             ));
             for manual in &report.manual_action_needed {
-                message.push_str(&format!(
-                    "  • {} (expires in {} days)\n",
-                    manual.domain, manual.days_remaining
-                ));
+                message.push_str(&format!("  • {} ({})\n", manual.domain, manual.deadline()));
             }
         }
 
@@ -1181,7 +1181,9 @@ impl TlsService {
             return;
         };
 
-        let days_remaining = cert.days_until_expiry();
+        let distrust = cert.early_distrust();
+        let accepted_until = cert.accepted_until();
+        let days_remaining = (accepted_until - Utc::now()).num_days();
 
         let cert_type = if cert.is_wildcard {
             "wildcard certificate"
@@ -1206,6 +1208,8 @@ impl TlsService {
             title: format!("Action Required: Renew Certificate for {}", cert.domain),
             message: if cert.has_lost_its_key() {
                 lost_key_message(cert, cert_type)
+            } else if let Some(distrust) = &distrust {
+                early_distrust_message(cert, cert_type, distrust, Utc::now())
             } else {
                 format!(
                 "Your {} for {} will expire in {} days.\n\nOpen Temps Dashboard → Domains → {} to check renewal status. {} Your current certificate remains active during renewal.",
@@ -1223,6 +1227,8 @@ impl TlsService {
             metadata: Some(serde_json::json!({
                 "domain": cert.domain,
                 "expires_at": cert.expiration_time.to_rfc3339(),
+                "accepted_until": accepted_until.to_rfc3339(),
+                "distrusted_authority": distrust.map(|distrust| distrust.authority),
                 "days_remaining": days_remaining,
                 "verification_method": cert.verification_method,
                 "is_wildcard": cert.is_wildcard,
@@ -1505,6 +1511,47 @@ fn lost_key_message(cert: &Certificate, cert_type: &str) -> String {
             "dns-01" =>
                 "Start renewal, publish the displayed TXT records, then verify and finalize.",
             _ => "Upload the certificate and its private key again.",
+        }
+    )
+}
+
+/// For a certificate browsers stop accepting before it expires.
+fn early_distrust_message(
+    cert: &Certificate,
+    cert_type: &str,
+    distrust: &temps_core::certificate_trust::EarlyDistrust,
+    now: temps_core::UtcDateTime,
+) -> String {
+    let expires = cert.expiration_time.format("%-d %B %Y");
+    let domain = &cert.domain;
+    let state = if cert.expiration_time <= now {
+        format!(
+            "Your {cert_type} for {domain} expired on {expires}, and browsers refused it before."
+        )
+    } else if distrust.in_force(now) {
+        format!(
+            "Browsers refuse your {cert_type} for {domain}, although it does not expire until \
+             {expires}."
+        )
+    } else {
+        format!(
+            "Browsers will refuse your {cert_type} for {domain}, although it does not expire \
+             until {expires}."
+        )
+    };
+    format!(
+        "{state} It was issued under {}, whose P-256 key Chrome, Edge, Firefox and Safari no \
+         longer accept in a certificate authority from {}.\n\nOpen Temps Dashboard → Domains → \
+         {domain}. {}",
+        distrust.authority,
+        distrust.at.format("%-d %B %Y"),
+        match cert.verification_method.as_str() {
+            "dns-01" =>
+                "Start renewal, publish the displayed TXT records, then verify and finalize.",
+            "manual" =>
+                "Renew it there to replace it with one from Let's Encrypt, or import a \
+                 replacement from an authority without a P-256 key.",
+            _ => "Temps replaces it when it renews; renew now to replace it earlier.",
         }
     )
 }
@@ -4325,6 +4372,145 @@ mod tests {
             verification_method: verification_method.to_string(),
             status: CertificateStatus::Active,
         }
+    }
+
+    /// Valid until 2028, under an authority browsers stop trusting on
+    /// 15 March 2027.
+    fn distrusted_cert(id: i32, domain: &str, verification_method: &str) -> Certificate {
+        Certificate {
+            id,
+            certificate_pem: temps_core::certificate_trust::testing::P256_AUTHORITY_CERTIFICATE
+                .to_string(),
+            expiration_time: "2028-01-01T00:00:00Z".parse().unwrap(),
+            ..expiring_cert(domain, verification_method)
+        }
+    }
+
+    /// What browsers are about to refuse is renewed, or reported when only
+    /// somebody can replace it, by the date they refuse it. The neighbours
+    /// are left alone: only their authority differs.
+    #[tokio::test]
+    async fn a_certificate_browsers_refuse_early_is_renewed_before_that_date() {
+        let _root = temps_core::certificate_trust::testing::trust_the_example_root();
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+        use temps_entities::notification_preferences;
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping early renewal test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.clone();
+        // The day before the date, whenever this runs.
+        let refused_at: temps_core::UtcDateTime = "2027-03-15T00:00:00Z".parse().unwrap();
+        let window = i32::try_from((refused_at - Utc::now()).num_days().max(0) + 1).unwrap();
+        let preferences = temps_notifications::NotificationPreferences {
+            ssl_days_before_expiration: window,
+            ..Default::default()
+        };
+        notification_preferences::Entity::delete_many()
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        notification_preferences::ActiveModel {
+            preferences: Set(serde_json::to_string(&preferences).unwrap()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+        let repo = Arc::new(MockCertificateRepository::new());
+        for (id, domain, method) in [
+            (1, "renewed.example.com", "http-01"),
+            (2, "uploaded.example.com", "manual"),
+        ] {
+            let refused = Certificate {
+                expiration_time: Utc::now() + chrono::Duration::days(2000),
+                ..distrusted_cert(id, domain, method)
+            };
+            let neighbour = Certificate {
+                id: id + 10,
+                domain: format!("neighbour-{domain}"),
+                certificate_pem: "test-cert-pem".to_string(),
+                ..refused.clone()
+            };
+            repo.save_certificate(refused).await.unwrap();
+            repo.save_certificate(neighbour).await.unwrap();
+        }
+        let service = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+            .unwrap()
+            .with_db(db);
+        let report = service.check_and_renew_certificates(window).await.unwrap();
+
+        // No ACME email is configured, so the one that was tried failed.
+        let tried: Vec<_> = report
+            .renewal_failed
+            .iter()
+            .map(|failure| failure.domain.as_str())
+            .collect();
+        assert_eq!(tried, ["renewed.example.com"]);
+        let reported: Vec<_> = report
+            .manual_action_needed
+            .iter()
+            .map(|needed| (needed.domain.as_str(), needed.expires_at))
+            .collect();
+        assert_eq!(reported, [("uploaded.example.com", refused_at)]);
+    }
+
+    /// Renewing starts a third of the accepted lifetime ahead, not of the
+    /// printed one.
+    #[test]
+    fn the_renewal_window_counts_the_time_browsers_accept_it() {
+        let _root = temps_core::certificate_trust::testing::trust_the_example_root();
+        let cert = distrusted_cert(1, "shop.example.com", "http-01");
+        // 1 January 2020 to 15 March 2027 is 2630 days.
+        assert_eq!(
+            certificate_renewal_window(&cert, 10_000),
+            chrono::Duration::days(2630) / 3
+        );
+    }
+
+    #[test]
+    fn the_alert_says_why_a_valid_certificate_is_refused() {
+        let _root = temps_core::certificate_trust::testing::trust_the_example_root();
+        let message = |method: &str, day: &str| {
+            let cert = distrusted_cert(1, "shop.example.com", method);
+            let distrust = cert.early_distrust().expect("refused early");
+            let now = format!("{day}T12:00:00Z").parse().unwrap();
+            early_distrust_message(&cert, "certificate", &distrust, now)
+        };
+        for (day, begins) in [
+            ("2027-03-14", "Browsers will refuse your certificate"),
+            ("2027-03-15", "Browsers refuse your certificate"),
+            (
+                "2028-01-02",
+                "Your certificate for shop.example.com expired on 1 January 2028,",
+            ),
+        ] {
+            let said = message("manual", day);
+            assert!(said.starts_with(begins), "{day}: {said}");
+            assert_eq!(
+                said.contains("does not expire"),
+                day != "2028-01-02",
+                "{said}"
+            );
+        }
+        let uploaded = message("manual", "2027-01-01");
+        for part in [
+            "shop.example.com",
+            "EX1 (Example Trust)",
+            "15 March 2027",
+            "1 January 2028",
+            "import a replacement",
+        ] {
+            assert!(uploaded.contains(part), "{part}: {uploaded}");
+        }
+        assert!(message("dns-01", "2027-01-01").contains("TXT records"));
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// Private ACME-order metadata key used to retain DNS cleanup receipts until
 /// provider-side challenge records reach a terminal cleanup outcome.
 pub(crate) const DNS_CLEANUP_PLAN_KEY: &str = "temps_dns_cleanup";
+use temps_core::certificate_trust::{pem_early_distrust, EarlyDistrust};
 use temps_core::UtcDateTime;
 
 /// TLS certificate stored in the `domains` table.
@@ -306,6 +307,19 @@ impl Certificate {
         (self.expiration_time - now).num_days()
     }
 
+    /// Why and when browsers stop accepting it before it expires, when a
+    /// certificate authority above it is about to lose their trust.
+    pub fn early_distrust(&self) -> Option<EarlyDistrust> {
+        pem_early_distrust(&self.certificate_pem)
+    }
+
+    /// Until when browsers accept it: its expiry, or earlier
+    /// ([`Self::early_distrust`]).
+    pub fn accepted_until(&self) -> UtcDateTime {
+        self.early_distrust()
+            .map_or(self.expiration_time, |distrust| distrust.at)
+    }
+
     /// Nobody can serve it: its private key does not open and is lost
     /// ([`super::repository::DefaultCertificateRepository`] leaves it out).
     pub fn has_lost_its_key(&self) -> bool {
@@ -385,6 +399,26 @@ impl From<&Certificate> for temps_entities::domains::ActiveModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manual_renewal_says_how_long_the_certificate_is_accepted() {
+        let deadline = |days_remaining| {
+            ManualRenewalNeeded {
+                domain: "shop.example.com".to_string(),
+                expires_at: chrono::Utc::now(),
+                days_remaining,
+            }
+            .deadline()
+        };
+        assert_eq!(deadline(74), "browsers accept it for 74 more days");
+        assert_eq!(deadline(1), "browsers accept it for 1 more day");
+        for past in [0, -20] {
+            assert_eq!(
+                deadline(past),
+                "browsers accept it for less than a day, or no longer"
+            );
+        }
+    }
     use chrono::Duration;
 
     #[test]
@@ -440,6 +474,19 @@ pub struct RenewalFailure {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualRenewalNeeded {
     pub domain: String,
+    /// Until when browsers accept the certificate ([`Certificate::accepted_until`]).
     pub expires_at: UtcDateTime,
     pub days_remaining: i64,
+}
+
+impl ManualRenewalNeeded {
+    /// How long it still works, for a message. Not "expires in": browsers can
+    /// refuse it before it expires.
+    pub(crate) fn deadline(&self) -> String {
+        match self.days_remaining {
+            ..=0 => "browsers accept it for less than a day, or no longer".to_string(),
+            1 => "browsers accept it for 1 more day".to_string(),
+            days => format!("browsers accept it for {days} more days"),
+        }
+    }
 }

@@ -789,6 +789,7 @@ impl From<DomainServiceError> for Problem {
             CertificateRenewalMode,
             CreateDomainRequest,
             DomainResponse,
+            super::types::CertificateEarlyDistrust,
             crate::CertFailureCause,
             DomainChallengeResponse,
             DnsCompletionResponse,

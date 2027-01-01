@@ -108,6 +108,25 @@ test('the domain name links to the domain, and a click on the row follows it', a
   await waitFor(() => view.getByText('Opened domain 12'))
 })
 
+test('the list marks a certificate browsers refuse before it expires', () => {
+  const view = renderTable(undefined, {}, undefined, [
+    { ...domain, expiration_time: '2028-01-01T00:00:00Z' },
+    {
+      ...domain,
+      id: 13,
+      domain: 'uploaded.example.com',
+      expiration_time: '2028-01-01T00:00:00Z',
+      early_distrust: {
+        authority: 'EX1 (Example Trust)',
+        at: '2027-03-15T00:00:00Z',
+      },
+    },
+  ])
+  const marked = view.getAllByText(/Browsers refuse it from .*2027/)
+  expect(marked).toHaveLength(1)
+  expect(marked[0].closest('tr')?.textContent).toContain('uploaded.example.com')
+})
+
 test('a role refused the tunnel reads still lists certificates, with no page failure', async () => {
   const denied = () =>
     jsonResponse({ title: 'Access denied', detail: 'settings:read' }, 403)

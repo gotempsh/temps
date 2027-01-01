@@ -59,7 +59,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { formatExpiryRemaining, formatLocalDate } from '@/lib/date'
+import { formatExpiryRemaining, formatLocalDate, UTC_DAY } from '@/lib/date'
 import {
   STATUS_ACTIVE_RENEWAL_FAILED,
   isServingCert,
@@ -633,6 +633,12 @@ function DomainExpiration({ domain }: { domain: DomainResponse }) {
       <span className="tabular-nums">
         {formatLocalDate(domain.expiration_time)}
       </span>
+      {domain.early_distrust && (
+        <Badge variant="warning">
+          Browsers refuse it from{' '}
+          {formatLocalDate(domain.early_distrust.at, UTC_DAY)}
+        </Badge>
+      )}
       {urgent && remaining && (
         <Badge
           variant={

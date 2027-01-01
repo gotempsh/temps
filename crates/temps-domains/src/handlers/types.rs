@@ -84,6 +84,29 @@ pub struct DomainResponse {
     /// had another.
     #[serde(default)]
     pub original_domain: Option<String>,
+    /// Set when browsers stop accepting the certificate before it expires,
+    /// because of the certificate authority that issued it.
+    #[serde(default)]
+    pub early_distrust: Option<CertificateEarlyDistrust>,
+}
+
+/// A certificate browsers refuse before its expiry date.
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct CertificateEarlyDistrust {
+    /// The certificate authority browsers stop trusting.
+    #[schema(example = "WE1 (Google Trust Services)")]
+    pub authority: String,
+    /// From when browsers refuse the certificate.
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+impl CertificateEarlyDistrust {
+    fn of(certificate_pem: &str) -> Option<Self> {
+        temps_core::certificate_trust::pem_early_distrust(certificate_pem).map(|distrust| Self {
+            authority: distrust.authority,
+            at: distrust.at,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -159,6 +182,10 @@ impl From<temps_entities::domains::Model> for DomainResponse {
             verification_method: domain.verification_method,
             created_at: domain.created_at,
             updated_at: domain.updated_at,
+            early_distrust: domain
+                .certificate
+                .as_deref()
+                .and_then(CertificateEarlyDistrust::of),
             certificate: domain.certificate,
             on_demand_backoff_until: domain.on_demand_backoff_until,
             failure_cause: domain
@@ -210,6 +237,7 @@ impl From<crate::tls::models::Certificate> for DomainResponse {
             verification_method: cert.verification_method,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            early_distrust: CertificateEarlyDistrust::of(&cert.certificate_pem),
             certificate: Some(cert.certificate_pem),
             // The `Certificate` model carries no on-demand backoff state; that
             // lives on the `domains` row, surfaced via the other `From` impl.
@@ -642,6 +670,23 @@ mod failure_cause_response_tests {
         assert_eq!(response.failure_cause, Some(CertFailureCause::Unreachable));
         let json = serde_json::to_value(&response).expect("serializes");
         assert_eq!(json["failure_cause"], "unreachable");
+    }
+
+    #[test]
+    fn a_certificate_browsers_refuse_early_says_from_when_and_why() {
+        let _root = temps_core::certificate_trust::testing::trust_the_example_root();
+        let response = DomainResponse::from(temps_entities::domains::Model {
+            certificate: Some(
+                temps_core::certificate_trust::testing::P256_AUTHORITY_CERTIFICATE.to_string(),
+            ),
+            ..row(None)
+        });
+        let json = serde_json::to_value(&response).expect("serializes");
+        assert_eq!(json["early_distrust"]["authority"], "EX1 (Example Trust)");
+        assert_eq!(json["early_distrust"]["at"], "2027-03-15T00:00:00Z");
+
+        let none = serde_json::to_value(DomainResponse::from(row(None))).expect("serializes");
+        assert!(none["early_distrust"].is_null());
     }
 
     #[test]

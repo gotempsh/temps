@@ -753,7 +753,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             };
             after_id = last.id;
             let mut certs = self.to_renew(rows).await?;
-            certs.retain(|cert| cert.expiration_time <= soon || cert.has_lost_its_key());
+            certs.retain(|cert| cert.accepted_until() <= soon || cert.has_lost_its_key());
             // An empty page would end the caller's walk.
             if !certs.is_empty() {
                 return Ok(certs);
@@ -1300,7 +1300,10 @@ pub mod test_utils {
             let certs = self.certificates.read().await;
             Ok(certs
                 .values()
-                .filter(|c| c.days_until_expiry() <= days as i64 || c.has_lost_its_key())
+                .filter(|c| {
+                    (c.accepted_until() - Utc::now()).num_days() <= i64::from(days)
+                        || c.has_lost_its_key()
+                })
                 .cloned()
                 .collect())
         }
