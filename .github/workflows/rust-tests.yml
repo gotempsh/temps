@@ -55,6 +55,10 @@ jobs:
   #   console  "true" when web/ itself changed (or the workflow files that run
   #         the full Playwright report). A Rust change does not set it; it
   #         gates only the non-blocking `e2e-ui` report
+  #   protobuf  "true" when something that decides how `protoc` is invoked for
+  #         the OpenTelemetry schema changed (temps-otel, the lockfile, the
+  #         root manifest, the toolchain, this workflow). It gates only
+  #         `otel-protobuf-compat`
   #
   # .github/scripts/ci-affected-crates.py then narrows the Rust tests:
   #   tests         nextest filterset of the crates the change can reach (the
@@ -94,6 +98,27 @@ jobs:
   #     starts them, and the required checks of every open pull request get
   #     runners first.
   #
+  # Where the time goes once a job has a runner is the compiler. The two jobs
+  # that compile the workspace decide how long everything else waits: with
+  # main's build restored, build-test-binaries still spends 23 of its 34
+  # minutes (median) compiling and linking on a pull request, and
+  # build-binary 56 of its 67 building on `main`, both on the 4 vCPUs a
+  # standard runner has. So the runner of each is a repository variable
+  # (Settings -> Secrets and variables -> Actions -> Variables):
+  #   CI_RUNNER_TEST_BUILD  build-test-binaries; must be an x86-64 Ubuntu
+  #                         24.04 image (see the glibc note on that job)
+  #   CI_RUNNER_MUSL_BUILD  build-binary; any x86-64 Linux image with Docker,
+  #                         since the build runs in the toolchain container
+  # Both build for the architecture they run on, and the jobs that run what
+  # they build stay on x86-64 runners, so each refuses any other architecture
+  # in its first step instead of handing over binaries that cannot start.
+  # Unset, which is the default, each job runs where it always has. Set to the
+  # label of a larger runner (a GitHub larger runner, or a provider installed
+  # on the organisation), the job moves there with no change here, and
+  # deleting the variable moves it back. A runner from another provider keeps
+  # its own cache store, so the first `main` run after a switch builds from
+  # nothing and saves there; pull requests follow from the next run on.
+  #
   # Those suites do not run on a pull request unless it carries a label that
   # asks for them. They were 18 of the 30 jobs of a Rust pull request, against
   # 20 the organisation may run at once:
@@ -125,6 +150,7 @@ jobs:
       web: ${{ steps.classify.outputs.web }}
       cli: ${{ steps.classify.outputs.cli }}
       console: ${{ steps.classify.outputs.console }}
+      protobuf: ${{ steps.classify.outputs.protobuf }}
       integration: ${{ steps.classify.outputs.integration }}
       e2e: ${{ steps.classify.outputs.e2e }}
       scenarios: ${{ steps.classify.outputs.scenarios }}
@@ -161,7 +187,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "Not a pull request ($GITHUB_EVENT_NAME); running every job."
             printf '%s\n' code=true rust=true web=true cli=true console=true release=true \
-              integration=true e2e=true scenarios=true >> "$GITHUB_OUTPUT"
+              protobuf=true integration=true e2e=true scenarios=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
           python3 .github/scripts/classify-ci-changes.py --base HEAD^1 --head HEAD \
@@ -382,7 +408,14 @@ jobs:
   otel-protobuf-compat:
     name: OTEL protobuf compatibility (Ubuntu 22.04)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    # Only when the change can alter how `protoc` is invoked (`protobuf`, see
+    # PROTOBUF_INPUTS in classify-ci-changes.py). This job compiles temps-otel
+    # and everything it depends on from nothing, 5.8 minutes at the median, to
+    # run one build script; on two Rust pull requests in three nothing that
+    # script reads had changed. `main` and the merge queue always run it.
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.rust != 'false'
+      && needs.changes.outputs.protobuf != 'false' }}
     # The release workflow uses Ubuntu 22.04, whose protobuf compiler requires
     # an explicit proto3-optional flag for the OpenTelemetry metrics schema.
     # Keep this check on the same runner so newer `protoc` versions cannot mask
@@ -448,7 +481,10 @@ jobs:
       || (needs.changes.outputs.rust == 'false'
       && ((needs.changes.outputs.web != 'false' && needs.changes.outputs.e2e != 'false')
       || (needs.changes.outputs.cli != 'false' && needs.changes.outputs.scenarios != 'false')))) }}
-    runs-on: ubuntu-latest
+    # CI_RUNNER_MUSL_BUILD moves it to a larger runner (see the note on
+    # runners at the top). The compile runs inside the toolchain container, so
+    # the host image only has to provide Docker.
+    runs-on: ${{ vars.CI_RUNNER_MUSL_BUILD || 'ubuntu-latest' }}
     permissions:
       contents: read
       # Looks up main's rust-tests runs and downloads their binary artifact.
@@ -474,6 +510,15 @@ jobs:
     # time to save what was compiled. This one covers setup and both saves.
     timeout-minutes: 250
     steps:
+      - name: Require an x86-64 runner
+        # CI_RUNNER_MUSL_BUILD may name any runner. This job builds for the
+        # architecture it runs on and the jobs that run its output are x86-64,
+        # so stop here instead of failing them with an exec format error.
+        if: runner.arch != 'X64'
+        run: |
+          echo "::error title=Wrong runner architecture::CI_RUNNER_MUSL_BUILD names a $RUNNER_ARCH runner, but the jobs that run this build are x86-64. Point it at an x86-64 runner, or delete the variable."
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1227,10 +1272,23 @@ jobs:
     # newer glibc fails to load there (`GLIBC_x.y not found`). Building on
     # the oldest supported image keeps it loadable everywhere; the test
     # binaries also built here run on newer runners unchanged.
-    runs-on: ubuntu-24.04
+    #
+    # CI_RUNNER_TEST_BUILD moves it to a larger runner (see the note on
+    # runners at the top); whatever it names must be an x86-64 Ubuntu 24.04
+    # image too.
+    runs-on: ${{ vars.CI_RUNNER_TEST_BUILD || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
+      - name: Require an x86-64 runner
+        # CI_RUNNER_TEST_BUILD may name any runner. This job builds for the
+        # architecture it runs on and the jobs that run its output are x86-64,
+        # so stop here instead of failing them with an exec format error.
+        if: runner.arch != 'X64'
+        run: |
+          echo "::error title=Wrong runner architecture::CI_RUNNER_TEST_BUILD names a $RUNNER_ARCH runner, but the jobs that run this build are x86-64. Point it at an x86-64 runner, or delete the variable."
+          exit 1
+
       - name: Free up disk space
         # In the background: deleting these took up to 3.6 minutes, and the
         # checkout and toolchain installs below do not need the space. The
@@ -1913,7 +1971,8 @@ jobs:
   # uses what the unit groups produce; it starts after them so that the
   # required checks get runners first (see `if:` below).
   integration-tests:
-    name: "Integration Tests (${{ matrix.group }})"
+    # A group split over several runners names its shard: `(migrations 1/2)`.
+    name: "Integration Tests (${{ matrix.group }}${{ matrix.shards > 1 && format(' {0}/{1}', matrix.shard, matrix.shards) || '' }})"
     runs-on: ubuntu-latest
     needs: [changes, build-test-binaries, unit-a, unit-b, unit-integration]
     # Not the implicit success(): a failed `changes` must still run these,
@@ -1936,11 +1995,43 @@ jobs:
     # orchestrator tests recover serially. Other groups still finish well
     # under that — the timeout only kicks in for true outliers.
     timeout-minutes: 90
+    env:
+      # What tells a shard's report and artifact from its siblings'; empty for
+      # a group on one runner, so those keep the names they had.
+      GROUP_SHARD: ${{ matrix.shards > 1 && format('-{0}', matrix.shard) || '' }}
+    # The three slowest groups are split over runners (`shards`). This suite
+    # ends when its slowest group does, and that was docker-deployments at 32
+    # minutes (median; docker-providers 27, migrations 18) of which all but
+    # four were tests: 118, 48 and 29 minutes of test time, which one runner
+    # can only overlap so far (4 vCPUs, and Docker contention caps the other
+    # two groups at two tests at once). Each shard is a runner with its own
+    # Docker daemon and TimescaleDB, so shards overlap without contending.
+    #
+    # `--partition hash:` assigns a test by its name alone: a shard's tests do
+    # not move when another test is added, so a test CI has seen flake stays
+    # where its history is, and the pull-request filter narrows every shard
+    # without reshuffling them.
+    #
+    # The matrix is groups x shards, minus the shards a group does not have
+    # (`exclude`); each `include` entry then describes one group and is added
+    # to every shard of it. Keep `shards` and `exclude` in step:
+    # test-classify-ci-changes.py fails when a group would lose or repeat a
+    # shard. A shard costs about four minutes of setup, so a group is worth
+    # splitting only while its tests take well over that.
     strategy:
       fail-fast: false
       matrix:
+        group: [docker-providers, docker-serial, docker-deployments, migrations, otel-clickhouse]
+        shard: [1, 2, 3]
+        exclude:
+          - { group: docker-serial, shard: 2 }
+          - { group: docker-serial, shard: 3 }
+          - { group: migrations, shard: 3 }
+          - { group: otel-clickhouse, shard: 2 }
+          - { group: otel-clickhouse, shard: 3 }
         include:
           - group: docker-providers
+            shards: 3
             # temps-providers and its engine crates with Docker tests enabled.
             # NOTE: orchestrator_* and *_backup_and_restore_to_s3 tests run in
             # the `docker-serial` group (serial, long-running, container-heavy).
@@ -1961,6 +2052,8 @@ jobs:
             # Creates Redis services from the default image.
             redis_image: true
           - group: docker-serial
+            # One runner: four minutes of tests, serial by design.
+            shards: 1
             # The two suites that must not share Docker with anything, one test
             # at a time (--test-threads=1). They had a runner each
             # (`docker-backups`, `postgres-upgrades`) for 2.5 and 1.6 minutes of
@@ -1995,6 +2088,7 @@ jobs:
             test_threads: "1"
             redis_image: true
           - group: docker-deployments
+            shards: 3
             # Crates that use TestDatabase and/or Docker, fanned out across one
             # shared TimescaleDB server. Parallel: these deadlocked (40P01) at
             # any concurrency while every test migrated a schema inside one
@@ -2054,6 +2148,7 @@ jobs:
               and not binary(golden_container_create)
             test_threads: num-cpus
           - group: migrations
+            shards: 2
             # temps-migrations' up()/down() tests guard on
             # TEMPS_TEST_DATABASE_URL and skip-as-pass when it's set (a full
             # migration cycle would destroy a shared database). Inside the
@@ -2079,6 +2174,8 @@ jobs:
           # TestDatabase-backed siblings run in docker-deployments above. The
           # other crates' ClickHouse integration binaries work the same way.
           - group: otel-clickhouse
+            # One runner: five minutes of tests.
+            shards: 1
             archive: default
             filter: >-
               (package(temps-otel) and kind(=test) and
@@ -2238,6 +2335,7 @@ jobs:
           cargo nextest run --profile ci --no-tests=pass
           --archive-file test-binaries-${{ matrix.archive }}.tar.zst --workspace-remap .
           -E '(${{ matrix.filter }}) and (${{ needs.changes.outputs.tests || 'all()' }})'
+          --partition hash:${{ matrix.shard }}/${{ matrix.shards }}
           --test-threads=${{ matrix.test_threads }} ${{ matrix.extra_args }}
 
       - name: Report flaky tests
@@ -2248,13 +2346,13 @@ jobs:
         run: |
           junit=$(find . -path '*/nextest/ci/junit.xml' -print -quit)
           if [[ -n "$junit" ]]; then cp "$junit" nextest-junit.xml; fi
-          python3 .github/scripts/nextest-flaky.py report --group "${{ matrix.group }}" nextest-junit.xml
+          python3 .github/scripts/nextest-flaky.py report --group "${{ matrix.group }}${{ env.GROUP_SHARD }}" nextest-junit.xml
 
       - name: Upload JUnit report
         if: ${{ !cancelled() && env.GROUP_RUNS == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nextest-junit-${{ matrix.group }}
+          name: nextest-junit-${{ matrix.group }}${{ env.GROUP_SHARD }}
           path: nextest-junit.xml
           if-no-files-found: ignore
           retention-days: 14
