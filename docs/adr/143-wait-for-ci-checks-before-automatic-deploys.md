@@ -95,7 +95,8 @@ waits.
 
 `environment_held_commits` has at most one row per environment. It holds the
 commit, its branch or tag, message and author, the state, a reason, the deadline,
-when to look next, and the deployment it became. A newer push replaces it.
+when to look next, the deployment it became, and whether that deployment was
+planned completely (D8). A newer push replaces it.
 
 | State | Meaning |
 |---|---|
@@ -104,9 +105,10 @@ when to look next, and the deployment it became. A newer push replaces it.
 | `stopped` | Not deployed. The reason says why: time limit, no checks, replaced by a person, setting turned off |
 | `released` | The checks passed, or somebody chose to deploy anyway |
 
-Each replacement takes the next `hold_seq`, and each read takes the next
-`claim_seq`. A result is stored only while both are still current, so a slow read
-of an older commit, or of the same one, changes nothing.
+Each replacement and each stop takes the next `hold_seq`, and each read takes the
+next `claim_seq`. A result is stored only while both are still current and the
+row is `waiting` or `failed`. So a slow read of an older commit, or of one that
+was stopped meanwhile, changes nothing and releases nothing.
 
 The row is removed when the environment is deleted, as an image source is
 (ADR-140 D12).
@@ -125,6 +127,11 @@ If the provider does not answer, the push is held, and D8 looks at the branch
 again before anything deploys. Going back to an earlier commit on purpose works,
 because the branch then points at it. A tag has no branch to compare with: the
 last tag that arrives wins.
+
+Rule 1 also covers a branch that moved away and came back while the push in
+between was lost. Nothing else was held or deployed for that push, so what the
+row says about the commit still stands. If it was stopped, "Check again" and
+"Deploy anyway" are there.
 
 ### D5. One interface for every platform
 
@@ -181,24 +188,38 @@ On GitHub:
 - The combined commit status is `pending` when a commit has no statuses at all,
   so the statuses are counted instead of trusting that word.
 
+Platforms keep the older results of a check that ran again. `checks` holds only
+the newest result of each check, so a failure that a re-run fixed no longer
+counts. On GitHub those are the latest check runs of each suite and, for commit
+statuses, the latest one of each context.
+
 ### D6. When the checks have passed
 
 | Situation | Result |
 |---|---|
 | A check that counts failed | `failed`, at once |
-| Names are given, and each one is there and passed | Passed |
 | Names are given, and one is missing or pending | Keep waiting |
-| No names, everything passed, nothing more expected, twice in a row | Passed |
-| No names, and still no checks two minutes after the push | `stopped` ("no checks"), or passed if `deploy_without_checks` is on |
+| Names are given, and each one is there and passed, twice in a row | Passed |
+| No names, and a check is pending or more are expected | Keep waiting |
+| No names, at least one check, all passed, nothing more expected, twice in a row | Passed |
+| No names, no checks, nothing more expected, two minutes after the push | `stopped` ("no checks"), or passed if `deploy_without_checks` is on |
 | The deadline is reached | `stopped`, naming the checks it was still waiting for |
 
-The second look and the two minutes exist because checks appear some time after
-the push, and a later one can appear after the first has finished. Not deploying a
-commit without checks is also what Render does. Naming the
-checks avoids both guesses, and is the only choice when one of the checks tests
-the deployed site, which would otherwise wait for itself.
+An empty list is never "all passed". While the platform expects more checks, for
+example because GitHub Actions has opened a suite but not listed its jobs yet, the
+two minutes decide nothing, also with `deploy_without_checks` on. Only the
+deadline ends that wait.
 
-When a name appears more than once on a commit, every one of them has to pass.
+The second look and the two minutes exist because checks appear some time after
+the push, and a later one can appear after the first has finished. Twice in a row
+means that two looks found the same checks, all passed. Not deploying a commit
+without checks is also what Render does.
+
+Naming the checks says exactly what to wait for. It is the only choice when one
+of the checks tests the deployed site, which would otherwise wait for itself.
+Two workflows can have a check with the same name. The newest result of each of
+them has to pass, and the second look is there for the one that appears later.
+Unique names are the safer choice, and the documentation says so.
 
 ### D7. Temps asks; a webhook only says when
 
@@ -212,9 +233,11 @@ row becomes due again by itself.
 | `waiting`, after that | 60 seconds |
 | `failed`, for 24 hours | 5 minutes |
 
-A failed commit is still read because a re-run can pass. If it does, and the
-commit is still the newest one, it deploys. After 24 hours, "Check again" does
-the same.
+A failed commit is still read because a re-run can pass. When a failed check runs
+again, the row goes back to `waiting` with a new time limit, since the first one
+may be over by then. If the re-run passes, and the commit is still the newest one,
+it deploys. The 24 hours count from the push. After that, "Check again" looks once
+more.
 
 One look at GitHub is about three requests, so an hour of waiting is about 210
 requests, against a limit of at least 5,000 an hour. Environments that hold the
@@ -235,22 +258,36 @@ that one instead.
 Otherwise the row becomes `released`, and the ordinary `GitPushEventJob` is
 queued for that environment and commit with one new optional field, the row's
 `hold_seq`. The consumer locks the row in the transaction that creates the
-deployment, and creates nothing when:
+deployment, under the environment lock, and creates nothing when:
 
-- the row now holds something else;
-- this release already has a deployment;
+- the row is not `released` any more, or its `hold_seq` is another one: a newer
+  push replaced it, or a person or a setting stopped it (D9);
+- this release already has a deployment, unless a restart cut that one short
+  (below);
 - the environment is now protected, no longer deploys automatically, or no
   longer tracks the branch. The row then says so.
 
-A request lost in a restart is sent again after ten minutes, once, as in
-ADR-140 D10. From there on the deployment is like that of any other push, and it
-cancels deployments in progress as a push does today.
+A restart can lose the request, or stop the server after the deployment is created
+but before all its jobs are. Such a deployment stays `pending` and nothing runs
+it. So the release is settled only when the jobs are planned, or when planning
+failed and the deployment says so. One that is not settled after ten minutes is
+sent again, once. If its deployment was cut short, a new one replaces it, and the
+usual check for a duplicate commit does not count the one left behind. These are
+the rules of ADR-140 D10.
+
+From there on the deployment is like that of any other push, and it cancels
+deployments in progress as a push does today.
 
 ### D9. A person goes first
 
-A manual deployment or a rollback that starts while a commit is held stops the
-held commit, with that as the reason. Otherwise a rollback could be undone
-minutes later by a commit from before it.
+A manual deployment or a rollback stops the held commit, with that as the reason.
+Otherwise a rollback could be undone minutes later by a commit from before it.
+
+The commit is stopped in the transaction that creates the person's deployment,
+under the environment lock. That also covers a commit that is `released` but has no
+deployment yet: the consumer takes the same lock, finds the row stopped and
+creates nothing (D8). If the consumer was first, the person's deployment cancels
+the new one, as it does today.
 
 Turning automatic deploys off stops the held commit. Turning `wait_for_checks`
 off does not release it: a commit pushed under the setting is decided under it.
@@ -262,7 +299,8 @@ and reason, how long it has waited, and each check with its result and link.
 
 - **Deploy anyway** starts an ordinary manual deployment of that commit, with the
   approval rules that go with one (ADR-136).
-- **Check again** reads the checks now.
+- **Check again** reads the checks now. A stopped commit is held again first, with a
+  new time limit.
 
 Reading needs `deployments:read`, both actions need `deployments:create`, and
 both are audited. An action names the `hold_seq` it was made for. If the row has
