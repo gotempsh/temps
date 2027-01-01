@@ -17,7 +17,7 @@ async fn send(
     method: &str,
     uri: &str,
     body: serde_json::Value,
-    auth: temps_auth::AuthContext,
+    auth: impl Into<Option<temps_auth::AuthContext>>,
 ) -> (StatusCode, HeaderMap, serde_json::Value) {
     let mut request = Request::builder()
         .method(method)
@@ -36,7 +36,9 @@ async fn send(
         host: "cp.example.test".to_string(),
         is_secure: true,
     });
-    request.extensions_mut().insert(auth);
+    if let Some(auth) = auth.into() {
+        request.extensions_mut().insert(auth);
+    }
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
@@ -61,14 +63,9 @@ fn role_checker(role: Option<TeamRole>) -> Option<Arc<dyn temps_core::ProjectAcc
     Some(checker(Ok(role.map(temps_teams::fixed_role_permissions))))
 }
 
-/// A viewer changes nothing, a deployer creates and changes, and deleting
-/// takes an admin. The refusal comes before the database is read: it has no
-/// answer prepared, so a request that gets past the guard ends in an error of
-/// another kind.
-#[tokio::test]
-async fn changing_an_environment_takes_a_project_role_that_includes_it() {
-    let secret = json!({ "key": "API_TOKEN", "value": "x" });
-    let routes = [
+/// Each route, a body it accepts, and the permission it takes.
+fn routes() -> Vec<(&'static str, &'static str, serde_json::Value, &'static str)> {
+    vec![
         (
             "POST",
             "environments/7/domains",
@@ -100,7 +97,12 @@ async fn changing_an_environment_takes_a_project_role_that_includes_it() {
             "environments:write",
         ),
         ("DELETE", "environments/7", json!({}), "environments:delete"),
-        ("POST", "secrets", secret.clone(), "environments:create"),
+        (
+            "POST",
+            "secrets",
+            json!({ "key": "API_TOKEN", "value": "x" }),
+            "environments:create",
+        ),
         (
             "PUT",
             "secrets/5",
@@ -108,8 +110,16 @@ async fn changing_an_environment_takes_a_project_role_that_includes_it() {
             "environments:write",
         ),
         ("DELETE", "secrets/5", json!({}), "environments:delete"),
-    ];
-    for (method, path, body, permission) in routes {
+    ]
+}
+
+/// A viewer changes nothing, a deployer creates and changes, and deleting
+/// takes an admin. The refusal comes before the database is read: it has no
+/// answer prepared, so a request that gets past the guard ends in an error of
+/// another kind.
+#[tokio::test]
+async fn changing_an_environment_takes_a_project_role_that_includes_it() {
+    for (method, path, body, permission) in routes() {
         let deletes = permission == "environments:delete";
         for (role, allowed) in [
             (Some(TeamRole::Viewer), false),
@@ -146,6 +156,34 @@ async fn changing_an_environment_takes_a_project_role_that_includes_it() {
             assert_eq!(answer["title"], "Project Permission Denied", "{case}");
             assert!(answer.to_string().contains(permission), "{case}: {answer}");
         }
+    }
+}
+
+/// Without credentials, no route gets as far as the database.
+#[tokio::test]
+async fn changing_an_environment_takes_credentials() {
+    let create = (
+        "POST",
+        "environments",
+        json!({ "name": "staging", "branch": "develop" }),
+        "environments:create",
+    );
+    for (method, path, body, _) in routes().into_iter().chain([create]) {
+        let case = format!("{method} {path}");
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let (status, _, answer) = send(
+            app(untouchable_db(), audit.clone(), None),
+            method,
+            &format!("/projects/3/{path}"),
+            body,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}: {answer}");
+        assert!(
+            audit.serialized_operations.lock().unwrap().is_empty(),
+            "{case}"
+        );
     }
 }
 

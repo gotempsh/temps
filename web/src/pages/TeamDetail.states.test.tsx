@@ -9,6 +9,7 @@ import { MemoryRouter, Routes, Route } from 'react-router'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { getTeamOptions } from '@/api/client/@tanstack/react-query.gen'
 import { TeamDetail } from './TeamDetail'
+import { ROLE_DESCRIPTIONS, ROLE_ENFORCEMENT_NOTE } from './TeamDetail-shared'
 
 const teamKey = getTeamOptions({ path: { team_id: 987654 } }).queryKey
 
@@ -40,6 +41,16 @@ function render(client: QueryClient) {
     </QueryClientProvider>
   )
 }
+
+test('the role picker says that roles cover environments and secrets', () => {
+  for (const text of [ROLE_ENFORCEMENT_NOTE, ROLE_DESCRIPTIONS.viewer]) {
+    expect(text).toContain('environments')
+    expect(text).toContain('secrets')
+  }
+  expect(ROLE_DESCRIPTIONS.deployer).toContain(
+    'create or change environments, env vars and secrets. Cannot delete them'
+  )
+})
 
 test('an unknown team says so and links back to the list', () => {
   const client = createClient()

@@ -55,16 +55,21 @@ const TEAM_ROLES: TeamRole[] = ['owner', 'admin', 'deployer', 'viewer']
  * changes what an operator grants, so the labels state the enforced scope.
  */
 const ROLE_HINTS: Record<TeamRole, string> = {
-  owner: 'deploy, manage env vars/settings/domains, and delete the project',
-  admin: 'deploy, manage env vars/settings/domains; cannot delete the project',
-  deployer: 'deploy and manage env vars; cannot change settings or domains',
-  viewer: 'cannot deploy, or change env vars, settings or domains'
+  owner:
+    'deploy, manage environments/env vars/secrets/settings/domains, and delete the project',
+  admin:
+    'deploy, manage environments/env vars/secrets/settings/domains; cannot delete the project',
+  deployer:
+    'deploy, and create or change environments, env vars and secrets; cannot delete them, or change settings or domains',
+  viewer:
+    'cannot deploy, or change environments, env vars, secrets, settings or domains'
 }
 
 /** Printed alongside interactive role pickers. */
 const ROLE_ENFORCEMENT_NOTE =
-  'Roles restrict deployments, env vars, project settings, domains and ' +
-  "project deletion. Other actions follow the member's instance-wide role."
+  'Roles restrict deployments, changes to environments, their variables and ' +
+  'secrets, project settings, domains and project deletion. Other actions ' +
+  "follow the member's instance-wide role."
 
 interface JsonOption {
   json?: boolean
