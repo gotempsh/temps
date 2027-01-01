@@ -218,7 +218,7 @@ pub struct UnwrittenUsageStatus {
     /// restarts.
     pub given_up_cost_microcents: i64,
     /// Whether the waiting usage is also kept on disk, so a restart does not
-    /// lose it. False while the last writes to the disk failed.
+    /// lose it. False while a write to the disk is under way or has failed.
     pub survives_restart: bool,
 }
 
@@ -242,6 +242,8 @@ enum JournalWrite {
 /// writes the whole queue, makes up for those counted before it.
 #[derive(Default)]
 struct JournalHealth {
+    /// Changes handed to the writer and not made yet.
+    under_way: AtomicU64,
     lost: AtomicU64,
     /// `lost` when the last rewrite was asked for.
     rewrite_asked: AtomicU64,
@@ -260,7 +262,14 @@ impl JournalHealth {
         self.lost.load(Ordering::Acquire) > self.rewrite_asked.load(Ordering::Acquire)
     }
 
-    /// The file lacks a change, whether or not a rewrite is on its way.
+    /// The file holds every change: none failed since the last rewrite, and
+    /// none waits for the writer.
+    fn is_complete(&self) -> bool {
+        self.under_way.load(Ordering::Acquire) == 0 && !self.is_behind()
+    }
+
+    /// The file lacks a change that was lost, whether or not a rewrite is on
+    /// its way.
     fn is_behind(&self) -> bool {
         self.lost.load(Ordering::Acquire) > self.rewritten.load(Ordering::Acquire)
     }
@@ -443,7 +452,7 @@ impl WaitingUsage {
             given_up_cost_microcents: queue.given_up_cost_microcents,
             survives_restart: self
                 .writable_journal()
-                .is_some_and(|journal| !journal.health.is_behind()),
+                .is_some_and(|journal| journal.health.is_complete()),
         }
     }
 
@@ -711,10 +720,17 @@ impl WaitingUsage {
     /// full the write is dropped and counted as lost, so the next change
     /// rewrites the journal whole.
     fn send(&self, journal: &Journal, write: JournalWrite) -> bool {
-        match journal.writes.try_send(write) {
+        // Counted before it is sent, as the writer may be done with it before
+        // this returns.
+        journal.health.under_way.fetch_add(1, Ordering::AcqRel);
+        let sent = journal.writes.try_send(write);
+        if sent.is_err() {
+            journal.health.lost_a_change();
+            journal.health.under_way.fetch_sub(1, Ordering::AcqRel);
+        }
+        match sent {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                journal.health.lost_a_change();
                 warn!(
                     path = %journal.path.display(),
                     pending = MAX_PENDING_JOURNAL_WRITES,
@@ -724,7 +740,6 @@ impl WaitingUsage {
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
-                journal.health.lost_a_change();
                 error!(
                     path = %journal.path.display(),
                     "The writer of the journal of unwritten AI usage rows stopped; the rows \
@@ -1021,7 +1036,8 @@ fn write_journal(
             #[cfg(test)]
             JournalWrite::Flushed(done) => {
                 let _ = done.send(());
-                Ok(())
+                // Not one of the changes counted as under way.
+                continue;
             }
         };
         if let Err(io_error) = written {
@@ -1033,6 +1049,9 @@ fn write_journal(
                  whole with the next change, and until then a restart may lose or replay a row"
             );
         }
+        // After a failure was counted, so the file never looks complete in
+        // between.
+        health.under_way.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1251,6 +1270,10 @@ mod tests {
             .expect("push returned while the journal write was blocked");
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting.waiting_ids(), vec![id(&row)]);
+        assert!(
+            !waiting.status().survives_restart,
+            "the row is not on the disk yet"
+        );
 
         // Once the disk takes it, the row reaches the journal.
         let line =

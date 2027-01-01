@@ -247,7 +247,7 @@ export function unwrittenUsageLines(usage: UnwrittenUsageStatus): string[] {
     )
     if (!usage.survives_restart) {
       lines.push(
-        'This usage is kept in memory only and is lost if Temps restarts. The server log says why it cannot be kept on disk.'
+        'This usage is in memory only for now and is lost if Temps restarts. If this message stays, the server log says why it cannot be kept on disk.'
       )
     }
   }

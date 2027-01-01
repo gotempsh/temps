@@ -102444,7 +102444,7 @@
             "type": "integer"
           },
           "survives_restart": {
-            "description": "Whether the waiting usage is also kept on disk, so a restart does not\nlose it. False while the last writes to the disk failed.",
+            "description": "Whether the waiting usage is also kept on disk, so a restart does not\nlose it. False while a write to the disk is under way or has failed.",
             "type": "boolean"
           },
           "waiting_cost_microcents": {

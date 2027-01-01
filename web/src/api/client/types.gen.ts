@@ -54574,7 +54574,7 @@ export type UnwrittenUsageStatus = {
     max_waiting_requests: number;
     /**
      * Whether the waiting usage is also kept on disk, so a restart does not
-     * lose it. False while the last writes to the disk failed.
+     * lose it. False while a write to the disk is under way or has failed.
      */
     survives_restart: boolean;
     /**
