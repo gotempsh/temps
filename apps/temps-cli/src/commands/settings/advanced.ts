@@ -185,9 +185,21 @@ export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string
     public_address: 'temps settings outbound --public-address <ip>',
   },
   shield: {
-    auto_ban: `temps shield update-settings --auto-ban '{"enabled":true}'`,
+    auto_ban: "temps shield update-settings --auto-ban '<json>'",
     share_observations: 'temps shield update-settings --share-observations | --no-share-observations',
   },
+}
+
+/**
+ * Whether merging `wanted` into `stored` would change it. An object is merged
+ * field by field, so one that gives some of the stored fields, in any order,
+ * with their stored values changes nothing.
+ */
+function changesValue(stored: unknown, wanted: unknown): boolean {
+  if (isJsonObject(stored) && isJsonObject(wanted)) {
+    return Object.entries(wanted).some(([key, value]) => !(key in stored) || changesValue(stored[key], value))
+  }
+  return JSON.stringify(wanted) !== JSON.stringify(stored)
 }
 
 /**
@@ -204,7 +216,7 @@ function rejectOwnCommandChanges(current: JsonObject, fromFile: JsonObject, sour
     for (const [field, command] of Object.entries(fields)) {
       if (!(field in wanted)) continue
       const stored = isJsonObject(now) ? now[field] : undefined
-      if (JSON.stringify(wanted[field]) !== JSON.stringify(stored)) {
+      if (changesValue(stored, wanted[field])) {
         throw new ValidationError(`${source} changes "${section}.${field}", which a settings save does not change. Use: ${command}`)
       }
     }

@@ -149,6 +149,18 @@ describe('settings apply helpers', () => {
     ).toThrow(/"shield" changes "shield.auto_ban", which a settings save does not change/)
     // A file saved from `temps settings get` carries the stored values and stays usable.
     expect(mergeSettings(withShield, { shield: { share_observations: false, auto_ban: autoBan } }, [])).toEqual(withShield)
+    // So does one that gives them in another order, or only some of them.
+    for (const unchanged of [{ probe_threshold: 5, enabled: false }, { enabled: false }, {}]) {
+      expect(mergeSettings(withShield, { shield: { auto_ban: unchanged } }, [])).toEqual(withShield)
+    }
+    // A field automatic bans do not have is a change.
+    expect(() => mergeSettings(withShield, { shield: { auto_ban: { enabled: false, unknown: 1 } } }, [])).toThrow(
+      /changes "shield.auto_ban"/,
+    )
+    // The command is named without a value: it is the same one for turning the bans off.
+    expect(() =>
+      mergeSettings(withShield, undefined, settingsAssignments(['shield.auto_ban.enabled=false'], undefined)),
+    ).toThrow(`"shield.auto_ban.enabled" is not changed by a settings save. Use: temps shield update-settings --auto-ban '<json>'`)
   })
 
   test('a field with its own command is refused with that command', () => {
