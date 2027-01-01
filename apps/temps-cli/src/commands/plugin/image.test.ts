@@ -92,10 +92,6 @@ const waiting = plugin({
 interface Fake {
   /** The service found by slug or id, if any. */
   existing?: boolean;
-  /** What the service found is named, when not reports. */
-  existingName?: string;
-  /** The server does not change the port of the service. */
-  refusePort?: boolean;
   /** What the plugin list answers, call after call; the last one repeats. */
   lists?: ServicePlugin[][];
   live?: boolean;
@@ -194,11 +190,7 @@ function server(fake: Fake) {
     async (image) => (fake.localImages ?? []).includes(image),
   );
   let listed = 0;
-  const project = {
-    id: 7,
-    name: fake.existingName ?? "reports",
-    slug: fake.existingName ?? "reports",
-  };
+  const project = { id: 7, name: "reports", slug: "reports" };
   const fetch = spyOn(globalThis, "fetch").mockImplementation((async (
     input,
     init,
@@ -206,10 +198,7 @@ function server(fake: Fake) {
     const request = new Request(input, init);
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api/, "");
-    const body =
-      request.method === "POST" || request.method === "PATCH"
-        ? await request.json()
-        : null;
+    const body = request.method === "POST" ? await request.json() : null;
     requests.push({ method: request.method, path, query: url.search, body });
     if (request.method === "GET" && path === "/x/plugins/services") {
       const lists = fake.lists ?? [[]];
@@ -235,10 +224,6 @@ function server(fake: Fake) {
       return fake.existing
         ? Response.json(project)
         : problem(404, "No such project");
-    if (request.method === "PATCH" && path === "/projects/7/deployment-config")
-      return fake.refusePort
-        ? problem(403, "Changing a service needs the projects write permission")
-        : Response.json({});
     if (
       fake.environmentsDown &&
       request.method === "GET" &&
@@ -496,123 +481,6 @@ test("an existing service that is not a plugin yet is set aside before the image
     ]);
   } finally {
     api.restore();
-  }
-});
-
-test("a command made for a service of one name changes nothing in a service of another", async () => {
-  // The id a console gave is another service on the server this terminal
-  // is connected to.
-  const other = server({ existing: true, existingName: "shop" });
-  try {
-    const error = (await run([
-      "--image",
-      IMAGE,
-      "--project",
-      "7",
-      "--name",
-      "reports",
-      "--port",
-      "9090",
-    ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
-    expect(error).toBeInstanceOf(PluginCommandError);
-    expect(error.message).toBe(
-      "The service 7 on this server is named shop, not reports, so it is not the service this command was made for. Nothing was changed. See which server the CLI is connected to with temps context current; to deploy the image to shop all the same, leave --name out.",
-    );
-    // Not set aside, not set to another port, not deployed to.
-    expect(
-      other.requests.filter(({ method }) => method !== "GET"),
-    ).toHaveLength(0);
-  } finally {
-    other.restore();
-  }
-
-  // The service it was made for is gone on with.
-  const same = server({ existing: true });
-  try {
-    await run(["--image", IMAGE, "--project", "7", "--name", "reports"]);
-    expect(same.posts()).toEqual([
-      "/x/plugins/services/reserve",
-      "/projects/7/environments/9/deploy/image",
-      "/x/plugins/services",
-    ]);
-  } finally {
-    same.restore();
-  }
-});
-
-test("a port named for a service that exists is set on it before the image is deployed", async () => {
-  const api = server({ existing: true });
-  try {
-    await run(["--image", IMAGE, "--project", "7", "--port", "9090"]);
-    const changes = api.requests
-      .filter(({ method }) => method !== "GET")
-      .map(({ method, path }) => `${method} ${path}`);
-    expect(changes).toEqual([
-      "PATCH /projects/7/deployment-config",
-      "POST /x/plugins/services/reserve",
-      "POST /projects/7/environments/9/deploy/image",
-      "POST /x/plugins/services",
-    ]);
-    expect(api.requests.find(({ method }) => method === "PATCH")?.body).toEqual(
-      { exposedPort: 9090 },
-    );
-    expect(api.printed()).toContain(
-      "The service reports is set to port 9090: this deployment is routed to it.",
-    );
-  } finally {
-    api.restore();
-  }
-
-  // With no port named, the service keeps the one it has.
-  const kept = server({ existing: true });
-  try {
-    await run(["--image", IMAGE, "--project", "7"]);
-    expect(kept.requests.some(({ method }) => method === "PATCH")).toBe(false);
-  } finally {
-    kept.restore();
-  }
-
-  // A port that cannot be set deploys nothing to the old one.
-  const refused = server({ existing: true, refusePort: true });
-  try {
-    const error = (await run([
-      "--image",
-      IMAGE,
-      "--project",
-      "7",
-      "--port",
-      "9090",
-    ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
-    expect(error.message).toContain(
-      "The service reports could not be set to port 9090, so nothing was deployed: ",
-    );
-    expect(error.message).toContain("projects write permission");
-    expect(refused.posts()).toEqual([]);
-  } finally {
-    refused.restore();
-  }
-
-  // A port that is none is refused before the server is asked anything.
-  const bad = server({ existing: true });
-  try {
-    await expect(
-      run(["--image", IMAGE, "--project", "7", "--port", "70000"]),
-    ).rejects.toThrow("--port is the port the plugin listens on");
-    expect(bad.requests).toHaveLength(0);
-  } finally {
-    bad.restore();
-  }
-
-  // A service that is created has its port from the request that made it.
-  const made = server({});
-  try {
-    await run(["--image", IMAGE, "--port", "9090"]);
-    expect(made.requests.some(({ method }) => method === "PATCH")).toBe(false);
-    expect(
-      made.requests.find(({ path }) => path === "/projects")?.body,
-    ).toMatchObject({ exposed_port: 9090 });
-  } finally {
-    made.restore();
   }
 });
 

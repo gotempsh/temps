@@ -12,7 +12,6 @@ import {
   getService,
   getServiceBySlug,
   listProjectServices,
-  updateProjectDeploymentConfig,
 } from "../../api/sdk.gen.js";
 import { requireAuth } from "../../config/store.js";
 import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
@@ -326,11 +325,8 @@ function defaultServiceName(source: ImageSource): string {
   return name;
 }
 
-/** The port a service is created with unless another is given. */
-const DEFAULT_PORT = 8080;
-
 function port(value: string | undefined): number {
-  if (value === undefined) return DEFAULT_PORT;
+  if (value === undefined) return 8080;
   if (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 65535)
     throw new PluginCommandError(
       "--port is the port the plugin listens on, between 1 and 65535.",
@@ -375,14 +371,6 @@ async function service(
     if (result.error || !result.data)
       throw new PluginCommandError(
         `No service ${options.project} was found. List services with temps projects list, or leave --project out to create one for the image.`,
-      );
-    // An id is one service on one server. A command made for a service
-    // says its name, so that run against another server, where the id is
-    // another service, it changes nothing there.
-    const expected = options.name?.trim();
-    if (expected && result.data.name !== expected)
-      throw new PluginCommandError(
-        `The service ${options.project} on this server is named ${result.data.name}, not ${expected}, so it is not the service this command was made for. Nothing was changed. See which server the CLI is connected to with temps context current; to deploy the image to ${result.data.name} all the same, leave --name out.`,
       );
     return { found: result.data, created: false };
   }
@@ -576,26 +564,6 @@ async function uploaded(
 }
 
 /**
- * Have a service that exists listen where the command says. A port given
- * for one is one corrected since the service was created: the image is
- * routed to what the service is set to, not to what the image says.
- */
-async function listenOn(found: Service, listens: number) {
-  const set = await updateProjectDeploymentConfig({
-    client,
-    path: { project_id: found.id },
-    body: { exposedPort: listens },
-  });
-  if (set.error)
-    throw new PluginCommandError(
-      `The service ${found.slug} could not be set to port ${listens}, so nothing was deployed: ${getErrorMessage(set.error)}`,
-    );
-  console.log(
-    `The service ${found.slug} is set to port ${listens}: this deployment is routed to it.`,
-  );
-}
-
-/**
  * Whether a database is linked to the plugin's service. What is linked to it
  * is listed by name, and a bucket is linked like a database is: the engines
  * are read when there is something linked. When they cannot be read, what is
@@ -696,8 +664,6 @@ async function addFromImage(options: PluginImageOptions) {
       "--timeout is a whole number of seconds, like 300.",
     );
   const asked = databaseOption(options);
-  // Refused before anything is created or changed, whichever it is for.
-  const listens = options.port === undefined ? undefined : port(options.port);
   // A new service has one environment. Asked for another, it would be
   // created, with its database, for a deployment that cannot happen.
   const wanted = options.environment ?? "production";
@@ -742,9 +708,6 @@ async function addFromImage(options: PluginImageOptions) {
       console.error(
         `Plugin ${existing.name} has no database linked. Whatever it keeps in its container, outside a volume, does not survive this update. Link one with temps services link --id <service-id> --project ${found.slug}.`,
       );
-    // A service that is created has its port already. One that exists is
-    // set to a port only when one is named, before the image is deployed.
-    if (!created && listens !== undefined) await listenOn(found, listens);
     // A service that is a plugin already has no working token. Any other is
     // set aside before the image first runs in it.
     if (!existing) {
@@ -859,12 +822,13 @@ export function registerPluginImageCommands(plugin: Command) {
     )
     .option(
       "--name <name>",
-      "Name of the service to create (default: taken from the image, or from the directory that is built); with --project, the name that service must have, so a command made for one server changes nothing on another",
+      "Name of the service to create (default: taken from the image, or from the directory that is built)",
     )
     .option("-e, --environment <env>", "Environment name", "production")
     .option(
       "--port <port>",
-      `Port the plugin listens on (default: ${DEFAULT_PORT} for a service that is created); with --project, the service is set to it before the image is deployed`,
+      "Port the plugin listens on, for a service that is created",
+      "8080",
     )
     .option(
       "--database <engine>",

@@ -184,30 +184,8 @@ export function PluginImageForm({
   const database =
     made ?? chosenDatabase(databaseChoice, existingService, linkable)
   // What the form would do, for a terminal: the same service name, port and
-  // database, or, once the service exists, the image deployed to it, with a
-  // port that was corrected since.
-  const command = pluginImageCommand(
-    image,
-    created?.projectId !== undefined
-      ? {
-          port,
-          service: {
-            id: created.projectId,
-            name: name.trim(),
-            port: created.port,
-          },
-        }
-      : { name, port, database }
-  )
-  // The deployment Try again goes on with: one of this image, routed to
-  // this port, that has not failed. The command knows of none, and deploys
-  // the image again.
-  const resumed =
-    created?.deploymentId !== undefined &&
-    created.image === image.trim() &&
-    created.port === port
-      ? created.deploymentId
-      : undefined
+  // database. It creates the service, so there is none once that exists.
+  const command = pluginImageCommand(image, { name, port, database })
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
   // Said while it is true: once a service is chosen, or listed again, what
@@ -403,22 +381,26 @@ export function PluginImageForm({
         </fieldset>
       </SettingsGroup>
       <SettingsGroup title="From a terminal">
-        <div className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/40 py-1.5 pl-3 pr-1.5">
-          {/* An image named by digest is one long word: it breaks anywhere. */}
-          <code className="min-w-0 flex-1 break-all py-1 font-mono text-xs leading-5">
-            {command}
-          </code>
-          <CopyButton
-            value={command}
-            label="Copy command"
-            className="size-7 shrink-0 rounded-md text-muted-foreground"
-          />
-        </div>
-        {resumed !== undefined && (
-          <p className="text-xs text-muted-foreground">
-            This command deploys the image again. Try again continues with
-            deployment {resumed}.
+        {serviceCreated ? (
+          // No command goes on with a service this form created: what the
+          // form knows of it is true of this server, and a terminal may be
+          // connected to another.
+          <p className="text-sm text-muted-foreground">
+            The command creates the service, which exists now. This form
+            continues with it.
           </p>
+        ) : (
+          <div className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/40 py-1.5 pl-3 pr-1.5">
+            {/* An image named by digest is one long word: it breaks anywhere. */}
+            <code className="min-w-0 flex-1 break-all py-1 font-mono text-xs leading-5">
+              {command}
+            </code>
+            <CopyButton
+              value={command}
+              label="Copy command"
+              className="size-7 shrink-0 rounded-md text-muted-foreground"
+            />
+          </div>
         )}
       </SettingsGroup>
       <div className="flex min-w-0 flex-col gap-4 border-t pt-6">

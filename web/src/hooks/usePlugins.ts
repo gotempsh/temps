@@ -122,23 +122,10 @@ export function useAddPluginFromImage() {
     progress: PluginImageProgress
   } | null>(null)
   const mutation = useMutation({
-    mutationFn: async (values: PluginImageValues) => {
-      try {
-        return await addPluginFromImage(
-          values,
-          progress.current,
-          (step, done) => setAt({ step, progress: done })
-        )
-      } finally {
-        // A step that fails may take back what it had: a deployment that
-        // ended is not continued with. What is shown is what the next try
-        // starts from, not what was there when the step began.
-        setAt(
-          (last) =>
-            last && { step: last.step, progress: { ...progress.current } }
-        )
-      }
-    },
+    mutationFn: (values: PluginImageValues) =>
+      addPluginFromImage(values, progress.current, (step, done) =>
+        setAt({ step, progress: done })
+      ),
     retry: false,
     // A service may have been created and deployed also when it failed, and
     // so may its database: it is made with the service and kept with it, so
