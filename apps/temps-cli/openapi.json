@@ -27673,8 +27673,7 @@
             "type": "array"
           },
           "status": {
-            "$ref": "#/components/schemas/ShieldProposalStatus",
-            "description": "`approved` or `rejected`."
+            "$ref": "#/components/schemas/ShieldProposalDecision"
           }
         },
         "required": [
@@ -92563,6 +92562,14 @@
         ],
         "type": "object"
       },
+      "ShieldProposalDecision": {
+        "description": "What an admin decides about a proposal. There is no way back to pending.",
+        "enum": [
+          "approved",
+          "rejected"
+        ],
+        "type": "string"
+      },
       "ShieldProposalKind": {
         "description": "What a proposal names.",
         "enum": [
@@ -106616,6 +106623,7 @@
         "description": "`PUT /settings` body: the settings document (partial documents keep the\nomitted fields), plus the revision it was read with.\n\nSchema only: the handler reads the raw body, because which fields were\nsent is information deserialization destroys."
       },
       "UpdateShieldAutoBanRequest": {
+        "additionalProperties": false,
         "description": "A change to [`ShieldAutoBanSettings`]; what is left out keeps its value.",
         "properties": {
           "backoff_multiplier": {
@@ -106704,7 +106712,8 @@
         "type": "object"
       },
       "UpdateShieldSettingsRequest": {
-        "description": "A change to [`ShieldSettings`]. What is left out keeps its value, so a\nclient that does not know a setting never resets it.",
+        "additionalProperties": false,
+        "description": "A change to [`ShieldSettings`]. What is left out keeps its value, so a\nclient that does not know a setting never resets it. A field this does\nnot have is refused: a misspelled `enabled` must not look saved.",
         "properties": {
           "auto_ban": {
             "oneOf": [
@@ -226114,6 +226123,9 @@
             },
             "description": "Insufficient permissions"
           },
+          "422": {
+            "description": "The body names a setting that does not exist; nothing was saved"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -226767,7 +226779,7 @@
                 }
               }
             },
-            "description": "No or too many proposals, or not a decision"
+            "description": "No or too many proposals"
           },
           "401": {
             "content": {
@@ -226788,6 +226800,9 @@
               }
             },
             "description": "Insufficient permissions"
+          },
+          "422": {
+            "description": "The status is not `approved` or `rejected`"
           },
           "500": {
             "content": {

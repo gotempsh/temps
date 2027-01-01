@@ -38,9 +38,9 @@ use crate::service::shield_console_service::{
 };
 use crate::service::shield_proposals::{
     AllowShieldProposalResponse, DecideShieldProposalsRequest, DecideShieldProposalsResponse,
-    ShieldAutoBanPreview, ShieldAutoBanPreviewQuery, ShieldProposalBan, ShieldProposalKind,
-    ShieldProposalPage, ShieldProposalResponse, ShieldProposalState, ShieldProposalStatus,
-    ShieldProposalsQuery,
+    ShieldAutoBanPreview, ShieldAutoBanPreviewQuery, ShieldProposalBan, ShieldProposalDecision,
+    ShieldProposalKind, ShieldProposalPage, ShieldProposalResponse, ShieldProposalState,
+    ShieldProposalStatus, ShieldProposalsQuery,
 };
 
 pub struct ShieldConsoleState {
@@ -768,6 +768,7 @@ pub async fn get_shield_settings(
         (status = 200, description = "Settings saved", body = ShieldSettings),
         (status = 400, description = "A setting is out of range; nothing was saved", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 422, description = "The body names a setting that does not exist; nothing was saved"),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
@@ -1126,8 +1127,9 @@ pub async fn reject_shield_proposal(
     request_body = DecideShieldProposalsRequest,
     responses(
         (status = 200, description = "Proposals decided", body = DecideShieldProposalsResponse),
-        (status = 400, description = "No or too many proposals, or not a decision", body = ProblemDetails),
+        (status = 400, description = "No or too many proposals", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 422, description = "The status is not `approved` or `rejected`"),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
@@ -1143,12 +1145,12 @@ pub async fn decide_shield_proposals(
     let user_id = auth.user_id_opt();
     let outcome = state
         .service
-        .decide_proposals(&request.proposal_ids, request.status, user_id)
+        .decide_proposals(&request.proposal_ids, request.status.into(), user_id)
         .await?;
     if !outcome.decided.is_empty() {
         write_audit(
             &state,
-            decision_audit_name(request.status),
+            decision_audit_name(request.status.into()),
             audit_context(user_id, &metadata),
             ShieldProposalsAudit {
                 context: audit_context(user_id, &metadata),
@@ -1357,6 +1359,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
             ShieldProposalStatus,
             ShieldProposalState,
             ShieldProposalBan,
+            ShieldProposalDecision,
             DecideShieldProposalsRequest,
             DecideShieldProposalsResponse,
             AllowShieldProposalResponse,
@@ -1937,6 +1940,14 @@ mod tests {
         )
         .await;
         assert_eq!(nothing.0, StatusCode::BAD_REQUEST, "body: {}", nothing.2);
+        // Nothing is set back to pending.
+        let undecided = call(
+            "POST",
+            "/settings/shield/proposals/decide",
+            Some(serde_json::json!({ "proposal_ids": [3], "status": "pending" })),
+        )
+        .await;
+        assert_eq!(undecided.0, StatusCode::UNPROCESSABLE_ENTITY);
 
         let allowed = call("POST", "/settings/shield/proposals/4/allow", None).await;
         assert_eq!(allowed.0, StatusCode::OK, "body: {}", allowed.2);
@@ -1964,6 +1975,14 @@ mod tests {
         )
         .await;
         assert_eq!(refused.0, StatusCode::BAD_REQUEST, "body: {}", refused.2);
+        // `enable` is not a setting: saying it was saved would leave bans on.
+        let misspelled = call(
+            "PUT",
+            "/settings/shield",
+            Some(serde_json::json!({ "auto_ban": { "enable": false } })),
+        )
+        .await;
+        assert_eq!(misspelled.0, StatusCode::UNPROCESSABLE_ENTITY);
         let kept = call("GET", "/settings/shield", None).await;
         assert_eq!(kept.2, tuned.2);
 

@@ -13697,10 +13697,7 @@ export type DecideShieldProposalsRequest = {
      * The proposals to decide, 1 to 100.
      */
     proposal_ids: Array<number>;
-    /**
-     * `approved` or `rejected`.
-     */
-    status: ShieldProposalStatus;
+    status: ShieldProposalDecision;
 };
 
 export type DecideShieldProposalsResponse = {
@@ -44029,6 +44026,11 @@ export type ShieldProposalBan = {
 };
 
 /**
+ * What an admin decides about a proposal. There is no way back to pending.
+ */
+export type ShieldProposalDecision = 'approved' | 'rejected';
+
+/**
  * What a proposal names.
  */
 export type ShieldProposalKind = 'ip' | 'ja4';
@@ -50778,7 +50780,8 @@ export type UpdateShieldEntryRequest = {
 
 /**
  * A change to [`ShieldSettings`]. What is left out keeps its value, so a
- * client that does not know a setting never resets it.
+ * client that does not know a setting never resets it. A field this does
+ * not have is refused: a misspelled `enabled` must not look saved.
  */
 export type UpdateShieldSettingsRequest = {
     auto_ban?: UpdateShieldAutoBanRequest | null;
@@ -122742,6 +122745,10 @@ export type UpdateShieldSettingsErrors = {
      */
     403: ProblemDetails;
     /**
+     * The body names a setting that does not exist; nothing was saved
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: ProblemDetails;
@@ -123078,7 +123085,7 @@ export type DecideShieldProposalsData = {
 
 export type DecideShieldProposalsErrors = {
     /**
-     * No or too many proposals, or not a decision
+     * No or too many proposals
      */
     400: ProblemDetails;
     /**
@@ -123089,6 +123096,10 @@ export type DecideShieldProposalsErrors = {
      * Insufficient permissions
      */
     403: ProblemDetails;
+    /**
+     * The status is not `approved` or `rejected`
+     */
+    422: unknown;
     /**
      * Internal server error
      */

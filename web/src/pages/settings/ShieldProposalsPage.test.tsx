@@ -542,3 +542,96 @@ test('a shared link opens on its filter, search and page', async () => {
   ).toContain('Rejected')
   api.restore()
 })
+
+test('a link from before automatic bans still opens on its list', async () => {
+  const requests: URL[] = []
+  const api = mockPage({
+    [LIST]: (request) => {
+      requests.push(new URL(request.url))
+      return page([])
+    },
+  })
+  const rejected = renderPage('/settings/shield-proposals?status=rejected')
+  await rejected.view.findByText('No rejected proposals')
+  expect(latest(requests)?.state).toBe('rejected')
+  expect(
+    rejected.view.getByRole('combobox', { name: 'Show proposals' }).textContent
+  ).toContain('Rejected')
+  // Choosing a list drops the old word from the address.
+  await chooseFilter(rejected.view, 'To review')
+  await waitFor(() => expect(latest(requests)?.state).toBe('review'))
+  expect(rejected.location().textContent).toBe('')
+  cleanup()
+
+  // What was approved then is an active ban now.
+  const approved = renderPage('/settings/shield-proposals?status=approved')
+  await approved.view.findByText('Nobody is banned')
+  expect(latest(requests)?.state).toBe('active')
+  cleanup()
+
+  const all = renderPage('/settings/shield-proposals?status=all')
+  await waitFor(() => expect(requests).toHaveLength(4))
+  expect(latest(requests)?.state).toBeUndefined()
+  expect(
+    all.view.getByRole('combobox', { name: 'Show proposals' }).textContent
+  ).toContain('All')
+  api.restore()
+})
+
+test('a row being decided is not decided again with the selection', async () => {
+  let answer = () => {}
+  const approval = new Promise<Response>((resolve) => {
+    answer = () =>
+      resolve(
+        jsonResponse({ ...PROPOSAL, state: 'active', status: 'approved' })
+      )
+  })
+  const api = mockPage({
+    [LIST]: () => page([PROPOSAL, FINGERPRINT]),
+    'POST /settings/shield/proposals/41/approve': () => approval,
+  })
+  const { view } = renderPage()
+  await view.findByText('203.0.113.7')
+  fireEvent.click(view.getByRole('checkbox', { name: 'Select this page' }))
+  const approveAll = view.getByRole('button', { name: 'Approve selected' })
+  const rejectAll = view.getByRole('button', { name: 'Reject selected' })
+  expect(approveAll.hasAttribute('disabled')).toBe(false)
+
+  fireEvent.click(view.getByRole('button', { name: 'Approve 203.0.113.7' }))
+  await waitFor(() => expect(rejectAll.hasAttribute('disabled')).toBe(true))
+  expect(approveAll.hasAttribute('disabled')).toBe(true)
+  fireEvent.click(rejectAll)
+  expect(api.called('POST', '/settings/shield/proposals/decide')).toBe(false)
+
+  await act(async () => answer())
+  await waitFor(() => expect(rejectAll.hasAttribute('disabled')).toBe(false))
+  api.restore()
+})
+
+test('approving what the rule only challenged says it challenges', async () => {
+  // Its ban has ended, so it waits for review again; it was proposed as a
+  // block, and approving it challenges.
+  const ended = {
+    ...PROPOSAL,
+    ban: {
+      verdict: 'challenge',
+      since: '2026-10-27T10:00:00Z',
+      until: '2026-10-27T11:00:00Z',
+      offences: 1,
+    },
+  }
+  const api = mockPage({
+    [LIST]: () =>
+      page([ended, { ...PROPOSAL, id: 43, subject: '203.0.113.9' }]),
+  })
+  const { view } = renderPage()
+  await view.findByText('203.0.113.7')
+  expect(
+    view.getByRole('button', { name: 'Approve 203.0.113.7' }).title
+  ).toMatch(/^Challenge it until /)
+  // One never banned is approved as it was proposed.
+  expect(
+    view.getByRole('button', { name: 'Approve 203.0.113.9' }).title
+  ).toMatch(/^Block it until /)
+  api.restore()
+})

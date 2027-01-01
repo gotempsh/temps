@@ -549,25 +549,57 @@ impl ShieldLearning {
         })
     }
 
-    /// One pass: promote and ban if sharing is on, then compile, which
-    /// picks up the operator's rule changes too.
+    /// One pass: end the automatic bans if they are off, promote and ban if
+    /// sharing is on, then compile, which picks up the operator's rule
+    /// changes too.
     async fn promote_and_compile(&self) -> Result<(), LearningError> {
         let settings = self.settings().await?;
-        if settings.shield.share_observations {
-            let promoted = tokio::time::timeout(PASS_TIMEOUT, self.promote())
+        self.pass(&settings).await
+    }
+
+    /// What is turned off stops whatever else the pass cannot do: with the
+    /// evidence store down or promotion timing out, the bans still end and
+    /// the snapshot without them is still compiled.
+    async fn pass(&self, settings: &PassSettings) -> Result<(), LearningError> {
+        let auto_ban = &settings.shield.auto_ban;
+        if !auto_ban.enabled {
+            tokio::time::timeout(PASS_TIMEOUT, self.ban(auto_ban, &[]))
                 .await
                 .map_err(|_| LearningError::Timeout {
-                    job: "promotion",
+                    job: "ending automatic bans",
                     secs: PASS_TIMEOUT.as_secs(),
                 })??;
-            if let Some(promoted) = promoted.filter(|p| p.written > 0) {
-                info!(
-                    addresses = promoted.addresses,
-                    fingerprints = promoted.fingerprints,
-                    written = promoted.written,
-                    "Shield observations promoted"
-                );
-            }
+        }
+        let learned = if settings.shield.share_observations {
+            self.learn(settings).await
+        } else {
+            Ok(())
+        };
+        let compiled = self.sources.compile().await;
+        learned?;
+        if let Some(revision) = compiled? {
+            info!(revision, "Shield snapshot compiled");
+        }
+        Ok(())
+    }
+
+    /// Promote what the window's evidence shows, then ban on it.
+    async fn learn(&self, settings: &PassSettings) -> Result<(), LearningError> {
+        let promoted = tokio::time::timeout(PASS_TIMEOUT, self.promote())
+            .await
+            .map_err(|_| LearningError::Timeout {
+                job: "promotion",
+                secs: PASS_TIMEOUT.as_secs(),
+            })??;
+        if let Some(promoted) = promoted.filter(|p| p.written > 0) {
+            info!(
+                addresses = promoted.addresses,
+                fingerprints = promoted.fingerprints,
+                written = promoted.written,
+                "Shield observations promoted"
+            );
+        }
+        if settings.shield.auto_ban.enabled {
             tokio::time::timeout(
                 PASS_TIMEOUT,
                 self.ban(&settings.shield.auto_ban, &settings.trusted_proxies),
@@ -577,9 +609,6 @@ impl ShieldLearning {
                 job: "automatic banning",
                 secs: PASS_TIMEOUT.as_secs(),
             })??;
-        }
-        if let Some(revision) = self.sources.compile().await? {
-            info!(revision, "Shield snapshot compiled");
         }
         Ok(())
     }
@@ -2251,8 +2280,9 @@ mod tests {
         };
         insert_postgres(&db, &offending()).await;
         // Never banned: somebody signed in from the first, the second is a
-        // trusted proxy, the third has an allow entry.
-        for address in ["45.33.41.1", "45.33.41.2", "45.33.41.3"] {
+        // trusted proxy, the third has an allow entry, and somebody signed
+        // in from the fourth with a second factor.
+        for address in ["45.33.41.1", "45.33.41.2", "45.33.41.3", "45.33.41.4"] {
             insert_postgres(&db, &[exploit(60, address, None)]).await;
         }
         db.execute_unprepared(
@@ -2261,6 +2291,11 @@ mod tests {
              INSERT INTO audit_logs (user_agent, operation_type, ip_address_id, audit_date, \
                  created_at, data) \
                  VALUES ('ua', 'LOGIN_SUCCESS', 901, now() - interval '3 days', now(), '{}'); \
+             INSERT INTO ip_geolocations (id, ip_address, country, is_eu, created_at, updated_at) \
+                 VALUES (902, '45.33.41.4', 'Unknown', false, now(), now()); \
+             INSERT INTO audit_logs (user_agent, operation_type, ip_address_id, audit_date, \
+                 created_at, data) \
+                 VALUES ('ua', 'MFA_VERIFIED', 902, now() - interval '3 days', now(), '{}'); \
              INSERT INTO shield_operator_entries (scope, network, verdict) \
                  VALUES ('platform', '45.33.41.3/32', 'allow')",
         )
@@ -2290,7 +2325,13 @@ mod tests {
         let index = latest_index(&db).await;
         assert_eq!(action(&index, "45.33.40.7", None), Action::Block);
         assert_eq!(action(&index, "45.33.40.8", None), Action::Challenge);
-        for passing in ["45.33.40.20", "45.33.41.1", "45.33.41.2", "45.33.41.3"] {
+        for passing in [
+            "45.33.40.20",
+            "45.33.41.1",
+            "45.33.41.2",
+            "45.33.41.3",
+            "45.33.41.4",
+        ] {
             assert_eq!(action(&index, passing, None), Action::Pass, "{passing}");
         }
         {
@@ -2365,6 +2406,54 @@ mod tests {
         assert!(sources.compile_with(true).await?.is_some());
         assert_eq!(
             action(&latest_index(&db).await, "45.33.40.8", None),
+            Action::Pass
+        );
+        Ok(())
+    }
+
+    /// Turning automatic bans off ends them on the next pass even when that
+    /// pass can learn nothing: the evidence store does not answer here.
+    #[tokio::test]
+    async fn turning_bans_off_ends_them_though_nothing_can_be_learned() -> anyhow::Result<()> {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield automatic ban integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let sources = Arc::new(ShieldSources::with_feeds(db.clone(), &[]).unwrap());
+        db.execute_unprepared(
+            "INSERT INTO shield_observed (kind, subject, verdict, reason, first_seen, last_seen, \
+             hits, expires_at, banned_at, banned_until, ban_verdict, offences) \
+             VALUES ('ip', '45.33.40.7', 'block', 'exploit CVE-2021-41773', now(), now(), 1, \
+             now() + interval '7 days', now(), now() + interval '1 hour', 'block', 1)",
+        )
+        .await?;
+        sources.compile_with(true).await?;
+        assert_eq!(
+            action(&latest_index(&db).await, "45.33.40.7", None),
+            Action::Block
+        );
+
+        // Nothing listens there, so promotion fails.
+        let unreachable = ::clickhouse::Client::default().with_url("http://127.0.0.1:1");
+        let learning = ShieldLearning::new(
+            db.clone(),
+            EvidenceStore::ClickHouse(Box::new(unreachable)),
+            sources.clone(),
+        );
+        let off = PassSettings::default();
+        assert!(off.shield.share_observations && !off.shield.auto_ban.enabled);
+        let pass = learning.pass(&off).await;
+        assert!(
+            matches!(pass, Err(LearningError::ClickHouse { .. })),
+            "{pass:?}"
+        );
+        assert_eq!(
+            action(&latest_index(&db).await, "45.33.40.7", None),
             Action::Pass
         );
         Ok(())

@@ -194,14 +194,30 @@ pub struct ShieldProposalBan {
     pub offences: i32,
 }
 
+/// What an admin decides about a proposal. There is no way back to pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShieldProposalDecision {
+    Approved,
+    Rejected,
+}
+
+impl From<ShieldProposalDecision> for ShieldProposalStatus {
+    fn from(decision: ShieldProposalDecision) -> Self {
+        match decision {
+            ShieldProposalDecision::Approved => Self::Approved,
+            ShieldProposalDecision::Rejected => Self::Rejected,
+        }
+    }
+}
+
 /// Decide several proposals at once.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct DecideShieldProposalsRequest {
     /// The proposals to decide, 1 to 100.
     #[schema(min_items = 1, max_items = 100)]
     pub proposal_ids: Vec<i64>,
-    /// `approved` or `rejected`.
-    pub status: ShieldProposalStatus,
+    pub status: ShieldProposalDecision,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -388,8 +404,8 @@ impl ShieldConsoleService {
     /// snapshot compile picks the change up on its next pass.
     ///
     /// Rejecting also lifts an automatic ban and forgets the earlier ones;
-    /// approving keeps the subject banned until the proposal expires,
-    /// whatever the automatic ban would have done.
+    /// approving keeps the subject banned until the proposal expires. A
+    /// subject the rule only challenged is challenged, never blocked.
     pub async fn decide_proposal(
         &self,
         proposal_id: i64,
@@ -544,10 +560,12 @@ impl ShieldConsoleService {
         let truncated = addresses.len() as u64 > MAX_PREVIEW_ADDRESSES;
         let protected =
             auto_ban::Protected::load(self.db.as_ref(), trusted_proxies, &addresses).await?;
+        // The rule only bans what still waits for a decision.
+        let decided = auto_ban::decided(self.db.as_ref(), &addresses).await?;
         let banned = addresses
             .iter()
             .take(MAX_PREVIEW_ADDRESSES as usize)
-            .filter(|ip| !protected.covers(**ip))
+            .filter(|ip| !protected.covers(**ip) && !decided.contains(&ip.to_canonical()))
             .count() as u64;
         let modes = environments::Entity::find()
             .inner_join(projects::Entity)
@@ -581,9 +599,10 @@ impl ShieldConsoleService {
 
 /// Records the decision on the unexpired ones of `proposal_ids`. Rejecting
 /// ends a running automatic ban and starts the count of them over.
-/// Approving one keeps what the ban does: a ban that only challenges, for an
-/// address people may share, stays a challenge and never becomes the block
-/// that was proposed.
+/// Approving a subject the rule has only challenged, because people may
+/// share it, approves a challenge and never the block that was proposed. It
+/// does not matter whether that ban still runs: the page an admin decides
+/// from may be older than the ban's end.
 async fn decide_rows<C: ConnectionTrait>(
     conn: &C,
     proposal_ids: &[i64],
@@ -596,8 +615,8 @@ async fn decide_rows<C: ConnectionTrait>(
             DatabaseBackend::Postgres,
             "UPDATE shield_observed \
              SET status = $2, decided_at = now(), decided_by = $3, \
-                 verdict = CASE WHEN $2 = 'approved' AND banned_until > now() \
-                     THEN ban_verdict ELSE verdict END, \
+                 verdict = CASE WHEN $2 = 'approved' AND ban_verdict = 'challenge' \
+                     THEN 'challenge' ELSE verdict END, \
                  offences = CASE WHEN $2 = 'rejected' THEN 0 ELSE offences END, \
                  banned_until = CASE WHEN $2 = 'rejected' AND banned_until > now() \
                      THEN now() ELSE banned_until END \
@@ -932,9 +951,10 @@ mod tests {
         }
     }
 
-    /// The rule only challenges an address people may share. Keeping that
-    /// ban keeps the challenge; the block that was proposed is what approving
-    /// means only where no ban is running.
+    /// The rule only challenges an address people may share. Approving it
+    /// approves the challenge, whether the ban still runs or ended while the
+    /// page was open; the block that was proposed is approved only where the
+    /// rule itself blocked, or never acted.
     #[tokio::test]
     async fn keeping_a_ban_keeps_what_it_does() {
         let Some(test_db) = database().await else {
@@ -952,14 +972,29 @@ mod tests {
              FROM (VALUES \
                  (9301, interval '2 hours', 'challenge'), \
                  (9302, interval '2 hours', 'block'), \
-                 (9303, interval '-2 hours', 'challenge') \
+                 (9303, interval '-2 hours', 'challenge'), \
+                 (9304, interval '-2 hours', 'block') \
              ) AS v(id, until, ban_verdict)",
+            vec![],
+        )
+        .await;
+        // One the rule never acted on.
+        exec(
+            &db,
+            "INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
+             last_seen, hits, expires_at) VALUES (9305, 'ip', '203.0.113.5', 'block', \
+             'probe secrets-probe', now() - interval '1 day', now() - interval '1 hour', 5, \
+             now() + interval '6 days')",
             vec![],
         )
         .await;
         let service = service(&test_db);
         let outcome = service
-            .decide_proposals(&[9301, 9302, 9303], ShieldProposalStatus::Approved, None)
+            .decide_proposals(
+                &[9301, 9302, 9303, 9304, 9305],
+                ShieldProposalStatus::Approved,
+                None,
+            )
             .await
             .unwrap();
         let verdict = |id: i64| {
@@ -970,14 +1005,16 @@ mod tests {
         };
         assert_eq!(verdict(9301), ShieldEntryVerdict::Challenge);
         assert_eq!(verdict(9302), ShieldEntryVerdict::Block);
-        // Its ban had ended, so the page showed the block it proposes.
-        assert_eq!(verdict(9303), ShieldEntryVerdict::Block);
+        // Its ban ended before the click; it is still only challenged.
+        assert_eq!(verdict(9303), ShieldEntryVerdict::Challenge);
+        assert_eq!(verdict(9304), ShieldEntryVerdict::Block);
+        assert_eq!(verdict(9305), ShieldEntryVerdict::Block);
 
         // What the proxy is given is the same.
         let enforced = db
             .query_all(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "SELECT id, verdict FROM shield_observed WHERE id BETWEEN 9301 AND 9303 \
+                "SELECT id, verdict FROM shield_observed WHERE id BETWEEN 9301 AND 9305 \
                  ORDER BY id",
             ))
             .await
@@ -985,7 +1022,10 @@ mod tests {
             .iter()
             .map(|row| row.try_get::<String>("", "verdict").unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(enforced, ["challenge", "block", "block"]);
+        assert_eq!(
+            enforced,
+            ["challenge", "block", "challenge", "block", "block"]
+        );
 
         // Withdrawing and approving again does not bring the block back.
         for status in [
@@ -1052,7 +1092,26 @@ mod tests {
              ip, verdict, mode, reasons, signature, host, path, user_agent) \
              SELECT now() - interval '2 days', 7101, 7201, 'req', 'verdict', ip, 'log', 'log', \
                  '[]', 'CVE-2021-41773', 'a.test', '/', 'ua' \
-             FROM unnest(ARRAY['45.33.40.7', '45.33.40.8', '10.0.0.5', '104.16.0.1']) AS ip",
+             FROM unnest(ARRAY['45.33.40.7', '45.33.40.8', '10.0.0.5', '104.16.0.1', \
+                 '45.33.40.9', '45.33.40.10', '45.33.40.11', '45.33.40.12']) AS ip",
+            vec![],
+        )
+        .await;
+        // The rule bans only what waits for a decision: not `.9`, rejected,
+        // nor `.10`, approved. `.11` was rejected in a proposal that has
+        // expired, and `.12` still waits, so both count.
+        exec(
+            &db,
+            "INSERT INTO shield_observed (kind, subject, verdict, reason, first_seen, last_seen, \
+             hits, expires_at, status) \
+             SELECT 'ip', v.subject, 'block', 'exploit CVE-2021-41773', now() - interval '3 days', \
+                 now() - interval '2 days', 1, now() + v.expires, v.status \
+             FROM (VALUES \
+                 ('45.33.40.9', 'rejected', interval '5 days'), \
+                 ('45.33.40.10', 'approved', interval '5 days'), \
+                 ('45.33.40.11', 'rejected', interval '-1 hour'), \
+                 ('45.33.40.12', 'pending', interval '5 days') \
+             ) AS v(subject, status, expires)",
             vec![],
         )
         .await;
@@ -1066,7 +1125,7 @@ mod tests {
             ShieldAutoBanPreview {
                 days: 7,
                 probe_threshold: 5,
-                addresses: 1,
+                addresses: 3,
                 truncated: false,
                 enforcing_environments: 1,
                 total_environments: 3,

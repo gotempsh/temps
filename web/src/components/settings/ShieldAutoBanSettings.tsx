@@ -28,6 +28,7 @@ import {
   fmtBanLength,
   type AutoBanForm,
 } from '@/lib/shield-auto-ban'
+import { problemDetail } from '@/lib/api-problem'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Callout, SaveRow } from '@temps-sdk/ds'
 import {
@@ -68,9 +69,15 @@ export function ShieldAutoBanSettings({
 
   const store = (saved: ShieldSettings) =>
     queryClient.setQueryData(getShieldSettingsQueryKey(), saved)
+  // Two saves can answer out of order, and each answer holds every setting:
+  // what is stored is read again once a save is over, so an older answer
+  // that arrives last does not stay on screen.
+  const reread = () =>
+    queryClient.invalidateQueries({ queryKey: getShieldSettingsQueryKey() })
   const toggle = useMutation({
     ...updateShieldSettingsMutation(),
     meta: { errorTitle: 'Failed to change automatic bans' },
+    onSettled: reread,
     onSuccess: (saved) => {
       store(saved)
       toast.success(
@@ -83,6 +90,7 @@ export function ShieldAutoBanSettings({
   const save = useMutation({
     ...updateShieldSettingsMutation(),
     meta: { errorTitle: 'Failed to save automatic bans' },
+    onSettled: reread,
     onSuccess: (saved) => {
       store(saved)
       reset(autoBanToForm(saved.auto_ban))
@@ -225,6 +233,16 @@ export function ShieldAutoBanSettings({
         dirty={isDirty}
         saving={save.isPending}
         disabled={!values.success}
+        hint={
+          save.isError ? (
+            <span role="alert" className="text-destructive">
+              {problemDetail(
+                save.error,
+                'Automatic ban settings were not saved'
+              )}
+            </span>
+          ) : undefined
+        }
       />
     </form>
   )
@@ -365,6 +383,15 @@ function AutoBanPreview({
     return (
       <p role="status" className="text-sm text-muted-foreground">
         Counting what this would have banned…
+      </p>
+    )
+  }
+  // A count kept from the threshold typed before is not this one's.
+  if (threshold !== undefined && data.probe_threshold !== threshold) {
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        Counting what a threshold of {threshold.toLocaleString()} would have
+        banned…
       </p>
     )
   }

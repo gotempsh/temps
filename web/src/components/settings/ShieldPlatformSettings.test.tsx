@@ -32,13 +32,18 @@ const PREVIEW = {
   total_environments: 6,
 }
 
-/** The API, holding what is saved, and the bodies it was sent. */
+/**
+ * The API, holding what is saved, and the bodies it was sent. `put` decides
+ * how a save is answered: `store()` saves it and gives the answer to return.
+ */
 function mockSettings({
   settings = SETTINGS,
   preview = () => jsonResponse(PREVIEW),
+  put = (store) => store(),
 }: {
   settings?: typeof SETTINGS
-  preview?: (request: Request) => Response
+  preview?: (request: Request) => Response | Promise<Response>
+  put?: (store: () => Response) => Response | Promise<Response>
 } = {}) {
   let saved = settings
   const bodies: unknown[] = []
@@ -47,12 +52,14 @@ function mockSettings({
     'PUT /settings/shield': async (request) => {
       const body = await request.json()
       bodies.push(body)
-      saved = {
-        ...saved,
-        ...body,
-        auto_ban: { ...saved.auto_ban, ...body.auto_ban },
-      }
-      return jsonResponse(saved)
+      return put(() => {
+        saved = {
+          ...saved,
+          ...body,
+          auto_ban: { ...saved.auto_ban, ...body.auto_ban },
+        }
+        return jsonResponse(saved)
+      })
     },
     'GET /settings/shield/auto-ban/preview': preview,
     'GET /settings/shield/entries': () => jsonResponse([]),
@@ -196,6 +203,104 @@ test('a preview that cannot be counted can be tried again', async () => {
   const view = renderSettings()
   await view.findByText(/^Could not count/)
   fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+  await view.findByText('12 addresses')
+  api.restore()
+})
+
+test('an answer that arrives after a newer save does not undo it', async () => {
+  // The first save is stored at once and answered late, with what was stored
+  // before the second.
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let saves = 0
+  const { api, bodies } = mockSettings({
+    put: (store) => {
+      const answer = store()
+      return ++saves === 1 ? held.then(() => answer) : answer
+    },
+  })
+  const view = renderSettings()
+  const toggle = await view.findByRole('switch', {
+    name: 'Ban attackers automatically',
+  })
+  fireEvent.click(toggle)
+  await waitFor(() => expect(bodies).toHaveLength(1))
+
+  const multiplier = view.getByLabelText(
+    'Multiply each ban by'
+  ) as HTMLInputElement
+  fireEvent.change(multiplier, { target: { value: '4' } })
+  const save = view.getByRole('button', { name: 'Save' })
+  await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false))
+  fireEvent.click(save)
+  await waitFor(() => expect(bodies).toHaveLength(2))
+  await view.findByText('All changes saved')
+  expect(multiplier.value).toBe('4')
+
+  release()
+  await waitFor(() => expect(toggle.hasAttribute('disabled')).toBe(false))
+  await waitFor(() => expect(multiplier.value).toBe('4'))
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  expect(
+    api.calls.filter(
+      (call) => call.method === 'GET' && call.path === '/settings/shield'
+    ).length
+  ).toBeGreaterThan(1)
+  api.restore()
+})
+
+test('a refused save says why beside Save and keeps what was typed', async () => {
+  const { api, bodies } = mockSettings({
+    put: () =>
+      jsonResponse(
+        {
+          title: 'Invalid Configuration',
+          detail: 'The longest ban is at most 90 days.',
+        },
+        400
+      ),
+  })
+  const view = renderSettings()
+  const multiplier = (await view.findByLabelText(
+    'Multiply each ban by'
+  )) as HTMLInputElement
+  fireEvent.change(multiplier, { target: { value: '4' } })
+  const save = view.getByRole('button', { name: 'Save' })
+  await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false))
+  fireEvent.click(save)
+
+  const problem = await view.findByRole('alert')
+  expect(problem.textContent).toBe('The longest ban is at most 90 days.')
+  expect(bodies).toHaveLength(1)
+  // Nothing typed is lost, and it can be saved again.
+  expect(multiplier.value).toBe('4')
+  await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false))
+  api.restore()
+})
+
+test('a count for another threshold is not shown as this one’s', async () => {
+  // The count for 9 never arrives.
+  const { api } = mockSettings({
+    preview: (request) => {
+      const threshold = new URL(request.url).searchParams.get('probe_threshold')
+      return threshold === '9'
+        ? new Promise<Response>(() => {})
+        : jsonResponse(PREVIEW)
+    },
+  })
+  const view = renderSettings()
+  await view.findByText('12 addresses')
+  fireEvent.change(view.getByLabelText('Secret probes to ban'), {
+    target: { value: '9' },
+  })
+  await view.findByText(/^Counting what a threshold of 9 would have banned/)
+  expect(view.queryByText('12 addresses')).toBeNull()
+  // Back at the counted threshold, its count is shown again.
+  fireEvent.change(view.getByLabelText('Secret probes to ban'), {
+    target: { value: '5' },
+  })
   await view.findByText('12 addresses')
   api.restore()
 })

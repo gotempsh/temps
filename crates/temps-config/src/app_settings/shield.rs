@@ -136,8 +136,10 @@ impl ShieldAutoBanSettings {
 }
 
 /// A change to [`ShieldSettings`]. What is left out keeps its value, so a
-/// client that does not know a setting never resets it.
+/// client that does not know a setting never resets it. A field this does
+/// not have is refused: a misspelled `enabled` must not look saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateShieldSettingsRequest {
     /// Whether Shield learns from attacks across every environment.
     pub share_observations: Option<bool>,
@@ -146,6 +148,7 @@ pub struct UpdateShieldSettingsRequest {
 
 /// A change to [`ShieldAutoBanSettings`]; what is left out keeps its value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateShieldAutoBanRequest {
     /// Ban attacking addresses without waiting for an approval.
     pub enabled: Option<bool>,
@@ -271,6 +274,23 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "auto_ban": { "backoff_multiplier": 0 } }))
                 .unwrap();
         assert!(change.apply(&current).is_err());
+    }
+
+    /// A misspelled setting would otherwise save nothing and answer as if
+    /// it had: turning bans off with `enable` must be an error.
+    #[test]
+    fn a_setting_that_does_not_exist_is_refused() {
+        for body in [
+            serde_json::json!({ "auto_ban": { "enable": false } }),
+            serde_json::json!({ "autoban": { "enabled": false } }),
+        ] {
+            let error = serde_json::from_value::<UpdateShieldSettingsRequest>(body.clone())
+                .expect_err("an unknown field is refused");
+            assert!(
+                error.to_string().contains("unknown field"),
+                "{body}: {error}"
+            );
+        }
     }
 
     /// Settings stored before automatic bans existed read as off.

@@ -35,6 +35,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Stat
 use serde::Serialize;
 use temps_config::ShieldAutoBanSettings;
 use temps_core::known_proxies::is_shared_egress;
+use temps_core::security_events::{SECOND_FACTOR_SIGN_IN_OPERATION, SIGN_IN_OPERATION};
 use temps_core::ways_in::cidr_is_private;
 use temps_shield::{browsers, crawlers, signatures, ListVerdict};
 use tracing::warn;
@@ -47,7 +48,8 @@ use crate::cloudflare_ips::CLOUDFLARE_TRUST;
 pub(super) const MAX_BANS_PER_PASS: u64 = 500;
 /// Most pending addresses one pass weighs, the most recently seen first.
 const MAX_CANDIDATES: i64 = 10_000;
-/// Distinct (User-Agent, JA4) pairs read per address, to tell a browser.
+/// Distinct (User-Agent, JA4) pairs read per address, to tell a browser. An
+/// address with this many may have more, unread, and is challenged.
 pub(super) const MAX_CLIENTS: usize = 16;
 /// Of each User-Agent; the browser's name comes well before.
 pub(super) const MAX_AGENT_CHARS: usize = 256;
@@ -111,8 +113,10 @@ pub(super) fn decide(
         return None;
     }
     // A block is lifted for nobody, so it is kept for an address where
-    // nothing could be a person or a search engine.
+    // nothing could be a person or a search engine. With as many clients as
+    // are read there may be one more that is, so that is not known.
     let challenged = is_shared_egress(candidate.ip)
+        || offence.clients.len() >= MAX_CLIENTS
         || offence.clients.iter().any(|(user_agent, ja4)| {
             looks_like_a_browser(user_agent, ja4) || crawlers::claimed(user_agent).is_some()
         });
@@ -192,13 +196,17 @@ impl Protected {
                 "SELECT g.ip_address FROM ip_geolocations g \
                  WHERE g.ip_address IN (SELECT jsonb_array_elements_text($1::jsonb)) \
                    AND EXISTS (SELECT 1 FROM audit_logs a WHERE a.ip_address_id = g.id \
-                       AND a.operation_type = 'LOGIN_SUCCESS' \
+                       AND a.operation_type IN ($3, $4) \
                        AND a.audit_date > now() - make_interval(days => $2))",
                 [
                     serde_json::to_value(&texts)
                         .map_err(|e| DbErr::Custom(e.to_string()))?
                         .into(),
                     SIGNED_IN_WITHIN_DAYS.into(),
+                    // A sign-in that asks for a second factor is recorded
+                    // only under the second.
+                    SIGN_IN_OPERATION.into(),
+                    SECOND_FACTOR_SIGN_IN_OPERATION.into(),
                 ],
             ))
             .await?;
@@ -224,6 +232,36 @@ impl Protected {
             || self.signed_in.contains(&ip)
             || self.networks.iter().any(|network| network.contains(ip))
     }
+}
+
+/// Those of `addresses` an admin has decided on. The rule bans only what
+/// still waits for a decision, so it leaves these alone until theirs expires.
+pub(crate) async fn decided<C: ConnectionTrait>(
+    conn: &C,
+    addresses: &[IpAddr],
+) -> Result<HashSet<IpAddr>, DbErr> {
+    let texts: Vec<String> = addresses
+        .iter()
+        .map(|ip| ip.to_canonical().to_string())
+        .collect();
+    let rows = conn
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT subject FROM shield_observed \
+             WHERE kind = 'ip' AND status <> 'pending' AND expires_at > now() \
+               AND subject IN (SELECT jsonb_array_elements_text($1::jsonb))",
+            [serde_json::to_value(&texts)
+                .map_err(|e| DbErr::Custom(e.to_string()))?
+                .into()],
+        ))
+        .await?;
+    let mut decided = HashSet::with_capacity(rows.len());
+    for row in rows {
+        if let Ok(ip) = row.try_get::<String>("", "subject")?.parse::<IpAddr>() {
+            decided.insert(ip.to_canonical());
+        }
+    }
+    Ok(decided)
 }
 
 /// Pending addresses proposed for a block, not banned now, with evidence
@@ -467,6 +505,26 @@ mod tests {
             verdict(ip, &by(&[("Mozilla/5.0 (compatible; examplebot/1.0)", "")])),
             "block"
         );
+    }
+
+    /// Only so many clients are read. An address with that many may have a
+    /// browser among those that were not, so it is challenged.
+    #[test]
+    fn more_clients_than_are_read_is_challenged() {
+        let ip = "45.33.40.7";
+        let tools = |count: usize| -> Vec<(String, &'static str)> {
+            (0..count)
+                .map(|n| (format!("scanner/{n}"), CURL_JA4))
+                .collect()
+        };
+        let by_tools = |count: usize| {
+            let tools = tools(count);
+            let clients: Vec<(&str, &str)> =
+                tools.iter().map(|(ua, ja4)| (ua.as_str(), *ja4)).collect();
+            verdict(ip, &by(&clients))
+        };
+        assert_eq!(by_tools(MAX_CLIENTS - 1), "block");
+        assert_eq!(by_tools(MAX_CLIENTS), "challenge");
     }
 
     #[test]

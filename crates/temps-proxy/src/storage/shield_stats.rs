@@ -143,8 +143,19 @@ pub struct OffenderQuery {
 /// so it gives up rather than hold a connection.
 const OFFENDERS_TIMEOUT_SECS: u64 = 10;
 const PROBE_WINDOW_MS: u64 = 60 * 60 * 1000;
-/// Probe times read per address in ClickHouse; far above any threshold.
-const MAX_PROBES_PER_ADDRESS: u32 = 10_000;
+/// Fewest probe times read per address in ClickHouse.
+const MIN_PROBES_PER_ADDRESS: u64 = 10_000;
+
+/// Probe times read per address in ClickHouse: enough that an address whose
+/// probes were cut here still shows a run that bans. The window holds at
+/// most `hours + 2` clock hours, so this many times within it put
+/// `probe_threshold` of them in one of those hours, whichever were kept.
+fn probe_times_read(window: chrono::Duration, probe_threshold: u32) -> u64 {
+    let hours = u64::try_from(window.num_hours()).unwrap_or(0) + 2;
+    hours
+        .saturating_mul(u64::from(probe_threshold))
+        .max(MIN_PROBES_PER_ADDRESS)
+}
 
 /// Which events a list keeps; every field set must match.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -532,12 +543,13 @@ impl ShieldStatsStorage for ClickHouseShieldStats {
     }
 
     async fn offenders(&self, query: &OffenderQuery) -> Result<Vec<IpAddr>, ShieldStatsError> {
+        let probe_times = probe_times_read(Utc::now() - query.start, query.probe_threshold);
         let sql = format!(
             "WITH ? AS probe_signatures, toUInt64(?) AS threshold \
              SELECT IPv6NumToString(ip) AS address FROM ( \
                  SELECT ip, max(timestamp) AS newest, \
                      countIf(NOT has(probe_signatures, toString(signature))) AS exploits, \
-                     arraySort(groupArrayIf({MAX_PROBES_PER_ADDRESS})( \
+                     arraySort(groupArrayIf({probe_times})( \
                          toUnixTimestamp64Milli(timestamp), \
                          has(probe_signatures, toString(signature)))) AS probed_at \
                  FROM shield_events \
@@ -747,6 +759,28 @@ impl ShieldStatsStorage for ClickHouseShieldStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However the probes of an address are cut, what is kept still holds a
+    /// run that bans: spread as thinly as the window allows, one clock hour
+    /// of it has `probe_threshold` of them.
+    #[test]
+    fn enough_probe_times_are_read_to_show_a_run_that_bans() {
+        let week = chrono::Duration::days(7);
+        for probe_threshold in [1, 5, 59, 60, 61, 100, 1000] {
+            let read = probe_times_read(week, probe_threshold);
+            // The week started in one clock hour and ends in another.
+            let clock_hours = 7 * 24 + 1;
+            let thinnest_hour = read.div_ceil(clock_hours);
+            assert!(
+                thinnest_hour >= u64::from(probe_threshold),
+                "threshold {probe_threshold}: {read} times over {clock_hours} hours"
+            );
+            assert!(read >= MIN_PROBES_PER_ADDRESS);
+        }
+        // The fixed 10,000 this replaces fell short from a threshold of 61.
+        assert!(10_000_u64.div_ceil(7 * 24 + 1) < 61);
+        assert_eq!(probe_times_read(week, 1000), 170_000);
+    }
 
     #[test]
     fn a_reason_names_its_source() {

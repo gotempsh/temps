@@ -67,7 +67,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
-type UrlKey = 'q' | 'state' | 'page' | 'per_page'
+type UrlKey = 'q' | 'state' | 'status' | 'page' | 'per_page'
 
 type StateFilter = ShieldProposalState | 'all'
 
@@ -78,6 +78,16 @@ const STATES: ReadonlyArray<{ value: StateFilter; label: string }> = [
   { value: 'rejected', label: 'Rejected' },
   { value: 'all', label: 'All' },
 ]
+
+/**
+ * Links from before automatic bans chose a decision with `?status=`. An
+ * approved proposal is an active ban.
+ */
+const LEGACY_STATUS: ReadonlyMap<string, StateFilter> = new Map([
+  ['approved', 'active'],
+  ['rejected', 'rejected'],
+  ['all', 'all'],
+])
 
 const EMPTY_COPY: Record<StateFilter, { title: string; description: string }> =
   {
@@ -122,10 +132,16 @@ function bannedByRule(proposal: ShieldProposalResponse) {
   return proposal.state === 'active' && proposal.status === 'pending'
 }
 
-/** What is done to it now or, while it waits, what is proposed. */
+/**
+ * What is done to it now or, while it waits, what approving it does. An
+ * address the rule only challenged is approved as a challenge, whether that
+ * ban still runs or has ended.
+ */
 function currentVerdict(proposal: ShieldProposalResponse) {
-  return bannedByRule(proposal) && proposal.ban
-    ? proposal.ban.verdict
+  const { ban } = proposal
+  if (ban && bannedByRule(proposal)) return ban.verdict
+  return proposal.status !== 'approved' && ban?.verdict === 'challenge'
+    ? 'challenge'
     : proposal.verdict
 }
 
@@ -173,7 +189,9 @@ export function ShieldProposalsPage() {
     urlState: url,
   })
   const state: StateFilter =
-    STATES.find((option) => option.value === url.state.state)?.value ?? 'review'
+    STATES.find((option) => option.value === url.state.state)?.value ??
+    LEGACY_STATUS.get(url.state.status ?? '') ??
+    'review'
   const requestedSize = positive(url.state.per_page, DEFAULT_PAGE_SIZE)
   const pageSize = (PAGE_SIZES as readonly number[]).includes(requestedSize)
     ? requestedSize
@@ -296,6 +314,9 @@ export function ShieldProposalsPage() {
     (approve.isPending &&
       approve.variables?.path.proposal_id === proposal.id) ||
     (reject.isPending && reject.variables?.path.proposal_id === proposal.id)
+  // A row still being decided on its own is not decided again with the rest:
+  // whichever answer came last would win.
+  const deciding = decide.isPending || selected.some(busy)
 
   const columns: DataTableColumn<ShieldProposalResponse>[] = [
     {
@@ -509,6 +530,7 @@ export function ShieldProposalsPage() {
             onValueChange={(value) =>
               url.patch({
                 state: value === 'review' ? undefined : value,
+                status: undefined,
                 page: undefined,
               })
             }
@@ -539,7 +561,7 @@ export function ShieldProposalsPage() {
               <Button
                 type="button"
                 size="sm"
-                disabled={decide.isPending}
+                disabled={deciding}
                 title={
                   allActive
                     ? 'Keep blocking or challenging every selected row, as it is now, until it expires'
@@ -553,7 +575,7 @@ export function ShieldProposalsPage() {
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={decide.isPending}
+                disabled={deciding}
                 title="Reject every selected row, ending its ban"
                 onClick={() => decideSelected('rejected')}
               >

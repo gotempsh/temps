@@ -471,7 +471,7 @@ address without waiting for an approval, for a limited time:
   address over.
 - Never banned: private addresses, CDN edges, trusted proxies, addresses a
   platform entry allows, and those somebody signed in to the console from in
-  the last 30 days.
+  the last 30 days, with a password or a second factor.
 - Challenged instead of blocked: addresses many people share (known VPN and
   relay exits), clients that look like a browser or the web view of an app,
   and clients that claim a search engine's crawler. Any page can make its
@@ -479,13 +479,18 @@ address without waiting for an approval, for a limited time:
   block here would let one site ban another's visitors or take it out of a
   search index. A person passes the challenge and a crawler whose address
   verifies is let through it; a block is lifted for nobody. Only a client
-  that claims to be none of these is blocked.
+  that claims to be none of these is blocked. An address seen with more
+  clients than a pass reads (16) is challenged as well: one of those it did
+  not read may be a browser.
 
 The ban sits beside the admin's decision on the `shield_observed` row, never
 over it. Rejecting lifts a running ban and starts the address over; approving
-keeps it banned until the evidence expires, doing what the ban did, so a ban
-that challenges never becomes a block by being kept; allowing also adds a
-platform entry. Turning automatic bans off ends the running ones on the next pass.
+keeps it banned until the evidence expires, doing what the ban did. An
+address the rule only challenged is approved as a challenge whether its ban
+still runs or ended a moment before the approval arrived, so approving never
+turns a challenge into a block; allowing also adds a platform entry. Turning
+automatic bans off ends the running ones on the next pass, also while
+learning is off or the event store cannot be read.
 Every pass that bans writes one `SHIELD_ADDRESSES_BANNED` audit entry, and
 `GET /settings/shield/auto-ban/preview` says how many addresses the rule
 would have banned in the last week before it is turned on. Banning whole

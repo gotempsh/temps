@@ -30,6 +30,9 @@ export function ShieldPlatformSettings() {
   const update = useMutation({
     ...updateShieldSettingsMutation(),
     meta: { errorTitle: 'Failed to update Shield settings' },
+    // As in the automatic ban form: an older answer must not stay on screen.
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: getShieldSettingsQueryKey() }),
     onSuccess: (saved) => {
       queryClient.setQueryData(getShieldSettingsQueryKey(), saved)
       toast.success(

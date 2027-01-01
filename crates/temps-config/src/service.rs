@@ -3128,27 +3128,32 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     /// Change the platform Shield settings (ADR 066, I10) under the
     /// settings-row lock and return them as saved. What `change` leaves out
-    /// keeps its value; a change that would leave an invalid setting saves
-    /// nothing. Generic settings saves restore this section from the locked
-    /// row, so this is its only write path and its audit entry is the record
-    /// of every change.
+    /// keeps its value; a change that would leave an invalid setting writes
+    /// nothing, not even the row's time of change. Generic settings saves
+    /// restore this section from the locked row, so this is its only write
+    /// path and its audit entry is the record of every change.
     pub async fn update_shield_settings(
         &self,
         change: crate::UpdateShieldSettingsRequest,
     ) -> Result<crate::ShieldSettings, ConfigServiceError> {
-        let mut refused = None;
+        let transaction = self.db.begin().await?;
+        // A refusal returns before the commit, and dropping the transaction
+        // rolls back the lock it took.
         let saved = self
-            .update_settings_section("shield", |current: &mut crate::ShieldSettings| match change
-                .apply(current)
-            {
-                Ok(changed) => *current = changed,
-                Err(details) => refused = Some(details),
-            })
+            .try_write_settings_section(
+                &transaction,
+                "shield",
+                |current: &mut crate::ShieldSettings| {
+                    *current = change
+                        .apply(current)
+                        .map_err(|details| ConfigServiceError::InvalidConfiguration { details })?;
+                    Ok(())
+                },
+            )
             .await?;
-        match refused {
-            Some(details) => Err(ConfigServiceError::InvalidConfiguration { details }),
-            None => Ok(saved),
-        }
+        transaction.commit().await?;
+        self.invalidate_settings_cache().await;
+        Ok(saved)
     }
 
     /// Record the serve profile (`full` or `control-plane`) of the console
@@ -3225,6 +3230,25 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         T: Default + serde::Serialize + serde::de::DeserializeOwned,
         F: FnOnce(&mut T),
     {
+        self.try_write_settings_section(transaction, section_name, |value| {
+            update_fn(value);
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`Self::write_settings_section`] for a change that can be refused:
+    /// when `update_fn` fails, nothing is stored.
+    async fn try_write_settings_section<T, F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        section_name: &'static str,
+        update_fn: F,
+    ) -> Result<T, ConfigServiceError>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T) -> Result<(), ConfigServiceError>,
+    {
         let malformed = || ConfigServiceError::MalformedSettingsSection {
             section: section_name,
         };
@@ -3245,7 +3269,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             None | Some(serde_json::Value::Null) => T::default(),
             Some(section) => serde_json::from_value(section.clone()).map_err(|_| malformed())?,
         };
-        update_fn(&mut value);
+        update_fn(&mut value)?;
         let section = serde_json::to_value(&value).map_err(|error| {
             ConfigServiceError::Serialization(format!(
                 "Failed to serialize the {section_name} settings section: {error}"
@@ -6279,7 +6303,16 @@ mod tests {
             .expect("save the Shield settings");
         assert!(!saved.share_observations);
 
-        // An invalid change saves none of it.
+        // An invalid change writes nothing: not the valid half of it, and
+        // not the row's time of change.
+        let row = || async {
+            settings::Entity::find_by_id(1)
+                .one(database.db.as_ref())
+                .await
+                .expect("read settings")
+                .expect("settings row")
+        };
+        let before = row().await;
         let refused = service
             .update_shield_settings(crate::UpdateShieldSettingsRequest {
                 share_observations: Some(true),
@@ -6294,6 +6327,9 @@ mod tests {
             Err(ConfigServiceError::InvalidConfiguration { ref details })
                 if details.contains("backoff_multiplier")
         ));
+        let after = row().await;
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(after.data, before.data);
 
         let mut rewrite = stale_bulk_document;
         rewrite.shield.share_observations = true;
