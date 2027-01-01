@@ -439,6 +439,25 @@ test('the terminal command carries the database the form would set up', () => {
   ).toBe(`temps plugin add --image ${IMAGE} --database-service 4`)
 })
 
+test('the command for a service that exists deploys to it and creates nothing', () => {
+  // A name, a port and a database are set when a service is created: the
+  // command refuses them for one that exists, and to create it again.
+  expect(
+    pluginImageCommand(IMAGE, {
+      project: 7,
+      name: 'audit',
+      port: 9000,
+      database: { kind: 'new', engine: 'postgres' },
+    })
+  ).toBe(`temps plugin add --image ${IMAGE} --project 7`)
+  expect(
+    pluginImageCommand(IMAGE, {
+      project: 7,
+      database: { kind: 'existing', serviceId: 4, name: 'main-cluster' },
+    })
+  ).toBe(`temps plugin add --image ${IMAGE} --project 7`)
+})
+
 test('the first step says what it sets up for the plugin data', () => {
   const first = (database?: PluginImageValues['database']) =>
     pluginImageSteps(database)[0].label

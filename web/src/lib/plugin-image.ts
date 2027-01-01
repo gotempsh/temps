@@ -101,13 +101,25 @@ function databaseInWords(database: PluginDatabase, serviceName: string) {
  * name, a port or a database that the command would not choose on its own
  * is passed to it, so it adds the plugin a form with these choices would. A
  * choice that is not a valid one yet is left out.
+ *
+ * A service that was created already is named by its id, and nothing else
+ * is passed: a name, a port and a database are set when a service is
+ * created, and the command refuses to create one that exists.
  */
 export function pluginImageCommand(
   image?: string,
-  choices: { name?: string; port?: number; database?: PluginDatabase } = {}
+  choices: {
+    name?: string
+    port?: number
+    database?: PluginDatabase
+    /** The id of the service the image is deployed to, once it exists. */
+    project?: number
+  } = {}
 ): string {
   const named = image?.trim()
   const command = [`temps plugin add --image ${named ? named : '<image>'}`]
+  if (choices.project !== undefined)
+    return [...command, `--project ${choices.project}`].join(' ')
   const name = choices.name?.trim() ?? ''
   if (
     name.length <= PLUGIN_SERVICE_NAME_MAX &&

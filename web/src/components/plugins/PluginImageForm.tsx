@@ -184,8 +184,13 @@ export function PluginImageForm({
   const database =
     made ?? chosenDatabase(databaseChoice, existingService, linkable)
   // What the form would do, for a terminal: the same service name, port and
-  // database.
-  const command = pluginImageCommand(image, { name, port, database })
+  // database, or, once the service exists, the image deployed to it.
+  const command = pluginImageCommand(
+    image,
+    created?.projectId !== undefined
+      ? { project: created.projectId }
+      : { name, port, database }
+  )
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
   // Said while it is true: once a service is chosen, or listed again, what

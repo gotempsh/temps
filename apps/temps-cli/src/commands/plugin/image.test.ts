@@ -1062,9 +1062,14 @@ describe("a database for the plugin's data", () => {
         );
         expect(error.message).toMatch(reason);
         expect(error.message).not.toContain("neither was its database");
-        // Where to look, and how to go on without making a second service.
+        // Where to look so that it is found: the list shows ten services
+        // unless asked for more, and one never deployed is the last.
         expect(error.message).toContain(
-          "temps projects list and temps services list",
+          "look for the service with temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2) and for the database with temps services list",
+        );
+        // A database is not a leftover while its service is there.
+        expect(error.message).toContain(
+          "reports-db is linked to it and stays. Only when the service is not there is reports-db left over, and has to be deleted first.",
         );
         // By its id from the list: a name may not be the slug it was
         // given, and a name of digits is the id of another service.
@@ -1116,7 +1121,9 @@ describe("a database for the plugin's data", () => {
       expect(error.message).toContain(
         "Whether the service reports was created is not known",
       );
+      expect(error.message).toContain("temps projects list --per-page 100");
       expect(error.message).not.toContain("temps services list");
+      expect(error.message).not.toContain("left over");
       expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
     } finally {
       plain.restore();

@@ -548,9 +548,12 @@ test('the name of the service that was created is that service again, with its d
   expect(
     view.getByText(/The service was created with this choice/)
   ).toBeTruthy()
+  // The command for a terminal goes on with the service too: the one that
+  // creates it with its database would stop at a service that exists.
   expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --database postgres`)
+    view.getByText(`temps plugin add --image ${IMAGE} --project 7`)
   ).toBeTruthy()
+  expect(view.queryByText(/--database postgres/)).toBeNull()
   const before = deployments()
   fireEvent.click(view.getByRole('button', { name: 'Try again' }))
   await waitFor(() => expect(deployments()).toBe(before + 1))
@@ -622,9 +625,11 @@ test('a service that has its database is tried again without the services being 
   expect((cluster as HTMLButtonElement).dataset.state).toBe('checked')
   expect((cluster as HTMLButtonElement).disabled).toBe(true)
   expect(view.queryByText('The services could not be listed.')).toBeNull()
+  // Linking is done with the service: the command only deploys to it.
   expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --database-service 4`)
+    view.getByText(`temps plugin add --image ${IMAGE} --project 7`)
   ).toBeTruthy()
+  expect(view.queryByText(/--database-service/)).toBeNull()
 
   fireEvent.click(view.getByRole('button', { name: 'Try again' }))
   await waitFor(() => expect(adds()).toBe(2))

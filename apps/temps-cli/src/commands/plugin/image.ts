@@ -427,10 +427,12 @@ async function service(
       throw new PluginCommandError(
         `The service ${name} could not be created${kept ? `, and neither was its database ${kept}` : ""}: ${reason}`,
       );
-    // The service is named by its id from the list: the name asked for may
-    // not be its slug, and a name of digits is another service's id.
+    // Where to look is said so that it is found: the list shows ten
+    // services unless asked for more, with one never deployed last, and the
+    // name asked for may not be the slug the service was given. A database
+    // is a leftover only without its service: with it, it is linked.
     throw new PluginCommandError(
-      `Whether the service ${name}${kept ? ` and its database ${kept} were` : " was"} created is not known: ${reason}. Look with temps projects list${kept ? " and temps services list" : ""} before running this again. If the service is there, continue with --project <its id in that list>${kept ? `; a database left without its service has to be deleted first` : ""}.`,
+      `Whether the service ${name}${kept ? ` and its database ${kept} were` : " was"} created is not known: ${reason}. Before running this again, look for the service with temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2)${kept ? " and for the database with temps services list" : ""}. If the service is there, continue with --project <its id in that list>${kept ? `: ${kept} is linked to it and stays. Only when the service is not there is ${kept} left over, and has to be deleted first` : ""}.`,
       EXIT_OUTCOME_UNKNOWN,
     );
   }
