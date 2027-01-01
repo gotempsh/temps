@@ -177,7 +177,12 @@ fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
         && !domain.is_empty()
         && domain.split('.').all(|label| {
             !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
+        })
+        // No top-level domain is a number: this is an IP address.
+        && !domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.chars().all(|c| c.is_ascii_digit()));
     (is_bare_dns_name && !is_loopback && !names_inside_address(&domain)).then_some(domain)
 }
 
@@ -265,6 +270,7 @@ mod tests {
             "10.0.0.4.sslip.io",
             "",
             "no-dot",
+            "203.0.113.5",
             "bad host.example.com",
             "https://apps.example.com",
         ] {

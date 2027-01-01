@@ -197,6 +197,7 @@ mod tests {
             r#"{"domain":"Apps.Example.com"}"#,
             r#"{"domain":"https://apps.example.com"}"#,
             r#"{"domain":"192-168-1-20.sslip.io"}"#,
+            r#"{"domain":"203.0.113.5"}"#,
             r#"{"domain":""}"#,
         ] {
             let file = format!(r#"{{"app_domain":{domain}}}"#);

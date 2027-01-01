@@ -1053,8 +1053,8 @@ impl ServeCommand {
 
         // ADR-045 Amendment 4: before the route table and the proxy, which
         // read the preview domain and the certificate zone once. A successor
-        // writes nothing until it is released (ADR-130), and finds the domain
-        // already applied by the process it takes over from.
+        // writes nothing until it is released (ADR-130), so its console does
+        // this, before it consumes the file.
         if !handoff_gates.is_successor() {
             let config_service = temps_config::ConfigService::new(serve_config.clone(), db.clone());
             let bootstrap_file = serve_config

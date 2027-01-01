@@ -891,7 +891,8 @@ setting before seeing it run.
 5. It is applied **before** the route table and the proxy are built, because
    both read the domain once. So apps that were already deployed answer under
    the new names from the first request. A process taking over from a running
-   one leaves it to the next full start.
+   one saves it just before the console deletes the file, and serves under it
+   from the next restart.
 6. A refused or failed domain is logged with the remedy and never stops the
    start. The write is audited as `CLOUD_APP_DOMAIN_SUPPLIED`, and Settings
    says when the saved value is Cloud's.
