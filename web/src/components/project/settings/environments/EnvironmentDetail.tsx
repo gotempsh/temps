@@ -33,6 +33,7 @@ import { EnvironmentEgressCard } from './EnvironmentEgressCard'
 import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentPostgresLoginCard } from './EnvironmentPostgresLoginCard'
+import { EnvironmentPublicPortsCard } from './EnvironmentPublicPortsCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
 import { InternalAccessCard } from '../InternalAccessCard'
@@ -349,6 +350,12 @@ export function EnvironmentDetail({
         key={`ingress:${environment.id}`}
         projectId={project.id}
         environmentId={environment.id}
+      />
+
+      <EnvironmentPublicPortsCard
+        key={`public-ports:${environment.id}`}
+        project={project}
+        environment={environment}
       />
 
       <CredentialDeliveryCard

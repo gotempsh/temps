@@ -52,6 +52,8 @@ import {
 } from '@/lib/node-transport'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
 import { HostPolicyCard } from '@/components/nodes/HostPolicyCard'
+import { NodePublicPortsCard } from '@/components/nodes/NodePublicPortsCard'
+import { PublicPortPoolsCard } from '@/components/nodes/PublicPortPoolsCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
@@ -1791,6 +1793,9 @@ function NodeDetail({
           {node.role === 'worker' && <WorkerIngressCard node={node} />}
           {node.role === 'worker' && <EdgeCacheCard node={node} />}
           {(node.role === 'worker' || node.role === 'control-plane') && (
+            <NodePublicPortsCard key={`public-ports-${node.id}`} node={node} />
+          )}
+          {(node.role === 'worker' || node.role === 'control-plane') && (
             <NodeNetworkPolicySettings
               key={`policy-${node.id}`}
               nodeId={node.id}
@@ -2179,6 +2184,8 @@ export function NodesPage() {
         </Card>
 
         <HostPolicyCard />
+
+        <PublicPortPoolsCard />
 
         <div id="node-transport" className="scroll-mt-20">
           <NodeTransportCard />

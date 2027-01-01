@@ -521,6 +521,21 @@ export const PROJECT_SETTINGS_INDEX: readonly ProjectSettingEntry[] = [
     keywords: ['subdomain', 'url', 'hostname'],
   },
   {
+    anchor: settingAnchor('environment-public-ports'),
+    title: 'Public ports',
+    page: ENVIRONMENT,
+    query: ENVIRONMENT_SETTINGS,
+    keywords: [
+      'port',
+      'public port',
+      'tcp',
+      'udp',
+      'game server',
+      'mqtt',
+      'expose',
+    ],
+  },
+  {
     anchor: settingAnchor('environment-volumes'),
     title: 'Volumes',
     page: ENVIRONMENT,
