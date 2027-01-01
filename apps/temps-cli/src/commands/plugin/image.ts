@@ -153,6 +153,9 @@ export function databaseOption(
   return { kind: "new", engine: engine as DatabaseEngine };
 }
 
+/** The largest id the server gives a service: its ids are 32-bit. */
+const MAX_SERVICE_ID = 2 ** 31 - 1;
+
 /** A managed service as it is looked up, or why it was not found. */
 type Lookup =
   | { found: { id: number; name: string; service_type: string } }
@@ -183,12 +186,15 @@ async function namedService(
 ): Promise<{ id: number; name: string; service_type: string }> {
   const bySlug = () =>
     getServiceBySlug({ client, path: { slug: service } }).then(looked);
-  const lookups = /^\d+$/.test(service)
-    ? await Promise.all([
-        getService({ client, path: { id: Number(service) } }).then(looked),
-        bySlug(),
-      ])
-    : [await bySlug()];
+  // An id the server cannot have is refused as a bad request, which is not
+  // a word about the slug: such a number is only a slug.
+  const lookups =
+    /^\d+$/.test(service) && Number(service) <= MAX_SERVICE_ID
+      ? await Promise.all([
+          getService({ client, path: { id: Number(service) } }).then(looked),
+          bySlug(),
+        ])
+      : [await bySlug()];
   const failed = lookups.find((lookup) => !lookup.found && !lookup.missing);
   if (failed && !failed.found)
     throw new PluginCommandError(
@@ -399,9 +405,19 @@ async function service(
         : {}),
     },
   });
-  if (created.error || !created.data) {
-    const reason = getErrorMessage(created.error);
-    const made = database.kind === "new" ? pluginDatabaseName(name) : undefined;
+  // A reply that does not say what was made is no word that it was: the
+  // id, the name and the slug are what every later step goes by.
+  const made = created.data as Partial<Service> | undefined;
+  if (
+    created.error ||
+    typeof made?.id !== "number" ||
+    typeof made.name !== "string" ||
+    typeof made.slug !== "string"
+  ) {
+    const reason = created.error
+      ? getErrorMessage(created.error)
+      : "the server's reply does not say what it created";
+    const kept = database.kind === "new" ? pluginDatabaseName(name) : undefined;
     const status = created.response?.status;
     // Only a refusal is the server's word that it made nothing. Without an
     // answer, or with a failure of its own, it may have made the service,
@@ -409,14 +425,19 @@ async function service(
     // and a failed clean-up names what it left behind.
     if (status !== undefined && status >= 400 && status < 500)
       throw new PluginCommandError(
-        `The service ${name} could not be created${made ? `, and neither was its database ${made}` : ""}: ${reason}`,
+        `The service ${name} could not be created${kept ? `, and neither was its database ${kept}` : ""}: ${reason}`,
       );
+    // The service is named by its id from the list: the name asked for may
+    // not be its slug, and a name of digits is another service's id.
     throw new PluginCommandError(
-      `Whether the service ${name}${made ? ` and its database ${made} were` : " was"} created is not known: ${reason}. Look with temps projects list${made ? " and temps services list" : ""} before running this again. If the service is there, continue with --project ${name}${made ? `; a database left without its service has to be deleted first` : ""}.`,
+      `Whether the service ${name}${kept ? ` and its database ${kept} were` : " was"} created is not known: ${reason}. Look with temps projects list${kept ? " and temps services list" : ""} before running this again. If the service is there, continue with --project <its id in that list>${kept ? `; a database left without its service has to be deleted first` : ""}.`,
       EXIT_OUTCOME_UNKNOWN,
     );
   }
-  return { found: created.data, created: true };
+  return {
+    found: { id: made.id, name: made.name, slug: made.slug },
+    created: true,
+  };
 }
 
 async function environmentOf(

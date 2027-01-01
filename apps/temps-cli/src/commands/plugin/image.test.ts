@@ -247,6 +247,14 @@ function server(fake: Fake) {
     const service = /^\/external-services\/(by-slug\/)?([^/]+)$/.exec(path);
     if (request.method === "GET" && service && fake.lookupAnswer)
       return fake.lookupAnswer();
+    // As the server: a number that is no 32-bit id is a bad request.
+    if (
+      request.method === "GET" &&
+      service &&
+      !service[1] &&
+      Number(service[2]) > 2 ** 31 - 1
+    )
+      return problem(400, "Invalid service id");
     if (request.method === "GET" && service) {
       const found = (fake.services ?? []).find((entry) =>
         service[1]
@@ -934,6 +942,29 @@ describe("a database for the plugin's data", () => {
     } finally {
       alone.restore();
     }
+    // A number no service can have as its id is only a slug: it is not
+    // asked for as an id, which the server refuses as a bad request.
+    const large = server({
+      services: [
+        {
+          id: 9,
+          name: "archive",
+          slug: "20270101001",
+          service_type: "postgres",
+        },
+      ],
+    });
+    try {
+      await run(["--image", IMAGE, "--database-service", "20270101001"]);
+      expect(created(large)).toMatchObject({ storage_service_ids: [9] });
+      expect(
+        large.requests
+          .filter(({ path }) => path.startsWith("/external-services/"))
+          .map(({ path }) => path),
+      ).toEqual(["/external-services/by-slug/20270101001"]);
+    } finally {
+      large.restore();
+    }
     // And a service whose slug is its own id is one service, not two.
     const same = server({
       services: [{ id: 4, name: "four", slug: "4", service_type: "redis" }],
@@ -1035,8 +1066,42 @@ describe("a database for the plugin's data", () => {
         expect(error.message).toContain(
           "temps projects list and temps services list",
         );
-        expect(error.message).toContain("--project reports");
+        // By its id from the list: a name may not be the slug it was
+        // given, and a name of digits is the id of another service.
+        expect(error.message).toContain(
+          "continue with --project <its id in that list>",
+        );
+        expect(error.message).not.toContain("--project reports");
         expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
+      } finally {
+        api.restore();
+      }
+    }
+
+    // A reply that says nothing of what was made is not taken for a
+    // service: nothing is deployed to what it does not name.
+    for (const empty of [
+      () => Response.json({}),
+      () =>
+        new Response("", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    ]) {
+      const api = server({ createAnswer: empty });
+      try {
+        const error = (await run([
+          "--image",
+          IMAGE,
+          "--database",
+          "postgres",
+        ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
+        expect(error).toBeInstanceOf(PluginCommandError);
+        expect(error.message).toContain(
+          "Whether the service reports and its database reports-db were created is not known: the server's reply does not say what it created.",
+        );
+        expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
+        expect(api.posts()).toEqual(["/projects"]);
       } finally {
         api.restore();
       }
