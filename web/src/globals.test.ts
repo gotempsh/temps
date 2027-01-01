@@ -32,17 +32,20 @@ const importsOf = (source: string) =>
     ),
   ].map((match) => match[1])
 
-/** Stylesheets written in this repository: the console's and its packages'. */
-const authoredStylesheets = (dir: string): string[] =>
+/** Files written in this repository under `dir` whose name matches. */
+const authoredFiles = (dir: string, name: RegExp): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const file = path.join(dir, entry.name)
     if (entry.isDirectory()) {
       return ['node_modules', 'dist'].includes(entry.name)
         ? []
-        : authoredStylesheets(file)
+        : authoredFiles(file, name)
     }
-    return entry.name.endsWith('.css') ? [file] : []
+    return name.test(entry.name) ? [file] : []
   })
+
+/** Stylesheets written in this repository: the console's and its packages'. */
+const authoredStylesheets = (dir: string) => authoredFiles(dir, /\.css$/)
 
 /** `globals.css` and every local stylesheet it pulls in, as the bundler sees them. */
 const consoleStylesheets = (
@@ -151,4 +154,25 @@ test('font files keep their licence next to them', () => {
     expect(existsSync(licence)).toBe(true)
     expect(readFileSync(licence, 'utf8')).toContain('SIL Open Font License')
   }
+})
+
+// Everything under public/ and every bundled asset is embedded in the binary
+// as it is. Twenty megabytes of fonts no stylesheet named once shipped there.
+test('no font file ships that no stylesheet declares', () => {
+  const declared = new Set(
+    fontFaces().flatMap((face) =>
+      face.sources.map((source) =>
+        path.resolve(path.dirname(face.file), source)
+      )
+    )
+  )
+  const shipped = ['public', 'src'].flatMap((dir) =>
+    authoredFiles(path.join(webRoot, dir), /\.(?:ttf|otf|eot|woff2?)$/i)
+  )
+  expect(shipped.length).toBeGreaterThan(0)
+  expect(
+    shipped
+      .filter((file) => !declared.has(file))
+      .map((file) => path.relative(webRoot, file))
+  ).toEqual([])
 })
