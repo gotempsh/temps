@@ -13885,6 +13885,7 @@ dependencies = [
  "temps-database",
  "temps-entities",
  "temps-shield",
+ "temps-teams",
  "temps-test-utils",
  "temps-workload-ingress",
  "thiserror 2.0.21",

@@ -2051,7 +2051,7 @@ impl EnvironmentService {
         project_id_p: i32,
         env_id: i32,
         domain_id: i32,
-    ) -> Result<(), EnvironmentError> {
+    ) -> Result<environment_domains::Model, EnvironmentError> {
         let environment = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id_p))
             .filter(environments::Column::Id.eq(env_id))
@@ -2065,12 +2065,12 @@ impl EnvironmentService {
                 .one(self.db.as_ref())
                 .await?;
 
-            if let Some(_domain) = domain_to_delete {
+            if let Some(domain) = domain_to_delete {
                 environment_domains::Entity::delete_by_id(domain_id)
                     .exec(self.db.as_ref())
                     .await?;
 
-                return Ok(());
+                return Ok(domain);
             }
         }
 

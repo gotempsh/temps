@@ -157,7 +157,16 @@ export const OPERATION_GROUPS: OperationGroup[] = [
         value: 'DEPLOYMENT_CONFIG_UPDATED',
         label: 'Deployment config updated',
       },
+      { value: 'ENVIRONMENT_CREATED', label: 'Environment created' },
       { value: 'ENVIRONMENT_DELETED', label: 'Environment deleted' },
+      {
+        value: 'ENVIRONMENT_DOMAIN_ADDED',
+        label: 'Environment domain added',
+      },
+      {
+        value: 'ENVIRONMENT_DOMAIN_DELETED',
+        label: 'Environment domain removed',
+      },
       {
         value: 'PREVIEW_ENVIRONMENT_RETIRED',
         label: 'Preview environment retired',

@@ -217,6 +217,75 @@ impl AuditOperation for EnvironmentSubdomainUpdatedAudit {
     }
 }
 
+/// An environment added to a project, or a deleted one brought back under its
+/// name: either way a branch whose pushes now deploy.
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentCreatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub environment_name: String,
+    pub environment_slug: String,
+    pub branch: Option<String>,
+}
+
+impl AuditOperation for EnvironmentCreatedAudit {
+    fn operation_type(&self) -> String {
+        "ENVIRONMENT_CREATED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// A public hostname attached to, or removed from, an environment.
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentDomainChangedAudit {
+    pub context: AuditContext,
+    /// `ENVIRONMENT_DOMAIN_ADDED` or `ENVIRONMENT_DOMAIN_DELETED`.
+    #[serde(skip)]
+    pub operation: &'static str,
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub domain_id: i32,
+    pub domain: String,
+}
+
+impl AuditOperation for EnvironmentDomainChangedAudit {
+    fn operation_type(&self) -> String {
+        self.operation.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvironmentDeletedAudit {
     pub context: AuditContext,

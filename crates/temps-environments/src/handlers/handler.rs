@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::audit::{
-    EnvironmentDeletedAudit, EnvironmentSettingsUpdatedAudit, EnvironmentSettingsUpdatedFields,
+    EnvironmentCreatedAudit, EnvironmentDeletedAudit, EnvironmentDomainChangedAudit,
+    EnvironmentSettingsUpdatedAudit, EnvironmentSettingsUpdatedFields,
     EnvironmentSleepStateChangedAudit, EnvironmentSubdomainUpdatedAudit,
     EnvironmentVariableDeletedAudit, EnvironmentVariablePromotedToSecretAudit,
     EnvironmentVariableSecretSuggestionDismissedAudit, EnvironmentVariableValueRevealedAudit,
@@ -388,11 +389,16 @@ pub async fn add_environment_domain(
     State(state): State<Arc<AppState>>,
     Path((project_id, env_id)): Path<(i32, i32)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<AddEnvironmentDomainRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     // ADR 045: attaching a public hostname to a granted project's environment
     // is one of the two controls (with `password`/`security`, gated on
     // update_environment_settings) on whether the platform proxy serves this
@@ -410,6 +416,15 @@ pub async fn add_environment_domain(
         .add_environment_domain(project_id, env_id, request.domain)
         .await
         .map_err(Problem::from)?;
+    record_domain_change(
+        &state,
+        &auth,
+        metadata,
+        "ENVIRONMENT_DOMAIN_ADDED",
+        project_id,
+        &domain,
+    )
+    .await;
 
     let url = state
         .environment_service
@@ -448,12 +463,17 @@ pub async fn delete_environment_domain(
     State(state): State<Arc<AppState>>,
     Path((project_id, env_id, domain_id)): Path<(i32, i32, i32)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsDelete);
+    project_permission_guard!(
+        auth,
+        EnvironmentsDelete,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
-    state
+    let domain = state
         .environment_service
         .delete_environment_domain(project_id, env_id, domain_id)
         .await
@@ -461,8 +481,46 @@ pub async fn delete_environment_domain(
             error!("Error deleting environment domain: {:?}", e);
             Problem::from(e)
         })?;
+    record_domain_change(
+        &state,
+        &auth,
+        metadata,
+        "ENVIRONMENT_DOMAIN_DELETED",
+        project_id,
+        &domain,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Audit failures are logged and never fail the change that already committed.
+async fn record_domain_change(
+    state: &AppState,
+    auth: &temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    operation: &'static str,
+    project_id: i32,
+    domain: &temps_entities::environment_domains::Model,
+) {
+    let audit = EnvironmentDomainChangedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address),
+            user_agent: metadata.user_agent,
+        },
+        operation,
+        project_id,
+        environment_id: domain.environment_id,
+        domain_id: domain.id,
+        domain: domain.domain.clone(),
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            "Failed to create audit log for {operation} on domain {} of environment {}: {e}",
+            domain.id, domain.environment_id
+        );
+    }
 }
 
 /// Get environment variables for a project, optionally filtered by environment
@@ -1892,9 +1950,13 @@ pub async fn update_environment_subdomain(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<UpdateEnvironmentSubdomainRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     // ADR 045: the same public-reachability control as add_environment_domain.
     require_granted_project_write_authority(
         &state.environment_service,
@@ -2008,9 +2070,13 @@ pub async fn wake_environment(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
     // Cooldown: reject if last state change was less than 30 seconds ago
     let environment = state
@@ -2167,9 +2233,13 @@ pub async fn sleep_environment(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
     // Cooldown: reject if last state change was less than 30 seconds ago
     let environment = state
@@ -2317,9 +2387,13 @@ pub async fn delete_environment(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<temps_core::RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsDelete);
+    project_permission_guard!(
+        auth,
+        EnvironmentsDelete,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
     require_environment_deletion_authorization(
         state.sensitive_action_authorizer.as_ref(),
@@ -2486,6 +2560,25 @@ pub async fn create_environment(
         .environment_service
         .create_new_environment_checked(project_id, request.name, request.branch, None, restore)
         .await?;
+
+    let audit = EnvironmentCreatedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        project_id,
+        environment_id: environment.id,
+        environment_name: environment.name.clone(),
+        environment_slug: environment.slug.clone(),
+        branch: environment.branch.clone(),
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            "Failed to create audit log for the creation of environment {} in project {project_id}: {e}",
+            environment.id
+        );
+    }
 
     let main_url = state
         .environment_service
@@ -2665,9 +2758,13 @@ pub async fn create_project_secret(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CreateProjectSecretRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsCreate);
+    project_permission_guard!(
+        auth,
+        EnvironmentsCreate,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     require_granted_project_write_authority(
         &state.environment_service,
         &auth,
@@ -2782,9 +2879,13 @@ pub async fn update_project_secret(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<UpdateProjectSecretRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     require_granted_project_write_authority(
         &state.environment_service,
         &auth,
@@ -2861,9 +2962,13 @@ pub async fn delete_project_secret(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsDelete);
+    project_permission_guard!(
+        auth,
+        EnvironmentsDelete,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     // ADR 045: kept symmetric with create/update for the same reason as
     // `delete_environment_variable` -- a non-admin silently degrading a
     // granted project's infrastructure service by deleting the secret it
@@ -4582,6 +4687,10 @@ mod tests {
 
     /// `GET /projects/{project_id}/env-vars/values`, through the router.
     mod bulk_reveal_route;
+
+    /// Who may change environments, their domains and a project's secrets, and
+    /// what those changes leave in the audit log, through the router.
+    mod environment_write_roles;
 
     /// #2463: `PUT /projects/{project_id}/environments/{env_id}/settings`
     /// with `container_exec_enabled`, through the router. Nothing could turn
