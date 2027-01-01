@@ -193,8 +193,10 @@ pub(super) async fn require_requester_container_exec(
             ))
             .build()
     };
+    // Not a remembered answer: asking for the change put their role then in the
+    // cache, and a demotion made on another server does not clear it here.
     let allowed = match checker
-        .effective_project_permissions(user_id, project_id)
+        .current_project_permissions(user_id, project_id)
         .await
         .map_err(unavailable)?
     {

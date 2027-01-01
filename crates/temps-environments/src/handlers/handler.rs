@@ -4599,6 +4599,10 @@ mod tests {
     /// `GET /projects/{project_id}/env-vars/values`, through the router.
     mod bulk_reveal_route;
 
+    /// A held save of the container exec setting, and a requester whose role
+    /// another server lowered while it waited.
+    mod container_exec_replay;
+
     /// #2463: `PUT /projects/{project_id}/environments/{env_id}/settings`
     /// with `container_exec_enabled`, through the router. Nothing could turn
     /// container exec on, so the terminal refused every request; switching it
@@ -4616,7 +4620,7 @@ mod tests {
         use temps_test_utils::TestDatabase;
         use tower::ServiceExt;
 
-        async fn put_settings(
+        pub(super) async fn put_settings(
             app: axum::Router,
             project_id: i32,
             env_id: i32,
@@ -4659,7 +4663,7 @@ mod tests {
             (status, headers, body)
         }
 
-        async fn insert_environment(test_db: &TestDatabase, project_id: i32) -> i32 {
+        pub(super) async fn insert_environment(test_db: &TestDatabase, project_id: i32) -> i32 {
             environments::ActiveModel {
                 project_id: Set(project_id),
                 name: Set("production".to_string()),
@@ -4677,7 +4681,7 @@ mod tests {
             .id
         }
 
-        async fn stored_exec_setting(test_db: &TestDatabase, env_id: i32) -> bool {
+        pub(super) async fn stored_exec_setting(test_db: &TestDatabase, env_id: i32) -> bool {
             environments::Entity::find_by_id(env_id)
                 .one(test_db.connection())
                 .await
