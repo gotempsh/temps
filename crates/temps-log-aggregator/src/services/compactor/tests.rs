@@ -1915,7 +1915,7 @@ impl LineIndexSink for PurgeAllSink {
         _segments: &[Arc<Vec<LogLine>>],
     ) -> Result<IndexOutcome, LogAggregatorError> {
         self.manifests
-            .purge_project(7, Utc::now() + chrono::Duration::days(1))
+            .purge(7, Utc::now() + chrono::Duration::days(1))
             .await?;
         Ok(IndexOutcome::Indexed)
     }

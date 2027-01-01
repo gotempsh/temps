@@ -13,13 +13,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use tracing::{debug, error, info};
 
-use uuid::Uuid;
-
 use crate::error::LogAggregatorError;
 use crate::index::{LineIndexSink, NoLineIndex};
 use crate::services::{ChunkWriterService, LogMetadataService};
 use crate::store::manifest::ManifestRepo;
-use crate::types::{ChunkMeta, RetentionConfig};
+use crate::types::RetentionConfig;
 
 /// Result of a retention cleanup run
 #[derive(Debug, Clone)]
@@ -86,64 +84,63 @@ impl RetentionService {
         }
     }
 
-    /// Tombstone manifests; objects are removed by the compactor's GC once
-    /// the tombstone is older than [`crate::services::compactor::GC_GRACE`],
-    /// so an in-flight reader is never pulled out from under (ADR-046 §8a.3).
-    async fn tombstone(&self, chunks: &[ChunkMeta]) -> (u64, u64, u64) {
-        if chunks.is_empty() {
-            return (0, 0, 0);
-        }
-        let ids: Vec<Uuid> = chunks.iter().map(|c| c.id).collect();
-        let bytes: u64 = chunks.iter().map(|c| c.compressed_size_bytes as u64).sum();
-        match self.manifests.mark_deleted_returning_seqs(&ids).await {
-            Ok(mut seqs) => {
-                let n = seqs.len() as u64;
-                // A merge of these chunks that has not replaced them yet
-                // holds their lines too. If this fails, the next compaction
-                // pass finds its sources gone and withdraws it.
-                match self.manifests.withdraw_merges_of(&ids).await {
-                    Ok(merges) => seqs.extend(merges),
-                    Err(e) => {
-                        error!(error = %e, chunks = ids.len(), "could not withdraw unfinished merges of expired log chunks; the next compaction will")
-                    }
-                }
-                debug!(tombstoned = n, "Tombstoned expired log chunks");
-                // Durably queued before the immediate attempt (ADR-047 §8a):
-                // a failure here must not leave expired rows queryable in
-                // the index for the rest of its retention window —
-                // `ForgetSweeper` retries whatever this attempt could not
-                // confirm.
-                if let Err(e) = self.manifests.enqueue_forget(&seqs).await {
-                    error!(error = %e, chunks = seqs.len(), "could not durably queue expired chunks for line index forget");
-                }
-                let attempted_from = self.manifests.forget_clock().await;
-                match self.line_index.forget_chunks(&seqs).await {
-                    Ok(()) => {
-                        let resolved = match attempted_from {
-                            Ok(at) => self.manifests.resolve_forgets(&seqs, at).await,
-                            Err(e) => Err(e),
-                        };
-                        if let Err(e) = resolved {
-                            error!(error = %e, chunks = seqs.len(), "line index forget succeeded but the backlog entry could not be cleared");
-                        }
-                    }
-                    Err(e) => {
-                        error!(error = %e, chunks = seqs.len(), "line index forget after retention failed; queued for the forget sweeper to retry");
-                        if let Err(record_err) = self
-                            .manifests
-                            .record_forget_failure(&seqs, &e.to_string())
-                            .await
-                        {
-                            error!(error = %record_err, chunks = seqs.len(), "could not record the failed forget attempt");
-                        }
-                    }
-                }
-                (n, ids.len() as u64 - n.min(ids.len() as u64), bytes)
-            }
+    /// Delete the logs of `project_id` that ended before `before`
+    /// ([`ManifestRepo::purge`]). Manifests are tombstoned; objects are removed
+    /// by the compactor's GC once the tombstone is older than
+    /// [`crate::services::compactor::GC_GRACE`], so an in-flight reader is
+    /// never pulled out from under (ADR-046 §8a.3). `expected` chunks were
+    /// found to delete; if the deletion fails, none of them is, and all of
+    /// them are reported failed.
+    async fn purge(
+        &self,
+        project_id: i32,
+        before: DateTime<Utc>,
+        expected: usize,
+    ) -> RetentionResult {
+        let purged = match self.manifests.purge(project_id, before).await {
+            Ok(purged) => purged,
             Err(e) => {
-                error!(error = %e, count = ids.len(), "Failed to tombstone expired log chunks");
-                (0, ids.len() as u64, 0)
+                error!(project_id, error = %e, count = expected, "Failed to tombstone expired log chunks");
+                return RetentionResult {
+                    chunks_deleted: 0,
+                    // Nothing was deleted, even when nothing was found to be.
+                    chunks_failed: expected.max(1) as u64,
+                    bytes_reclaimed: 0,
+                };
             }
+        };
+        debug!(tombstoned = purged.chunks, "Tombstoned expired log chunks");
+        if !purged.seqs.is_empty() {
+            // Queued durably with the tombstones: what this attempt cannot
+            // confirm, `ForgetSweeper` retries (ADR-047 §8a).
+            let seqs = &purged.seqs;
+            let attempted_from = self.manifests.forget_clock().await;
+            match self.line_index.forget_chunks(seqs).await {
+                Ok(()) => {
+                    let resolved = match attempted_from {
+                        Ok(at) => self.manifests.resolve_forgets(seqs, at).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = resolved {
+                        error!(error = %e, chunks = seqs.len(), "line index forget succeeded but the backlog entry could not be cleared");
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, chunks = seqs.len(), "line index forget after retention failed; queued for the forget sweeper to retry");
+                    if let Err(record_err) = self
+                        .manifests
+                        .record_forget_failure(seqs, &e.to_string())
+                        .await
+                    {
+                        error!(error = %record_err, chunks = seqs.len(), "could not record the failed forget attempt");
+                    }
+                }
+            }
+        }
+        RetentionResult {
+            chunks_deleted: purged.chunks,
+            chunks_failed: 0,
+            bytes_reclaimed: purged.bytes,
         }
     }
 
@@ -179,22 +176,17 @@ impl RetentionService {
             "Starting retention cleanup"
         );
 
-        self.manifests.record_purge(project_id, cutoff).await?;
-        let (deleted, failed, bytes) = self.tombstone(&expired_chunks).await;
+        let result = self.purge(project_id, cutoff, expired_chunks.len()).await;
 
         info!(
             project_id = %project_id,
-            deleted = deleted,
-            failed = failed,
-            bytes_reclaimed = bytes,
+            deleted = result.chunks_deleted,
+            failed = result.chunks_failed,
+            bytes_reclaimed = result.bytes_reclaimed,
             "Retention cleanup completed"
         );
 
-        Ok(RetentionResult {
-            chunks_deleted: deleted,
-            chunks_failed: failed,
-            bytes_reclaimed: bytes,
-        })
+        Ok(result)
     }
 
     /// Manual purge: delete all log data for a project before a given timestamp.
@@ -229,28 +221,23 @@ impl RetentionService {
             .find_expired_chunks(project_id, before)
             .await?;
 
-        // Recorded even when no chunk matched: the store may hold an object
-        // with these lines that no manifest names.
-        self.manifests.record_purge(project_id, before).await?;
-        let (deleted, failed, bytes) = self.tombstone(&chunks).await;
+        // Even when no chunk matched: the store may hold an object with these
+        // lines that no manifest names, which the recorded cutoff keeps out.
+        let result = self.purge(project_id, before, chunks.len()).await;
 
         if let Some(guard) = project_purge_guard.as_mut() {
-            **guard = next_purge_cutoff(**guard, before, failed);
+            **guard = next_purge_cutoff(**guard, before, result.chunks_failed);
         }
 
         info!(
             project_id = %project_id,
-            deleted = deleted,
-            failed = failed,
-            bytes_reclaimed = bytes,
+            deleted = result.chunks_deleted,
+            failed = result.chunks_failed,
+            bytes_reclaimed = result.bytes_reclaimed,
             "Manual purge completed"
         );
 
-        Ok(RetentionResult {
-            chunks_deleted: deleted,
-            chunks_failed: failed,
-            bytes_reclaimed: bytes,
-        })
+        Ok(result)
     }
 }
 

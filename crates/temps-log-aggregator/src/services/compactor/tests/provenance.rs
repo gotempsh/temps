@@ -542,18 +542,18 @@ async fn a_purge_withdraws_only_the_unfinished_merges_of_what_it_deletes() {
     forgotten.sort_unstable();
     assert_eq!(told, [format!("forget {forgotten:?}")]);
 
-    // The same from the purge a project's logs are deleted with.
-    let (lines, seqs) = fx
+    // The next chunk's purge withdraws the other.
+    let purged = fx
         .manifests
-        .purge_project(
+        .purge(
             7,
             fx.sources[2].labels.ended_at + chrono::Duration::milliseconds(1),
         )
         .await
         .unwrap();
-    assert_eq!(lines, 50);
+    assert_eq!((purged.chunks, purged.lines), (1, 50));
     assert_eq!(
-        seqs.iter().copied().collect::<HashSet<_>>(),
+        purged.seqs.iter().copied().collect::<HashSet<_>>(),
         HashSet::from([fx.sources[2].seq, later.seq])
     );
     assert!(!withdrawn(neighbour.id).await);
@@ -571,17 +571,20 @@ async fn a_purge_cutoff_covers_only_what_a_purge_could_delete() {
     let hour = chrono::Duration::hours(1);
     let cutoff = |project_id| {
         let manifests = fx.manifests.clone();
-        async move { manifests.purged_before(project_id).await.unwrap() }
+        async move {
+            let cutoffs = manifests.purge_cutoffs().await.unwrap();
+            cutoffs.get(&project_id).copied()
+        }
     };
-    fx.manifests.record_purge(7, now - hour).await.unwrap();
-    fx.manifests.record_purge(7, now - hour * 2).await.unwrap();
+    fx.manifests.purge(7, now - hour).await.unwrap();
+    fx.manifests.purge(7, now - hour * 2).await.unwrap();
     assert_eq!(
         cutoff(7).await,
         Some(at_manifest_precision(now - hour)),
         "an earlier purge does not undo a later one"
     );
     assert_eq!(cutoff(8).await, None);
-    fx.manifests.record_purge(7, now + hour).await.unwrap();
+    fx.manifests.purge(7, now + hour).await.unwrap();
     let recorded = cutoff(7).await.unwrap();
     assert!(
         recorded < now + hour && recorded >= now - chrono::Duration::minutes(5),
@@ -618,4 +621,395 @@ fn a_merge_is_split_before_it_records_too_many_sources() {
     assert!(!group.fits(&chunk(1), 0, 1), "it and the one it records");
     group.holds = Some((0..MAX_RECORDED_SOURCES).map(source).collect());
     assert!(!group.fits(&chunk(0), 0, 1));
+}
+
+/// A rejected index write: what leaves an adoption pending.
+fn rejecting_sink() -> Arc<RecordingSink> {
+    let sink = RecordingSink::default();
+    *sink.reject.lock().unwrap() = true;
+    Arc::new(sink)
+}
+
+/// The store holds a merge of the first two chunks and neither of them; the
+/// database, restored from before the second was sealed, knows only the
+/// first. A run adopts the merged chunk and stops at the index, so the merge
+/// is pending. Returns its object's key and the second chunk's object.
+async fn half_known_adoption(fx: &SwapFixture) -> (Manifest, Vec<u8>) {
+    let merged = fx.merge_without_row(&fx.sources[..2], true).await;
+    let second = &fx.sources[1];
+    let object = fx.storage.read_chunk(&second.storage_key).await.unwrap();
+    for gone in &fx.sources[..2] {
+        fx.storage.delete_chunk(&gone.storage_key).await.unwrap();
+    }
+    fx.forget_rows(&[second.id]).await;
+    let report = fx
+        .compactor()
+        .with_line_index(rejecting_sink())
+        .reconcile_once()
+        .await;
+    assert_eq!(report.adopted, 0, "{report:?}");
+    assert!(report.failed >= 1, "the index refused it: {report:?}");
+    let container = &merged.labels.container_id;
+    let pending = fx.manifests.unfinished_merges(container).await.unwrap();
+    assert_eq!(pending.len(), 1, "the adoption is pending");
+    assert_eq!(pending[0].manifest.storage_key, merged.storage_key);
+    assert_eq!(pending[0].sources, [fx.sources[0].id]);
+    (merged, object)
+}
+
+/// A merged chunk being adopted may hold the only copy of chunks the restored
+/// database does not know. A purge of one it does know takes the adoption
+/// back, but the object, with the others' lines, is never collected.
+#[tokio::test]
+#[serial_test::serial]
+async fn taking_back_an_adoption_keeps_the_only_copy_of_other_lines() {
+    for purged in [true, false] {
+        let Some(fx) = SwapFixture::new("prov-adoption-back-000013").await else {
+            return;
+        };
+        let (merged, _) = half_known_adoption(&fx).await;
+        if purged {
+            let before = fx.sources[0].labels.ended_at + chrono::Duration::milliseconds(1);
+            purge(&fx, 7, before).await;
+        } else {
+            // A release before pending merges does not take it back with its
+            // source; the next pass here does.
+            fx.set_live(&[fx.sources[0].id], false).await;
+            let (start, end) = fx.window;
+            fx.compactor().compact_window(start, end).await;
+        }
+        let container = &merged.labels.container_id;
+        let pending = fx.manifests.unfinished_merges(container).await.unwrap();
+        assert!(pending.is_empty(), "purged {purged}: {pending:?}");
+        collect_garbage(&fx).await;
+        assert!(
+            fx.storage.chunk_exists(&merged.storage_key).await.unwrap(),
+            "purged {purged}: the second chunk's lines are nowhere else"
+        );
+        let report = fx.compactor().reconcile_once().await;
+        if purged {
+            assert_eq!(report.purged, 1, "kept and reported: {report:?}");
+        } else {
+            assert_eq!(report.adopted, 1, "adopted again: {report:?}");
+        }
+    }
+}
+
+/// A source whose object comes back while the merged chunk that holds its
+/// lines is still being adopted is not adopted next to it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_chunk_a_pending_adoption_holds_is_not_adopted_next_to_it() {
+    let Some(fx) = SwapFixture::new("prov-adoption-staged-0014").await else {
+        return;
+    };
+    let (merged, second) = half_known_adoption(&fx).await;
+    let key = &fx.sources[1].storage_key;
+    fx.storage.write_chunk(key, &second).await.unwrap();
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!((report.adopted, report.held_elsewhere), (0, 1));
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live = fx.live().await;
+    assert!(live.iter().any(|m| m.storage_key == merged.storage_key));
+    assert_eq!(fx.live_lines().await, 200, "every line once");
+}
+
+/// A purge and an adoption of the same lines cannot cross: an adoption that
+/// starts while a purge is committing waits for it, and then finds its cutoff.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_adoption_waits_for_a_purge_in_progress() {
+    use sea_orm::TransactionTrait;
+    let Some(fx) = SwapFixture::new("prov-purge-race-000000015").await else {
+        return;
+    };
+    let source = &fx.sources[0];
+    let object = fx.storage.read_chunk(&source.storage_key).await.unwrap();
+    let conn = fx.db.connection_arc();
+    let purge = conn.begin().await.unwrap();
+    purge
+        .execute_unprepared("SELECT pg_advisory_xact_lock(hashtextextended('log-purge:7', 0))")
+        .await
+        .unwrap();
+    fx.forget_rows(&[source.id]).await;
+    let compactor = fx.compactor();
+    let run = tokio::spawn(async move { compactor.reconcile_once().await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!run.is_finished(), "the adoption waits for the purge");
+    purge
+        .execute_unprepared(
+            "INSERT INTO log_purge_cutoffs (project_id, purged_before) VALUES (7, now())",
+        )
+        .await
+        .unwrap();
+    purge.commit().await.unwrap();
+    let report = run.await.unwrap();
+    assert_eq!((report.adopted, report.purged), (0, 1), "{report:?}");
+    assert_eq!(
+        fx.storage.read_chunk(&source.storage_key).await.unwrap(),
+        object
+    );
+}
+
+/// A purge deletes the chunks, takes back their unfinished merges, queues the
+/// index forgets and records its cutoff, or does none of it: a cutoff left by
+/// a failed purge would keep logs it did not delete out of a later restore.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_purge_that_fails_changes_nothing() {
+    for table in ["log_chunks", "log_line_forget_backlog", "log_purge_cutoffs"] {
+        let Some(fx) = SwapFixture::new("prov-purge-fails-00000016").await else {
+            return;
+        };
+        fx.interrupted_swap().await;
+        let kept = fx.kept().await;
+        let conn = fx.db.connection_arc();
+        conn.execute_unprepared(&format!(
+            "CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test: refused'; END $$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT OR UPDATE ON {table} \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse()"
+        ))
+        .await
+        .unwrap();
+        let result = RetentionService::new(
+            fx.manifests.clone(),
+            Arc::new(LogMetadataService::new(conn.clone())),
+        )
+        .manual_purge(7, Utc::now())
+        .await
+        .unwrap();
+        assert_eq!((result.chunks_deleted, result.chunks_failed), (0, 4));
+        assert_eq!(fx.kept().await, kept, "{table}");
+        assert!(fx.manifests.purge_cutoffs().await.unwrap().is_empty());
+        assert!(fx.manifests.pending_forgets(10).await.unwrap().is_empty());
+    }
+}
+
+/// A backup taken while a merge was pending, restored after that merge was
+/// finished, merged again and collected: the later merge is the only copy,
+/// and names the earlier one, whose missing object does not stand in its way.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_later_merge_replaces_a_pending_one_it_was_made_from() {
+    let Some(fx) = SwapFixture::new("prov-descendant-000000017").await else {
+        return;
+    };
+    let earlier = merged(&fx, &fx.sources[..2]).await;
+    let later = merged(&fx, &[earlier.clone(), fx.sources[2].clone()]).await;
+    fx.forget_rows(&[later.id]).await;
+    fx.set_live(&fx.source_ids(), true).await;
+    fx.db
+        .connection_arc()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = '9999-01-01T00:00:00Z', merged_from = $1 \
+             WHERE id = $2",
+            [
+                fx.source_ids()[..2].to_vec().into(),
+                sea_orm::Value::from(earlier.id),
+            ],
+        ))
+        .await
+        .unwrap();
+    for gone in fx.sources[..3].iter().chain([&earlier]) {
+        fx.storage.delete_chunk(&gone.storage_key).await.unwrap();
+    }
+
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!((report.adopted, report.failed), (1, 0), "{report:?}");
+    assert_eq!(fx.live_lines().await, 200, "every line once");
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(fx.kept().await.len(), 2, "the pending one is withdrawn");
+    assert_eq!(fx.live_lines().await, 200, "every line once");
+}
+
+/// An older release merged the same chunks again, and its merge does not say
+/// so. Within the span of one that does, it is taken to hold its lines.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_merged_chunk_is_not_adopted_next_to_an_older_releases_merge() {
+    let Some(fx) = SwapFixture::new("prov-older-merge-00000018").await else {
+        return;
+    };
+    fx.merge_without_row(&fx.sources, true).await;
+    let mut group = fx.group().await;
+    group.holds = None;
+    let report = fx.compactor().merge_group(group).await.unwrap();
+    assert_eq!(report.chunks_out, 1);
+    let live = fx.live().await;
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, live);
+    assert_eq!(fx.live_lines().await, 200, "every line once");
+}
+
+/// A pending merge was indexed, then an older release moved the line index to
+/// another store. It does not know pending merges, so their marks are still
+/// there, but the index in use has none of their lines.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_pending_merge_is_indexed_again_after_an_older_release_moved_the_index() {
+    for moved in [false, true] {
+        let Some(fx) = SwapFixture::new("prov-index-moved-00000019").await else {
+            return;
+        };
+        let pending = fx.interrupted_swap().await;
+        let conn = fx.db.connection_arc();
+        fx.manifests.activate_index_backend("first").await.unwrap();
+        fx.manifests.mark_indexed(pending.seq).await.unwrap();
+        if moved {
+            conn.execute_unprepared(
+                "UPDATE log_line_index_state SET backend = 'second', changed_at = now(); \
+                 UPDATE log_chunks SET indexed_at = NULL WHERE deleted_at IS NULL",
+            )
+            .await
+            .unwrap();
+        }
+        let sink = Arc::new(RecordingSink::default());
+        let (start, end) = fx.window;
+        let report = fx
+            .compactor()
+            .with_line_index(sink.clone())
+            .compact_window(start, end)
+            .await;
+        assert_eq!((report.chunks_out, report.failed), (1, 0), "{report:?}");
+        let indexed = format!("index {} (200 lines)", pending.seq);
+        assert_eq!(sink.events.lock().unwrap().contains(&indexed), moved);
+    }
+}
+
+/// Storage that counts how often each object's footer is read.
+struct CountedReads {
+    inner: Arc<dyn LogStorage>,
+    ranges: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl LogStorage for CountedReads {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk(key).await
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        self.ranges.lock().unwrap().push(key.to_string());
+        self.inner.read_chunk_range(key, start, end).await
+    }
+
+    async fn list_chunks(&self, prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        self.inner.list_chunks(prefix).await
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, key: &str) -> Result<bool, LogAggregatorError> {
+        self.inner.chunk_exists(key).await
+    }
+}
+
+/// Objects kept next to the merged chunk that holds their lines are compared
+/// with it on every run: its footer is read once a run, not once for each.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_run_reads_a_merged_chunks_footer_once() {
+    let Some(fx) = SwapFixture::new("prov-footer-once-00000020").await else {
+        return;
+    };
+    let all = merged(&fx, &fx.sources).await;
+    fx.forget_rows(&fx.source_ids()).await;
+    let storage = Arc::new(CountedReads {
+        inner: fx.storage.clone(),
+        ranges: Mutex::default(),
+    });
+    let report = CompactorService::new(fx.manifests.clone(), storage.clone(), None)
+        .reconcile_once()
+        .await;
+    assert_eq!(report.held_elsewhere, 4, "{report:?}");
+    assert_eq!(*storage.ranges.lock().unwrap(), [all.storage_key]);
+}
+
+/// A merged chunk is indexed before it takes its sources' place, and sorts
+/// before them. An attribute search finds the live lines behind it, for every
+/// page size, and its pages add up to every line once.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_attribute_search_reads_past_the_lines_of_a_pending_merge() {
+    use crate::index::analytics::{AttrOp, AttrPredicate};
+    use crate::services::global_search::attribute_page;
+    use crate::store::chunk_store::{ChunkStore, NoHeads};
+    use crate::store::{LogAccessScope, LogQuery};
+
+    let Some(fx) = SwapFixture::new("prov-attr-search-00000021").await else {
+        return;
+    };
+    let pending = fx.interrupted_swap().await;
+    let conn = fx.db.connection_arc();
+    let index = crate::index::timescale::TimescaleLineIndex::new(conn.clone());
+    for m in fx.kept().await {
+        let lines = fx.compactor().read_all(&m).await.unwrap();
+        let lines = lines.into_iter().map(|l| decoded_to_log_line(&m.labels, l));
+        let lines = Arc::new(lines.collect::<Vec<_>>());
+        index.index_chunk(m.seq, &m.labels, &[lines]).await.unwrap();
+    }
+    let cache = ChunkCache::open(Some(fx._tmp.path().join("cache")), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let store = ChunkStore::new(
+        ManifestRepo::new(conn),
+        fx.storage.clone(),
+        cache,
+        Arc::new(NoHeads),
+    );
+    let attrs = [AttrPredicate {
+        key: "n".into(),
+        op: AttrOp::Exists,
+        value: None,
+    }];
+    for limit in [1, 7, 200] {
+        let scope = LogAccessScope::All;
+        let mut query = LogQuery::for_scope(scope.clone());
+        (query.start_time, query.end_time) = fx.window;
+        query.limit = limit;
+        let mut seen = Vec::new();
+        loop {
+            let page = attribute_page(index.as_ref(), &store, query.clone(), &attrs, &scope)
+                .await
+                .unwrap();
+            assert!(page.stopped_at.is_none());
+            assert!(page.records.len() <= limit as usize);
+            assert!(page.next.is_none() || page.records.len() == limit as usize);
+            let (positions, messages): (Vec<_>, Vec<_>) = page
+                .records
+                .into_iter()
+                .map(|r| (r.key().chunk_position().unwrap().0, r.message))
+                .unzip();
+            assert!(!positions.contains(&pending.seq));
+            seen.extend(messages);
+            match page.next {
+                Some(next) => query.before = Some(next),
+                None => break,
+            }
+        }
+        let expected: Vec<String> = (1..=200).rev().map(|i| format!("line {i}")).collect();
+        assert_eq!(seen, expected, "page size {limit}");
+    }
 }

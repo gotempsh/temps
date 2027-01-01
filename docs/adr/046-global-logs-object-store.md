@@ -385,7 +385,8 @@ lessons change it in six places:
    object that holds lines from before it, so a restored log store does not
    bring purged lines back. It keeps the object and reports it in the server
    log rather than deleting it: what the object holds cannot be split, and the
-   bucket may be a backup the operator restored on purpose.
+   bucket may be a backup the operator restored on purpose. For the same reason
+   an adoption that is taken back removes only its row, never its object.
 4. **The metadata store is what gets hot.** Nothing content-derived ever
    lives in a `log_chunks` row, and every planner index is partial on
    `deleted_at IS NULL`. Converting the table to a TimescaleDB hypertable

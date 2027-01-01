@@ -35,7 +35,9 @@ use temps_log_aggregator::index::analytics::{
 };
 use temps_log_aggregator::index::clickhouse::{ClickHouseLineIndex, LineIndexTarget};
 use temps_log_aggregator::index::{IndexOutcome, LineIndexSink};
-use temps_log_aggregator::store::{FacetField, LogAccessScope, LogQuery, LogSourceKind};
+use temps_log_aggregator::store::{
+    FacetField, LogAccessScope, LogLineKey, LogQuery, LogSourceKind,
+};
 use temps_log_aggregator::types::{LogLevel, LogLine, LogStream};
 
 // ── Shared container ────────────────────────────────────────────────────
@@ -933,6 +935,20 @@ async fn a_stopped_merge_leaves_no_line_twice_in_the_index() {
         assert_eq!(live.len(), 4, "the merged chunk is not live yet: {live:?}");
         let before = indexed(idx.clone()).await;
         assert_eq!(before.len(), 5, "the merged chunk is indexed: {before:?}");
+        // The newest line is in the index twice, the copy that is not live
+        // first. A search goes on from it, and the next entry is the live one.
+        let mut newest = scoped_query(vec![project_id]);
+        newest.limit = 1;
+        let hidden = idx.search_pointers(&newest, &[]).await.unwrap().remove(0);
+        assert!(live.iter().all(|m| m.seq != hidden.chunk_seq));
+        newest.before = Some(LogLineKey {
+            timestamp: hidden.ts,
+            container_id: String::new(),
+            line_id: LogLineKey::sealed_line_id(hidden.chunk_seq, hidden.line_index),
+        });
+        let shown = idx.search_pointers(&newest, &[]).await.unwrap().remove(0);
+        assert_eq!(shown.ts, hidden.ts);
+        assert!(live.iter().any(|m| m.seq == shown.chunk_seq));
 
         if purged {
             let result = RetentionService::new(

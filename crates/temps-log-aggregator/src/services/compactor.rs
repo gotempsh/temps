@@ -280,15 +280,29 @@ fn at_manifest_precision(t: DateTime<Utc>) -> DateTime<Utc> {
     chrono::DurationRound::duration_trunc(t, chrono::Duration::microseconds(1)).unwrap_or(t)
 }
 
-/// A merged chunk's object reconciliation left unadopted: its container and
-/// the span of its lines, read from its own footer, at manifest precision
+/// An object no manifest names, as its own footer describes it: its
+/// container and the span of its lines, at manifest precision
 /// ([`at_manifest_precision`]), so it compares with its sources' rows.
+struct Orphan {
+    container_id: String,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    /// When the earliest chunk whose lines it may hold ended: a purge before
+    /// which that chunk ended deleted some of them.
+    oldest_end: DateTime<Utc>,
+    /// The chunks it was merged from, if its footer records them.
+    holds: Option<HashSet<String>>,
+}
+
+/// A merged chunk's object reconciliation left unadopted.
 struct UnadoptedMerge {
     container_id: String,
     started_at: DateTime<Utc>,
     ended_at: DateTime<Utc>,
-    /// The chunks it holds, if its footer records them.
-    holds: Option<HashSet<String>>,
+    /// The live chunks whose lines it holds, if its footer records what it
+    /// was merged from. Their rows, not every id the footer names: a run may
+    /// leave many such objects unadopted.
+    holds: Option<HashSet<uuid::Uuid>>,
 }
 
 impl UnadoptedMerge {
@@ -298,12 +312,36 @@ impl UnadoptedMerge {
     /// is proof that the store is the one that held such a chunk.
     fn covers(&self, m: &Manifest) -> bool {
         if let Some(holds) = &self.holds {
-            return holds.contains(chunk_id(&m.storage_key));
+            return holds.contains(&m.id);
         }
         self.container_id == m.labels.container_id
             && self.started_at <= m.labels.started_at
             && m.labels.ended_at <= self.ended_at
     }
+}
+
+/// What a merged chunk's footer says about the chunks it was merged from.
+#[derive(Clone)]
+enum Provenance {
+    Recorded(Arc<HashSet<String>>),
+    /// Merged by a release that did not record them.
+    Unrecorded,
+    /// The object is gone or cannot be decoded: it serves no lines.
+    Unservable,
+}
+
+/// Footers of live merged chunks one reconciliation run keeps decoded. Many
+/// objects of one container are compared with the same few.
+const PROVENANCE_CACHE: usize = 32;
+
+/// What one reconciliation run reads once, not once per object.
+struct Sweep {
+    /// [`ManifestRepo::purge_cutoffs`]. A cutoff only moves forward, so an
+    /// object it rules out stays ruled out; one it lets through is checked
+    /// again when its row is inserted ([`ManifestRepo::insert_adopted`]).
+    cutoffs: HashMap<i32, DateTime<Utc>>,
+    /// By manifest `seq`, at most [`PROVENANCE_CACHE`].
+    provenance: HashMap<i64, Provenance>,
 }
 
 /// How an object no manifest names compares with the live chunks of its
@@ -453,7 +491,9 @@ impl CompactorService {
     /// sources are gone and it holds their lines. The withdrawal is retried
     /// a few times; if it still fails, the error is logged and returned so
     /// the pass counts the container as failed. An already tombstoned row (a
-    /// purge got there first) still has its index rows forgotten.
+    /// purge got there first) still has its index rows forgotten. The object
+    /// of a merge reconciliation adopted is kept
+    /// ([`ManifestRepo::withdraw_merge`]).
     async fn withdraw_replacement(
         &self,
         id: uuid::Uuid,
@@ -496,13 +536,23 @@ impl CompactorService {
     /// from a store that holds its sources, since they are the only
     /// readable copy. Any other failure stops
     /// the container's pass, so nothing is merged over a duplicate.
+    ///
+    /// A pending merge among `merged_since` is left as it is. An object merged
+    /// from it is about to be adopted: that merge did finish, after the backup
+    /// this database was restored from, and its own object may be long gone.
+    /// Once its sources are retired in favour of that object, the next pass
+    /// withdraws it.
     async fn settle_unfinished_merges(
         &self,
         container_id: &str,
+        merged_since: &HashSet<String>,
         lease: &mut CompactionLease,
     ) -> Result<CompactionReport, LogAggregatorError> {
         let mut report = CompactionReport::default();
         for merge in self.manifests.unfinished_merges(container_id).await? {
+            if merge.pending && merged_since.contains(chunk_id(&merge.manifest.storage_key)) {
+                continue;
+            }
             report.add(&self.settle_unfinished_merge(merge, lease).await?);
         }
         Ok(report)
@@ -517,6 +567,7 @@ impl CompactorService {
             manifest: m,
             mut sources,
             indexed,
+            pending: _,
         } = merge;
         sources.sort_unstable();
         sources.dedup();
@@ -1055,7 +1106,9 @@ impl CompactorService {
     ) -> Result<CompactionReport, LogAggregatorError> {
         // Settle what a stopped pass left first, so no merged chunk is
         // merged again together with its own sources.
-        let mut report = self.settle_unfinished_merges(container_id, lease).await?;
+        let mut report = self
+            .settle_unfinished_merges(container_id, &HashSet::new(), lease)
+            .await?;
         let chunks = self
             .manifests
             .for_container_window(container_id, start, end)
@@ -1335,6 +1388,17 @@ impl CompactorService {
                 // merged chunk is adopted this run.
                 let mut orphans = Vec::new();
                 let mut others_settled = true;
+                let mut sweep = match self.manifests.purge_cutoffs().await {
+                    Ok(cutoffs) => Some(Sweep {
+                        cutoffs,
+                        provenance: HashMap::new(),
+                    }),
+                    Err(e) => {
+                        error!(error = %e, "reconcile: could not read which logs were purged; adopting no object this run");
+                        report.failed += 1;
+                        None
+                    }
+                };
                 for batch in v2.chunks(500) {
                     match self.manifests.known_storage_keys(batch).await {
                         Ok(known) => orphans.extend(batch.iter().filter(|k| !known.contains(*k))),
@@ -1347,15 +1411,20 @@ impl CompactorService {
                 }
                 let (merges, others): (Vec<&String>, Vec<&String>) =
                     orphans.into_iter().partition(|k| is_merged_chunk_key(k));
-                for key in others {
-                    if let Err(e) = self.adopt_into(key, &mut report, &mut unadopted).await {
-                        // One that can never be read never becomes live.
-                        others_settled &= is_unservable(&e);
+                if let Some(sweep) = &mut sweep {
+                    for key in others {
+                        let adopted = self.adopt_into(key, sweep, &mut report, &mut unadopted);
+                        if let Err(e) = adopted.await {
+                            // One that can never be read never becomes live.
+                            others_settled &= is_unservable(&e);
+                        }
                     }
                 }
-                if others_settled {
+                if let Some(sweep) = sweep.as_mut().filter(|_| others_settled) {
                     for key in merges {
-                        let _ = self.adopt_into(key, &mut report, &mut unadopted).await;
+                        let _ = self
+                            .adopt_into(key, sweep, &mut report, &mut unadopted)
+                            .await;
                     }
                 } else if !merges.is_empty() {
                     warn!(
@@ -1485,10 +1554,11 @@ impl CompactorService {
     async fn adopt_into(
         &self,
         key: &str,
+        sweep: &mut Sweep,
         report: &mut ReconcileReport,
         unadopted: &mut Vec<UnadoptedMerge>,
     ) -> Result<(), LogAggregatorError> {
-        match self.adopt(key).await {
+        match self.adopt(key, sweep).await {
             Ok(Adoption::Adopted) => report.adopted += 1,
             Ok(Adoption::Deferred(merge)) => {
                 report.unadopted_merges += 1;
@@ -1586,7 +1656,7 @@ impl CompactorService {
     /// whether it did. It is never deleted here.
     ///
     /// An object that holds lines of a chunk a purge or retention deleted
-    /// ([`ManifestRepo::purged_before`]) is left alone: adopted, it would
+    /// ([`ManifestRepo::purge_cutoffs`]) is left alone: adopted, it would
     /// bring them back. A merged chunk is judged by each chunk it holds.
     ///
     /// A merged chunk whose footer records the chunks it holds takes the place
@@ -1600,7 +1670,7 @@ impl CompactorService {
     /// only overlaps it cannot be one of them. Once no live chunk lies within
     /// it (a Postgres restored from before the merge, whose sources' objects
     /// GC has deleted since), it is the only copy and is adopted.
-    async fn adopt(&self, key: &str) -> Result<Adoption, LogAggregatorError> {
+    async fn adopt(&self, key: &str, sweep: &mut Sweep) -> Result<Adoption, LogAggregatorError> {
         // Adoption is rare, so reading the whole object is fine.
         let bytes = self.storage.read_chunk(key).await?;
         let total = bytes.len();
@@ -1654,22 +1724,21 @@ impl CompactorService {
         // nanosecond.
         let started_at = at_manifest_precision(l.started_at);
         let ended_at = at_manifest_precision(l.ended_at);
-        if let Some(cutoff) = self.manifests.purged_before(l.project_id).await? {
-            let purged = match &recorded {
-                Some(holds) => holds.iter().any(|held| held.ended_at < cutoff),
-                // Which chunks it was merged from is not known: any that
-                // ended before the cutoff started before it.
-                None if merged => started_at < cutoff,
-                None => ended_at < cutoff,
-            };
-            if purged {
-                return Ok(Adoption::Purged);
-            }
-        }
-        let span = UnadoptedMerge {
+        let oldest_end = match &recorded {
+            Some(holds) => holds.iter().map(|held| held.ended_at).min(),
+            None => None,
+        };
+        let orphan = Orphan {
             container_id: l.container_id.clone(),
             started_at,
             ended_at,
+            oldest_end: oldest_end.unwrap_or(if merged {
+                // Which chunks it was merged from is not known: any that
+                // ended before some time started before it.
+                started_at
+            } else {
+                ended_at
+            }),
             holds: recorded.map(|holds| {
                 holds
                     .into_iter()
@@ -1677,8 +1746,15 @@ impl CompactorService {
                     .collect::<HashSet<_>>()
             }),
         };
-        if !merged || span.holds.is_some() {
-            return self.adopt_by_sources(&meta, span).await;
+        if sweep
+            .cutoffs
+            .get(&l.project_id)
+            .is_some_and(|cutoff| orphan.oldest_end < *cutoff)
+        {
+            return Ok(Adoption::Purged);
+        }
+        if !merged || orphan.holds.is_some() {
+            return self.adopt_by_sources(&meta, orphan, sweep).await;
         }
         if self
             .manifests
@@ -1690,13 +1766,45 @@ impl CompactorService {
                 container_id = l.container_id,
                 "reconcile: live chunks lie within a merged chunk with no manifest; not adopted"
             );
-            return Ok(Adoption::Deferred(span));
+            return self.defer(orphan).await;
         }
-        self.insert_adopted(&meta).await
+        self.insert_adopted(&meta, &orphan).await
     }
 
-    async fn insert_adopted(&self, meta: &ChunkMeta) -> Result<Adoption, LogAggregatorError> {
-        self.manifests.insert(meta).await?;
+    /// Leave a merged chunk's object unadopted for now.
+    async fn defer(&self, orphan: Orphan) -> Result<Adoption, LogAggregatorError> {
+        let holds = match &orphan.holds {
+            Some(holds) => Some(
+                self.manifests
+                    .overlapping(&orphan.container_id, orphan.started_at, orphan.ended_at)
+                    .await?
+                    .iter()
+                    .filter(|m| holds.contains(chunk_id(&m.manifest.storage_key)))
+                    .map(|m| m.manifest.id)
+                    .collect(),
+            ),
+            None => None,
+        };
+        Ok(Adoption::Deferred(UnadoptedMerge {
+            container_id: orphan.container_id,
+            started_at: orphan.started_at,
+            ended_at: orphan.ended_at,
+            holds,
+        }))
+    }
+
+    async fn insert_adopted(
+        &self,
+        meta: &ChunkMeta,
+        orphan: &Orphan,
+    ) -> Result<Adoption, LogAggregatorError> {
+        let inserted = self
+            .manifests
+            .insert_adopted(meta, &[], orphan.oldest_end)
+            .await?;
+        if inserted.is_none() {
+            return Ok(Adoption::Purged);
+        }
         debug!(
             storage_key = meta.storage_key,
             lines = meta.line_count,
@@ -1710,7 +1818,8 @@ impl CompactorService {
     /// stored, which holds only itself. What live chunks hold decides, by id,
     /// whatever their times:
     ///
-    /// * a live merged chunk that holds all of it already serves its lines;
+    /// * a live merged chunk that holds all of it already serves its lines, and
+    ///   a pending one will, or is withdrawn and this runs again;
     /// * live chunks it holds are retired in its favour, in the transaction
     ///   that makes it live, as any merge's sources are;
     /// * a live merged chunk that holds only some of it shares lines with it
@@ -1722,12 +1831,15 @@ impl CompactorService {
     async fn adopt_by_sources(
         &self,
         meta: &ChunkMeta,
-        object: UnadoptedMerge,
+        object: Orphan,
+        sweep: &mut Sweep,
     ) -> Result<Adoption, LogAggregatorError> {
         if object.holds.is_none() {
-            return match self.compare_with_live(meta, &object).await? {
+            return match self.compare_with_live(meta, &object, sweep).await? {
                 Standing::HeldElsewhere => Ok(Adoption::HeldElsewhere),
-                Standing::Replaces(_) | Standing::Conflicts => self.insert_adopted(meta).await,
+                Standing::Replaces(_) | Standing::Conflicts => {
+                    self.insert_adopted(meta, &object).await
+                }
             };
         }
         let Some(mut lease) = self
@@ -1735,9 +1847,11 @@ impl CompactorService {
             .try_lock_compaction(&meta.container_id)
             .await?
         else {
-            return Ok(Adoption::Deferred(object));
+            return self.defer(object).await;
         };
-        let adoption = self.adopt_merged_under(meta, object, &mut lease).await;
+        let adoption = self
+            .adopt_merged_under(meta, object, sweep, &mut lease)
+            .await;
         lease.release().await;
         adoption
     }
@@ -1745,22 +1859,32 @@ impl CompactorService {
     async fn adopt_merged_under(
         &self,
         meta: &ChunkMeta,
-        object: UnadoptedMerge,
+        object: Orphan,
+        sweep: &mut Sweep,
         lease: &mut CompactionLease,
     ) -> Result<Adoption, LogAggregatorError> {
-        self.settle_unfinished_merges(&meta.container_id, lease)
+        let nothing = HashSet::new();
+        let merged_since = object.holds.as_ref().unwrap_or(&nothing);
+        self.settle_unfinished_merges(&meta.container_id, merged_since, lease)
             .await?;
-        let replaced = match self.compare_with_live(meta, &object).await? {
+        let replaced = match self.compare_with_live(meta, &object, sweep).await? {
             Standing::HeldElsewhere => return Ok(Adoption::HeldElsewhere),
-            Standing::Conflicts => return Ok(Adoption::Deferred(object)),
+            Standing::Conflicts => return self.defer(object).await,
             Standing::Replaces(replaced) => replaced,
         };
         if replaced.is_empty() {
-            return self.insert_adopted(meta).await;
+            return self.insert_adopted(meta, &object).await;
         }
         // The merge ran before the backup this database was restored from
         // could record it: record it now, and finish it like any other.
-        self.manifests.insert_merged(meta, &replaced).await?;
+        if self
+            .manifests
+            .insert_adopted(meta, &replaced, object.oldest_end)
+            .await?
+            .is_none()
+        {
+            return Ok(Adoption::Purged);
+        }
         let pending = self
             .manifests
             .unfinished_merges(&meta.container_id)
@@ -1768,20 +1892,20 @@ impl CompactorService {
             .into_iter()
             .find(|merge| merge.manifest.storage_key == meta.storage_key);
         let Some(pending) = pending else {
-            return Ok(Adoption::Deferred(object));
+            return self.defer(object).await;
         };
         let swapped = self.settle_unfinished_merge(pending, lease).await?;
-        Ok(if swapped.chunks_out == 1 {
+        if swapped.chunks_out == 1 {
             info!(
                 container_id = meta.container_id,
                 storage_key = meta.storage_key,
                 sources = replaced.len(),
                 "reconcile: a merged chunk with no manifest took the place of its sources"
             );
-            Adoption::Adopted
+            Ok(Adoption::Adopted)
         } else {
-            Adoption::Deferred(object)
-        })
+            self.defer(object).await
+        }
     }
 
     /// Where the lines of `object`, which no manifest names, stand among the
@@ -1789,7 +1913,8 @@ impl CompactorService {
     async fn compare_with_live(
         &self,
         meta: &ChunkMeta,
-        object: &UnadoptedMerge,
+        object: &Orphan,
+        sweep: &mut Sweep,
     ) -> Result<Standing, LogAggregatorError> {
         let own = chunk_id(&meta.storage_key);
         let nothing = HashSet::new();
@@ -1807,10 +1932,16 @@ impl CompactorService {
         let mut conflicts = false;
         for live in self
             .manifests
-            .live_overlapping(&object.container_id, object.started_at, object.ended_at)
+            .overlapping(&object.container_id, object.started_at, object.ended_at)
             .await?
         {
             let m = &live.manifest;
+            // A merge's sources are settled before this, so a pending merge
+            // matters only to a chunk the writer stored: adopted next to one
+            // that holds its lines, it would stay live once that is swapped in.
+            if live.pending && object.holds.is_some() {
+                continue;
+            }
             if holds.contains(chunk_id(&m.storage_key)) {
                 conflicts |= live.unfinished_merge;
                 replaced.push(m.id);
@@ -1819,22 +1950,30 @@ impl CompactorService {
             if !is_merged_chunk_key(&m.storage_key) {
                 continue;
             }
-            // One that does not record its sources is none of this object's,
-            // which would name it: it holds other lines.
-            let Some(theirs) = self.recorded_sources(m).await? else {
-                continue;
+            let theirs = match self.provenance(m, sweep).await? {
+                Provenance::Recorded(theirs) => theirs,
+                // Merged by a release that does not record it. This object
+                // would name that one if it were a source of it, but both may
+                // hold the same chunks. Within this object's span, as its
+                // sources are, it is taken to, as a chunk with no record is.
+                Provenance::Unrecorded => {
+                    conflicts |= object.holds.is_some()
+                        && object.started_at <= m.labels.started_at
+                        && m.labels.ended_at <= object.ended_at;
+                    continue;
+                }
+                Provenance::Unservable => continue,
             };
-            let theirs: HashSet<&str> = theirs.iter().map(|held| held.id.as_str()).collect();
-            if theirs.contains(own) || written.iter().all(|id| theirs.contains(id)) {
+            if theirs.contains(own) || written.iter().all(|id| theirs.contains(*id)) {
                 return Ok(Standing::HeldElsewhere);
             }
-            if !written.iter().any(|id| theirs.contains(id)) {
+            if live.pending || !written.iter().any(|id| theirs.contains(*id)) {
                 continue;
             }
             let covered = theirs
                 .iter()
                 .filter(|id| !is_merged_chunk_id(id))
-                .all(|id| written.contains(id));
+                .all(|id| written.contains(id.as_str()));
             conflicts |= !covered || live.unfinished_merge;
             replaced.push(m.id);
         }
@@ -1845,27 +1984,38 @@ impl CompactorService {
         })
     }
 
-    /// The chunks the live merged chunk `m` records it was merged from.
-    /// `None` when it records none, and when its object is gone or cannot be
-    /// decoded: it serves no lines then, so nothing stands in for it.
-    async fn recorded_sources(
+    /// What the footer of the merged chunk `m` says it was merged from.
+    async fn provenance(
         &self,
         m: &Manifest,
-    ) -> Result<Option<Vec<ChunkSource>>, LogAggregatorError> {
+        sweep: &mut Sweep,
+    ) -> Result<Provenance, LogAggregatorError> {
+        if let Some(known) = sweep.provenance.get(&m.seq) {
+            return Ok(known.clone());
+        }
         let read = async {
             let (bytes, _) = read_footer(self.storage.as_ref(), m).await?;
             let trailer = decode_trailer(&bytes)?;
             decode_footer(&bytes, &trailer)?;
             decode_sources(&bytes, &trailer)
         };
-        match read.await {
-            Ok(recorded) => Ok(recorded),
-            Err(e) if is_unservable(&e) => Ok(None),
+        let provenance = match read.await {
+            Ok(Some(sources)) => {
+                let ids = sources.into_iter().map(|held| held.id).collect();
+                Provenance::Recorded(Arc::new(ids))
+            }
+            Ok(None) => Provenance::Unrecorded,
+            Err(e) if is_unservable(&e) => Provenance::Unservable,
             Err(e) => match self.storage.chunk_exists(&m.storage_key).await {
-                Ok(false) => Ok(None),
-                _ => Err(e),
+                Ok(false) => Provenance::Unservable,
+                _ => return Err(e),
             },
+        };
+        if sweep.provenance.len() >= PROVENANCE_CACHE {
+            sweep.provenance.clear();
         }
+        sweep.provenance.insert(m.seq, provenance.clone());
+        Ok(provenance)
     }
 
     /// Delete objects (then rows) of manifests tombstoned before `now - GC_GRACE`.

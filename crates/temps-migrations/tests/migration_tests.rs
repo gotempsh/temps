@@ -15441,10 +15441,11 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
     Ok(())
 }
 
-/// The purge cutoffs table comes and goes without touching a stored chunk,
-/// and a rollback withdraws the merges left pending, which the previous
-/// release could neither finish nor remove. A live chunk, a finished merge
-/// and an already tombstoned one stay exactly as they were.
+/// A rollback destroys nothing: recorded cutoffs survive it and the next
+/// upgrade, a pending merge becomes an unfinished one of the previous release,
+/// and one whose row reconciliation made loses only that row. A live chunk, a
+/// finished merge and an already tombstoned one stay exactly as they were. An
+/// empty table is dropped.
 #[tokio::test]
 async fn test_log_purge_cutoffs_is_added_and_reverses() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20270101_000001_log_purge_cutoffs";
@@ -15520,65 +15521,82 @@ async fn test_log_purge_cutoffs_is_added_and_reverses() -> anyhow::Result<()> {
         "INSERT INTO log_purge_cutoffs (project_id, purged_before) VALUES (1, now())",
     )
     .await?;
+    let id = |n: i32| format!("00000000-0000-0000-0000-00000000000{n}");
+    let own_key = |n: i32| format!("logs/merged-{}.zst", id(n).replace('-', ""));
+    const SOURCE: &str = "ARRAY[gen_random_uuid()]";
     for (n, key, deleted_at, merged_from) in [
-        (1, "live", "NULL", "NULL"),
-        (2, "merged", "NULL", "NULL"),
+        (1, "live".to_string(), "NULL", "NULL"),
+        (2, own_key(2), "NULL", "NULL"),
+        (3, own_key(3), "'2026-01-01T00:00:00Z'", SOURCE),
+        (4, own_key(4), "'9999-01-01T00:00:00Z'", SOURCE),
         (
-            3,
-            "tombstoned",
-            "'2026-01-01T00:00:00Z'",
-            "ARRAY[gen_random_uuid()]",
-        ),
-        (
-            4,
-            "pending",
+            5,
+            "logs/merged-adopted.zst".to_string(),
             "'9999-01-01T00:00:00Z'",
-            "ARRAY[gen_random_uuid()]",
+            SOURCE,
         ),
     ] {
         db.execute_unprepared(&format!(
             "INSERT INTO log_chunks (id, project_id, env, service, container_id, started_at, \
              ended_at, storage_key, line_count, compressed_size_bytes, has_errors, line_offsets, \
              format_version, deleted_at, merged_from) VALUES \
-             ('00000000-0000-0000-0000-00000000000{n}', 1, 'prod', 'api', 'c1', now(), now(), \
-             '{key}', 1, 1, false, '{{}}', 2, {deleted_at}, {merged_from})"
+             ('{}', 1, 'prod', 'api', 'c1', now(), now(), \
+             '{key}', 1, 1, false, '{{}}', 2, {deleted_at}, {merged_from})",
+            id(n)
         ))
         .await?;
     }
+    let adopted_seq =
+        count("SELECT seq AS n FROM log_chunks WHERE id = '00000000-0000-0000-0000-000000000005'")
+            .await?;
 
     roll_back_through(&db, MIGRATION).await?;
-    assert_eq!(count(TABLE).await?, 0);
+    assert_eq!(count(TABLE).await?, 1, "a recorded cutoff is kept");
     assert_eq!(count(INDEXES).await?, 0, "the new index is dropped");
     let rows = db
         .query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT c.storage_key, c.deleted_at > now() - interval '5 minutes' AND c.deleted_at <= now() AS recent, \
-                    b.chunk_seq IS NOT NULL AS forgets \
-             FROM log_chunks c LEFT JOIN log_line_forget_backlog b ON b.chunk_seq = c.seq \
-             ORDER BY c.storage_key"
+            "SELECT right(id::text, 1) AS n, deleted_at IS NULL AS live, \
+                    merged_from IS NOT NULL AS unfinished \
+             FROM log_chunks ORDER BY id"
                 .to_string(),
         ))
         .await?;
-    let rows: Vec<(String, Option<bool>, bool)> = rows
+    let rows: Vec<(String, bool, bool)> = rows
         .iter()
         .map(|row| {
             Ok((
-                row.try_get("", "storage_key")?,
-                row.try_get("", "recent")?,
-                row.try_get("", "forgets")?,
+                row.try_get("", "n")?,
+                row.try_get("", "live")?,
+                row.try_get("", "unfinished")?,
             ))
         })
         .collect::<Result<_, sea_orm::DbErr>>()?;
     assert_eq!(
         rows,
         [
-            ("live".to_string(), None, false),
-            ("merged".to_string(), None, false),
-            ("pending".to_string(), Some(true), true),
-            ("tombstoned".to_string(), Some(false), false),
+            ("1".to_string(), true, false),
+            ("2".to_string(), true, false),
+            ("3".to_string(), false, true),
+            ("4".to_string(), true, true),
         ],
-        "only the pending merge is withdrawn, now, and forgotten by the index"
+        "the pending merge is handed over and the adopted one's row is gone"
     );
+    assert_eq!(
+        count("SELECT chunk_seq AS n FROM log_line_forget_backlog").await?,
+        adopted_seq,
+        "the index forgets the row that is gone, and no other"
+    );
+    Migrator::up(&db, None).await?;
+    assert_eq!(
+        count("SELECT count(*) AS n FROM log_purge_cutoffs").await?,
+        1,
+        "the cutoff outlives a rollback and an upgrade"
+    );
+    db.execute_unprepared("DELETE FROM log_purge_cutoffs")
+        .await?;
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(count(TABLE).await?, 0, "an empty table is dropped");
     Migrator::up(&db, None).await?;
     assert_eq!(count(TABLE).await?, 1);
     Ok(())
