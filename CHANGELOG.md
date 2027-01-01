@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-beta.71] - 2027-01-01
+
+### Added
+
+- **web:** Add What's new, a simple console preset and folded advanced settings ([#2797](https://github.com/gotempsh/temps/issues/2797))
+- **email:** Send replies into their conversation and attach files ([#2785](https://github.com/gotempsh/temps/issues/2785))
+- **console:** Restart or update a split console without failing a request ([#2796](https://github.com/gotempsh/temps/issues/2796))
+- **audit:** Record changes made by commands run on the server host ([#2647](https://github.com/gotempsh/temps/issues/2647))
+- **web:** Connect an agent to a plugin from a page, with one choice of what it may do ([#2806](https://github.com/gotempsh/temps/issues/2806))
+- **domains:** Order certificates with P-384 keys and refuse TLS 1.0 and 1.1 ([#2807](https://github.com/gotempsh/temps/issues/2807))
+- **audit:** Detect edited or deleted audit rows and export the log with its proof ([#2649](https://github.com/gotempsh/temps/issues/2649))
+- **containers:** Open a terminal in a container from the console ([#2809](https://github.com/gotempsh/temps/issues/2809))
+- **domains:** Warn about certificates browsers refuse before they expire ([#2808](https://github.com/gotempsh/temps/issues/2808))
+
+### Build
+
+- **deps:** Bump ws to 8.23.4 in /web to fix four high-severity advisories ([#2804](https://github.com/gotempsh/temps/issues/2804))
+
+### CI
+
+- List the v0.1.0-beta.71 release notes as a test input ([#2801](https://github.com/gotempsh/temps/issues/2801))
+
+### Documentation
+
+- **release:** Add the late changes to the v0.1.0-beta.71 notes ([#2810](https://github.com/gotempsh/temps/issues/2810))
+
+### Fixed
+
+- **email-inbound:** Take in mail that arrived while Temps was unreachable ([#2788](https://github.com/gotempsh/temps/issues/2788))
+- **restore:** Give project logins their access back when a restore's end was unknown ([#2790](https://github.com/gotempsh/temps/issues/2790))
+- **providers:** Apply the service access rules to every service look-up ([#2798](https://github.com/gotempsh/temps/issues/2798))
+- **providers:** Keep new cluster members off old volumes and a Retry off a running creation ([#2799](https://github.com/gotempsh/temps/issues/2799))
+- **revenue:** Count a canceled customer as churned ([#2800](https://github.com/gotempsh/temps/issues/2800))
+- **error-tracking:** Find and alert on an error in every environment it happens in ([#2795](https://github.com/gotempsh/temps/issues/2795))
+- **deployments:** Support Kiri and, in part, Podman as the container engine ([#2802](https://github.com/gotempsh/temps/issues/2802))
+- **providers:** Check service permissions in the linked project for every change ([#2803](https://github.com/gotempsh/temps/issues/2803))
+- **kv,blob:** Check the permission in the project for every change ([#2805](https://github.com/gotempsh/temps/issues/2805))
+
 ## [0.1.0-beta.70] - 2026-12-30
 
 ### Added
