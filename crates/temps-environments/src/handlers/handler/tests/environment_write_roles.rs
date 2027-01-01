@@ -409,7 +409,85 @@ async fn a_domain_another_request_just_removed_is_not_logged_as_removed_again() 
 
     let (status, _, body) = second.await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["detail"],
+        format!("Domain {domain_id} not found in environment {environment_id}")
+    );
     assert!(audit.serialized_operations.lock().unwrap().is_empty());
+}
+
+/// Changing the subdomain renames the row of the generated hostname. A
+/// deletion that meets a rename removes the new name, and says so.
+#[tokio::test]
+async fn deleting_a_domain_that_is_being_renamed_logs_the_name_it_removed() {
+    let Some(test_db) = test_database().await else {
+        return;
+    };
+    let project_id = insert_project(&test_db).await;
+    let environment_id = insert_environment(&test_db, project_id).await;
+    let domain_id = insert_domain(&test_db, environment_id, "old.example.test").await;
+    let audit = Arc::new(RecordingAuditLogger::default());
+
+    let rename = test_db.connection().begin().await.unwrap();
+    environment_domains::ActiveModel {
+        id: Set(domain_id),
+        domain: Set("new.example.test".to_string()),
+        ..Default::default()
+    }
+    .update(&rename)
+    .await
+    .unwrap();
+    let uri = format!("/projects/{project_id}/environments/{environment_id}/domains/{domain_id}");
+    let deletion = app(test_db.connection_arc(), audit.clone(), None);
+    let mut deletion = Box::pin(send(deletion, "DELETE", &uri, json!({}), caller()));
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(500), &mut deletion).await;
+    assert!(waiting.is_err(), "answered before the rename was done");
+    rename.commit().await.unwrap();
+
+    let (status, _, body) = deletion.await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let recorded = audit.serialized_operations.lock().unwrap().clone();
+    let [(kind, entry)] = recorded.as_slice() else {
+        panic!("one entry for one deletion: {recorded:?}");
+    };
+    assert_eq!(kind, "ENVIRONMENT_DOMAIN_DELETED");
+    let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
+    assert_eq!(entry["domain"], "new.example.test");
+}
+
+/// A client generated from the API description can tell a refusal apart from
+/// other errors only if the description names it.
+#[test]
+fn every_change_documents_its_refusals() {
+    let description = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let mut documented = 0;
+    for write in writes() {
+        let path = format!("/projects/{{project_id}}/{}", write.path);
+        let shape = |path: &str| {
+            path.split('/')
+                .map(|part| match part.parse::<i32>() {
+                    Ok(_) => "{}".to_string(),
+                    Err(_) if part.starts_with('{') => "{}".to_string(),
+                    Err(_) => part.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        for (route, operations) in description["paths"].as_object().unwrap() {
+            let operation = &operations[write.method.to_lowercase()];
+            if shape(route) != shape(&path) || operation.is_null() {
+                continue;
+            }
+            for status in ["401", "403"] {
+                assert!(
+                    operation["responses"][status].is_object(),
+                    "{} {route} does not document {status}",
+                    write.method
+                );
+            }
+            documented += 1;
+        }
+    }
+    assert_eq!(documented, writes().len());
 }
 
 /// Creating an environment under a deleted one's name brings that one back,

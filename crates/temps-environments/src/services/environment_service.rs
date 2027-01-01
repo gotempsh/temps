@@ -2082,40 +2082,42 @@ impl EnvironmentService {
         }
     }
 
+    /// Remove a domain of an environment, returning the row as it was when it
+    /// was removed. The lock waits for a rename of the same row, which would
+    /// otherwise leave the caller with the name it had before.
     pub async fn delete_environment_domain(
         &self,
         project_id_p: i32,
         env_id: i32,
         domain_id: i32,
     ) -> Result<environment_domains::Model, EnvironmentError> {
-        let environment = environments::Entity::find()
+        let txn = self.db.begin().await?;
+        environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id_p))
             .filter(environments::Column::Id.eq(env_id))
-            .one(self.db.as_ref())
+            .one(&txn)
+            .await?
+            .ok_or_else(|| {
+                EnvironmentError::NotFound(format!(
+                    "Environment {env_id} not found in project {project_id_p}"
+                ))
+            })?;
+        let domain = environment_domains::Entity::find()
+            .filter(environment_domains::Column::EnvironmentId.eq(env_id))
+            .filter(environment_domains::Column::Id.eq(domain_id))
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| {
+                EnvironmentError::NotFound(format!(
+                    "Domain {domain_id} not found in environment {env_id}"
+                ))
+            })?;
+        environment_domains::Entity::delete_by_id(domain.id)
+            .exec(&txn)
             .await?;
-
-        if let Some(env) = environment {
-            let domain_to_delete = environment_domains::Entity::find()
-                .filter(environment_domains::Column::EnvironmentId.eq(env.id))
-                .filter(environment_domains::Column::Id.eq(domain_id))
-                .one(self.db.as_ref())
-                .await?;
-
-            if let Some(domain) = domain_to_delete {
-                let deleted = environment_domains::Entity::delete_by_id(domain_id)
-                    .exec(self.db.as_ref())
-                    .await?;
-                // Nothing left to delete: another request removed it first.
-                if deleted.rows_affected > 0 {
-                    return Ok(domain);
-                }
-            }
-        }
-
-        Err(EnvironmentError::NotFound(format!(
-            "Environment {} not found",
-            env_id
-        )))
+        txn.commit().await?;
+        Ok(domain)
     }
 
     /// The project's live preview environments that track `branch`.

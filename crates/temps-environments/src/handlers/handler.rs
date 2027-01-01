@@ -10,7 +10,9 @@ use super::audit::{
     EnvironmentVariableWrittenAudit, ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
 use super::domain_changes::{record_domain_change, require_domain_role};
-use super::granted_project::require_granted_project_write_authority;
+use super::granted_project::{
+    require_granted_project_write_authority, settings_change_granted_runtime,
+};
 use super::types::AppState;
 use axum::Router;
 use axum::{
@@ -376,6 +378,8 @@ pub async fn get_environment_domains(
     responses(
         (status = 201, description = "Domain added successfully", body = EnvironmentDomainResponse),
         (status = 400, description = "Invalid input"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -454,6 +458,8 @@ pub async fn add_environment_domain(
     tag = "Projects",
     responses(
         (status = 204, description = "Domain deleted successfully"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`"),
         (status = 404, description = "Project, environment, or domain not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1603,24 +1609,6 @@ fn environment_variable_value_response(
     )
 }
 
-/// Whether an environment settings write can change a granted runtime.
-fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) -> bool {
-    settings.load_balancing.is_some()
-        || settings.branch.is_some()
-        || settings.automatic_deploy.is_some()
-        || settings.protected.is_some()
-        || settings.target_nodes.is_some()
-        || settings.target_labels.is_some()
-        || settings.exposed_port.is_some()
-        || settings.health.is_some()
-        || settings.password.is_some()
-        || settings.security.is_some()
-        || settings.force_https.is_some()
-        || settings.attack_mode.is_some()
-        || settings.shield_mode.is_some()
-        || settings.shield_exempt_paths.is_some()
-}
-
 #[utoipa::path(
     put,
     path = "/projects/{project_id}/environments/{env_id}/settings",
@@ -1927,6 +1915,8 @@ pub async fn update_environment_settings(
     responses(
         (status = 200, description = "Subdomain updated successfully", body = EnvironmentResponse),
         (status = 400, description = "Invalid subdomain or conflict with another environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -2048,6 +2038,8 @@ pub async fn update_environment_subdomain(
     responses(
         (status = 200, description = "Environment woken up", body = EnvironmentResponse),
         (status = 400, description = "On-demand not enabled for this environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write`"),
         (status = 404, description = "Environment not found"),
         (status = 429, description = "Too many state transitions, retry after cooldown"),
         (status = 500, description = "Internal server error")
@@ -2211,6 +2203,8 @@ pub async fn wake_environment(
     responses(
         (status = 200, description = "Environment put to sleep", body = EnvironmentResponse),
         (status = 400, description = "On-demand not enabled for this environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write`"),
         (status = 404, description = "Environment not found"),
         (status = 429, description = "Too many state transitions, retry after cooldown"),
         (status = 500, description = "Internal server error")
@@ -2364,6 +2358,8 @@ pub async fn sleep_environment(
     responses(
         (status = 204, description = "Environment permanently deleted"),
         (status = 400, description = "Cannot delete production environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:delete`"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "The environment still has CDN delivery, or a worker holding its containers is unreachable; a retry finishes once it is back"),
         (status = 428, description = "Recent MFA verification required"),
@@ -2739,6 +2735,8 @@ pub async fn get_project_secret(
     responses(
         (status = 201, description = "Secret created", body = ProjectSecretResponse),
         (status = 400, description = "Invalid key or value too large"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:create`"),
         (status = 409, description = "Key already exists in project"),
         (status = 500, description = "Internal server error")
     ),
@@ -2858,6 +2856,8 @@ async fn record_secret_write(
     responses(
         (status = 200, description = "Secret updated", body = ProjectSecretResponse),
         (status = 400, description = "Value too large or an invalid compose service name"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write`"),
         (status = 404, description = "The secret, or a requested environment, was not found in the project"),
         (status = 409, description = "Another secret with the same key already applies to one of the requested environments"),
         (status = 500, description = "Internal server error")
@@ -2943,6 +2943,8 @@ pub async fn update_project_secret(
     operation_id = "deleteProjectSecret",
     responses(
         (status = 204, description = "Secret deleted"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:delete`"),
         (status = 404, description = "Secret not found"),
         (status = 500, description = "Internal server error")
     ),
