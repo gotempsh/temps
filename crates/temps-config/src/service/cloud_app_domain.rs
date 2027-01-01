@@ -320,6 +320,28 @@ mod tests {
         assert_eq!(written, None);
     }
 
+    /// Through the locked write, for the caller that checks nothing itself.
+    #[tokio::test]
+    async fn a_stored_save_from_before_clouds_write_keeps_domain_and_contact() {
+        let mut locked = settings_row(DOMAIN);
+        locked.data["cloud"]["supplied_preview_domain"] = serde_json::json!(DOMAIN);
+        locked.data["letsencrypt"]["email"] = serde_json::json!(CONTACT);
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results(vec![vec![locked]; 4])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let stale = AppSettings::default();
+        assert_eq!(stale.letsencrypt.email, None);
+        svc.update_settings(stale).await.expect("stale save");
+        let saved = svc.get_settings().await.expect("published settings");
+        assert_eq!(saved.preview_domain, DOMAIN);
+        assert_eq!(saved.letsencrypt.email.as_deref(), Some(CONTACT));
+    }
+
     #[test]
     fn a_save_from_before_clouds_write_does_not_undo_it() {
         let state = |domain: &str, supplied: Option<&str>| {

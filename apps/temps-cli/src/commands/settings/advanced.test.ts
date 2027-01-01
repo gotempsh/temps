@@ -126,6 +126,7 @@ describe('settings apply helpers', () => {
       { preview_domain: old, cloud: { supplied_preview_domain: old } },
       { external_url: '', cloud: {} },
       { preview_domain: '*.LocalHo.st.' },
+      { letsencrypt: noContact, cloud: unread },
     ]) {
       expect(mergeSettings(stored, file, [])).toEqual(stored)
       // Typed now, it is a choice, and the only change.

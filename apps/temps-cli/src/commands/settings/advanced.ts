@@ -204,7 +204,8 @@ function withoutReplacedCloudValues(current: JsonObject, fromFile: JsonObject): 
     if (typeof supplied[field] !== 'string') continue
     const read = isJsonObject(fromFile.cloud) ? fromFile.cloud[field] : undefined
     if (isJsonObject(kept.cloud)) kept.cloud = without(kept.cloud, field)
-    if (!(setting in fromFile) || read === supplied[field]) continue
+    // Without that record, only a file with the setting itself can be older.
+    if (read === undefined ? !(setting in fromFile) : read === supplied[field]) continue
     if (isUnset(fromFile[setting]) || fromFile[setting] === read) delete kept[setting]
     if (setting === 'preview_domain' && isJsonObject(kept.letsencrypt) && isUnset(kept.letsencrypt.email)) {
       kept.letsencrypt = without(kept.letsencrypt, 'email')
