@@ -447,8 +447,9 @@ control plane proposes:
 | One JA4 with exploit hits from 20 or more addresses, not on the browser list | fingerprint → `challenge` | 24 hours |
 
 A proposal applies only once an instance admin approves it (Settings →
-Shield proposals, or `POST /settings/shield/proposals/{id}/approve`);
-nothing learned blocks anyone by default. Once approved, an address that
+Bans & proposals, or `POST /settings/shield/proposals/{id}/approve`), or
+once automatic bans, below, act on it; nothing learned blocks anyone by
+default. Once approved, an address that
 probed `/.env` on one ingress is blocked on all of them within about a
 minute, until the proposal expires. A rejection is kept until then too, so
 the same evidence does not propose it again; new evidence on a pending
@@ -457,8 +458,33 @@ decided one keeps its verdict and reason. An expired row starts over as
 pending. Only addresses, fingerprints and reasons cross tenants; paths and
 hosts stay with the environment that saw them.
 
-Applying proposals automatically, for the rules that earn the trust, is
-left for later: the review data is what that decision needs.
+**Automatic bans** (`shield.auto_ban`, off by default) act on a pending
+address without waiting for an approval, for a limited time:
+
+- One exploit attempt within an hour bans, and so do `probe_threshold`
+  (5) probes for leaked secrets. Failed challenges and fingerprints stay
+  proposals.
+- The first ban lasts `first_ban_minutes` (1 hour). Each one after it lasts
+  `backoff_multiplier` (24) times longer, up to `max_ban_minutes` (7 days):
+  1 hour, 1 day, 7 days. Only what an address sends after a ban ended counts
+  towards its next one. `forget_after_days` (30) without a ban starts the
+  address over.
+- Never banned: private addresses, CDN edges, trusted proxies, addresses a
+  platform entry allows, and those somebody signed in to the console from in
+  the last 30 days.
+- Challenged instead of blocked: addresses many people share (known VPN and
+  relay exits) and clients that look like a browser. Any page can make its
+  visitors' browsers request `/.env` elsewhere, so a block here would let one
+  site ban another's visitors; a person passes the challenge.
+
+The ban sits beside the admin's decision on the `shield_observed` row, never
+over it. Rejecting lifts a running ban and starts the address over; approving
+keeps it banned until the evidence expires; allowing also adds a platform
+entry. Turning automatic bans off ends the running ones on the next pass.
+Every pass that bans writes one `SHIELD_ADDRESSES_BANNED` audit entry, and
+`GET /settings/shield/auto-ban/preview` says how many addresses the rule
+would have banned in the last week before it is turned on. Banning whole
+ranges and notifying about bans are left for later.
 
 ### D10. Workers run Shield too
 
@@ -886,7 +912,7 @@ which every control plane registers:
 | Task | Every | Does |
 |---|---|---|
 | fetch sources | 1 h | Download feeds with ETag; CrowdSec if enrolled. Each source is claimed by the `UPDATE` that stamps `last_attempt_at`, so no lock is held across a download. A document that is mostly not networks, or a network broader than /8 (IPv6 /16) on a list that acts, is refused and the last good copy kept |
-| promote | 30 s | Query the last hour of `shield_events`, upsert `shield_observed` as proposals, expire old rows |
+| promote | 30 s | Query the last hour of `shield_events`, upsert `shield_observed` as proposals, ban the ones automatic bans cover, expire old rows |
 | compile | on change, and daily | Build and store a new snapshot revision when a source changed since the newest one; daily so lists dated by their fetch stay fresh. Bump the route generation (phase 5) |
 | prune | hourly | Expired observed rows, old snapshots; `challenge_sessions` until it is dropped |
 
@@ -1061,7 +1087,8 @@ which every control plane registers:
   challenges; an exempt path, a clearance and a verified crawler skip only
   challenges. A `block` verdict is never cleared by solving.
 - **Sharing.** `AppSettings.shield.share_observations` (on by default)
-  turns proposals, and approved ones applying, off for the whole plane. Receiving others' observations is
+  turns proposals, automatic bans, and approved ones applying, off for the
+  whole plane. Receiving others' observations is
   not separable from sharing within one plane, so there is no second switch.
 - **Workers' policy.** Per-environment policy (mode, exempt paths, bypass
   token hashes) rides in the route data workers already receive, not in the

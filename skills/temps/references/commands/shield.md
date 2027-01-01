@@ -19,6 +19,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`shield update-entry`](#shield-update-entry)
 - [`shield get-settings`](#shield-get-settings)
 - [`shield update-settings`](#shield-update-settings)
+- [`shield preview-auto-ban`](#shield-preview-auto-ban)
 - [`shield list-platform-entries`](#shield-list-platform-entries)
 - [`shield create-platform-entry`](#shield-create-platform-entry)
 - [`shield get-platform-entry`](#shield-get-platform-entry)
@@ -27,6 +28,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`shield list-proposals`](#shield-list-proposals)
 - [`shield approve-proposal`](#shield-approve-proposal)
 - [`shield reject-proposal`](#shield-reject-proposal)
+- [`shield allow-proposal`](#shield-allow-proposal)
+- [`shield decide-proposals`](#shield-decide-proposals)
 
 ## `shield`
 
@@ -47,14 +50,17 @@ Shield: bot and abuse protection rules, entries and proposals
 - `update-entry` - Change a project's Shield entry
 - `get-settings` - Get the platform Shield settings
 - `update-settings` - Change the platform Shield settings
+- `preview-auto-ban` - Count what automatic bans would have banned in the last week
 - `list-platform-entries` - List platform Shield entries
 - `create-platform-entry` - Add a platform Shield entry
 - `get-platform-entry` - Show one platform-wide Shield entry
 - `delete-platform-entry` - Remove a platform Shield entry
 - `update-platform-entry` - Change a platform Shield entry
-- `list-proposals` - List fleet learning's proposals
-- `approve-proposal` - Approve a proposal
-- `reject-proposal` - Reject a proposal
+- `list-proposals` - List Shield's bans and proposals
+- `approve-proposal` - Approve a proposal, or keep a banned address banned until it expires
+- `reject-proposal` - Reject a proposal, or lift a ban
+- `allow-proposal` - Lift a ban or reject a proposal, and always let its address through
+- `decide-proposals` - Approve or reject several proposals at once
 
 ### `shield list-events`
 
@@ -248,10 +254,22 @@ Change the platform Shield settings
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--share-observations` | Whether what one environment's visitors did counts for every environment (D9): addresses and fingerprints... | - | No |
+| `--auto-ban <json>` | Automatic bans; what is left out keeps its value, e.g. {"enabled":true,"probe_threshold":5,"first_ban_minutes":60,"backoff_multiplier":24,"max_ban_minutes":10080,"forget_after_days":30} (JSON) | - | No |
+| `--share-observations` | Whether an attack on one service proposes acting on the attacker for every service | - | No |
 | `--no-share-observations` | Set share_observations to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `shield preview-auto-ban`
+
+Count what automatic bans would have banned in the last week
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--probe-threshold <n>` | Secret probes within an hour that ban, 1 to 1000; the saved setting when omitted | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `shield list-platform-entries`
@@ -327,13 +345,14 @@ Change a platform Shield entry
 
 ### `shield list-proposals`
 
-List fleet learning's proposals
+List Shield's bans and proposals
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--status <value>` | Only proposals in this state; all of them when omitted (one of: pending, approved, rejected) | - | No |
+| `--state <value>` | What it does now: 'review' waits for you, 'active' is banned, 'ended' is a ban that ran out (one of: review, active, ended, rejected) | - | No |
+| `--status <value>` | Only proposals with this decision; all of them when omitted (one of: pending, approved, rejected) | - | No |
 | `--q <value>` | Only proposals whose address or fingerprint contains this text, ignoring case | - | No |
 | `--page <n>` | Page number, from 1 (the default) | - | No |
 | `--page-size <n>` | Proposals per page: 25 by default, at most 100 | - | No |
@@ -341,7 +360,7 @@ List fleet learning's proposals
 
 ### `shield approve-proposal`
 
-Approve a proposal
+Approve a proposal, or keep a banned address banned until it expires
 
 **Usage:** `shield approve-proposal <proposal-id> [options]`
 
@@ -353,7 +372,7 @@ Approve a proposal
 
 ### `shield reject-proposal`
 
-Reject a proposal
+Reject a proposal, or lift a ban
 
 **Usage:** `shield reject-proposal <proposal-id> [options]`
 
@@ -361,4 +380,30 @@ Reject a proposal
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `shield allow-proposal`
+
+Lift a ban or reject a proposal, and always let its address through
+
+**Usage:** `shield allow-proposal <proposal-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `shield decide-proposals`
+
+Approve or reject several proposals at once
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--proposal-ids <n>` | The proposals to decide, 1 to 100 (repeatable) [required] | - | No |
+| `--status <value>` | 'approved' bans until they expire; 'rejected' also lifts running bans (one of: approved, rejected) [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

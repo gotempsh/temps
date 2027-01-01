@@ -3,7 +3,8 @@
 
 //! What the console's Shield tab shows and changes (ADR 066, D7, D11, I10):
 //! an environment's mode and counts, its recent events, an address lookup
-//! against the stored snapshot, bypass tokens and operator entries.
+//! against the stored snapshot, bypass tokens and operator entries. What
+//! fleet learning proposes is in [`super::shield_proposals`].
 //!
 //! Entries and tokens are only written here. The snapshot compile picks the
 //! entries up; the route table carries the tokens to every ingress, so a
@@ -23,8 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temps_core::UtcDateTime;
 use temps_entities::{
-    environments, projects, shield_bypass_tokens, shield_observed, shield_operator_entries,
-    shield_snapshots,
+    environments, projects, shield_bypass_tokens, shield_operator_entries, shield_snapshots,
 };
 use temps_shield::{Index, ListVerdict, Network, ShieldMode, ShieldSnapshot};
 use tracing::{error, info};
@@ -41,12 +41,6 @@ pub const MAX_TOKENS_PER_PROJECT: u64 = 100;
 /// Most operator entries one project, or the platform, may hold. The list
 /// is returned whole, so it stays one screen of rules, not a feed.
 pub const MAX_ENTRIES_PER_SCOPE: u64 = 500;
-/// Proposals per page when the caller does not say, and at most. A botnet
-/// can leave thousands live at once, so the list pages rather than caps.
-pub const DEFAULT_PROPOSALS_PAGE_SIZE: u64 = 25;
-pub const MAX_PROPOSALS_PAGE_SIZE: u64 = 100;
-/// The longest search: a subject is at most 64 characters.
-const MAX_PROPOSAL_SEARCH_CHARS: usize = 64;
 const MAX_TOKEN_NAME_CHARS: usize = 128;
 const MAX_NOTE_CHARS: usize = 500;
 /// The broadest network an entry may name: a typo of `/0` must not block
@@ -77,6 +71,11 @@ pub enum ShieldConsoleError {
     EntryNotFound { scope: String, entry_id: i64 },
     #[error("Shield proposal {proposal_id} not found, or it has expired")]
     ProposalNotFound { proposal_id: i64 },
+    #[error("Automatic bans cannot be previewed: {source}")]
+    Preview {
+        #[source]
+        source: ShieldStatsError,
+    },
     #[error("{message}")]
     Validation { message: String },
     #[error("{scope} already has {limit} {what}; remove one before adding another")]
@@ -93,7 +92,7 @@ pub enum ShieldConsoleError {
     Stats(#[from] ShieldStatsError),
 }
 
-fn invalid(message: impl Into<String>) -> ShieldConsoleError {
+pub(super) fn invalid(message: impl Into<String>) -> ShieldConsoleError {
     ShieldConsoleError::Validation {
         message: message.into(),
     }
@@ -397,7 +396,7 @@ impl ShieldEntryVerdict {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(super) fn parse(text: &str) -> Option<Self> {
         match ListVerdict::parse(text)? {
             ListVerdict::Allow => Some(Self::Allow),
             ListVerdict::Log => Some(Self::Log),
@@ -470,137 +469,10 @@ pub struct ShieldEntryResponse {
     pub expires_at: Option<UtcDateTime>,
 }
 
-/// Where a learned proposal stands. Only `approved` ones apply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ShieldProposalStatus {
-    /// Waiting for an instance admin.
-    Pending,
-    /// Applies on every ingress until it expires.
-    Approved,
-    /// Kept so learning does not propose it again before it expires.
-    Rejected,
-}
-
-impl ShieldProposalStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-        }
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        match text {
-            "pending" => Some(Self::Pending),
-            "approved" => Some(Self::Approved),
-            "rejected" => Some(Self::Rejected),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ShieldProposalsQuery {
-    /// Only proposals in this state; all of them when omitted.
-    #[param(value_type = Option<ShieldProposalStatus>)]
-    pub status: Option<ShieldProposalStatus>,
-    /// Only proposals whose address or fingerprint contains this text,
-    /// ignoring case.
-    pub q: Option<String>,
-    /// Page number, from 1 (the default).
-    #[param(example = 1)]
-    pub page: Option<u64>,
-    /// Proposals per page: 25 by default, at most 100.
-    #[param(example = 25)]
-    pub page_size: Option<u64>,
-}
-
-/// One page of proposals, newest evidence first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct ShieldProposalPage {
-    pub items: Vec<ShieldProposalResponse>,
-    pub page: u64,
-    pub page_size: u64,
-    /// Proposals that match, on every page.
-    pub total: u64,
-}
-
-/// What a proposal names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ShieldProposalKind {
-    /// One address.
-    Ip,
-    /// A JA4 fingerprint.
-    Ja4,
-}
-
-/// An address or fingerprint fleet learning proposes to challenge or block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct ShieldProposalResponse {
-    pub id: i64,
-    pub kind: ShieldProposalKind,
-    /// The address or the fingerprint.
-    #[schema(example = "203.0.113.7")]
-    pub subject: String,
-    /// `challenge` or `block`.
-    pub verdict: ShieldEntryVerdict,
-    /// The evidence, as learning summarised it.
-    pub reason: String,
-    /// Events behind it in the last learning window.
-    pub hits: i64,
-    #[schema(value_type = String, format = DateTime)]
-    pub first_seen: UtcDateTime,
-    #[schema(value_type = String, format = DateTime)]
-    pub last_seen: UtcDateTime,
-    /// After this the proposal, and an approval of it, no longer apply.
-    #[schema(value_type = String, format = DateTime)]
-    pub expires_at: UtcDateTime,
-    pub status: ShieldProposalStatus,
-    #[schema(value_type = Option<String>, format = DateTime)]
-    pub decided_at: Option<UtcDateTime>,
-    pub decided_by: Option<i32>,
-}
-
-impl ShieldProposalResponse {
-    fn from_model(row: shield_observed::Model) -> Result<Self, ShieldConsoleError> {
-        let unknown = |column: &str, value: &str| {
-            ShieldConsoleError::Database(DbErr::Custom(format!(
-                "shield_observed {} has an unknown {column} `{value}`",
-                row.id
-            )))
-        };
-        let kind = match row.kind.as_str() {
-            "ip" => ShieldProposalKind::Ip,
-            "ja4" => ShieldProposalKind::Ja4,
-            other => return Err(unknown("kind", other)),
-        };
-        let verdict = ShieldEntryVerdict::parse(&row.verdict)
-            .ok_or_else(|| unknown("verdict", &row.verdict))?;
-        let status = ShieldProposalStatus::parse(&row.status)
-            .ok_or_else(|| unknown("status", &row.status))?;
-        Ok(Self {
-            id: row.id,
-            kind,
-            subject: row.subject,
-            verdict,
-            reason: row.reason,
-            hits: row.hits,
-            first_seen: row.first_seen,
-            last_seen: row.last_seen,
-            expires_at: row.expires_at,
-            status,
-            decided_at: row.decided_at,
-            decided_by: row.decided_by,
-        })
-    }
-}
-
 impl ShieldEntryResponse {
-    fn from_model(entry: shield_operator_entries::Model) -> Result<Self, ShieldConsoleError> {
+    pub(super) fn from_model(
+        entry: shield_operator_entries::Model,
+    ) -> Result<Self, ShieldConsoleError> {
         // The CHECK constraint keeps these to the four names; anything else
         // is a row a newer binary wrote, reported rather than guessed.
         let verdict = ShieldEntryVerdict::parse(&entry.verdict).ok_or_else(|| {
@@ -659,8 +531,8 @@ struct CachedIndex {
 }
 
 pub struct ShieldConsoleService {
-    db: Arc<DatabaseConnection>,
-    stats: Arc<dyn ShieldStatsStorage>,
+    pub(super) db: Arc<DatabaseConnection>,
+    pub(super) stats: Arc<dyn ShieldStatsStorage>,
     index: ArcSwapOption<CachedIndex>,
 }
 
@@ -1153,7 +1025,7 @@ impl ShieldConsoleService {
         if let EntryOwner::Project(project_id) = owner {
             self.ensure_project(project_id).await?;
         }
-        let (existing, total) = self.count_entries(owner, &subject).await?;
+        let (existing, total) = count_entries(self.db.as_ref(), owner, &subject).await?;
         if existing > 0 {
             return Err(invalid(format!(
                 "{} already has an entry for {}; edit that one instead",
@@ -1256,174 +1128,60 @@ impl ShieldConsoleService {
             })?;
         ShieldEntryResponse::from_model(row)
     }
+}
 
-    /// Proposals that have not expired, newest evidence first, a page at a
-    /// time.
-    pub async fn list_proposals(
-        &self,
-        query: ShieldProposalsQuery,
-    ) -> Result<ShieldProposalPage, ShieldConsoleError> {
-        let page = temps_core::pagination::clamp_page(query.page);
-        let page_size = query
-            .page_size
-            .unwrap_or(DEFAULT_PROPOSALS_PAGE_SIZE)
-            .clamp(1, MAX_PROPOSALS_PAGE_SIZE);
-        let search = query
-            .q
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty());
-        if search
-            .as_ref()
-            .is_some_and(|text| text.chars().count() > MAX_PROPOSAL_SEARCH_CHARS)
-        {
-            return Err(invalid(format!(
-                "A search holds at most {MAX_PROPOSAL_SEARCH_CHARS} characters"
-            )));
+/// Entries in `owner` for the same subject, and in all.
+pub(super) async fn count_entries<C: ConnectionTrait>(
+    conn: &C,
+    owner: EntryOwner,
+    subject: &EntrySubject,
+) -> Result<(i64, u64), ShieldConsoleError> {
+    let (network, ja4) = subject.columns();
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT \
+                     COUNT(*) FILTER (WHERE network = $3::cidr OR ja4 = $4)::bigint AS same, \
+                     COUNT(*)::bigint AS total \
+                 FROM shield_operator_entries \
+                 WHERE {OWNER_ROWS}"
+            ),
+            [
+                owner.scope().into(),
+                owner.project_id().into(),
+                network.into(),
+                ja4.into(),
+            ],
+        ))
+        .await?;
+    match row {
+        Some(row) => {
+            let same: i64 = row.try_get("", "same")?;
+            let total: i64 = row.try_get("", "total")?;
+            Ok((same, u64::try_from(total).unwrap_or(0)))
         }
-        // Only the filters that are set go into the query, so each shape gets
-        // its own plan on the `(status, last_seen, id)` or `(last_seen, id)`
-        // index rather than a generic one that sorts every row.
-        let mut matches = String::from("expires_at > now()");
-        let mut values: Vec<sea_orm::Value> = Vec::new();
-        if let Some(status) = query.status {
-            values.push(status.as_str().into());
-            matches.push_str(&format!(" AND status = ${}", values.len()));
-        }
-        // `strpos` rather than LIKE, so `%` and `_` in a search are plain text.
-        if let Some(search) = search {
-            values.push(search.into());
-            matches.push_str(&format!(
-                " AND strpos(lower(subject), lower(${})) > 0",
-                values.len()
-            ));
-        }
-        let offset = (page - 1).saturating_mul(page_size);
-        let txn = self.db.begin().await?;
-        let total: i64 = txn
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                format!("SELECT COUNT(*)::bigint AS total FROM shield_observed WHERE {matches}"),
-                values.clone(),
-            ))
-            .await?
-            .map(|row| row.try_get("", "total"))
-            .transpose()?
-            .unwrap_or(0);
-        let limit_at = values.len() + 1;
-        values.push((page_size as i64).into());
-        values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
-        let rows = shield_observed::Entity::find()
-            .from_raw_sql(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                format!(
-                    "SELECT * FROM shield_observed WHERE {matches} \
-                     ORDER BY last_seen DESC, id DESC LIMIT ${limit_at} OFFSET ${}",
-                    limit_at + 1
-                ),
-                values,
-            ))
-            .all(&txn)
-            .await?;
-        txn.commit().await?;
-        Ok(ShieldProposalPage {
-            items: rows
-                .into_iter()
-                .map(ShieldProposalResponse::from_model)
-                .collect::<Result<_, _>>()?,
-            page,
-            page_size,
-            total: u64::try_from(total).unwrap_or(0),
-        })
-    }
-
-    /// Approves or rejects a proposal, or changes an earlier decision. The
-    /// snapshot compile picks the change up on its next pass.
-    pub async fn decide_proposal(
-        &self,
-        proposal_id: i64,
-        status: ShieldProposalStatus,
-        decided_by: Option<i32>,
-    ) -> Result<ShieldProposalResponse, ShieldConsoleError> {
-        if status == ShieldProposalStatus::Pending {
-            return Err(invalid(
-                "A proposal is approved or rejected, not set back to pending",
-            ));
-        }
-        let row = shield_observed::Entity::find()
-            .from_raw_sql(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE shield_observed \
-                 SET status = $2, decided_at = now(), decided_by = $3 \
-                 WHERE id = $1 AND expires_at > now() \
-                 RETURNING *",
-                [
-                    proposal_id.into(),
-                    status.as_str().into(),
-                    decided_by.into(),
-                ],
-            ))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or(ShieldConsoleError::ProposalNotFound { proposal_id })?;
-        info!(
-            proposal_id,
-            status = status.as_str(),
-            subject = %row.subject,
-            "Shield proposal decided"
-        );
-        ShieldProposalResponse::from_model(row)
-    }
-
-    /// Entries in `owner` for the same subject, and in all.
-    async fn count_entries(
-        &self,
-        owner: EntryOwner,
-        subject: &EntrySubject,
-    ) -> Result<(i64, u64), ShieldConsoleError> {
-        let (network, ja4) = subject.columns();
-        let row = self
-            .db
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                format!(
-                    "SELECT \
-                         COUNT(*) FILTER (WHERE network = $3::cidr OR ja4 = $4)::bigint AS same, \
-                         COUNT(*)::bigint AS total \
-                     FROM shield_operator_entries \
-                     WHERE {OWNER_ROWS}"
-                ),
-                [
-                    owner.scope().into(),
-                    owner.project_id().into(),
-                    network.into(),
-                    ja4.into(),
-                ],
-            ))
-            .await?;
-        match row {
-            Some(row) => {
-                let same: i64 = row.try_get("", "same")?;
-                let total: i64 = row.try_get("", "total")?;
-                Ok((same, u64::try_from(total).unwrap_or(0)))
-            }
-            None => Ok((0, 0)),
-        }
+        None => Ok((0, 0)),
     }
 }
 
 /// The entry columns, with the CIDR as text so the entity can read it.
-const ENTRY_COLUMNS: &str = "id, scope, project_id, network::text AS network, ja4, verdict, \
+pub(super) const ENTRY_COLUMNS: &str =
+    "id, scope, project_id, network::text AS network, ja4, verdict, \
      note, created_by, created_at, expires_at";
 
 /// What an operator entry matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum EntrySubject {
+pub(super) enum EntrySubject {
     Network(Network),
     Ja4(String),
 }
 
 impl EntrySubject {
-    fn parse(network: Option<&str>, ja4: Option<&str>) -> Result<Self, ShieldConsoleError> {
+    pub(super) fn parse(
+        network: Option<&str>,
+        ja4: Option<&str>,
+    ) -> Result<Self, ShieldConsoleError> {
         let network = network.map(str::trim).filter(|text| !text.is_empty());
         let ja4 = ja4.map(str::trim).filter(|text| !text.is_empty());
         match (network, ja4) {
@@ -1455,7 +1213,7 @@ impl EntrySubject {
         }
     }
 
-    fn columns(&self) -> (Option<String>, Option<String>) {
+    pub(super) fn columns(&self) -> (Option<String>, Option<String>) {
         match self {
             Self::Network(network) => (Some(network.to_string()), None),
             Self::Ja4(ja4) => (None, Some(ja4.clone())),
@@ -1542,7 +1300,7 @@ fn event_filter(query: &ShieldEventsQuery) -> Result<EventFilter, ShieldConsoleE
     Ok(EventFilter { kind, verdict, ip })
 }
 
-fn capitalize(text: &str) -> String {
+pub(super) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -1601,7 +1359,7 @@ fn challenge_counts(events: &[EventCount]) -> ShieldChallengeCounts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn event(kind: &str, verdict: &str, mode: &str, count: u64) -> EventCount {
@@ -1747,7 +1505,7 @@ mod tests {
     use sea_orm::Value;
     use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
-    async fn database() -> Option<TestDatabase> {
+    pub(crate) async fn database() -> Option<TestDatabase> {
         match TestDatabase::with_migrations().await {
             Ok(db) => Some(db),
             Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
@@ -1758,7 +1516,7 @@ mod tests {
         }
     }
 
-    async fn exec(db: &DatabaseConnection, sql: &str, values: Vec<Value>) {
+    pub(crate) async fn exec(db: &DatabaseConnection, sql: &str, values: Vec<Value>) {
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             sql,
@@ -1770,7 +1528,7 @@ mod tests {
 
     /// Project 7101 with environments 7201 (inherits) and 7202 (selective),
     /// and project 7102 with environment 7203.
-    async fn seed(db: &DatabaseConnection) {
+    pub(crate) async fn seed(db: &DatabaseConnection) {
         exec(
             db,
             "INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, \
@@ -1811,7 +1569,7 @@ mod tests {
         .await;
     }
 
-    async fn store_event(
+    pub(crate) async fn store_event(
         db: &DatabaseConnection,
         kind: &str,
         verdict: &str,
@@ -1829,7 +1587,7 @@ mod tests {
         .await;
     }
 
-    fn service(db: &TestDatabase) -> ShieldConsoleService {
+    pub(crate) fn service(db: &TestDatabase) -> ShieldConsoleService {
         let db = db.connection_arc();
         ShieldConsoleService::new(
             db.clone(),
@@ -2352,212 +2110,6 @@ mod tests {
             service
                 .lookup(7101, 7201, ShieldLookupQuery::default())
                 .await,
-            Err(ShieldConsoleError::Validation { .. })
-        ));
-    }
-
-    /// Proposals list by state, a decision can be changed, and an expired
-    /// or missing one cannot be decided.
-    #[tokio::test]
-    async fn proposals_are_listed_and_decided_against_postgres() {
-        let Some(test_db) = database().await else {
-            return;
-        };
-        let db = test_db.connection_arc();
-        exec(
-            &db,
-            "INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
-             last_seen, hits, expires_at) VALUES \
-             (9101, 'ip', '203.0.113.7', 'block', 'exploit CVE-2021-41773', \
-              now() - interval '2 hours', now() - interval '1 hour', 1, now() + interval '6 days'), \
-             (9102, 'ja4', 't13d1516h2_8daaf6152771_02713d6af862', 'challenge', \
-              'exploits from 20 addresses', now() - interval '2 hours', now(), 20, \
-              now() + interval '1 day'), \
-             (9103, 'ip', '203.0.113.8', 'challenge', '3 failed challenges', \
-              now() - interval '2 days', now() - interval '2 days', 3, now() - interval '1 second')",
-            vec![],
-        )
-        .await;
-        let service = service(&test_db);
-
-        // Newest evidence first; the expired one is gone; all start pending.
-        let all = service
-            .list_proposals(ShieldProposalsQuery::default())
-            .await
-            .unwrap();
-        assert_eq!((all.total, all.page, all.page_size), (2, 1, 25));
-        let all = all.items;
-        assert_eq!(all.iter().map(|p| p.id).collect::<Vec<_>>(), [9102, 9101]);
-        assert!(all
-            .iter()
-            .all(|p| p.status == ShieldProposalStatus::Pending && p.decided_at.is_none()));
-        assert_eq!(all[0].kind, ShieldProposalKind::Ja4);
-        assert_eq!(all[1].verdict, ShieldEntryVerdict::Block);
-
-        let approved = service
-            .decide_proposal(9101, ShieldProposalStatus::Approved, None)
-            .await
-            .unwrap();
-        assert_eq!(approved.status, ShieldProposalStatus::Approved);
-        assert!(approved.decided_at.is_some());
-        let pending = service
-            .list_proposals(with_status(ShieldProposalStatus::Pending))
-            .await
-            .unwrap()
-            .items;
-        assert_eq!(pending.iter().map(|p| p.id).collect::<Vec<_>>(), [9102]);
-
-        // An approval can be withdrawn.
-        service
-            .decide_proposal(9101, ShieldProposalStatus::Rejected, None)
-            .await
-            .unwrap();
-        let rejected = service
-            .list_proposals(with_status(ShieldProposalStatus::Rejected))
-            .await
-            .unwrap()
-            .items;
-        assert_eq!(rejected.iter().map(|p| p.id).collect::<Vec<_>>(), [9101]);
-
-        for missing in [9103, 9999] {
-            assert!(matches!(
-                service
-                    .decide_proposal(missing, ShieldProposalStatus::Approved, None)
-                    .await,
-                Err(ShieldConsoleError::ProposalNotFound { proposal_id }) if proposal_id == missing
-            ));
-        }
-        assert!(matches!(
-            service
-                .decide_proposal(9102, ShieldProposalStatus::Pending, None)
-                .await,
-            Err(ShieldConsoleError::Validation { .. })
-        ));
-    }
-
-    fn with_status(status: ShieldProposalStatus) -> ShieldProposalsQuery {
-        ShieldProposalsQuery {
-            status: Some(status),
-            ..ShieldProposalsQuery::default()
-        }
-    }
-
-    /// More proposals than one page: each page holds the next newest, the
-    /// total counts them all, and the filters, the search and the page
-    /// size apply together. A search is plain text, not a pattern.
-    #[tokio::test]
-    async fn proposals_page_newest_first_and_search_by_subject() {
-        let Some(test_db) = database().await else {
-            return;
-        };
-        let db = test_db.connection_arc();
-        // 130 addresses, 198.51.100.1 seen most recently; every tenth rejected.
-        exec(
-            &db,
-            "INSERT INTO shield_observed (kind, subject, verdict, reason, first_seen, last_seen, \
-             hits, expires_at, status) \
-             SELECT 'ip', '198.51.100.' || n, 'block', 'exploit CVE-2021-41773', \
-                 now() - interval '1 day', now() - n * interval '1 minute', 1, \
-                 now() + interval '7 days', \
-                 CASE WHEN n % 10 = 0 THEN 'rejected' ELSE 'pending' END \
-             FROM generate_series(1, 130) AS n",
-            vec![],
-        )
-        .await;
-        let service = service(&test_db);
-        let subjects = |page: &ShieldProposalPage| {
-            page.items
-                .iter()
-                .map(|p| p.subject.clone())
-                .collect::<Vec<_>>()
-        };
-        let query = |page: Option<u64>, page_size: Option<u64>| ShieldProposalsQuery {
-            page,
-            page_size,
-            ..ShieldProposalsQuery::default()
-        };
-
-        let first = service.list_proposals(query(None, None)).await.unwrap();
-        assert_eq!((first.total, first.page, first.page_size), (130, 1, 25));
-        assert_eq!(first.items.len(), 25);
-        assert_eq!(first.items[0].subject, "198.51.100.1");
-        assert!(first
-            .items
-            .windows(2)
-            .all(|pair| pair[0].last_seen >= pair[1].last_seen));
-
-        let second = service.list_proposals(query(Some(2), None)).await.unwrap();
-        assert_eq!(second.items[0].subject, "198.51.100.26");
-        let last = service.list_proposals(query(Some(6), None)).await.unwrap();
-        assert_eq!(subjects(&last).len(), 5);
-        assert_eq!(
-            subjects(&last).last().map(String::as_str),
-            Some("198.51.100.130")
-        );
-        let past = service.list_proposals(query(Some(9), None)).await.unwrap();
-        assert!(past.items.is_empty());
-        assert_eq!(past.total, 130);
-
-        // Every proposal turns up exactly once across the pages.
-        let mut seen = Vec::new();
-        for page in 1..=2 {
-            let page = service
-                .list_proposals(query(Some(page), Some(100)))
-                .await
-                .unwrap();
-            seen.extend(subjects(&page));
-        }
-        seen.sort();
-        seen.dedup();
-        assert_eq!(seen.len(), 130);
-
-        // The page size is bounded; page 0 reads as the first.
-        let clamped = service
-            .list_proposals(query(Some(0), Some(10_000)))
-            .await
-            .unwrap();
-        assert_eq!(
-            (clamped.page, clamped.page_size, clamped.items.len()),
-            (1, 100, 100)
-        );
-
-        let rejected = service
-            .list_proposals(with_status(ShieldProposalStatus::Rejected))
-            .await
-            .unwrap();
-        assert_eq!(rejected.total, 13);
-        assert_eq!(rejected.items[0].subject, "198.51.100.10");
-
-        let search = |q: &str, status: Option<ShieldProposalStatus>| ShieldProposalsQuery {
-            q: Some(q.to_string()),
-            status,
-            ..ShieldProposalsQuery::default()
-        };
-        // 198.51.100.12 and 120 to 129, newest first.
-        let found = service
-            .list_proposals(search(" 100.12 ", None))
-            .await
-            .unwrap();
-        assert_eq!(found.total, 11);
-        assert_eq!(found.items[0].subject, "198.51.100.12");
-        let found = service
-            .list_proposals(search("100.12", Some(ShieldProposalStatus::Rejected)))
-            .await
-            .unwrap();
-        assert_eq!(subjects(&found), ["198.51.100.120"]);
-        for pattern in ["%", "_", "198.51.100.1_"] {
-            assert_eq!(
-                service
-                    .list_proposals(search(pattern, None))
-                    .await
-                    .unwrap()
-                    .total,
-                0,
-                "{pattern}"
-            );
-        }
-        assert!(matches!(
-            service.list_proposals(search(&"a".repeat(65), None)).await,
             Err(ShieldConsoleError::Validation { .. })
         ));
     }

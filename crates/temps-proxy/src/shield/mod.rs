@@ -8,7 +8,8 @@
 //! fetched and compiled by [`ShieldSources`]), the environment's mode,
 //! exempt paths and [`BypassTokens`]. Decisions other than `pass` are
 //! recorded through the [`ShieldEventStore`], and [`ShieldLearning`]
-//! promotes what the fleet's events show (D9) and prunes the Shield tables.
+//! promotes what the fleet's events show (D9), bans on its own while the
+//! operator asked for it ([`auto_ban`]) and prunes the Shield tables.
 //!
 //! The proxy issues a signed proof-of-work token with the challenge page,
 //! verifies the solution itself at [`VERIFY_PATH`], and admits later
@@ -16,6 +17,7 @@
 //! bound to is computed from the connection; nothing the client sends in a
 //! body decides who it is or which environment it cleared.
 
+pub(crate) mod auto_ban;
 mod bypass;
 pub mod event_store;
 mod ingress;

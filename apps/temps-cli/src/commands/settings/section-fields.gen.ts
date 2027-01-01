@@ -43,7 +43,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   screenshots: ['enabled', 'provider', 'url'],
   security_headers: ['content_security_policy', 'enabled', 'permissions_policy', 'preset', 'referrer_policy', 'strict_transport_security', 'x_content_type_options', 'x_frame_options', 'x_xss_protection'],
   self_update: ['channel', 'enabled'],
-  shield: ['share_observations'],
+  shield: ['auto_ban', 'share_observations'],
   tenant_resource_ceilings: ['allow_unlimited_request_timeouts', 'max_concurrent_connections', 'max_memory_limit_mb'],
   unrouted_hosts: ['allowed_hosts', 'block'],
   vault_agent_proxy: ['bind_address', 'enabled', 'port', 'public_host'],

@@ -35,9 +35,23 @@ const PROPOSAL = {
   first_seen: '2026-10-27T09:00:00Z',
   last_seen: '2026-10-27T10:00:00Z',
   expires_at: '2026-11-03T10:00:00Z',
+  state: 'review',
   status: 'pending',
   decided_at: null,
   decided_by: null,
+  ban: null,
+}
+
+/** The same address after its second automatic ban, still running. */
+const BANNED = {
+  ...PROPOSAL,
+  state: 'active',
+  ban: {
+    verdict: 'challenge',
+    since: '2026-10-27T10:00:00Z',
+    until: new Date(Date.now() + 5 * 3_600_000).toISOString(),
+    offences: 2,
+  },
 }
 
 const FINGERPRINT = {
@@ -61,11 +75,21 @@ function page(
 /** The API with the Shield settings the page also reads. */
 function mockPage(
   routes: Parameters<typeof mockApi>[0],
-  { learning = true } = {}
+  { learning = true, autoBan = true } = {}
 ) {
   return mockApi({
     'GET /settings/shield': () =>
-      jsonResponse({ share_observations: learning }),
+      jsonResponse({
+        share_observations: learning,
+        auto_ban: {
+          enabled: autoBan,
+          probe_threshold: 5,
+          first_ban_minutes: 60,
+          backoff_multiplier: 24,
+          max_ban_minutes: 10080,
+          forget_after_days: 30,
+        },
+      }),
     ...routes,
   })
 }
@@ -104,7 +128,7 @@ function renderPage(path = '/settings/shield-proposals') {
 /** Picks a state in the filter, as a pointer would. */
 async function chooseFilter(
   view: ReturnType<typeof render>,
-  label: 'Pending' | 'Approved' | 'Rejected' | 'All'
+  label: 'To review' | 'Active bans' | 'Rejected' | 'All'
 ) {
   const trigger = view.getByRole('combobox', { name: 'Show proposals' })
   await act(async () => {
@@ -139,34 +163,34 @@ function listQueries(requests: URL[]) {
   return requests.map((url) => Object.fromEntries(url.searchParams))
 }
 
-test('a pending proposal is approved and leaves the pending list', async () => {
-  let status = 'pending'
+test('a proposal is approved and leaves the review list', async () => {
+  let state = 'review'
   const requests: URL[] = []
   const api = mockPage({
     [LIST]: (request) => {
       const url = new URL(request.url)
       requests.push(url)
-      const wanted = url.searchParams.get('status')
+      const wanted = url.searchParams.get('state')
       return page(
-        [{ ...PROPOSAL, status }].filter(
-          (row) => !wanted || row.status === wanted
+        [{ ...PROPOSAL, state }].filter(
+          (row) => !wanted || row.state === wanted
         )
       )
     },
     'POST /settings/shield/proposals/41/approve': () => {
-      status = 'approved'
-      return jsonResponse({ ...PROPOSAL, status })
+      state = 'active'
+      return jsonResponse({ ...PROPOSAL, state, status: 'approved' })
     },
   })
   const { view } = renderPage()
 
   await view.findByText('203.0.113.7')
   expect(listQueries(requests)[0]).toEqual({
-    status: 'pending',
+    state: 'review',
     page: '1',
     page_size: '25',
   })
-  view.getByText('exploit CVE-2021-41773')
+  view.getAllByText('exploit CVE-2021-41773')
   fireEvent.click(view.getByRole('button', { name: 'Approve 203.0.113.7' }))
 
   await view.findByText('No proposals to review')
@@ -175,18 +199,18 @@ test('a pending proposal is approved and leaves the pending list', async () => {
   api.restore()
 })
 
-test('an approved proposal can be rejected, and offers no second approval', async () => {
+test('an approved ban can be lifted, and offers no second approval', async () => {
   const api = mockPage({
     // The server answers whatever the filter; the row's state drives the buttons.
-    [LIST]: () => page([{ ...PROPOSAL, status: 'approved' }]),
+    [LIST]: () => page([{ ...PROPOSAL, state: 'active', status: 'approved' }]),
     'POST /settings/shield/proposals/41/reject': () =>
-      jsonResponse({ ...PROPOSAL, status: 'rejected' }),
+      jsonResponse({ ...PROPOSAL, state: 'rejected', status: 'rejected' }),
   })
   const { view } = renderPage()
 
-  await view.findByText('approved')
+  await view.findAllByText(/^Approved, ends/)
   expect(view.queryByRole('button', { name: 'Approve 203.0.113.7' })).toBeNull()
-  fireEvent.click(view.getByRole('button', { name: 'Reject 203.0.113.7' }))
+  fireEvent.click(view.getByRole('button', { name: 'Unban 203.0.113.7' }))
   await waitFor(() =>
     expect(api.called('POST', '/settings/shield/proposals/41/reject')).toBe(
       true
@@ -195,13 +219,13 @@ test('an approved proposal can be rejected, and offers no second approval', asyn
   api.restore()
 })
 
-test('with learning off, the page says approvals do not apply', async () => {
+test('with learning off, the page says no ban applies', async () => {
   const api = mockPage({ [LIST]: () => page([PROPOSAL]) }, { learning: false })
   const { view } = renderPage()
 
   await view.findByText('203.0.113.7')
   await view.findByText('Learning is off')
-  view.getByText(/Approved proposals do not apply/)
+  view.getByText(/No ban here applies/)
   expect(
     view
       .getByRole('link', { name: 'Learn from attacks across all services' })
@@ -225,27 +249,25 @@ test('the filter asks the server for that state, from the first page', async () 
     [LIST]: (request) => {
       const url = new URL(request.url)
       requests.push(url)
-      const wanted = url.searchParams.get('status')
-      return wanted === 'approved'
-        ? page([{ ...PROPOSAL, status: 'approved' }])
-        : page([PROPOSAL])
+      const wanted = url.searchParams.get('state')
+      return wanted === 'active' ? page([BANNED]) : page([PROPOSAL])
     },
   })
   const { view, location } = renderPage()
   await view.findByText('203.0.113.7')
 
-  await chooseFilter(view, 'Approved')
-  await waitFor(() => expect(location().textContent).toBe('?status=approved'))
+  await chooseFilter(view, 'Active bans')
+  await waitFor(() => expect(location().textContent).toBe('?state=active'))
 
-  await view.findByText('approved')
+  await view.findAllByText(/^Automatic ban 2, ends in/)
   expect(latest(requests)).toEqual({
-    status: 'approved',
+    state: 'active',
     page: '1',
     page_size: '25',
   })
 
   await chooseFilter(view, 'All')
-  await waitFor(() => expect(latest(requests)?.status).toBeUndefined())
+  await waitFor(() => expect(latest(requests)?.state).toBeUndefined())
   api.restore()
 })
 
@@ -285,13 +307,99 @@ test('an address stays on one line and a fingerprint may wrap', async () => {
 
   const address = await view.findByText('203.0.113.7')
   expect(address.className).toContain('whitespace-nowrap')
-  expect(address.className).not.toContain('break-all')
   view.getByText('Address')
-
   const fingerprint = view.getByText(FINGERPRINT.subject)
-  expect(fingerprint.className).toContain('break-all')
+  expect(fingerprint.className).toContain('[overflow-wrap:anywhere]')
   view.getByText('JA4 fingerprint')
   view.getByRole('button', { name: `Approve ${FINGERPRINT.subject}` })
+  api.restore()
+})
+
+test('an automatic ban says what it does and how long, and can be kept', async () => {
+  const api = mockPage({
+    [LIST]: () => page([BANNED]),
+    'POST /settings/shield/proposals/41/approve': () =>
+      jsonResponse({ ...BANNED, status: 'approved' }),
+  })
+  const { view } = renderPage('/settings/shield-proposals?state=active')
+
+  await view.findByText('203.0.113.7')
+  // What the ban does, not the harsher verdict it was proposed with.
+  expect(view.getAllByText('challenge').length).toBeGreaterThan(0)
+  expect(view.queryByText('block')).toBeNull()
+  expect(view.getAllByText(/^Automatic ban 2, ends in/).length).toBeGreaterThan(
+    0
+  )
+  view.getByRole('button', { name: 'Unban 203.0.113.7' })
+  fireEvent.click(view.getByRole('button', { name: 'Keep banned 203.0.113.7' }))
+  await waitFor(() =>
+    expect(api.called('POST', '/settings/shield/proposals/41/approve')).toBe(
+      true
+    )
+  )
+  api.restore()
+})
+
+test('always allow is one menu away', async () => {
+  let listed = 0
+  const api = mockPage({
+    [LIST]: () => {
+      listed++
+      return page(listed === 1 ? [BANNED] : [])
+    },
+    'POST /settings/shield/proposals/41/allow': () =>
+      jsonResponse({
+        proposal: { ...BANNED, state: 'rejected', status: 'rejected' },
+        entry: { id: 7, network: '203.0.113.7/32', verdict: 'allow' },
+      }),
+  })
+  const { view } = renderPage('/settings/shield-proposals?state=active')
+  const more = await view.findByRole('button', { name: 'More for 203.0.113.7' })
+  await act(async () => {
+    fireEvent.pointerDown(more, {
+      button: 0,
+      ctrlKey: false,
+      pointerType: 'mouse',
+    })
+  })
+  fireEvent.click(await view.findByRole('menuitem', { name: 'Always allow' }))
+  await view.findByText('Nobody is banned')
+  expect(api.called('POST', '/settings/shield/proposals/41/allow')).toBe(true)
+  api.restore()
+})
+
+test('several are decided at once, and only those on the page', async () => {
+  let sent: unknown = null
+  const api = mockPage({
+    [LIST]: () => page(sent ? [] : [PROPOSAL, FINGERPRINT]),
+    'POST /settings/shield/proposals/decide': async (request) => {
+      sent = await request.json()
+      return jsonResponse({ decided: [PROPOSAL, FINGERPRINT], missing: [] })
+    },
+  })
+  const { view } = renderPage()
+  await view.findByText('203.0.113.7')
+  expect(view.queryByText(/selected$/)).toBeNull()
+
+  fireEvent.click(view.getByRole('checkbox', { name: 'Select 203.0.113.7' }))
+  view.getByText('1 selected')
+  const all = view.getByRole('checkbox', { name: 'Select this page' })
+  expect(all.getAttribute('aria-checked')).toBe('mixed')
+  fireEvent.click(all)
+  view.getByText('2 selected')
+  fireEvent.click(view.getByRole('button', { name: 'Reject selected' }))
+
+  await view.findByText('No proposals to review')
+  expect(sent).toEqual({ proposal_ids: [41, 42], status: 'rejected' })
+  expect(view.queryByText(/selected$/)).toBeNull()
+  api.restore()
+})
+
+test('with automatic bans off, the page says how to set them up', async () => {
+  const api = mockPage({ [LIST]: () => page([PROPOSAL]) }, { autoBan: false })
+  const { view } = renderPage()
+  const link = await view.findByRole('link', { name: 'Set up automatic bans' })
+  expect(link.getAttribute('href')).toBe('/settings/security#shield')
   api.restore()
 })
 
@@ -330,7 +438,7 @@ test('pages and the search go to the server, and a search starts at page 1', asy
   await view.findByText('198.51.100.120')
   // The first request with the search already asks for page 1.
   expect(listQueries(requests).find((query) => query.q)).toEqual({
-    status: 'pending',
+    state: 'review',
     q: '100.12',
     page: '1',
     page_size: '25',
@@ -349,7 +457,7 @@ test('a search that matches nothing says so', async () => {
   fireEvent.change(view.getByRole('searchbox', { name: 'Search proposals' }), {
     target: { value: '192.0.2.1' },
   })
-  await view.findByText('No proposals match')
+  await view.findByText('Nothing matches')
   api.restore()
 })
 
@@ -374,7 +482,12 @@ test('deciding the only row on the last page goes back a page', async () => {
     },
     'POST /settings/shield/proposals/26/approve': () => {
       pending = 25
-      return jsonResponse({ ...PROPOSAL, id: 26, status: 'approved' })
+      return jsonResponse({
+        ...PROPOSAL,
+        id: 26,
+        state: 'active',
+        status: 'approved',
+      })
     },
   })
   const { view } = renderPage()
@@ -396,7 +509,7 @@ test('a shared link opens on its filter, search and page', async () => {
     [LIST]: (request) => {
       const url = new URL(request.url)
       requests.push(url)
-      return page([{ ...PROPOSAL, status: 'rejected' }], {
+      return page([{ ...PROPOSAL, state: 'rejected', status: 'rejected' }], {
         total: 30,
         page: 2,
         page_size: 10,
@@ -404,12 +517,12 @@ test('a shared link opens on its filter, search and page', async () => {
     },
   })
   const { view } = renderPage(
-    '/settings/shield-proposals?status=rejected&q=203.0&page=2&per_page=10'
+    '/settings/shield-proposals?state=rejected&q=203.0&page=2&per_page=10'
   )
 
   await view.findByText('203.0.113.7')
   expect(listQueries(requests)[0]).toEqual({
-    status: 'rejected',
+    state: 'rejected',
     q: '203.0',
     page: '2',
     page_size: '10',

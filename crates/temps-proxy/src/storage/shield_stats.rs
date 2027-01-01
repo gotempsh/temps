@@ -10,13 +10,14 @@
 //! window, and aggregates in the database: the console never pulls rows to
 //! count them.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Statement,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
 };
 use serde::Deserialize;
 use temps_core::UtcDateTime;
@@ -121,7 +122,29 @@ pub trait ShieldStatsStorage: Send + Sync {
         before: Option<UtcDateTime>,
         limit: u64,
     ) -> Result<Vec<StoredShieldEvent>, ShieldStatsError>;
+
+    /// Addresses, in every project, that an automatic ban would have acted
+    /// on: one exploit since `query.start`, or `query.probe_threshold` probes
+    /// within any hour of it. The most recent first.
+    async fn offenders(&self, query: &OffenderQuery) -> Result<Vec<IpAddr>, ShieldStatsError>;
 }
+
+/// See [`ShieldStatsStorage::offenders`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffenderQuery {
+    pub start: UtcDateTime,
+    pub probe_threshold: u32,
+    /// The signatures that are probes, not exploits.
+    pub probe_signatures: Vec<String>,
+    pub limit: u64,
+}
+
+/// [`ShieldStatsStorage::offenders`] reads days of events for every project,
+/// so it gives up rather than hold a connection.
+const OFFENDERS_TIMEOUT_SECS: u64 = 10;
+const PROBE_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// Probe times read per address in ClickHouse; far above any threshold.
+const MAX_PROBES_PER_ADDRESS: u32 = 10_000;
 
 /// Which events a list keeps; every field set must match.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -131,7 +154,7 @@ pub struct EventFilter {
     /// `block`, `challenge` or `log`.
     pub verdict: Option<String>,
     /// The client address; an IPv4-mapped IPv6 address is its IPv4 one.
-    pub ip: Option<std::net::IpAddr>,
+    pub ip: Option<IpAddr>,
 }
 
 /// The source a stored reason names: `spamhaus_drop (185.93.89.0/24)` is
@@ -149,15 +172,13 @@ pub fn build_shield_stats_storage(
     compression: temps_clickhouse::ClickHouseCompression,
 ) -> Arc<dyn ShieldStatsStorage> {
     match config.filter(|config| config.is_clickhouse_enabled()) {
-        Some(config) => Arc::new(ClickHouseShieldStats {
-            client: temps_clickhouse::build_client(
-                config.clickhouse_url.as_deref().unwrap_or_default(),
-                config.clickhouse_database.as_deref().unwrap_or_default(),
-                config.clickhouse_user.as_deref().unwrap_or_default(),
-                config.clickhouse_password.as_deref().unwrap_or_default(),
-                compression,
-            ),
-        }),
+        Some(config) => Arc::new(ClickHouseShieldStats::new(temps_clickhouse::build_client(
+            config.clickhouse_url.as_deref().unwrap_or_default(),
+            config.clickhouse_database.as_deref().unwrap_or_default(),
+            config.clickhouse_user.as_deref().unwrap_or_default(),
+            config.clickhouse_password.as_deref().unwrap_or_default(),
+            compression,
+        ))),
         None => Arc::new(PostgresShieldStats { db }),
     }
 }
@@ -344,6 +365,61 @@ impl ShieldStatsStorage for PostgresShieldStats {
             })
             .collect())
     }
+
+    async fn offenders(&self, query: &OffenderQuery) -> Result<Vec<IpAddr>, ShieldStatsError> {
+        const OPERATION: &str = "offenders";
+        let probes = serde_json::to_value(&query.probe_signatures)
+            .map_err(|e| pg_err(OPERATION)(DbErr::Custom(e.to_string())))?;
+        let txn = self.db.begin().await.map_err(pg_err(OPERATION))?;
+        txn.execute_unprepared(&format!(
+            "SET LOCAL statement_timeout = '{OFFENDERS_TIMEOUT_SECS}s'"
+        ))
+        .await
+        .map_err(pg_err(OPERATION))?;
+        let rows = txn
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT ip FROM ( \
+                     SELECT ip, timestamp, probe, \
+                         lag(timestamp, $3) OVER (PARTITION BY ip, probe ORDER BY timestamp) \
+                             AS run_start \
+                     FROM ( \
+                         SELECT ip, timestamp, \
+                             signature IN (SELECT jsonb_array_elements_text($2::jsonb)) AS probe \
+                         FROM shield_events \
+                         WHERE timestamp >= $1 AND kind = 'verdict' \
+                           AND COALESCE(signature, '') <> '' \
+                     ) signed \
+                 ) runs \
+                 WHERE NOT probe OR timestamp - run_start <= interval '1 hour' \
+                 GROUP BY ip ORDER BY max(timestamp) DESC, ip LIMIT $4",
+                [
+                    query.start.into(),
+                    probes.into(),
+                    i32::try_from(query.probe_threshold.saturating_sub(1))
+                        .unwrap_or(i32::MAX)
+                        .into(),
+                    i64::try_from(query.limit).unwrap_or(i64::MAX).into(),
+                ],
+            ))
+            .await
+            .map_err(pg_err(OPERATION))?;
+        txn.commit().await.map_err(pg_err(OPERATION))?;
+        rows.iter()
+            .map(|row| row.try_get::<String>("", "ip"))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|addresses| parse_addresses(&addresses))
+            .map_err(pg_err(OPERATION))
+    }
+}
+
+/// The addresses that parse, in canonical form.
+fn parse_addresses(addresses: &[String]) -> Vec<IpAddr> {
+    addresses
+        .iter()
+        .filter_map(|text| text.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect()
 }
 
 fn keyed(
@@ -365,6 +441,12 @@ fn keyed(
 
 pub struct ClickHouseShieldStats {
     client: ::clickhouse::Client,
+}
+
+impl ClickHouseShieldStats {
+    pub fn new(client: ::clickhouse::Client) -> Self {
+        Self { client }
+    }
 }
 
 #[derive(::clickhouse::Row, Deserialize, Debug)]
@@ -447,6 +529,43 @@ fn display_ip(ip: String) -> String {
 impl ShieldStatsStorage for ClickHouseShieldStats {
     fn backend(&self) -> &'static str {
         "clickhouse"
+    }
+
+    async fn offenders(&self, query: &OffenderQuery) -> Result<Vec<IpAddr>, ShieldStatsError> {
+        let sql = format!(
+            "WITH ? AS probe_signatures, toUInt64(?) AS threshold \
+             SELECT IPv6NumToString(ip) AS address FROM ( \
+                 SELECT ip, max(timestamp) AS newest, \
+                     countIf(NOT has(probe_signatures, toString(signature))) AS exploits, \
+                     arraySort(groupArrayIf({MAX_PROBES_PER_ADDRESS})( \
+                         toUnixTimestamp64Milli(timestamp), \
+                         has(probe_signatures, toString(signature)))) AS probed_at \
+                 FROM shield_events \
+                 WHERE timestamp >= fromUnixTimestamp64Milli(?) \
+                   AND kind = 'verdict' AND signature != '' \
+                 GROUP BY ip \
+             ) \
+             WHERE exploits > 0 OR arrayExists( \
+                 (at, i) -> i >= threshold \
+                     AND at - probed_at[toUInt64(i - threshold + 1)] <= {PROBE_WINDOW_MS}, \
+                 probed_at, arrayEnumerate(probed_at)) \
+             ORDER BY newest DESC, address LIMIT ? \
+             SETTINGS max_execution_time = {OFFENDERS_TIMEOUT_SECS}"
+        );
+        match self
+            .client
+            .query(&sql)
+            .bind(&query.probe_signatures)
+            .bind(query.probe_threshold)
+            .bind(query.start.timestamp_millis())
+            .bind(query.limit)
+            .fetch_all::<String>()
+            .await
+        {
+            Ok(rows) => Ok(parse_addresses(&rows)),
+            Err(error) if is_missing_table(&error) => Ok(Vec::new()),
+            Err(error) => Err(ch_err("offenders")(error)),
+        }
     }
 
     async fn verdict_counts(&self, scope: StatsScope) -> Result<Vec<KeyedCount>, ShieldStatsError> {

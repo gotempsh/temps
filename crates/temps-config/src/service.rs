@@ -3126,18 +3126,29 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         self.update_settings_section("multi_node", update_fn).await
     }
 
-    /// Replace the platform Shield settings (ADR 066, I10) under the
-    /// settings-row lock and return them as saved. Generic settings saves
-    /// restore this section from the locked row, so this is its only write
-    /// path and its audit entry is the record of every change.
+    /// Change the platform Shield settings (ADR 066, I10) under the
+    /// settings-row lock and return them as saved. What `change` leaves out
+    /// keeps its value; a change that would leave an invalid setting saves
+    /// nothing. Generic settings saves restore this section from the locked
+    /// row, so this is its only write path and its audit entry is the record
+    /// of every change.
     pub async fn update_shield_settings(
         &self,
-        shield: crate::ShieldSettings,
+        change: crate::UpdateShieldSettingsRequest,
     ) -> Result<crate::ShieldSettings, ConfigServiceError> {
-        self.update_settings_section("shield", move |current: &mut crate::ShieldSettings| {
-            *current = shield
-        })
-        .await
+        let mut refused = None;
+        let saved = self
+            .update_settings_section("shield", |current: &mut crate::ShieldSettings| match change
+                .apply(current)
+            {
+                Ok(changed) => *current = changed,
+                Err(details) => refused = Some(details),
+            })
+            .await?;
+        match refused {
+            Some(details) => Err(ConfigServiceError::InvalidConfiguration { details }),
+            None => Ok(saved),
+        }
     }
 
     /// Record the serve profile (`full` or `control-plane`) of the console
@@ -6257,12 +6268,32 @@ mod tests {
         assert!(stale_bulk_document.shield.share_observations);
 
         let saved = service
-            .update_shield_settings(crate::ShieldSettings {
-                share_observations: false,
+            .update_shield_settings(crate::UpdateShieldSettingsRequest {
+                share_observations: Some(false),
+                auto_ban: Some(crate::UpdateShieldAutoBanRequest {
+                    probe_threshold: Some(8),
+                    ..Default::default()
+                }),
             })
             .await
             .expect("save the Shield settings");
         assert!(!saved.share_observations);
+
+        // An invalid change saves none of it.
+        let refused = service
+            .update_shield_settings(crate::UpdateShieldSettingsRequest {
+                share_observations: Some(true),
+                auto_ban: Some(crate::UpdateShieldAutoBanRequest {
+                    backoff_multiplier: Some(0),
+                    ..Default::default()
+                }),
+            })
+            .await;
+        assert!(matches!(
+            refused,
+            Err(ConfigServiceError::InvalidConfiguration { ref details })
+                if details.contains("backoff_multiplier")
+        ));
 
         let mut rewrite = stale_bulk_document;
         rewrite.shield.share_observations = true;
@@ -6275,11 +6306,10 @@ mod tests {
             .await
             .expect("read settings")
             .expect("settings row");
-        assert!(
-            !AppSettings::from_json(stored.data)
-                .shield
-                .share_observations
-        );
+        let stored = AppSettings::from_json(stored.data).shield;
+        assert!(!stored.share_observations);
+        assert_eq!(stored.auto_ban.probe_threshold, 8);
+        assert_eq!(stored.auto_ban.backoff_multiplier, 24);
     }
 
     #[tokio::test]
