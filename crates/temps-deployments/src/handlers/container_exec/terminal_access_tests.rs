@@ -249,6 +249,22 @@ async fn an_open_terminal_ends_when_its_caller_loses_access() {
     server.assert_closed(terminal, "role on this project").await;
     server.control_plane.set_role(None);
 
+    // The same when another server changed it, which this one still remembers
+    // the old answer for.
+    let remember = |role| *server.control_plane.remembered.lock().expect("remembered") = role;
+    remember(Some(TeamRole::Admin));
+    server.control_plane.set_role(Some(Ok(TeamRole::Admin)));
+    let terminal = server.open().await;
+    server.control_plane.set_role(Some(Ok(TeamRole::Deployer)));
+    server.assert_closed(terminal, "role on this project").await;
+    server.control_plane.set_role(Some(Ok(TeamRole::Admin)));
+    let terminal = server.open().await;
+    server.control_plane.member.store(false, Ordering::SeqCst);
+    server.assert_closed(terminal, "team membership").await;
+    server.control_plane.member.store(true, Ordering::SeqCst);
+    remember(None);
+    server.control_plane.set_role(None);
+
     let terminal = server.open().await;
     server.write_key(|key| key.is_active = Set(false)).await;
     server.assert_closed(terminal, "deactivated").await;

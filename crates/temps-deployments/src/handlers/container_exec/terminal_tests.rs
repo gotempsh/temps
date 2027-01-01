@@ -31,7 +31,12 @@ const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worke
 struct Membership {
     member: Arc<std::sync::atomic::AtomicBool>,
     role: ProjectRole,
+    remembered: RememberedRole,
 }
+
+/// The role this server still answers from its cache, when another server
+/// changed what is stored since.
+pub(super) type RememberedRole = Arc<std::sync::Mutex<Option<temps_entities::TeamRole>>>;
 
 /// What a member may do. `None` is a project nobody shared with a team: no role
 /// narrows what they do. `Some(Err(()))` is a lookup that fails.
@@ -44,10 +49,23 @@ impl temps_core::ProjectAccessChecker for Membership {
         _user_id: i32,
         _project_id: i32,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.member.load(std::sync::atomic::Ordering::SeqCst))
+        let remembered = self.remembered.lock().expect("remembered").is_some();
+        Ok(remembered || self.member.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     async fn effective_project_permissions(
+        &self,
+        user_id: i32,
+        project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        let remembered = *self.remembered.lock().expect("remembered");
+        match remembered {
+            Some(role) => Ok(Some(permissions_of(role))),
+            None => self.current_project_permissions(user_id, project_id).await,
+        }
+    }
+
+    async fn current_project_permissions(
         &self,
         _user_id: i32,
         _project_id: i32,
@@ -59,14 +77,16 @@ impl temps_core::ProjectAccessChecker for Membership {
         match *self.role.lock().expect("role") {
             None => Ok(None),
             Some(Err(())) => Err("the role could not be read".into()),
-            Some(Ok(role)) => Ok(Some(
-                temps_teams::fixed_role_permissions(role)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            )),
+            Some(Ok(role)) => Ok(Some(permissions_of(role))),
         }
     }
+}
+
+fn permissions_of(role: temps_entities::TeamRole) -> Vec<String> {
+    temps_teams::fixed_role_permissions(role)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// A control plane with one container placed on a worker whose agent is at
@@ -86,6 +106,7 @@ pub(super) struct ControlPlane {
     pub(super) member: Arc<std::sync::atomic::AtomicBool>,
     /// The role everyone but instance admins has on the project.
     pub(super) role: ProjectRole,
+    pub(super) remembered: RememberedRole,
     _database: temps_test_utils::TestDatabase,
 }
 
@@ -229,9 +250,11 @@ impl ControlPlane {
         .expect("nothing else holds the state yet");
         let member = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let role = ProjectRole::default();
+        let remembered = RememberedRole::default();
         state.project_access_checker = Some(Arc::new(Membership {
             member: member.clone(),
             role: role.clone(),
+            remembered: remembered.clone(),
         }));
         let state = Arc::new(state);
         let caller = Arc::new(std::sync::Mutex::new(create_test_auth_context()));
@@ -282,6 +305,7 @@ impl ControlPlane {
             caller,
             member,
             role,
+            remembered,
             _database: database,
         })
     }
