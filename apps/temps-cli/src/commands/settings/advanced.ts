@@ -116,7 +116,7 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     rejectUnknownSectionFields(fromFile)
     rejectOwnCommandChanges(current, fromFile)
   }
-  const base = fromFile ? deepMerge(current, withWhatTheFileRead(current, fromFile)) : current
+  const base = fromFile ? deepMerge(current, withWhatTheFileRead(current, fromFile, assignments)) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
     // The server keeps its own value and reports success, so refuse it here.
@@ -184,14 +184,16 @@ const CLOUD_SUPPLIED_SETTINGS: Readonly<Record<string, string>> = {
  * `fromFile`, saying which value from Temps Cloud it was saved with. One
  * saved before Cloud supplied any does not say so, and merged as it is would
  * take the current one: to the server, the file's old value would then be a
- * choice made knowing Cloud's, and clear it.
+ * choice made knowing Cloud's, and clear it. A setting that is also assigned
+ * is such a choice.
  */
-function withWhatTheFileRead(current: JsonObject, fromFile: JsonObject): JsonObject {
+function withWhatTheFileRead(current: JsonObject, fromFile: JsonObject, assignments: Assignment[]): JsonObject {
   const supplied = isJsonObject(current.cloud) ? current.cloud : {}
   const read = fromFile.cloud ?? {}
   if (!isJsonObject(read)) return fromFile
+  const fromTheFile = (setting: string) => setting in fromFile && !assignments.some((a) => a.path[0] === setting)
   const unread = Object.entries(CLOUD_SUPPLIED_SETTINGS)
-    .filter(([setting, field]) => setting in fromFile && typeof supplied[field] === 'string' && !(field in read))
+    .filter(([setting, field]) => fromTheFile(setting) && typeof supplied[field] === 'string' && !(field in read))
     .map(([, field]) => [field, null])
   return unread.length > 0 ? { ...fromFile, cloud: { ...read, ...Object.fromEntries(unread) } } : fromFile
 }

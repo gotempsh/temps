@@ -119,8 +119,11 @@ describe('settings apply helpers', () => {
     // Saved since, or about something else: merged as it is.
     expect(mergeSettings(stored, { preview_domain: 'localho.st', cloud }, []).cloud).toEqual(cloud)
     expect(mergeSettings(stored, { shield: null }, []).cloud).toEqual(cloud)
-    // Typed now, it is a choice.
-    expect(mergeSettings(stored, undefined, settingsAssignments(['preview_domain=localho.st'], undefined)).cloud).toEqual(cloud)
+    // Typed now, it is a choice, beside such a file too.
+    const typed = settingsAssignments(['preview_domain=localho.st'], undefined)
+    for (const file of [undefined, { preview_domain: 'apps.example.net' }]) {
+      expect(mergeSettings(stored, file, typed)).toEqual({ ...stored, preview_domain: 'localho.st' })
+    }
     // An instance Cloud supplies nothing to is sent nothing about it.
     expect(mergeSettings(current, { preview_domain: 'localho.st' }, [])).toEqual({ ...current, preview_domain: 'localho.st' })
   })
