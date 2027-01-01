@@ -728,7 +728,7 @@ fn next_go_version(modules: &[PathBuf]) -> String {
         })
         .flatten()
         .filter(|version| go_version_at_least(version, 1, 24) && is_safe_go_image_version(version))
-        .max_by_key(|version| (go_version_parts(version), !is_go_prerelease(version)))
+        .max_by_key(|version| (go_version_parts(version), go_version_stage(version)))
         .unwrap_or_else(|| MIN_NEXT_GO_VERSION.to_string())
 }
 
@@ -748,12 +748,18 @@ fn go_version_parts(version: &str) -> Option<(u32, u32, u32)> {
     Some((major, component(parts.next()), component(parts.next())))
 }
 
-/// Whether a Go version is a beta or release candidate, written `1.26rc1`.
-fn is_go_prerelease(version: &str) -> bool {
-    version
-        .split('.')
-        .nth(1)
-        .is_some_and(|minor| minor.contains(|c: char| !c.is_ascii_digit()))
+/// Orders versions with equal numbers as Go does: the language version `1.26`,
+/// then its betas and release candidates (`1.26rc1`), then the release `1.26.0`.
+fn go_version_stage(version: &str) -> u8 {
+    let mut parts = version.split('.').skip(1);
+    let is_prerelease = parts
+        .next()
+        .is_some_and(|minor| minor.contains(|c: char| !c.is_ascii_digit()));
+    match (is_prerelease, parts.next()) {
+        (true, _) => 1,
+        (false, None) => 0,
+        (false, Some(_)) => 2,
+    }
 }
 
 /// Whether a Go version string is at least `major.minor`, ignoring patch and suffix.
@@ -1818,13 +1824,15 @@ mod tests {
     }
 
     /// A release candidate is older than the release it leads to, whichever of
-    /// the two lines names it.
+    /// the two lines names it, but newer than the bare language version: until
+    /// that release is out, there is no image for the bare version.
     #[test]
     fn a_go_release_wins_over_its_release_candidate() {
         for (go, toolchain, expected) in [
             ("1.26.0", "go1.26rc1", "1.26.0"),
             ("1.26rc1", "go1.26.0", "1.26.0"),
             ("1.25.3", "go1.26rc1", "1.26rc1"),
+            ("1.26", "go1.26rc1", "1.26rc1"),
         ] {
             let app = tempfile::tempdir().unwrap();
             write(
