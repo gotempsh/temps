@@ -24,8 +24,8 @@ use tracing::{debug, error, info, warn};
 /// 768 MiB on a control plane that may have 4 GiB.
 const MAX_SECRET_MOUNT_CONTEXT_GZIP_BYTES: usize = 256 * 1024 * 1024;
 
-/// bollard refuses a secret file larger than this.
-const MAX_BUILD_SECRET_BYTES: usize = 500 * 1024;
+/// bollard refuses a secret file larger than this, and so does Podman.
+pub(super) const MAX_BUILD_SECRET_BYTES: usize = 500 * 1024;
 
 /// How long to keep reading build progress once the solve has returned.
 const STATUS_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -465,7 +465,7 @@ impl DockerRuntime {
         image_name: String,
     ) -> Result<bytes::Bytes, BuilderError> {
         let mut source = self
-            .write_tar_context_file(context_path, dockerfile_path)
+            .write_tar_context_file(context_path, dockerfile_path, Vec::new())
             .await?;
         tokio::task::spawn_blocking(move || {
             let mut encoder =
@@ -514,9 +514,8 @@ impl DockerRuntime {
         if !use_buildkit {
             return Err(BuilderError::Other(format!(
                 "Cannot build image '{}': its Dockerfile uses RUN --mount=type=secret, which \
-                 needs BuildKit, and this server's container engine builds without it (Podman uses \
-                 Buildah; Docker has BuildKit since 18.09). Run Temps with Docker Engine or \
-                 another engine that has BuildKit, or deploy an image built elsewhere.",
+                 needs BuildKit, and this server's container engine builds without it (Docker has \
+                 BuildKit since 18.09). Update the engine, or deploy an image built elsewhere.",
                 request.image_name
             )));
         }

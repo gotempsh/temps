@@ -210,7 +210,7 @@ static site, and managed PostgreSQL and Redis.
 | --- | --- | --- |
 | Docker Engine 29.5 in Colima 0.10 | All checks pass, sandboxes run | None found |
 | Kiri 0.3.4 | All checks pass, sandboxes run | No [multi-node network](/docs/multi-node): Kiri does not let Temps name the bridge it needs |
-| Podman 6.2 (rootless, `podman machine`) | Images, Dockerfiles, Compose and static sites work. Managed PostgreSQL and Redis start; linking them to an app was not tested | Apps built without a Dockerfile of their own fail, because their builds need BuildKit. Sandboxes and workspaces do not start, because Podman does not apply the network isolation they need. Needs the setting below |
+| Podman 6.2 (rootless, `podman machine`) | All checks pass | Sandboxes and workspaces do not start, because Podman does not apply the network isolation they need. Apps built without a Dockerfile of their own need Podman 6.0 or later. Needs the setting below |
 | OrbStack, Docker Desktop, Rancher Desktop, and Kiri or Podman on Linux | Not tested | |
 
 Temps finds the engine through `DOCKER_HOST` or the active Docker context; see

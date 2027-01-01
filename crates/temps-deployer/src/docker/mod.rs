@@ -30,6 +30,7 @@ mod guards;
 mod image_builder;
 mod log_tail;
 pub(crate) mod network;
+mod podman_build;
 mod runtime;
 mod secret_mounts;
 mod static_archive;

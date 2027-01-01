@@ -40,7 +40,7 @@ async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
     }
     let rt = runtime_for_diagnosis(true);
     let file = rt
-        .write_tar_context_file(dir.path().to_path_buf(), None)
+        .write_tar_context_file(dir.path().to_path_buf(), None, Vec::new())
         .await
         .unwrap();
     let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
@@ -75,7 +75,7 @@ async fn local_context_is_an_unnamed_file_in_the_scratch_directory() {
     let rt = runtime_for_diagnosis(true).with_scratch_dir(scratch.clone());
 
     let file = rt
-        .write_tar_context_file(source.path().to_path_buf(), None)
+        .write_tar_context_file(source.path().to_path_buf(), None, Vec::new())
         .await
         .unwrap();
 
@@ -102,7 +102,7 @@ async fn a_scratch_directory_that_cannot_be_used_is_named_in_the_error() {
     let rt = runtime_for_diagnosis(true).with_scratch_dir(scratch.clone());
 
     let error = rt
-        .write_tar_context_file(source.path().to_path_buf(), None)
+        .write_tar_context_file(source.path().to_path_buf(), None, Vec::new())
         .await
         .unwrap_err();
     assert!(
@@ -127,6 +127,7 @@ async fn local_context_preserves_symlinks_and_dockerfile_specific_ignore() {
         .write_tar_context_file(
             dir.path().to_path_buf(),
             Some(dir.path().join("docker/Buildfile")),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -182,7 +183,11 @@ async fn local_workspace_archive_intersects_root_and_specific_rules() {
     .unwrap();
     let rt = runtime_for_diagnosis(true);
     let file = rt
-        .write_tar_context_file(root.to_path_buf(), Some(root.join("apps/web/Dockerfile")))
+        .write_tar_context_file(
+            root.to_path_buf(),
+            Some(root.join("apps/web/Dockerfile")),
+            Vec::new(),
+        )
         .await
         .unwrap();
     let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
