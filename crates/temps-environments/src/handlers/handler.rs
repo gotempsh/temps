@@ -2463,9 +2463,13 @@ pub async fn create_environment(
         request: held,
     }: temps_auth::HeldJson<CreateEnvironmentRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsCreate);
+    project_permission_guard!(
+        auth,
+        EnvironmentsCreate,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     // ADR 045: a new environment is a new push-deploy target bound to
     // whatever branch the request names, and inherits the project's
     // `automatic_deploy` -- the same class of attack `update_environment_settings`
@@ -4602,6 +4606,9 @@ mod tests {
     /// A held save of the container exec setting, and a requester whose role
     /// another server lowered while it waited.
     mod container_exec_replay;
+
+    /// `POST /projects/{project_id}/environments`, through the router.
+    mod create_environment_route;
 
     /// `PUT /projects/{project_id}/environments/{env_id}/settings` with
     /// `container_exec_enabled`, through the router.

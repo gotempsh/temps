@@ -25,11 +25,21 @@ pub(super) async fn put_settings(
     body: serde_json::Value,
     auth: Option<temps_auth::AuthContext>,
 ) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let uri = format!("/projects/{project_id}/environments/{env_id}/settings");
+    send(app, "PUT", &uri, body, auth).await
+}
+
+/// Send `body` to a route of `app` as `auth`, and read the whole answer.
+pub(super) async fn send(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    body: serde_json::Value,
+    auth: Option<temps_auth::AuthContext>,
+) -> (StatusCode, HeaderMap, serde_json::Value) {
     let mut request = Request::builder()
-        .method("PUT")
-        .uri(format!(
-            "/projects/{project_id}/environments/{env_id}/settings"
-        ))
+        .method(method)
+        .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
