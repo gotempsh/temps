@@ -477,6 +477,7 @@ pub async fn delete_environment_domain(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
+    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
 
     let domain = state
         .environment_service

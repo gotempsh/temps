@@ -7,7 +7,7 @@ use super::audit::EnvironmentDomainChangedAudit;
 use super::types::AppState;
 use std::sync::Arc;
 use temps_auth::Permission;
-use temps_core::problemdetails::Problem;
+use temps_core::problemdetails::{PermissionDenialKind, Problem};
 use temps_core::{AuditContext, RequestMetadata};
 use tracing::error;
 
@@ -16,8 +16,8 @@ use tracing::error;
 /// changes environments, not where the project is reached.
 ///
 /// It narrows the role alone. Whether the account, key or token may do this is
-/// the route's own permission guard, which asks for `environments:write`, so a
-/// credential without `domains:write` keeps working where no role restricts it.
+/// the route's own permission guard, which asks for `environments:write`, or
+/// `environments:delete` to remove a hostname, so a credential without `domains:write` keeps working where no role restricts it.
 /// Like `project_permission_guard!`, it leaves instance administrators and
 /// deployment tokens alone, and a failed lookup denies.
 pub(super) async fn require_domain_role(
@@ -46,7 +46,8 @@ pub(super) async fn require_domain_role(
                 "Your role on project {project_id} does not include the {required} permission, \
                  which changing an environment's public hostnames requires"
             ))
-            .value("required_permission", required)
+            .value("required_permission", required.clone())
+            .permission_denial(PermissionDenialKind::ProjectPermission, Some(required))
             .build()),
         Err(cause) => {
             error!(

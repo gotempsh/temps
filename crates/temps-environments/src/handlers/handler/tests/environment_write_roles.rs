@@ -13,6 +13,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionTrait,
 };
 use serde_json::json;
+use temps_core::problemdetails::{PermissionDenialKind, PermissionDenialMarker};
 use temps_entities::{environment_domains, environments, TeamRole};
 use tower::ServiceExt;
 
@@ -23,6 +24,23 @@ async fn send(
     body: serde_json::Value,
     auth: impl Into<Option<temps_auth::AuthContext>>,
 ) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let response = respond(app, method, uri, body, auth).await;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, headers, body)
+}
+
+async fn respond(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    body: serde_json::Value,
+    auth: impl Into<Option<temps_auth::AuthContext>>,
+) -> axum::response::Response {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -43,14 +61,7 @@ async fn send(
     if let Some(auth) = auth.into() {
         request.extensions_mut().insert(auth);
     }
-    let response = app.oneshot(request).await.unwrap();
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, headers, body)
+    app.oneshot(request).await.unwrap()
 }
 
 /// A caller whose key holds every environment permission, so that only the
@@ -165,6 +176,51 @@ async fn changing_an_environment_takes_a_project_role_that_includes_it() {
             assert_eq!(answer["title"], "Project Permission Denied", "{case}");
             assert_eq!(answer["required_permission"], lacks, "{case}: {answer}");
         }
+    }
+}
+
+/// A membership resolver can give a member any part of what the team was
+/// granted, so a role may change and delete environments and still not touch
+/// domains. Each refusal is marked, which is what puts it in the audit log.
+#[tokio::test]
+async fn every_hostname_change_takes_a_role_that_includes_domains() {
+    let environments_only = vec![
+        Permission::EnvironmentsCreate,
+        Permission::EnvironmentsWrite,
+        Permission::EnvironmentsDelete,
+    ];
+    let hostname_changes: Vec<_> = writes()
+        .into_iter()
+        .filter(|write| write.path.contains("/domains") || write.path.ends_with("/subdomain"))
+        .collect();
+    assert_eq!(hostname_changes.len(), 3);
+    for write in hostname_changes {
+        let case = format!("{} {}", write.method, write.path);
+        let response = respond(
+            app(
+                untouchable_db(),
+                Arc::new(RecordingAuditLogger::default()),
+                Some(checker(Ok(Some(environments_only.clone())))),
+            ),
+            write.method,
+            &format!("/projects/3/{}", write.path),
+            write.body,
+            caller(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+        let marker = response.extensions().get::<PermissionDenialMarker>();
+        let marker = marker.unwrap_or_else(|| panic!("{case}: the refusal is not marked"));
+        assert_eq!(
+            marker.kind(),
+            PermissionDenialKind::ProjectPermission,
+            "{case}"
+        );
+        assert_eq!(
+            marker.required_permission(),
+            Some("domains:write"),
+            "{case}"
+        );
     }
 }
 
