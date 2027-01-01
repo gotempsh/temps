@@ -1,0 +1,29 @@
+<svg width="900" height="224" viewBox="0 0 900 224" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+  <title id="title">Own your deployment platform. Let your coding agents operate it.</title>
+  <desc id="desc">Coding agents such as Claude Code, Codex and Cursor operate Temps through the CLI, skills and MCP. Temps is one open-source binary on your own server.</desc>
+
+  <text x="450" y="40" text-anchor="middle" font-size="34" font-weight="800" fill="#1f2328">Own your deployment platform.</text>
+  <text x="450" y="72" text-anchor="middle" font-size="19" font-weight="600" fill="#57606a">Let your coding agents operate it.</text>
+
+  <rect x="101" y="98" width="404" height="68" rx="34" fill="none" stroke="#d0d7de" stroke-dasharray="4 3" stroke-width="1.5"/>
+  <g>
+    <rect x="119" y="116" width="112" height="32" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+    <text x="175" y="137" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">Claude Code</text>
+    <rect x="247" y="116" width="112" height="32" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+    <text x="303" y="137" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">Codex</text>
+    <rect x="375" y="116" width="112" height="32" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+    <text x="431" y="137" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">Cursor</text>
+  </g>
+
+  <text x="563" y="116" text-anchor="middle" font-size="10" font-weight="600" fill="#57606a" letter-spacing="0.2">CLI · skills · MCP</text>
+  <g stroke="#57606a" fill="#57606a">
+    <line x1="535" y1="132" x2="577" y2="132" stroke-width="3"/>
+    <polygon points="577,124 591,132 577,140"/>
+  </g>
+
+  <rect x="621" y="108" width="48" height="48" rx="12" fill="#1f2328"/>
+  <text x="645" y="141" text-anchor="middle" font-size="28" font-weight="800" fill="#ffffff">t</text>
+  <text x="681" y="143" font-size="34" font-weight="800" fill="#1f2328">temps</text>
+
+  <text x="450" y="204" text-anchor="middle" font-size="14" fill="#656d76">One open-source binary on your own server: deploys, databases, analytics, errors, traces and uptime.</text>
+</svg>
