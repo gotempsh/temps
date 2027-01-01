@@ -34,8 +34,8 @@ export const ROLE_DESCRIPTIONS: Record<TeamRole, string> = {
  */
 export const ROLE_ENFORCEMENT_NOTE =
   'Roles currently restrict deployments, environment variables, service ' +
-  'settings, domains, container terminals and service deletion. Other ' +
-  "actions still follow the member's instance-wide role."
+  'settings, domains, container terminals and commands, and service ' +
+  "deletion. Other actions still follow the member's instance-wide role."
 
 export interface AddMemberDialogProps {
   teamId: number

@@ -81,6 +81,9 @@ async fn verify_container_exec_access(
         container_id,
     } = requested;
     project_scope_guard!(auth, project_id);
+    // Asked first: the role check refuses somebody outside the project too,
+    // but tells them that it is their role there.
+    project_access_guard!(auth, project_id, state.project_access_checker);
     project_permission_guard!(
         auth,
         ContainersExec,

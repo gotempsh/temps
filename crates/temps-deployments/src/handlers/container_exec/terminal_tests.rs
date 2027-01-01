@@ -33,8 +33,8 @@ struct Membership {
     role: ProjectRole,
 }
 
-/// `None` is a project nobody shared with a team: everyone may enter it and no
-/// role narrows what they do. `Some(Err(()))` is a lookup that fails.
+/// What a member may do. `None` is a project nobody shared with a team: no role
+/// narrows what they do. `Some(Err(()))` is a lookup that fails.
 pub(super) type ProjectRole = Arc<std::sync::Mutex<Option<Result<temps_entities::TeamRole, ()>>>>;
 
 #[async_trait::async_trait]
@@ -52,6 +52,10 @@ impl temps_core::ProjectAccessChecker for Membership {
         _user_id: i32,
         _project_id: i32,
     ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        // Outside the project they have a role without permissions, not none.
+        if !self.member.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Some(Vec::new()));
+        }
         match *self.role.lock().expect("role") {
             None => Ok(None),
             Some(Err(())) => Err("the role could not be read".into()),
