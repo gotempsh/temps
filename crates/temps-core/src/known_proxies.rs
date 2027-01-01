@@ -89,6 +89,39 @@ pub fn known_proxy(ip: IpAddr) -> Option<KnownProxy> {
     })
 }
 
+/// Ranges that VPN-like services send many unrelated people's traffic from:
+/// iCloud Private Relay and Cloudflare WARP. The blocks that cover Apple's
+/// published Private Relay list
+/// (<https://mask-api.icloud.com/egress-ip-ranges.csv>), vendored 2026-12-31;
+/// WARP leaves from `104.28.0.0/16` too. An address here says nothing about
+/// one person, so refusing it outright refuses everybody behind it.
+///
+/// Wider than the published entries on purpose: they change weekly inside
+/// these blocks.
+pub const SHARED_EGRESS_RANGES: &[&str] = &[
+    // IPv4
+    "104.28.0.0/16",
+    "140.248.0.0/16",
+    "146.75.0.0/16",
+    "172.224.0.0/14",
+    // IPv6
+    "2606:54c0::/30",
+    "2a02:26f7::/32",
+    "2a04:4e41::/32",
+    "2a09:bac2::/31",
+];
+
+/// Whether `ip` is one many unrelated people share
+/// ([`SHARED_EGRESS_RANGES`]). An IPv4-mapped IPv6 address is judged as the
+/// IPv4 address it carries.
+pub fn is_shared_egress(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    SHARED_EGRESS_RANGES
+        .iter()
+        .filter_map(|cidr| cidr.parse::<IpNet>().ok())
+        .any(|net| net.contains(&ip))
+}
+
 /// Why `ip` cannot be an origin address: what pointing a DNS-only record at
 /// it would do, and what to use instead. `None` when it is no known
 /// proxy's edge.
@@ -111,6 +144,31 @@ mod tests {
             for cidr in *ranges {
                 assert!(cidr.parse::<IpNet>().is_ok(), "{cidr}");
             }
+        }
+    }
+
+    #[test]
+    fn shared_exits_are_recognised_and_neighbours_are_not() {
+        for cidr in SHARED_EGRESS_RANGES {
+            assert!(cidr.parse::<IpNet>().is_ok(), "{cidr}");
+        }
+        for ip in [
+            "104.28.0.1",
+            "::ffff:104.28.255.255",
+            "172.226.1.1",
+            "2606:54c3::1",
+            "2a09:bac3:1::1",
+        ] {
+            assert!(is_shared_egress(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "104.29.0.1",
+            "172.228.0.1",
+            "198.51.100.7",
+            "2606:54c4::1",
+            "2a09:bac4::1",
+        ] {
+            assert!(!is_shared_egress(ip.parse().unwrap()), "{ip}");
         }
     }
 

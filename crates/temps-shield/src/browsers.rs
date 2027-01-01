@@ -41,14 +41,7 @@ pub fn is_known_browser(ja4: &str) -> bool {
 /// The browser a User-Agent claims to be, if it claims one. Crawlers that
 /// say they are compatible with Mozilla do not claim to be a browser.
 pub fn claimed_browser(user_agent: &str) -> Option<&'static str> {
-    if !user_agent.starts_with("Mozilla/5.0") {
-        return None;
-    }
-    let lower = user_agent.to_ascii_lowercase();
-    if ["bot", "crawler", "spider", "headless", "preview"]
-        .iter()
-        .any(|word| lower.contains(word))
-    {
+    if !claims_a_person(user_agent) {
         return None;
     }
     // Order matters: Edge says Chrome and Safari, Chrome says Safari.
@@ -62,6 +55,29 @@ pub fn claimed_browser(user_agent: &str) -> Option<&'static str> {
     .into_iter()
     .find(|(token, _)| user_agent.contains(token))
     .map(|(_, name)| name)
+}
+
+/// Whether a User-Agent claims a browser engine without naming a browser,
+/// which is what a page opened inside an app sends: the web view of iOS
+/// ends at `AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`, with no
+/// `Safari/`. Somebody is reading that page as much as one in a browser.
+pub fn claimed_web_view(user_agent: &str) -> bool {
+    claims_a_person(user_agent)
+        && ["AppleWebKit/", "Gecko/"]
+            .iter()
+            .any(|engine| user_agent.contains(engine))
+}
+
+/// Whether a User-Agent opens the way every browser's does and does not say
+/// it is automated.
+fn claims_a_person(user_agent: &str) -> bool {
+    if !user_agent.starts_with("Mozilla/5.0") {
+        return false;
+    }
+    let lower = user_agent.to_ascii_lowercase();
+    !["bot", "crawler", "spider", "headless", "preview"]
+        .iter()
+        .any(|word| lower.contains(word))
 }
 
 /// The tool a JA4 belongs to, if it is a known one or offers no ALPN.
@@ -107,6 +123,32 @@ mod tests {
         assert_eq!(claimed_browser(EDGE), Some("Edge"));
         assert_eq!(claimed_browser(GOOGLEBOT), None);
         assert_eq!(claimed_browser("curl/8.5.0"), None);
+    }
+
+    /// An app's web view names an engine and no browser; a crawler or a
+    /// tool that says what it is names neither.
+    #[test]
+    fn a_web_view_claims_an_engine_without_a_browser() {
+        let ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 \
+                   (KHTML, like Gecko) Mobile/15E148";
+        assert_eq!(claimed_browser(ios), None);
+        assert!(claimed_web_view(ios));
+        assert!(claimed_web_view(CHROME));
+        assert!(claimed_web_view(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        ));
+        assert!(!claimed_web_view(GOOGLEBOT));
+        assert!(!claimed_web_view(
+            "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0) \
+             Chrome/141.0.0.0 Safari/537.36"
+        ));
+        assert!(!claimed_web_view(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+             HeadlessChrome/141.0.0.0 Safari/537.36"
+        ));
+        assert!(!claimed_web_view("Mozilla/5.0 zgrab/0.x"));
+        assert!(!claimed_web_view("curl/8.5.0"));
+        assert!(!claimed_web_view(""));
     }
 
     #[test]
