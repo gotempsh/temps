@@ -6,7 +6,7 @@
 //! Converts Sentry SDK events to our internal error tracking format.
 
 use serde_json;
-use temps_sentry_protocol::event::{Event, Stacktrace};
+use temps_sentry_protocol::event::{Event, EventId, Stacktrace};
 use thiserror::Error;
 
 use crate::services::types::{CreateErrorEventData, ExceptionData};
@@ -17,6 +17,19 @@ pub enum SentryMappingError {
     NoValue,
     #[error("Validation error: {0}")]
     Validation(String),
+}
+
+/// Write the id an event is stored and deduplicated by into the event, and
+/// return it. An id in the envelope header wins over the event's own.
+pub fn set_event_id(
+    raw_event: &mut serde_json::Value,
+    envelope_id: Option<EventId>,
+) -> Option<EventId> {
+    let id = Event::new(raw_event).and_then(|event| envelope_id.or_else(|| event.id()))?;
+    raw_event
+        .as_object_mut()?
+        .insert("event_id".into(), id.to_string().into());
+    Some(id)
 }
 
 /// Convert a Sentry event to our internal error data format

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
 use temps_sentry_protocol::{
-    event::{Event, EventId},
+    event::EventId,
     session::{SessionAggregates, SessionUpdate},
 };
 
@@ -507,24 +507,18 @@ impl SentryProvider {
 }
 
 /// Keep the submitted JSON as it is, nulls and unknown contexts included, and
-/// read from it what Temps stores in columns and groups by. An id in the
-/// envelope header wins over the event's own.
+/// read from it what Temps stores in columns and groups by.
 fn parse_event(
     mut raw_event: Value,
     envelope_id: Option<EventId>,
     auth: &AuthContext,
 ) -> Result<ParsedErrorEvent, ProviderError> {
-    let event_id = Event::new(&raw_event)
-        .and_then(|event| envelope_id.or_else(|| event.id()))
+    let event_id = mapper::set_event_id(&mut raw_event, envelope_id)
         .ok_or_else(|| ProviderError::Validation("Event missing ID".to_string()))?;
     if event_id.is_nil() {
         return Err(ProviderError::Validation(
             "Event ID must be nonzero hexadecimal".into(),
         ));
-    }
-    let event_id = event_id.to_string();
-    if let Some(fields) = raw_event.as_object_mut() {
-        fields.insert("event_id".into(), Value::String(event_id.clone()));
     }
     mapper::validate_event_metadata(&raw_event)
         .map_err(|e| ProviderError::Validation(e.to_string()))?;
@@ -536,7 +530,7 @@ fn parse_event(
     )
     .map_err(|e| ProviderError::Parsing(e.to_string()))?;
     Ok(ParsedErrorEvent {
-        event_id,
+        event_id: event_id.to_string(),
         raw_event,
         error_data,
     })

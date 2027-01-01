@@ -10,7 +10,7 @@
 //! rewrites the expected files; review the diff before committing it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -27,7 +27,8 @@ use crate::services::{
 };
 
 fn testdata() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/sentry")
+    // Tests run from the crate's directory, also out of a nextest archive.
+    PathBuf::from("testdata/sentry")
 }
 
 fn auth() -> AuthContext {

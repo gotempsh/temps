@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use thiserror::Error;
 
-use temps_sentry_protocol::event::{Event, EventId};
+use temps_sentry_protocol::event::EventId;
 
 use super::{
     dsn_service::DSNService,
@@ -139,16 +139,14 @@ impl SentryIngestionService {
         self.store(&dsn_record, event_json, None).await
     }
 
-    /// Store one event and return its id. An id in the envelope header wins
-    /// over the event's own.
+    /// Store one event and return its id.
     async fn store(
         &self,
         dsn: &ProjectDSN,
-        event: serde_json::Value,
+        mut event: serde_json::Value,
         envelope_id: Option<EventId>,
     ) -> Result<String, SentryIngestionError> {
-        let event_id = Event::new(&event)
-            .and_then(|event| envelope_id.or_else(|| event.id()))
+        let event_id = mapper::set_event_id(&mut event, envelope_id)
             .ok_or_else(|| SentryIngestionError::Validation("Event missing ID".to_string()))?
             .to_string();
         let error_data = mapper::convert_sentry_event_to_error_data(
