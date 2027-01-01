@@ -488,7 +488,10 @@ over it. Rejecting lifts a running ban and starts the address over; approving
 keeps it banned until the evidence expires, doing what the ban did. An
 address the rule only challenged is approved as a challenge whether its ban
 still runs or ended a moment before the approval arrived, so approving never
-turns a challenge into a block; allowing also adds a platform entry. Turning
+turns a challenge into a block. Only a ban of the proposal being decided
+counts: one from before the proposal was first seen belonged to an earlier
+proposal that expired, and the new one is approved as proposed. Allowing
+also adds a platform entry. Turning
 automatic bans off ends the running ones on the next pass, also while
 learning is off or the event store cannot be read.
 Every pass that bans writes one `SHIELD_ADDRESSES_BANNED` audit entry, and

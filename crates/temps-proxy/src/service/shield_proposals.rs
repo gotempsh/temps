@@ -602,7 +602,9 @@ impl ShieldConsoleService {
 /// Approving a subject the rule has only challenged, because people may
 /// share it, approves a challenge and never the block that was proposed. It
 /// does not matter whether that ban still runs: the page an admin decides
-/// from may be older than the ban's end.
+/// from may be older than the ban's end. A ban from before this proposal was
+/// first seen belongs to an earlier one that expired, and says nothing
+/// about what sends the evidence now.
 async fn decide_rows<C: ConnectionTrait>(
     conn: &C,
     proposal_ids: &[i64],
@@ -616,6 +618,7 @@ async fn decide_rows<C: ConnectionTrait>(
             "UPDATE shield_observed \
              SET status = $2, decided_at = now(), decided_by = $3, \
                  verdict = CASE WHEN $2 = 'approved' AND ban_verdict = 'challenge' \
+                     AND banned_at >= first_seen \
                      THEN 'challenge' ELSE verdict END, \
                  offences = CASE WHEN $2 = 'rejected' THEN 0 ELSE offences END, \
                  banned_until = CASE WHEN $2 = 'rejected' AND banned_until > now() \
@@ -978,6 +981,19 @@ mod tests {
             vec![],
         )
         .await;
+        // One challenged a month ago, whose proposal expired and was made
+        // again from what it sent today.
+        exec(
+            &db,
+            "INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
+             last_seen, hits, expires_at, banned_at, banned_until, ban_verdict, offences) \
+             VALUES (9306, 'ip', '203.0.113.6', 'block', 'exploit CVE-2021-41773', \
+             now() - interval '2 hours', now() - interval '1 hour', 1, \
+             now() + interval '6 days', now() - interval '20 days', \
+             now() - interval '19 days', 'challenge', 1)",
+            vec![],
+        )
+        .await;
         // One the rule never acted on.
         exec(
             &db,
@@ -991,7 +1007,7 @@ mod tests {
         let service = service(&test_db);
         let outcome = service
             .decide_proposals(
-                &[9301, 9302, 9303, 9304, 9305],
+                &[9301, 9302, 9303, 9304, 9305, 9306],
                 ShieldProposalStatus::Approved,
                 None,
             )
@@ -1009,12 +1025,14 @@ mod tests {
         assert_eq!(verdict(9303), ShieldEntryVerdict::Challenge);
         assert_eq!(verdict(9304), ShieldEntryVerdict::Block);
         assert_eq!(verdict(9305), ShieldEntryVerdict::Block);
+        // The challenge was for an earlier proposal; this one is a block.
+        assert_eq!(verdict(9306), ShieldEntryVerdict::Block);
 
         // What the proxy is given is the same.
         let enforced = db
             .query_all(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "SELECT id, verdict FROM shield_observed WHERE id BETWEEN 9301 AND 9305 \
+                "SELECT id, verdict FROM shield_observed WHERE id BETWEEN 9301 AND 9306 \
                  ORDER BY id",
             ))
             .await
@@ -1024,7 +1042,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             enforced,
-            ["challenge", "block", "challenge", "block", "block"]
+            ["challenge", "block", "challenge", "block", "block", "block"]
         );
 
         // Withdrawing and approving again does not bring the block back.

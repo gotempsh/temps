@@ -589,6 +589,8 @@ test('a row being decided is not decided again with the selection', async () => 
   const api = mockPage({
     [LIST]: () => page([PROPOSAL, FINGERPRINT]),
     'POST /settings/shield/proposals/41/approve': () => approval,
+    'POST /settings/shield/proposals/42/approve': () =>
+      jsonResponse({ ...FINGERPRINT, state: 'active', status: 'approved' }),
   })
   const { view } = renderPage()
   await view.findByText('203.0.113.7')
@@ -602,6 +604,22 @@ test('a row being decided is not decided again with the selection', async () => 
   expect(approveAll.hasAttribute('disabled')).toBe(true)
   fireEvent.click(rejectAll)
   expect(api.called('POST', '/settings/shield/proposals/decide')).toBe(false)
+
+  // Another row decided and answered meanwhile does not free the first.
+  const first = view.getByRole('button', { name: 'Approve 203.0.113.7' })
+  const second = view.getByRole('button', {
+    name: `Approve ${FINGERPRINT.subject}`,
+  })
+  fireEvent.click(second)
+  await waitFor(() =>
+    expect(api.called('POST', '/settings/shield/proposals/42/approve')).toBe(
+      true
+    )
+  )
+  await waitFor(() => expect(second.hasAttribute('disabled')).toBe(false))
+  expect(first.hasAttribute('disabled')).toBe(true)
+  expect(rejectAll.hasAttribute('disabled')).toBe(true)
+  expect(approveAll.hasAttribute('disabled')).toBe(true)
 
   await act(async () => answer())
   await waitFor(() => expect(rejectAll.hasAttribute('disabled')).toBe(false))
@@ -620,9 +638,17 @@ test('approving what the rule only challenged says it challenges', async () => {
       offences: 1,
     },
   }
+  // One whose challenge was for an earlier proposal: this one was first
+  // seen after that ban.
+  const revived = {
+    ...ended,
+    id: 44,
+    subject: '203.0.113.10',
+    first_seen: '2026-10-29T09:00:00Z',
+  }
   const api = mockPage({
     [LIST]: () =>
-      page([ended, { ...PROPOSAL, id: 43, subject: '203.0.113.9' }]),
+      page([ended, { ...PROPOSAL, id: 43, subject: '203.0.113.9' }, revived]),
   })
   const { view } = renderPage()
   await view.findByText('203.0.113.7')
@@ -632,6 +658,9 @@ test('approving what the rule only challenged says it challenges', async () => {
   // One never banned is approved as it was proposed.
   expect(
     view.getByRole('button', { name: 'Approve 203.0.113.9' }).title
+  ).toMatch(/^Block it until /)
+  expect(
+    view.getByRole('button', { name: 'Approve 203.0.113.10' }).title
   ).toMatch(/^Block it until /)
   api.restore()
 })

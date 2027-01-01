@@ -2658,6 +2658,7 @@ mod tests {
         );
 
         // The preview, on the same events as Postgres's.
+        let stats_client = client.clone();
         let stats = crate::storage::shield_stats::ClickHouseShieldStats::new(client);
         for (probe_threshold, expected) in OFFENDERS {
             use crate::storage::shield_stats::{OffenderQuery, ShieldStatsStorage};
@@ -2680,6 +2681,43 @@ mod tests {
                 .collect();
             expected.sort();
             assert_eq!(found, expected, "threshold {probe_threshold}");
+        }
+
+        // One address probing every 13 seconds for six days: 40,000 probes,
+        // 277 in its busiest hour. Its probe times are all read at these
+        // thresholds, and finding the hour must not cost their square: that
+        // takes gigabytes, and this query is allowed one.
+        let stats = crate::storage::shield_stats::ClickHouseShieldStats::new(
+            stats_client
+                .clone()
+                .with_setting("max_memory_usage", "1000000000"),
+        );
+        stats_client
+            .query(
+                "INSERT INTO shield_events (timestamp, project_id, environment_id, request_id, \
+                     kind, ip, ja4, verdict, mode, reasons, signature, host, path, user_agent) \
+                 SELECT now64(3) - toIntervalSecond(number * 13), 1, 1, 'req', 'verdict', \
+                     toIPv6('45.33.60.1'), '', 'block', 'selective', [], ?, \
+                     'app.example.test', '/.env', 'scanner' FROM numbers(40000)",
+            )
+            .bind(&auto_ban::probe_signatures()[0])
+            .execute()
+            .await?;
+        for (probe_threshold, offends) in [(250, true), (277, true), (278, false), (1000, false)] {
+            use crate::storage::shield_stats::{OffenderQuery, ShieldStatsStorage};
+            let found = stats
+                .offenders(&OffenderQuery {
+                    start: Utc::now() - chrono::Duration::days(7),
+                    probe_threshold,
+                    probe_signatures: auto_ban::probe_signatures(),
+                    limit: 1_000,
+                })
+                .await?;
+            assert_eq!(
+                found.contains(&ip("45.33.60.1")),
+                offends,
+                "threshold {probe_threshold}"
+            );
         }
         Ok(())
     }

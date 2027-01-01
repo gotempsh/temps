@@ -52,6 +52,7 @@ import {
 import {
   keepPreviousData,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
@@ -135,14 +136,24 @@ function bannedByRule(proposal: ShieldProposalResponse) {
 /**
  * What is done to it now or, while it waits, what approving it does. An
  * address the rule only challenged is approved as a challenge, whether that
- * ban still runs or has ended.
+ * ban still runs or has ended. A ban from before the proposal was first
+ * seen was for an earlier one, and does not count.
  */
 function currentVerdict(proposal: ShieldProposalResponse) {
   const { ban } = proposal
   if (ban && bannedByRule(proposal)) return ban.verdict
-  return proposal.status !== 'approved' && ban?.verdict === 'challenge'
+  const challenged =
+    ban?.verdict === 'challenge' &&
+    Date.parse(ban.since) >= Date.parse(proposal.first_seen)
+  return proposal.status !== 'approved' && challenged
     ? 'challenge'
     : proposal.verdict
+}
+
+/** Marks the decisions made on one row, so every one in flight is found. */
+const ROW_DECISION = ['shield-proposal', 'row-decision'] as const
+interface RowDecision {
+  path: { proposal_id: number }
 }
 
 /** Coloured only while it acts, or would once approved. */
@@ -255,6 +266,7 @@ export function ShieldProposalsPage() {
     queryClient.invalidateQueries({ queryKey: listShieldProposalsQueryKey() })
   const approve = useMutation({
     ...approveShieldProposalMutation(),
+    mutationKey: ROW_DECISION,
     meta: { errorTitle: 'Failed to approve the proposal' },
     onSuccess: (saved) => {
       toast.success(
@@ -265,6 +277,7 @@ export function ShieldProposalsPage() {
   })
   const reject = useMutation({
     ...rejectShieldProposalMutation(),
+    mutationKey: ROW_DECISION,
     meta: { errorTitle: 'Failed to reject the proposal' },
     onSuccess: (saved) => {
       toast.success(
@@ -277,6 +290,7 @@ export function ShieldProposalsPage() {
   })
   const allow = useMutation({
     ...allowShieldProposalMutation(),
+    mutationKey: ROW_DECISION,
     meta: { errorTitle: 'Failed to allow it' },
     onSuccess: ({ proposal }) => {
       toast.success(
@@ -308,12 +322,15 @@ export function ShieldProposalsPage() {
     decide.mutate({
       body: { proposal_ids: selected.map((row) => row.id), status },
     })
+  // Every row decision still in flight, not only the newest: a hook reports
+  // just its last call, and an earlier one may still be unanswered.
+  const inFlight = useMutationState({
+    filters: { mutationKey: ROW_DECISION, status: 'pending' },
+    select: (mutation) =>
+      (mutation.state.variables as RowDecision | undefined)?.path.proposal_id,
+  })
   const busy = (proposal: ShieldProposalResponse) =>
-    decide.isPending ||
-    (allow.isPending && allow.variables?.path.proposal_id === proposal.id) ||
-    (approve.isPending &&
-      approve.variables?.path.proposal_id === proposal.id) ||
-    (reject.isPending && reject.variables?.path.proposal_id === proposal.id)
+    decide.isPending || inFlight.includes(proposal.id)
   // A row still being decided on its own is not decided again with the rest:
   // whichever answer came last would win.
   const deciding = decide.isPending || selected.some(busy)

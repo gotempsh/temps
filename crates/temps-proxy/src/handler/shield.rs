@@ -1483,6 +1483,20 @@ mod tests {
         checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
         audit: Arc<RecordingAudit>,
     ) -> axum::Router {
+        let stats = Arc::new(crate::storage::shield_stats::PostgresShieldStats::new(
+            db.clone(),
+        ));
+        app_reading(db, stats, auth, checker, audit)
+    }
+
+    /// The console with its recorded events read from `stats`.
+    fn app_reading(
+        db: Arc<sea_orm::DatabaseConnection>,
+        stats: Arc<dyn crate::storage::shield_stats::ShieldStatsStorage>,
+        auth: Option<AuthContext>,
+        checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+        audit: Arc<RecordingAudit>,
+    ) -> axum::Router {
         let config = temps_config::ServerConfig::new(
             "127.0.0.1:3000".to_string(),
             "postgresql://test".to_string(),
@@ -1491,12 +1505,7 @@ mod tests {
         )
         .expect("ServerConfig::new");
         let state = Arc::new(ShieldConsoleState {
-            service: Arc::new(ShieldConsoleService::new(
-                db.clone(),
-                Arc::new(crate::storage::shield_stats::PostgresShieldStats::new(
-                    db.clone(),
-                )),
-            )),
+            service: Arc::new(ShieldConsoleService::new(db.clone(), stats)),
             config_service: Arc::new(temps_config::ConfigService::new(Arc::new(config), db)),
             audit_service: audit,
             project_access_checker: checker,
@@ -1656,13 +1665,16 @@ mod tests {
     }
 
     /// Proposals carry visitors' addresses and deciding one blocks traffic
-    /// everywhere, so neither a project member nor a reader reaches them.
+    /// everywhere, so neither a project member nor a reader reaches them,
+    /// nor the preview that counts those addresses.
     #[tokio::test]
     async fn only_instance_admins_read_or_decide_proposals() {
         for role in [Role::User, Role::Reader] {
             for uri in [
                 "/settings/shield/proposals",
                 "/settings/shield/proposals?status=approved",
+                "/settings/shield/auto-ban/preview",
+                "/settings/shield/auto-ban/preview?probe_threshold=5",
             ] {
                 let audit = Arc::new(RecordingAudit::default());
                 // Nothing is queued: the database must not be reached.
@@ -1994,6 +2006,42 @@ mod tests {
         .await;
         assert_eq!(preview.0, StatusCode::OK, "body: {}", preview.2);
         assert_eq!(preview.2["probe_threshold"], 5);
+        // Without a threshold it counts for the saved one.
+        let saved = call("GET", "/settings/shield/auto-ban/preview", None).await;
+        assert_eq!(saved.2["probe_threshold"], 5, "body: {}", saved.2);
+        for threshold in [0, 1001] {
+            let refused = call(
+                "GET",
+                &format!("/settings/shield/auto-ban/preview?probe_threshold={threshold}"),
+                None,
+            )
+            .await;
+            assert_problem(&refused, StatusCode::BAD_REQUEST, "Invalid Shield Request");
+            assert_eq!(
+                refused.2["detail"],
+                format!("probe_threshold is {threshold}; it must be between 1 and 1000")
+            );
+        }
+        // The recorded events cannot be read: nothing listens there.
+        let unreachable = ::clickhouse::Client::default().with_url("http://127.0.0.1:1");
+        let unread = send(
+            app_reading(
+                db.clone(),
+                Arc::new(crate::storage::shield_stats::ClickHouseShieldStats::new(
+                    unreachable,
+                )),
+                Some(admin.clone()),
+                None,
+                audit.clone(),
+            ),
+            request("GET", "/settings/shield/auto-ban/preview?probe_threshold=5"),
+        )
+        .await;
+        assert_problem(
+            &unread,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Preview Unavailable",
+        );
 
         let recorded = audit.recorded();
         let names: Vec<&str> = recorded.iter().map(|(name, _)| name.as_str()).collect();

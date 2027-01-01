@@ -26,6 +26,7 @@ import {
   BAN_UNITS,
   banSchedule,
   fmtBanLength,
+  probeThresholdSchema,
   type AutoBanForm,
 } from '@/lib/shield-auto-ban'
 import { problemDetail } from '@/lib/api-problem'
@@ -99,6 +100,11 @@ export function ShieldAutoBanSettings({
   })
 
   const values = autoBanSchema.safeParse(useWatch({ control }))
+  // The preview counts for the threshold as typed, whatever else in the
+  // form still needs fixing.
+  const probes = probeThresholdSchema.safeParse(
+    useWatch({ control, name: 'probe_threshold' })
+  )
   const schedule = values.success
     ? banSchedule(autoBanFromForm(values.data))
     : null
@@ -132,7 +138,7 @@ export function ShieldAutoBanSettings({
 
       {learning && (
         <AutoBanPreview
-          threshold={values.success ? values.data.probe_threshold : undefined}
+          threshold={probes.success ? probes.data : undefined}
           enabled={auto_ban.enabled}
         />
       )}
@@ -362,6 +368,15 @@ function AutoBanPreview({
     enabled: settled !== undefined,
     placeholderData: keepPreviousData,
   })
+  // Nothing is counted for a threshold that cannot be saved, and the count
+  // of the one typed before is not this one's.
+  if (threshold === undefined) {
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        A threshold from 1 to 1,000 shows what it would have banned.
+      </p>
+    )
+  }
   if (preview.isError && !preview.data) {
     return (
       <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -387,7 +402,7 @@ function AutoBanPreview({
     )
   }
   // A count kept from the threshold typed before is not this one's.
-  if (threshold !== undefined && data.probe_threshold !== threshold) {
+  if (data.probe_threshold !== threshold) {
     return (
       <p role="status" className="text-sm text-muted-foreground">
         Counting what a threshold of {threshold.toLocaleString()} would have

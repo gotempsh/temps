@@ -542,6 +542,11 @@ impl ShieldStatsStorage for ClickHouseShieldStats {
         "clickhouse"
     }
 
+    /// A run that bans is `threshold` probes whose first and last are an
+    /// hour apart or less. Each probe time is paired with the one
+    /// `threshold - 1` places before it by two slices of the sorted times,
+    /// so an address costs memory in proportion to its probes. A lambda
+    /// that indexed the array instead would copy all of it per probe.
     async fn offenders(&self, query: &OffenderQuery) -> Result<Vec<IpAddr>, ShieldStatsError> {
         let probe_times = probe_times_read(Utc::now() - query.start, query.probe_threshold);
         let sql = format!(
@@ -558,9 +563,10 @@ impl ShieldStatsStorage for ClickHouseShieldStats {
                  GROUP BY ip \
              ) \
              WHERE exploits > 0 OR arrayExists( \
-                 (at, i) -> i >= threshold \
-                     AND at - probed_at[toUInt64(i - threshold + 1)] <= {PROBE_WINDOW_MS}, \
-                 probed_at, arrayEnumerate(probed_at)) \
+                 (last, first) -> last - first <= {PROBE_WINDOW_MS}, \
+                 arraySlice(probed_at, threshold), \
+                 arraySlice(probed_at, 1, toUInt64(greatest( \
+                     toInt64(length(probed_at)) - toInt64(threshold) + 1, 0)))) \
              ORDER BY newest DESC, address LIMIT ? \
              SETTINGS max_execution_time = {OFFENDERS_TIMEOUT_SECS}"
         );

@@ -304,3 +304,28 @@ test('a count for another threshold is not shown as this one’s', async () => {
   await view.findByText('12 addresses')
   api.restore()
 })
+
+test('no count is shown for a threshold that cannot be saved', async () => {
+  const { api } = mockSettings()
+  const view = renderSettings()
+  await view.findByText('12 addresses')
+  // Another field is wrong, and the threshold is changed to one never counted.
+  fireEvent.change(view.getByLabelText('Forget after (days)'), {
+    target: { value: '' },
+  })
+  fireEvent.change(view.getByLabelText('Secret probes to ban'), {
+    target: { value: '2000' },
+  })
+  await view.findByText(/^A threshold from 1 to 1,000 shows/)
+  expect(view.queryByText('12 addresses')).toBeNull()
+  // A threshold that can be saved is counted though the other field is not
+  // put right yet.
+  fireEvent.change(view.getByLabelText('Secret probes to ban'), {
+    target: { value: '5' },
+  })
+  await view.findByText('12 addresses')
+  expect(
+    view.getByRole('button', { name: 'Save' }).hasAttribute('disabled')
+  ).toBe(true)
+  api.restore()
+})

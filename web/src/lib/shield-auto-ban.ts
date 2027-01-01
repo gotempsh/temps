@@ -102,9 +102,12 @@ const length = (min: number, max: number) =>
       }
     })
 
+/** Secret probes within an hour that ban. */
+export const probeThresholdSchema = whole(1, 1000)
+
 export const autoBanSchema = z
   .object({
-    probe_threshold: whole(1, 1000),
+    probe_threshold: probeThresholdSchema,
     first_ban: length(5, 43_200),
     backoff_multiplier: whole(1, 100),
     max_ban: length(5, 129_600),
