@@ -221,11 +221,22 @@ same way, from the active Docker context of the user it runs as (`root`), and
 falls back to `/var/run/docker.sock`. To choose the engine yourself, set
 `DOCKER_HOST` with `sudo systemctl edit temps-agent`.
 
-On Linux, Podman listens only when its socket is enabled. Run
-`sudo systemctl enable --now podman.socket` and set
-`DOCKER_HOST=unix:///run/podman/podman.sock`. For rootless Podman, run
-`systemctl --user enable --now podman.socket` and set
-`DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock`.
+On Linux, Podman listens only when its socket is enabled, and the user that
+runs Temps must be able to open that socket:
+
+- **Podman as root**: run `sudo systemctl enable --now podman.socket` and set
+  `DOCKER_HOST=unix:///run/podman/podman.sock`. By default only `root` can open
+  this socket, so a service with `User=temps` cannot.
+- **Rootless Podman**: as the user that runs Temps, run
+  `systemctl --user enable --now podman.socket` and set
+  `DOCKER_HOST=unix:///run/user/<uid>/podman/podman.sock`, with the number that
+  `id -u` prints. Run `sudo loginctl enable-linger <user>` too, so that the
+  socket is there when the user is not logged in.
+
+When Temps runs as a service, set `DOCKER_HOST` in its unit or environment file:
+it does not read your shell's variables, and systemd does not expand
+`$XDG_RUNTIME_DIR` there. The checks above started Temps from a shell, as the
+user that owns the socket, not as a service.
 
 Podman does not let a container without extra capabilities listen on a port
 below 1024, which many images do (`listen tcp :80: bind: permission denied`).
