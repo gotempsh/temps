@@ -1273,11 +1273,14 @@ WHERE d.id = a.deployment_id
                     ))
                 })?;
 
+            let continued = continued_image(db.as_ref(), environment.id, &job).await?;
             let metadata = DeploymentMetadata {
                 external_image_ref: Some(job.image_ref.clone()),
                 deployment_source_type: Some(temps_entities::source_type::SourceType::DockerImage),
                 health_check_path: job.health_check_path.clone(),
                 command: job.command.clone(),
+                image_uploaded_locally: continued.uploaded_locally,
+                uploaded_image_id: continued.uploaded_image_id,
                 ..Default::default()
             };
 
@@ -1290,7 +1293,6 @@ WHERE d.id = a.deployment_id
             let deployment_config_snapshot = merged_config
                 .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));
 
-            let resolved_image = continued_image(db.as_ref(), environment.id, &job).await?;
             let trigger_context = super::image_trigger_context::image_deployment_trigger_context(
                 &job,
                 durable_job_id,
@@ -1303,7 +1305,7 @@ WHERE d.id = a.deployment_id
                 metadata: Set(Some(metadata)),
                 context_vars: Set(Some(trigger_context)),
                 image_name: Set(Some(job.image_ref.clone())),
-                resolved_image: Set(resolved_image),
+                resolved_image: Set(continued.resolved),
                 deployment_config: Set(deployment_config_snapshot),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
