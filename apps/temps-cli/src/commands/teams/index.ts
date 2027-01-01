@@ -68,7 +68,8 @@ const ROLE_HINTS: Record<TeamRole, string> = {
 /** Printed alongside interactive role pickers. */
 const ROLE_ENFORCEMENT_NOTE =
   'Roles restrict deployments, changes to environments, their variables and ' +
-  'secrets, project settings, domains and project deletion. Other actions ' +
+  'secrets, project settings, domains, container terminals and commands, ' +
+  'and project deletion. Other actions ' +
   "follow the member's instance-wide role."
 
 interface JsonOption {

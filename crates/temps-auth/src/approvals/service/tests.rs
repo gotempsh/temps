@@ -2147,6 +2147,119 @@ async fn a_requester_removed_from_the_project_cannot_have_its_change_approved() 
     assert_nothing_ran(&recorder, service, db);
 }
 
+/// A server that still remembers the role a requester had before another server
+/// lowered it.
+struct RemembersTheOldRole;
+
+#[async_trait::async_trait]
+impl temps_core::ProjectAccessChecker for RemembersTheOldRole {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(true)
+    }
+
+    async fn effective_project_permissions(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Some(vec!["projects:create".to_string()]))
+    }
+
+    async fn current_project_permissions(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Some(vec!["projects:read".to_string()]))
+    }
+}
+
+#[tokio::test]
+async fn a_requester_demoted_on_another_server_cannot_have_its_change_approved() {
+    let recorder = Recorder::default();
+    let mut about_project = pending(41);
+    about_project.project_id = Some(5);
+    let db = mock()
+        .append_query_results([vec![about_project]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(0)]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+    service.set_project_access(Arc::new(RemembersTheOldRole));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterLostPermission { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+/// What `approve` answers about project 5, which nobody may enter, when an
+/// administrator asked with a key of this role.
+async fn approving_for_an_administrators_key(
+    role_type: &str,
+    permissions: Option<&str>,
+    requester_grant: &str,
+) -> ApprovalError {
+    let recorder = Recorder::default();
+    let mut key = api_key(5, REQUESTER, None);
+    key.role_type = role_type.to_string();
+    key.permissions = permissions.map(str::to_string);
+    let mut asked = asked_with(ChangeRequesterKind::ApiKey, Some(REQUESTER), 5);
+    asked.project_id = Some(5);
+    asked.requester_grant = requester_grant.to_string();
+    let db = mock()
+        .append_query_results([vec![asked]])
+        .append_query_results([vec![key.clone()]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<user_password_recipients::Model>()])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![key]])
+        // The next thing looked at is the approver, who does not qualify.
+        .append_query_results([vec![user(APPROVER, false)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+    service.set_project_access(Arc::new(NoProjectAccess));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+    assert_nothing_ran(&recorder, service, db);
+    error
+}
+
+/// A direct request with a restricted key needs its owner to be in the project,
+/// whatever the owner's own role. Only a key that administers the instance, as
+/// its owner does, needs no project.
+#[tokio::test]
+async fn an_administrators_restricted_key_is_held_to_their_project_access() {
+    let error = approving_for_an_administrators_key(
+        "custom",
+        Some(r#"["projects:create"]"#),
+        "custom:projects:create",
+    )
+    .await;
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterLostPermission { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+
+    let error = approving_for_an_administrators_key("admin", None, "admin").await;
+    assert!(
+        matches!(error, ApprovalError::ApproverMfaNotEnrolled { .. }),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_credential_the_change_made_is_handed_back_once_and_stored_nowhere() {
     let mut executed = pending(41);

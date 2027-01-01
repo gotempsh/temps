@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero/stop-paying-dark.svg">
-  <img alt="Stop paying for 7 SaaS tools: Vercel, Sentry, PostHog, Pingdom, Resend, E2B and Datadog, replaced by one self-hosted Temps binary" src="assets/hero/stop-paying-light.svg" width="700">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero/own-your-platform-dark.svg">
+  <img alt="Own your deployment platform. Let your coding agents operate it: Claude Code, Codex and Cursor work with Temps through the CLI, skills and MCP. One open-source binary on your own server." src="assets/hero/own-your-platform-light.svg" width="700">
 </picture>
 
 [Website](https://temps.sh/?utm_source=github&utm_medium=repo&utm_content=header_en) · [Docs](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=header_en) · [Discussions](https://github.com/gotempsh/temps/discussions)

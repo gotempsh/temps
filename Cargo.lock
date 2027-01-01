@@ -13488,6 +13488,7 @@ dependencies = [
  "temps-registry-logins",
  "temps-runtime-health",
  "temps-screenshots",
+ "temps-teams",
  "temps-test-containers",
  "temps-test-utils",
  "temps-traefik-discovery",

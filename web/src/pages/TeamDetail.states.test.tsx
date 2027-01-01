@@ -47,6 +47,7 @@ test('the role picker says that roles cover environments and secrets', () => {
     expect(text).toContain('environments')
     expect(text).toContain('secrets')
   }
+  expect(ROLE_ENFORCEMENT_NOTE).toContain('container terminals and commands')
   expect(ROLE_DESCRIPTIONS.deployer).toContain(
     'create or change environments, env vars and secrets. Cannot delete them'
   )

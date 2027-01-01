@@ -107,6 +107,8 @@ Each role includes everything the role below it can do.
 | **Admin** | Deployer, plus change project settings, manage domains (including an environment's subdomain), backups, cron jobs, linked services, deployment tokens and storage, and delete deployments, environments, environment variables and project secrets |
 | **Owner** | Admin, plus delete the project |
 
+Opening a terminal in a container, running a command in one, and changing an environment's **Container exec** setting always take the `containers:exec` permission on the account or API key. The instance **User** role does not include it. On a project shared with a team, they take the project **Admin** or **Owner** role as well, except for instance Admins.
+
 Team roles never include user, settings, API key or audit log permissions. Those are for instance Admins only.
 
 Instance Admins are not limited by team roles when they are signed in, or use an API key with the **Admin** role. An API key limited to chosen permissions is, even if an instance Admin owns it: on a project shared with a team, its owner needs a role on that project that allows the action.
