@@ -2387,13 +2387,8 @@ mod sdk_grouping_tests {
                 {"filename": "worker.py", "function": "sync_inventory", "in_app": true}
             ]}}]}
         });
-        let event = <relay_event_schema::protocol::Event as relay_protocol::FromValue>::from_value(
-            raw.clone().into(),
-        );
-        crate::sentry::mapper::convert_sentry_event_to_error_data(
-            &event, raw, project_id, None, None,
-        )
-        .expect("mapped")
+        crate::sentry::mapper::convert_sentry_event_to_error_data(raw, project_id, None, None)
+            .expect("mapped")
     }
 
     #[test]

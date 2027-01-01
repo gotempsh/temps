@@ -44,3 +44,14 @@ test('a self-hosted instance says nothing', () => {
   )
   expect(view.container.textContent).toBe('')
 })
+
+test('a preview domain is called a domain, and the local one is not a choice', () => {
+  const domain = 'k3x9mw.apps.example.com'
+  const note = (current: string) =>
+    render(
+      <CloudSuppliedUrlNote current={current} supplied={domain} noun="domain" />
+    ).container.textContent
+  expect(note(domain)).toContain('Save another domain')
+  expect(note('localho.st')).toMatch(/^Not set/)
+  expect(note('apps.example.org')).toContain(domain)
+})

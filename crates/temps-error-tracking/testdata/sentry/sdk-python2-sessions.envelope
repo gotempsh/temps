@@ -1,0 +1,5 @@
+{}
+{"type":"session","content_type":"application/json","length":272}
+{"sid":"031f2461-63f2-46c8-be1e-9813b2fc4f9f","init":true,"started":"2026-12-29T13:31:11.232229Z","timestamp":"2026-12-29T13:31:11.232451Z","status":"exited","errors":1,"did":"42","attrs":{"release":"synthetic-app@1.2.3","environment":"staging","ip_address":"192.0.2.10"}}
+{"type":"sessions","content_type":"application/json","length":136}
+{"attrs":{"environment":"staging","release":"synthetic-app@1.2.3"},"aggregates":[{"started":"2026-12-29T13:31:00.000000Z","errored":1}]}

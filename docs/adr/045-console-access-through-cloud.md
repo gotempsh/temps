@@ -860,6 +860,47 @@ console is already serving. The file needs none of that.
 
 ---
 
+## Amendment 4: the bootstrap file also names the domain apps are served under
+
+**Date:** 2027-01-01 · **Amends:** Amendment 3 (same file, same rule, one more setting)
+
+### What was wrong
+
+A server hosted by Temps Cloud has a public address of its own, but
+`preview_domain` starts as `localho.st`, which every computer resolves to
+itself. The first app deployed there gets a link nobody can open, and the
+owner has to buy or find a domain, point a wildcard at the server and change a
+setting before seeing it run.
+
+### Decision
+
+1. The file gains an optional `"app_domain": {"domain": "<name>",
+   "certificate_contact": "<email>"}`. Temps Cloud points `*.<name>` at the
+   server. Without it, or with a `null`, the file names no domain.
+2. **The operator's value stands**, exactly as for `external_url`:
+   `preview_domain` is written only while it is empty or `localho.st`, or still
+   what Cloud supplied last (`cloud.supplied_preview_domain`, which no settings
+   request can set). Another value is kept for good.
+3. `certificate_contact` fills `letsencrypt.email` only when that is unset, and
+   only together with the domain. No certificate is ordered without a contact,
+   so the links would otherwise still open with a warning. Clearing it later
+   is the operator's choice and is not undone; a save made from settings read
+   before Cloud's write is not such a choice, and keeps the contact.
+4. Only a public DNS name is stored: no IP literal, no wildcard, no name that
+   resolves to the machine itself or only on a private network. A domain that would put the public ingress
+   hostname inside the namespace of generated names is refused.
+5. It is applied **before** the route table and the proxy are built, because
+   both read the domain once. So apps that were already deployed answer under
+   the new names from the first request. A process taking over from a running
+   one saves it just before the console deletes the file, and serves under it
+   from the next restart.
+6. A refused or failed domain is logged with the remedy and never stops the
+   start. The write is audited as `CLOUD_APP_DOMAIN_SUPPLIED`, and Settings
+   says when the saved value is Cloud's.
+7. **Self-hosted is unchanged.** No file, no change.
+
+---
+
 ## References
 
 - `crates/temps-cloud-protocol/src/lib.rs`, `messages.rs` — `Capability`, `Hello`, `Envelope`, `Heartbeat`, `StatusRequest`, `EnrollResponse`

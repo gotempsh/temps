@@ -91,16 +91,65 @@ describe('settings apply helpers', () => {
   })
 
   test('what the server records about itself cannot be assigned', () => {
-    for (const field of ['supplied_external_url', 'telemetry_consent_bootstrapped']) {
+    for (const field of ['supplied_external_url', 'supplied_preview_domain', 'telemetry_consent_bootstrapped']) {
       for (const document of [current, { ...current, cloud: { [field]: null } }]) {
         expect(() => mergeSettings(document, undefined, settingsAssignments([`cloud.${field}=x`], undefined))).toThrow(
           `"cloud.${field}" is recorded by Temps itself and cannot be set`,
         )
       }
     }
+    // Nor inside a whole section, unless it is the value already there.
+    const stored = { ...current, cloud: { supplied_preview_domain: 'k3x9mw.apps.example.com' } }
+    const whole = (domain: string) => settingsAssignments([`cloud={"supplied_preview_domain":"${domain}"}`], undefined)
+    expect(() => mergeSettings(stored, undefined, whole('x'))).toThrow(
+      '"cloud.supplied_preview_domain" is recorded by Temps itself and cannot be set',
+    )
+    expect(mergeSettings(stored, undefined, whole('k3x9mw.apps.example.com'))).toEqual(stored)
     // A saved settings file carries it, and stays usable.
     const file = { cloud: { supplied_external_url: 'https://plane.console.example.com' } }
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
+  })
+
+  test('a settings file does not put back what Temps Cloud has replaced since', () => {
+    const domain = 'k3x9mw.apps.example.com'
+    const old = 'b7t2qd.apps.example.com'
+    const own = 'apps.example.net'
+    const cloud = { supplied_external_url: 'https://plane.example.com', supplied_preview_domain: domain }
+    const letsencrypt = { email: 'certificates@example.com', environment: 'production' }
+    const stored = { ...current, external_url: 'https://plane.example.com', preview_domain: domain, letsencrypt, cloud }
+    const unread = { supplied_external_url: null, supplied_preview_domain: null }
+    const noContact = { email: null, environment: 'production' }
+
+    for (const file of [
+      { preview_domain: 'localho.st', letsencrypt: noContact },
+      { preview_domain: 'localho.st', external_url: null, letsencrypt: noContact, cloud: unread },
+      { preview_domain: old, cloud: { supplied_preview_domain: old } },
+      { external_url: '', cloud: {} },
+      { preview_domain: '*.LocalHo.st.' },
+      { letsencrypt: noContact, cloud: unread },
+    ]) {
+      expect(mergeSettings(stored, file, [])).toEqual(stored)
+      // Typed now, it is a choice, and the only change.
+      for (const typed of ['localho.st', own]) {
+        const assignments = settingsAssignments([`preview_domain=${typed}`], undefined)
+        expect(mergeSettings(stored, file, assignments)).toEqual({ ...stored, preview_domain: typed })
+      }
+      expect(mergeSettings(stored, file, settingsAssignments(['external_url=null'], undefined))).toEqual({ ...stored, external_url: null })
+    }
+    // The operator's own values in such a file stand.
+    const ownFile = { preview_domain: own, letsencrypt: { email: 'ops@example.org' }, cloud: unread }
+    expect(mergeSettings(stored, ownFile, [])).toEqual({
+      ...stored,
+      preview_domain: own,
+      letsencrypt: { ...letsencrypt, email: 'ops@example.org' },
+    })
+    // Saved since, or about something else: merged as it is.
+    const cleared = { preview_domain: 'localho.st', letsencrypt: noContact, cloud }
+    expect(mergeSettings(stored, cleared, [])).toEqual({ ...stored, ...cleared })
+    expect(mergeSettings(stored, { letsencrypt: { email: null } }, [])).toEqual({ ...stored, letsencrypt: noContact })
+    // Nothing is special on an instance Cloud supplies nothing to.
+    const selfHosted = { ...current, preview_domain: own }
+    expect(mergeSettings(selfHosted, { preview_domain: 'localho.st' }, [])).toEqual({ ...current, preview_domain: 'localho.st' })
   })
 
   test('a whole setting the server records cannot be set, from a file or by assignment', () => {

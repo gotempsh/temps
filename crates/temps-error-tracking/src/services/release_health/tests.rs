@@ -4,8 +4,8 @@
 use super::recorder::*;
 use super::*;
 use chrono::{DateTime, TimeDelta, Utc};
-use relay_event_schema::protocol::{SessionAggregates, SessionUpdate};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseBackend, Set, Statement};
+use temps_sentry_protocol::session::{SessionAggregates, SessionUpdate};
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-11-20T12:30:00Z")

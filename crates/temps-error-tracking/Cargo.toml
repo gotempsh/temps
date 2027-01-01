@@ -24,6 +24,7 @@ temps-monitoring = { path = "../temps-monitoring" }
 temps-notifications = { path = "../temps-notifications" }
 temps-config = { path = "../temps-config" }
 temps-routes = { path = "../temps-routes" }
+temps-sentry-protocol = { path = "../temps-sentry-protocol" }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -49,10 +50,6 @@ tower-http = { workspace = true }
 regex = { workspace = true }
 crc32fast = { workspace = true }
 
-# Relay dependencies for Sentry SDK compatibility
-relay-event-schema = { workspace = true }
-relay-protocol = { workspace = true }
-
 # Source map symbolication
 sourcemap = { workspace = true }
 
@@ -68,7 +65,6 @@ axum-test = { workspace = true }
 serial_test = { workspace = true }
 # A real ClickHouse for the release list, which reads it through temps-otel.
 testcontainers = { workspace = true, features = ["http_wait_plain"] }
-semver = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 

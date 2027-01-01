@@ -9,6 +9,7 @@ Audit of commit `b1f12c448`, run 2026-11-02. 208 direct Rust crates and 135 dire
 | Finding | Status on `main` |
 |---|---|
 | `config`, `tower-cookies`, `tokenizers`, `tiktoken-rs`, `validator` | **Done:** all gone from `Cargo.lock` |
+| `relay-event-schema`, `relay-protocol`, `relay-protocol-derive` | **Done:** replaced by `temps-sentry-protocol` ([ADR-142](../adr/142-own-reader-for-sentrys-wire-format.md)); 33 entries gone from `Cargo.lock` |
 | No `deny.toml`; unpinned `cargo install wasm-pack` in `rust-tests.yml` | **Done:** both fixed |
 | `shlex` not used by Temps | **Wrong now:** `temps-deployer` calls it directly |
 | `image` pulls every codec in `temps-auth` | **Still open:** see below |

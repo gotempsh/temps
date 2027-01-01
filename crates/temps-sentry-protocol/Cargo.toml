@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "temps-sentry-protocol"
+version.workspace = true
+edition.workspace = true
+# Not the workspace's "MIT OR Apache-2.0": parts are adapted from Sentry's
+# Relay 24.12.1, which is Apache-2.0. PROVENANCE.md says which.
+license = "Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Reader for the parts of Sentry's wire format Temps ingests: envelopes, events, sessions and CSP reports"
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+
+[lints]
+workspace = true

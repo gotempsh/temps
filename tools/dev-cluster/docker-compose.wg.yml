@@ -56,10 +56,9 @@ volumes:
   cargo-cache:
     name: temps-dev-cargo-cache
   # Cargo's git-dep cache (cloned source for `git = ...` Cargo.toml deps
-  # like cloudflare-rs and getsentry/relay). Without a persistent mount
-  # here, cargo re-clones every git dep — including submodules in the
-  # Sentry relay repo — on every `cargo build` run from a fresh
-  # container, which can take minutes.
+  # like cloudflare-rs). Without a persistent mount here, cargo re-clones
+  # every git dep on every `cargo build` run from a fresh container, which
+  # can take minutes.
   cargo-git:
     name: temps-dev-cargo-git
   # Shared workspace `target/` directory. CRITICAL: this MUST be a named

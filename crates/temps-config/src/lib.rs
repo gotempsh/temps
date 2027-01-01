@@ -29,9 +29,9 @@ pub mod settings_guard;
 pub mod vault_key_provider;
 
 pub use app_settings::{
-    decide_env_setting_migration, decide_secret_env_migration, normalize_loopback_ja4_header,
-    record_env_setting_persisted, respelled_in_zone, zone_admits, AgentSandboxSettings,
-    AiChatLimitsSettings, AiConfigSettings, AiWorkspaceFileLimitsSettings,
+    decide_env_setting_migration, decide_secret_env_migration, is_public_app_domain,
+    normalize_loopback_ja4_header, record_env_setting_persisted, respelled_in_zone, zone_admits,
+    AgentSandboxSettings, AiChatLimitsSettings, AiConfigSettings, AiWorkspaceFileLimitsSettings,
     AnalyticsRetentionSettings, AppSettings, BackupExecutorSettings, BlobSettings,
     BuildLimitsSettings, CeilingEnforcement, CertificateKeyAlgorithm, ClickHouseSettings,
     CloudSettings, ClusterDnsSettings, ConnectionLimitSettings, ContainerLogSettings,
@@ -87,7 +87,7 @@ pub use saves::settle_for_command;
 pub use service::{
     anonymous_telemetry_preference, data_dir_from_environment, installation_mode,
     stateless_instance_id, stateless_telemetry_anonymous_id, stored_clickhouse_compression,
-    CloudExternalUrl, ClusterCaRotationResult, ClusterNetworkState, ConfigService,
+    CloudAppDomain, CloudExternalUrl, ClusterCaRotationResult, ClusterNetworkState, ConfigService,
     ConfigServiceError, EffectiveTelemetryPolicies, InstallationMode, RetentionPolicy,
     SecuritySettingValues, SecuritySettingsRecorder, ServerConfig, SettingsRevisionCheck,
     SettingsUpdateResult, TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE,
@@ -95,7 +95,8 @@ pub use service::{
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::{
-    another_administrator_has_mfa, preserve_provider_credential_proof,
-    rebase_on_cloud_external_url, store_new_installation_rules, turn_on_awaited_second_factor_rule,
+    another_administrator_has_mfa, is_unset_preview_domain, keep_certificate_contact,
+    preserve_provider_credential_proof, rebase_on_cloud_app_domain, rebase_on_cloud_external_url,
+    store_new_installation_rules, turn_on_awaited_second_factor_rule,
     NEW_INSTALLATION_SESSION_IDLE_MINUTES,
 };

@@ -4686,6 +4686,48 @@ mod tests {
         assert_eq!(response.status_code(), StatusCode::OK);
     }
 
+    /// The service stores an event under the id it returns, so a retried
+    /// envelope is stored once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn service_stores_a_retried_envelope_once_under_the_header_id() {
+        use sea_orm::EntityTrait;
+        let ctx = create_test_context().await;
+        let service = crate::sentry::SentryIngestionService::new(
+            ctx.app_state.error_tracking_service.clone(),
+            ctx.app_state.dsn_service.clone(),
+        );
+        let header_only = "00112233445546778899aabbccddeef1";
+        let conflicting = "00112233445546778899aabbccddeef2";
+        for (id, event) in [
+            (header_only, r#"{"message":"Synthetic header id"}"#),
+            (
+                conflicting,
+                r#"{"event_id":"00112233445546778899aabbccddeef1","message":"Synthetic conflict"}"#,
+            ),
+        ] {
+            let envelope = format!("{{\"event_id\":\"{id}\"}}\n{{\"type\":\"event\"}}\n{event}\n");
+            for _ in 0..2 {
+                let stored = service
+                    .process_envelope(ctx.project_id, &ctx.dsn_key, envelope.as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(stored, [id]);
+            }
+        }
+
+        let events = temps_entities::error_events::Entity::find()
+            .all(ctx._db.connection())
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = events
+            .iter()
+            .map(|event| event.data.as_ref().unwrap()["sentry"]["event_id"].clone())
+            .collect();
+        ids.sort_by_key(|id| id.to_string());
+        assert_eq!(ids, [header_only, conflicting]);
+    }
+
     fn spool_test_envelope(event_id: &str) -> String {
         format!(
             "{{\"event_id\":\"{event_id}\"}}\n{{\"type\":\"event\"}}\n{{\"platform\":\"javascript\",\"level\":\"error\",\"exception\":{{\"values\":[{{\"type\":\"Error\",\"value\":\"spooled failure\"}}]}}}}\n"

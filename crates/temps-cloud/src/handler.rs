@@ -1401,6 +1401,68 @@ pub async fn record_external_url_bootstrap_audit(
     }
 }
 
+/// Audit action recorded when the domain in the bootstrap file becomes
+/// `preview_domain` (ADR-045 Amendment 4).
+pub const CLOUD_APP_DOMAIN_SUPPLIED: &str = "CLOUD_APP_DOMAIN_SUPPLIED";
+
+#[derive(Debug, Serialize)]
+struct CloudAppDomainSuppliedAudit {
+    context: CloudAuditActor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_domain: Option<String>,
+    new_domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_contact: Option<String>,
+}
+
+impl AuditOperation for CloudAppDomainSuppliedAudit {
+    fn operation_type(&self) -> String {
+        CLOUD_APP_DOMAIN_SUPPLIED.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        self.context.user_id
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// Record that `preview_domain` became the domain in the bootstrap file, under
+/// the same rules as [`record_external_url_bootstrap_audit`].
+pub async fn record_app_domain_bootstrap_audit(
+    audit: &dyn AuditLogger,
+    actor: CloudEnrollmentActor,
+    app_domain: &crate::SuppliedAppDomain,
+) {
+    let crate::SuppliedAppDomain::Applied {
+        previous,
+        domain,
+        certificate_contact,
+    } = app_domain
+    else {
+        return;
+    };
+    let event = CloudAppDomainSuppliedAudit {
+        context: actor.into(),
+        previous_domain: previous.clone(),
+        new_domain: domain.clone(),
+        certificate_contact: certificate_contact.clone(),
+    };
+    if let Err(error) = audit.create_audit_log(&event).await {
+        tracing::error!(
+            %error,
+            new_domain = %domain,
+            "failed to record CLOUD_APP_DOMAIN_SUPPLIED audit event"
+        );
+    }
+}
+
 /// The Cloud routes.
 ///
 /// `activation` is optional and has **no route of its own** — it is reachable

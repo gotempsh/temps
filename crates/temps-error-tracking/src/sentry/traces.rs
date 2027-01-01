@@ -59,7 +59,9 @@ struct Span<'a> {
     tags: BTreeMap<String, Value>,
 }
 fn invalid() -> EnvelopeError {
-    EnvelopeError::InvalidPayload("invalid or unsupported Sentry transaction/span".into())
+    EnvelopeError::InvalidPayload {
+        reason: "invalid or unsupported Sentry transaction/span".into(),
+    }
 }
 
 pub(super) fn time(raw: &RawValue) -> Result<DateTime<Utc>, EnvelopeError> {

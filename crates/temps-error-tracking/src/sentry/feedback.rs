@@ -11,7 +11,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 fn invalid() -> EnvelopeError {
-    EnvelopeError::InvalidPayload("invalid feedback submission".into())
+    EnvelopeError::InvalidPayload {
+        reason: "invalid feedback submission".into(),
+    }
 }
 
 pub fn decode(
