@@ -594,6 +594,7 @@ mod tests {
         "external-plugins",
         "network-policy",
         "workload-egress",
+        "workload-ports",
     ];
 
     /// One `{ present: false }` row: the stateless identity table is absent.
