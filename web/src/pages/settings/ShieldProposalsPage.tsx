@@ -25,15 +25,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { EmptyState } from '@/components/ui/empty-state'
-import { Input } from '@/components/ui/input'
 import { ReadFailure } from '@/components/ui/read-failure'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { shieldVerdictBadge } from '@/lib/shield'
@@ -41,11 +34,13 @@ import { cn } from '@/lib/utils'
 import {
   Callout,
   DataTable,
+  defineFilters,
+  FilterBar,
   fmtDateTime,
   fmtNumber,
   fmtRelativeTime,
   PageHeader,
-  useUrlSearchText,
+  useFilterState,
   useUrlState,
   type DataTableColumn,
 } from '@temps-sdk/ds'
@@ -59,26 +54,61 @@ import {
 import {
   Check,
   Inbox,
+  Layers,
   MoreHorizontal,
-  Search,
+  ShieldBan,
   ShieldCheck,
+  ShieldX,
+  TimerOff,
   X,
+  type LucideIcon,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
-type UrlKey = 'q' | 'state' | 'status' | 'page' | 'per_page'
+/** What the page keeps in the address beside its filters. */
+type UrlKey = 'state' | 'status' | 'page' | 'per_page'
 
 type StateFilter = ShieldProposalState | 'all'
 
-const STATES: ReadonlyArray<{ value: StateFilter; label: string }> = [
-  { value: 'review', label: 'To review' },
-  { value: 'active', label: 'Active bans' },
-  { value: 'ended', label: 'Ended bans' },
-  { value: 'rejected', label: 'Rejected' },
-  { value: 'all', label: 'All' },
+/**
+ * The lists of the page, as tabs: each row is in exactly one of the first
+ * four, so the choice is a view with a default and not a filter to remove.
+ */
+const STATES: ReadonlyArray<{
+  value: StateFilter
+  label: string
+  icon: LucideIcon
+}> = [
+  { value: 'review', label: 'To review', icon: Inbox },
+  { value: 'active', label: 'Active bans', icon: ShieldBan },
+  { value: 'ended', label: 'Ended bans', icon: TimerOff },
+  { value: 'rejected', label: 'Rejected', icon: ShieldX },
+  { value: 'all', label: 'All', icon: Layers },
 ]
+
+/** The one thing `GET /settings/shield/proposals` matches text against. */
+const proposalFilters = defineFilters({
+  groups: ['Subject'],
+  fields: [
+    {
+      id: 'q',
+      label: 'Address or fingerprint',
+      group: 'Subject',
+      kind: 'text',
+      mono: true,
+      operators: { contains: 'q' },
+    },
+  ],
+  search: {
+    field: 'q',
+    operator: 'contains',
+    placeholder: 'Search proposals…',
+    // What the endpoint accepts; longer text is a 400.
+    maxLength: 64,
+  },
+})
 
 /**
  * Links from before automatic bans chose a decision with `?status=`. An
@@ -195,10 +225,7 @@ export function ShieldProposalsPage() {
   const { setBreadcrumbs } = useBreadcrumbs()
   const queryClient = useQueryClient()
   const url = useUrlState<UrlKey>()
-  const [searchText, setSearchText, search] = useUrlSearchText('q', {
-    resetKeys: ['page'],
-    urlState: url,
-  })
+  const filters = useFilterState(proposalFilters)
   const state: StateFilter =
     STATES.find((option) => option.value === url.state.state)?.value ??
     LEGACY_STATUS.get(url.state.status ?? '') ??
@@ -208,7 +235,7 @@ export function ShieldProposalsPage() {
     ? requestedSize
     : DEFAULT_PAGE_SIZE
   const page = positive(url.state.page, 1)
-  const q = search.trim()
+  const q = filters.values.q?.value.trim() ?? ''
 
   usePageTitle('Bans & proposals')
   useEffect(() => {
@@ -526,81 +553,69 @@ export function ShieldProposalsPage() {
             </Link>
           </Callout>
         )}
-        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-          <div className="relative w-full sm:w-64">
-            <Search
-              aria-hidden
-              className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-            />
-            <Input
-              type="search"
-              value={searchText}
-              onChange={(event) => setSearchText(event.target.value)}
-              placeholder="Address or fingerprint"
-              aria-label="Search proposals"
-              className="pl-8"
-              maxLength={64}
-            />
-          </div>
-          <Select
-            value={state}
-            onValueChange={(value) =>
-              url.patch({
-                state: value === 'review' ? undefined : value,
-                status: undefined,
-                page: undefined,
-              })
-            }
-          >
-            <SelectTrigger
-              className="w-full sm:w-40"
-              aria-label="Show proposals"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {STATES.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {selected.length > 0 && (
-            <div
-              role="group"
-              aria-label="Selected"
-              className="flex flex-wrap items-center gap-2 sm:ml-auto"
-            >
-              <span className="text-sm text-muted-foreground">
-                {selected.length.toLocaleString()} selected
-              </span>
-              <Button
-                type="button"
-                size="sm"
-                disabled={deciding}
-                title={
-                  allActive
-                    ? 'Keep blocking or challenging every selected row, as it is now, until it expires'
-                    : 'Block or challenge every selected row, as it shows, until it expires'
-                }
-                onClick={() => decideSelected('approved')}
+        <Tabs
+          value={state}
+          onValueChange={(value) =>
+            url.patch({
+              state: value === 'review' ? undefined : value,
+              status: undefined,
+              page: undefined,
+            })
+          }
+        >
+          <TabsList aria-label="Show proposals" className="flex-wrap gap-y-0">
+            {STATES.map((option) => (
+              <TabsTrigger
+                key={option.value}
+                value={option.value}
+                icon={option.icon}
               >
-                {allActive ? 'Keep banned' : 'Approve selected'}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={deciding}
-                title="Reject every selected row, ending its ban"
-                onClick={() => decideSelected('rejected')}
+                {option.label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+        <FilterBar
+          schema={proposalFilters}
+          state={filters}
+          noun="bans and proposals"
+          trailing={
+            selected.length > 0 ? (
+              <div
+                role="group"
+                aria-label="Selected"
+                className="flex flex-wrap items-center gap-2"
               >
-                {allActive ? 'Unban selected' : 'Reject selected'}
-              </Button>
-            </div>
-          )}
-        </div>
+                <span className="text-sm text-muted-foreground">
+                  {selected.length.toLocaleString()} selected
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={deciding}
+                  title={
+                    allActive
+                      ? 'Keep blocking or challenging every selected row, as it is now, until it expires'
+                      : 'Block or challenge every selected row, as it shows, until it expires'
+                  }
+                  onClick={() => decideSelected('approved')}
+                >
+                  {allActive ? 'Keep banned' : 'Approve selected'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={deciding}
+                  title="Reject every selected row, ending its ban"
+                  onClick={() => decideSelected('rejected')}
+                >
+                  {allActive ? 'Unban selected' : 'Reject selected'}
+                </Button>
+              </div>
+            ) : undefined
+          }
+        />
         {proposals.error ? (
           <ReadFailure
             resource="Bans and proposals"
@@ -624,7 +639,7 @@ export function ShieldProposalsPage() {
             }
             action={
               isFiltered ? (
-                <Button variant="outline" onClick={() => setSearchText('')}>
+                <Button variant="outline" onClick={() => filters.clear()}>
                   Clear search
                 </Button>
               ) : state === 'review' ? (
