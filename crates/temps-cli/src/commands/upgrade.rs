@@ -13,6 +13,7 @@ use temps_core::outbound::OutboundCall;
 use tracing::{debug, info};
 
 mod offered_release;
+mod pinned_key;
 mod release_order;
 mod release_signature;
 mod restart;
@@ -239,8 +240,9 @@ pub struct UpgradeCommand {
     #[arg(long, short = 'y')]
     pub yes: bool,
 
-    /// Install a release that publishes no Sigstore signature
-    /// (`<tarball>.sigstore.json`), trusting its SHA-256 checksum alone.
+    /// Install a release that publishes no signature (`<tarball>.sigstore.json`,
+    /// or the one its download service sends), trusting its SHA-256 checksum
+    /// alone.
     /// Only releases published before signing was introduced lack one. A
     /// signature that is present but does not verify is refused regardless.
     #[arg(long)]
@@ -890,6 +892,8 @@ impl UpgradeCommand {
         // Verify checksum first (cheap; fails fast on a bad license/network).
         println!("  Verifying checksum...");
         let expected = fetch_ee_checksum(&api, &version, &asset, &license_jwt).await?;
+        let signature =
+            pinned_key::fetch(&api, &version, &asset, &license_jwt, self.allow_unsigned).await?;
 
         let parent = binary_path
             .parent()
@@ -913,6 +917,17 @@ impl UpgradeCommand {
         .await?;
         verify_computed_checksum(&computed, &expected)?;
         println!("  Checksum verified.");
+        match signature {
+            Some(signature) => {
+                pinned_key::verify(pinned_key::RELEASE_KEYS, &asset, &computed, &signature)?;
+                println!("  Signature verified.");
+            }
+            None => println!(
+                "  WARNING: {asset} has no signature; installing it on its checksum alone because \
+                 {} was passed.",
+                release_signature::ALLOW_UNSIGNED_FLAG
+            ),
+        }
 
         println!("  Extracting binary...");
         let mut staged_file = create_upgrade_temp_file(&parent, ".temps-upgrade-bin.")?;
