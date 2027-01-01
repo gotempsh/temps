@@ -432,7 +432,7 @@ impl ComposePlacementService {
             .begin()
             .await
             .map_err(|source| database("starting to pin the Compose stack", source))?;
-        // ADR-142: a public port claimed since this deployment was planned
+        // ADR-143: a public port claimed since this deployment was planned
         // may have decided the server. The claim takes this lock too.
         temps_entities::deployment_config::lock_node_placements(&txn)
             .await
@@ -697,7 +697,7 @@ impl ComposePlacementService {
             .one(&txn)
             .await
             .map_err(|source| database("locking the Compose stack placement", source))?;
-        // ADR-142: clients dial the port on the server it was claimed on.
+        // ADR-143: clients dial the port on the server it was claimed on.
         let claimed =
             temps_entities::workload_public_ports::environment_claim_node(&txn, environment_id)
                 .await
@@ -1332,7 +1332,7 @@ mod tests {
         Ok(())
     }
 
-    /// ADR-142: clients dial a public port on the server it was claimed on,
+    /// ADR-143: clients dial a public port on the server it was claimed on,
     /// so the stack does not move away from under it.
     #[tokio::test]
     async fn a_stack_with_a_public_port_stays_on_its_server(

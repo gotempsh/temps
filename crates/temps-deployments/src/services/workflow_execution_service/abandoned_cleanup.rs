@@ -269,7 +269,7 @@ impl WorkflowExecutionService {
         pass
     }
 
-    /// Finishes the public port handovers (ADR-142) of deployments that ended
+    /// Finishes the public port handovers (ADR-143) of deployments that ended
     /// before `ended_by` without doing it, because the process running them
     /// died: removes what they left running, then starts the version they had
     /// stopped. Then it goes on with the ports being closed that nothing is

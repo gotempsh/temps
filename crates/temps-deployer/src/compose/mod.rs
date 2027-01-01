@@ -504,7 +504,7 @@ pub struct ComposeDeployRequest {
     /// routed service that exits — even with status 0 — fails the deploy,
     /// while other services may exit 0 as completed one-shot tasks.
     pub routed_services: Vec<String>,
-    /// The public ports the environment claimed (ADR-142). Published on top of
+    /// The public ports the environment claimed (ADR-143). Published on top of
     /// what the Compose file asks for, which the security policy still judges.
     pub public_ports: ClaimedPorts,
     /// Receives `docker compose build`, `pull`, and `up` output while each
@@ -601,7 +601,7 @@ pub struct ComposeExecutor {
     /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
     /// primary endpoint), as single-container deployments get them.
     node_hosts: Option<temps_workload::HostsSource>,
-    /// Whether this machine publishes claimed public ports (ADR-142).
+    /// Whether this machine publishes claimed public ports (ADR-143).
     public_ports: temps_core::public_ports::PublicPortsHost,
 }
 

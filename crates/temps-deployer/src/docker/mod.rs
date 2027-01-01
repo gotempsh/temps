@@ -156,7 +156,7 @@ pub struct DockerRuntime {
     /// [`Self::with_host_bind_slot`] when the address can move at runtime;
     /// always read through [`Self::current_host_bind_address`].
     host_bind_address: SharedHostBindAddress,
-    /// Whether this host may publish claimed public ports (ADR-142).
+    /// Whether this host may publish claimed public ports (ADR-143).
     public_ports: temps_core::public_ports::PublicPortsHost,
     /// Optional secondary network for multi-host overlay (e.g. "temps-overlay").
     /// When set, every container is additionally connected to this network

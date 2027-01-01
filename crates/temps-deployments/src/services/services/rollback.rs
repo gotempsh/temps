@@ -51,7 +51,7 @@ impl DeploymentService {
     /// The settings `target` ran with, for a deployment of its environment
     /// now. They come back as they were, except that an environment that has
     /// claimed a public port since runs one replica: two containers cannot
-    /// publish one port (ADR-142).
+    /// publish one port (ADR-143).
     pub(super) async fn rollback_config(
         &self,
         target: &deployments::Model,
@@ -992,7 +992,7 @@ impl DeploymentService {
         }
         .await;
         // Opened by the version that runs now, or given back to the one it
-        // stopped (ADR-142).
+        // stopped (ADR-143).
         if let Some(rollout) = self.public_ports.get() {
             rollout
                 .finish(

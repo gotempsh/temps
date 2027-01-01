@@ -219,7 +219,7 @@ pub fn container_create_body(
     binds: Vec<String>,
 ) -> ContainerCreateBody {
     // One container port can be published more than once: the app's own
-    // binding, and a claimed public port (ADR-142).
+    // binding, and a claimed public port (ADR-143).
     let mut port_bindings: HashMap<String, Option<Vec<bollard::models::PortBinding>>> =
         HashMap::new();
     let mut exposed_ports = Vec::with_capacity(spec.ports.len());

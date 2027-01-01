@@ -1119,7 +1119,7 @@ pub struct PortMapping {
 }
 
 impl PortMapping {
-    /// Whether this is a claimed public port (ADR-142): a fixed port on an
+    /// Whether this is a claimed public port (ADR-143): a fixed port on an
     /// address other machines reach. An app's own port never is: it is on
     /// loopback, or on a worker's private address with a port Docker picks.
     pub fn is_public(&self) -> bool {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Public TCP and UDP ports of an environment: the environment side
-//! (ADR-142).
+//! (ADR-143).
 //!
 //! Pools, claims and their states are written once, for every workload kind,
 //! in `temps-workload-ports`. This module answers what is particular to an

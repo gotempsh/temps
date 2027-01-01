@@ -504,7 +504,7 @@ Version 1 covers only capabilities with one clear execution site:
 | `external_plugins` | Discovering, spawning, installing or upgrading external plugins | `temps-external-plugins` manager and install handlers |
 | `node_ssh_enrollment` | Adding a server by logging in to it over SSH | `crates/temps-nodes/src/handlers/node_ssh.rs` |
 | `self_update` | Replacing the binary from the console | `BinarySelfUpdater`; equivalent to `--disable-self-update`, which stays |
-| `public_ports` | Publishing a container's claimed TCP or UDP port on this host ([ADR-142](./142-public-tcp-and-udp-ports.md)). A file that pins the `published_ports` Compose check denies it too | Claims in `temps-workload-ports`; container creation in `temps-deployer`, on the control plane and on each worker |
+| `public_ports` | Publishing a container's claimed TCP or UDP port on this host ([ADR-143](./143-public-tcp-and-udp-ports.md)). A file that pins the `published_ports` Compose check denies it too | Claims in `temps-workload-ports`; container creation in `temps-deployer`, on the control plane and on each worker |
 
 Candidates for later versions, each needing its execution site identified
 first: outbound email, outbound webhooks, imports from other platforms, the AI

@@ -421,7 +421,7 @@ pub mod external_service_workload_mode;
 pub mod workload_volume_attachments;
 pub mod workload_volumes;
 
-// ADR-142: public TCP and UDP ports
+// ADR-143: public TCP and UDP ports
 pub mod public_port_handovers;
 pub mod public_port_pools;
 pub mod workload_public_ports;

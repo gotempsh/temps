@@ -3,7 +3,7 @@
 
 [package]
 name = "temps-workload-ports"
-description = "Public TCP and UDP ports for workloads, once for every workload kind: per-server pools, claims and their states behind a per-kind adapter (ADR-142)"
+description = "Public TCP and UDP ports for workloads, once for every workload kind: per-server pools, claims and their states behind a per-kind adapter (ADR-143)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

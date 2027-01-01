@@ -62,6 +62,12 @@ fn route_binding_for_service<'a>(
         .or_else(|| bindings.first())
 }
 
+/// Whether no service of the stack publishes a web port: a game server with
+/// only public ports, or a queue worker. `0` is a service without one.
+fn has_no_web_port(container_ports: &[i32]) -> bool {
+    container_ports.iter().all(|port| *port <= 0)
+}
+
 /// Every published TCP port of a Compose service, one entry per container
 /// port. Persisted so each public route can reach its own host mapping.
 fn published_port_bindings(
@@ -239,7 +245,7 @@ pub struct DeployComposeJob {
     /// Explicit public service/target selections. These disambiguate services
     /// that publish multiple ports (for example GitLab HTTP and SSH).
     public_ports: Vec<ComposePublicPort>,
-    /// Hands over the TCP and UDP ports the environment claimed (ADR-142),
+    /// Hands over the TCP and UDP ports the environment claimed (ADR-143),
     /// which are not the routed ones above.
     claimed_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// Job ID of the download_repo job (to read repo_dir from context)
@@ -899,11 +905,7 @@ impl DeployComposeJob {
                 deployment_id: Set(self.deployment_id),
                 container_id: Set(service.container_id.clone()),
                 container_name: Set(service.container_name.clone()),
-                container_port: Set(Some(
-                    binding
-                        .map(|port| i32::from(port.container_port))
-                        .unwrap_or(0),
-                )),
+                container_port: Set(binding.map(|port| i32::from(port.container_port))),
                 host_port: Set(binding.map(|port| i32::from(port.host_port))),
                 port_bindings: Set(Some(published_port_bindings(&service.ports))),
                 image_name: Set(Some(service.image_name.clone())),
@@ -2701,6 +2703,11 @@ impl DeployComposeJob {
         context.set_output("deploy_container", "host_ports", &host_ports)?;
         context.set_output("deploy_container", "host_port", host_ports[0])?;
         context.set_output("deploy_container", "container_port", main_port)?;
+        context.set_output(
+            "deploy_container",
+            "portless",
+            has_no_web_port(&container_ports),
+        )?;
         context.set_output(
             "deploy_container",
             "node_ids",

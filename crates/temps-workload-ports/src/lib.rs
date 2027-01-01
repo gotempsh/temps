@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Public TCP and UDP ports for workloads (ADR-142).
+//! Public TCP and UDP ports for workloads (ADR-143).
 //!
 //! A game server, an MQTT broker or a voice server needs a fixed port its
 //! clients dial directly, outside the HTTP proxy. This crate decides who

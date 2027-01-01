@@ -1599,7 +1599,7 @@ impl EnvironmentService {
         if let Some(stop_timeout_seconds) = settings.stop_timeout_seconds {
             deployment_config.stop_timeout_seconds = stop_timeout_seconds;
         }
-        // ADR-142: a public port holds the environment to one replica on one
+        // ADR-143: a public port holds the environment to one replica on one
         // server. Read under the lock a claim also takes, so neither misses
         // the other.
         let claimed = if changes_where_it_runs {
@@ -2299,7 +2299,7 @@ impl EnvironmentService {
 
 impl EnvironmentService {
     /// Why the labels that apply to an environment with `config` cannot be
-    /// its own while its public ports are on `node` (ADR-142): a deployment
+    /// its own while its public ports are on `node` (ADR-143): a deployment
     /// would find no server.
     async fn refuses_target_labels<C: sea_orm::ConnectionTrait>(
         conn: &C,
@@ -2817,7 +2817,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// ADR-142: a public port reaches one awake replica on one server. The
+    /// ADR-143: a public port reaches one awake replica on one server. The
     /// settings that would break that are refused until the port is given up,
     /// and deleting the environment frees only its own ports.
     #[tokio::test]

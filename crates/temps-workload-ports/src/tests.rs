@@ -772,6 +772,28 @@ async fn a_port_its_own_deployment_is_opening_cannot_be_removed_yet() {
 }
 
 #[tokio::test]
+async fn a_deployment_knows_which_tcp_ports_it_closes() {
+    let Some(f) = fixture().await else { return };
+    f.open(None, &[(7777, 7779)]).await;
+    let mut ids = Vec::new();
+    for (transport, container) in [(TCP, 25565), (UDP, 30000)] {
+        let claimed = f.service.claim(f.first, ask(&[transport], container, None));
+        ids.push(claimed.await.unwrap().claims[0].id);
+    }
+    f.service.take_up(f.first, 10).await.unwrap();
+    f.service
+        .settle(f.first, 10, &Outcome::Published)
+        .await
+        .unwrap();
+    assert!(f.service.closing_tcp(f.first).await.unwrap().is_empty());
+    for id in ids {
+        f.service.remove(f.first, id).await.unwrap();
+    }
+    assert_eq!(f.service.closing_tcp(f.first).await.unwrap(), [25565]);
+    assert!(f.service.closing_tcp(f.second).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_port_removed_during_its_own_deployment_is_not_freed_by_it() {
     let Some(f) = fixture().await else { return };
     f.open(None, &[(7777, 7779)]).await;
@@ -1156,6 +1178,28 @@ async fn an_automatic_port_is_found_past_many_that_other_processes_hold() {
         .await
         .unwrap();
     assert!(claimed.claims[0].public_port >= 21080);
+}
+
+/// Docker can run where this process does not see its addresses, in a virtual
+/// machine for one. Only setting an address asks for it.
+#[tokio::test]
+async fn ports_are_added_next_to_an_address_that_is_set_already() {
+    use temps_entities::public_port_pools;
+    let Some(f) = fixture().await else { return };
+    f.open(None, &[(7777, 7779)]).await;
+    let mut row: public_port_pools::ActiveModel = public_port_pools::Entity::find()
+        .filter(public_port_pools::Column::NodeId.is_null())
+        .one(f.db().as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.publish_address = Set(Some("198.51.100.77".into()));
+    row.update(f.db().as_ref()).await.unwrap();
+    let mut more = pool(&[(7777, 7779), (30000, 30000)]);
+    more.publish_address = Some("198.51.100.77".into());
+    let (_, after) = f.service.set_pool(None, more).await.unwrap();
+    assert_eq!(after.ranges.len(), 2);
 }
 
 /// A deployment reads the address while an administrator changes it.

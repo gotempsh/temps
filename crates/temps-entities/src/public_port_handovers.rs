@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A claimed port changing hands between two deployments of an environment
-//! (ADR-142 D5): what was stopped, so it can be started again.
+//! (ADR-143 D5): what was stopped, so it can be started again.
 
 use sea_orm::entity::prelude::*;
 use sea_orm::FromJsonQueryResult;

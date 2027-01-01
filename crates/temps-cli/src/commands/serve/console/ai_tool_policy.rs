@@ -551,7 +551,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["put_image_source", "delete_image_source", "sync_image_source"],
     ),
     (
-        "opens or closes a port that clients reach without the proxy, so without sign-in, IP rules, rate limits or Shield, and the deployment that applies it disconnects everyone connected (ADR-142); a person decides in the console or CLI, so a prompt injection can neither expose a container nor take one offline",
+        "opens or closes a port that clients reach without the proxy, so without sign-in, IP rules, rate limits or Shield, and the deployment that applies it disconnects everyone connected (ADR-143); a person decides in the console or CLI, so a prompt injection can neither expose a container nor take one offline",
         &[
             "create_environment_public_port",
             "delete_environment_public_port",

@@ -100,7 +100,7 @@ pub struct ComposePrepareSpec {
     pub unsandboxed_services: Vec<String>,
     pub ready_timeout_secs: Option<u64>,
     pub routed_services: Vec<String>,
-    /// The environment's public ports (ADR-142). An agent from before them
+    /// The environment's public ports (ADR-143). An agent from before them
     /// does not say it publishes any, so it is never asked to.
     #[serde(default)]
     pub public_ports: ClaimedPorts,

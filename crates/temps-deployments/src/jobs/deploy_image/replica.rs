@@ -24,8 +24,9 @@ use crate::services::NodeAssignment;
 struct PreparedReplica {
     request: DeployRequest,
     container_port: Option<u16>,
-    /// The first TCP port it publishes publicly (ADR-142).
+    /// The first TCP port it publishes publicly (ADR-143).
     public_tcp: Option<PortMapping>,
+    closes_tcp: bool,
     health: HealthCheckConfig,
     /// Node name recorded in the ADR 045 audit and in operator messages.
     node_name: String,
@@ -39,6 +40,8 @@ struct CreatedReplica<'a> {
     result: DeployResult,
     container_port: Option<u16>,
     public_tcp: Option<PortMapping>,
+    /// A public TCP port of the version before is closed by this one.
+    closes_tcp: bool,
 }
 
 /// The readiness budget, shared by the wait-for-running and health phases.
@@ -280,6 +283,7 @@ impl DeployImageJob {
             request,
             container_port,
             public_tcp,
+            closes_tcp,
             health,
             node_name,
         } = self
@@ -306,6 +310,7 @@ impl DeployImageJob {
             result: self.create_tracked_container(request, deployer).await?,
             container_port,
             public_tcp,
+            closes_tcp,
         };
 
         if let Some(checked) = &checked_image {
@@ -367,14 +372,40 @@ impl DeployImageJob {
         let log_path = std::env::temp_dir().join(format!("deploy_{}.log", self.job_id));
         let health = self.resolve_replica_health(context)?;
         let public_ports = self.claimed_public_ports(context, assignment).await?;
+        let closing = match &self.public_ports {
+            Some(rollout) => rollout
+                .closing_tcp(context.environment_id)
+                .await
+                .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?,
+            None => Vec::new(),
+        };
+        let closes_tcp = !closing.is_empty();
+        // One that is being closed is no more where the app answers HTTP than
+        // it was while it was open.
         let claimed: Vec<u16> = public_ports
             .iter()
             .filter(|port| matches!(port.protocol, Protocol::Tcp))
             .map(|port| port.container_port)
+            .chain(closing)
             .collect();
         let container_port = self
             .resolve_replica_container_port(image_tag, context, assignment, &claimed)
             .await?;
+        if let (Some(port), true, "http") = (
+            self.config.configured_port,
+            !public_ports.is_empty(),
+            health.kind(true),
+        ) {
+            self.log(
+                context,
+                format!(
+                    "This deployment also has to answer HTTP on port {port}, because that is the \
+                     port in the service's settings. If it serves no web page, clear the port \
+                     under Port and health check"
+                ),
+            )
+            .await?;
+        }
         let mut port_mappings = self
             .replica_port_mappings(context, assignment, container_port)
             .await?;
@@ -473,6 +504,7 @@ impl DeployImageJob {
             request,
             container_port,
             public_tcp,
+            closes_tcp,
             health,
             node_name,
         })
@@ -593,7 +625,7 @@ impl DeployImageJob {
         })
     }
 
-    /// The bindings of the public ports this environment holds (ADR-142).
+    /// The bindings of the public ports this environment holds (ADR-143).
     async fn claimed_public_ports(
         &self,
         context: &WorkflowContext,
@@ -1536,6 +1568,24 @@ impl DeployImageJob {
         // that a `tcp` check can knock on.
         let listens =
             replica.container_port.is_some() || (kind == "tcp" && replica.public_tcp.is_some());
+        if kind == "tcp" && !listens && replica.closes_tcp {
+            // Failing here would bring back the version that has it open.
+            self.log(
+                replica.context,
+                "health.type: tcp has no port left to connect to, because this deployment closes \
+                 the public one: checking that the container stays up instead. Set health.type: \
+                 process before the next deployment"
+                    .to_string(),
+            )
+            .await?;
+            let health = HealthCheckConfig {
+                probe_type: Some("process".to_string()),
+                ..health.clone()
+            };
+            return self
+                .probe_replica_without_http(replica, &health, clock)
+                .await;
+        }
         if matches!(kind, "http" | "tcp") && !listens {
             return Err(WorkflowError::JobValidationFailed(format!("health.type: {kind} requires a declared port; for a background worker set health.type: process")));
         }

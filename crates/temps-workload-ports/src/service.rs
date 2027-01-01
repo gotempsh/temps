@@ -723,6 +723,26 @@ impl PublicPortService {
             .is_some())
     }
 
+    /// The workload's own TCP ports that stop being public with its next
+    /// deployment.
+    pub async fn closing_tcp(&self, workload: WorkloadRef) -> Result<Vec<u16>, PublicPortError> {
+        let ports: Vec<i32> = claims::Entity::find()
+            .select_only()
+            .column(claims::Column::ContainerPort)
+            .filter(of_workload(workload))
+            .filter(claims::Column::State.eq(PublicPortState::Releasing))
+            .filter(claims::Column::Transport.eq(PublicPortTransport::Tcp))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await
+            .map_err(PublicPortError::db("reading the ports being closed"))?;
+        // The column is checked to be a port by the database.
+        Ok(ports
+            .into_iter()
+            .filter_map(|port| u16::try_from(port).ok())
+            .collect())
+    }
+
     /// Why the ports `workload` holds cannot be published now, if they
     /// cannot. Asked before anything running is touched.
     pub async fn check(&self, workload: WorkloadRef) -> Result<(), PublicPortError> {
@@ -1174,8 +1194,14 @@ impl PublicPortService {
             .map(|address| pool::parse_publish_address(&address))
             .transpose()
             .map_err(invalid)?;
+        // Only a new one: an address that is set already says nothing about
+        // the ports somebody adds.
+        let kept = before
+            .configured_publish_address
+            .as_ref()
+            .and_then(|_| before.publish_address());
         if let Some(address) = publish_address.filter(|_| node_id.is_none()) {
-            if !is_local_address(address) {
+            if kept != Some(address) && !is_local_address(address) {
                 return Err(invalid(pool::PoolRefused::PublishAddress {
                     address: address.to_string(),
                     reason: "this server has no such address. Set what clients dial as the \

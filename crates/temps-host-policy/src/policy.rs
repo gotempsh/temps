@@ -40,7 +40,7 @@ pub enum HostCapability {
     /// Replacing the binary from the console.
     SelfUpdate,
     /// Publishing a claimed TCP or UDP port of a container on this host's
-    /// own address, outside the proxy (ADR-142).
+    /// own address, outside the proxy (ADR-143).
     PublicPorts,
 }
 

@@ -550,7 +550,7 @@ pub struct WorkflowExecutionService {
     /// This host's egress recorder, when it has one: a deployment of an
     /// environment that records starts its local replicas through it.
     pub(crate) egress_recorder: OnceCell<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
-    /// How an environment's public ports change hands (ADR-142).
+    /// How an environment's public ports change hands (ADR-143).
     pub(crate) public_ports: OnceCell<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on every image a deployment starts.
     pub(crate) image_admission: OnceCell<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,

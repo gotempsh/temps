@@ -46,7 +46,7 @@ import { PublicPortRow } from './PublicPortRow'
 import { PublicPortsNotConfigured } from './PublicPortsNotConfigured'
 
 /**
- * An environment's public TCP and UDP ports (ADR-142): where clients connect
+ * An environment's public TCP and UDP ports (ADR-143): where clients connect
  * without the HTTP proxy, whether each port is open, and what is missing when
  * none can be.
  */

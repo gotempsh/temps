@@ -62,7 +62,7 @@ const CARD_ID = 'public-ports'
 const PAGE_SIZE = 20
 
 /**
- * Which ports this server opens for projects (ADR-142), the address their
+ * Which ports this server opens for projects (ADR-143), the address their
  * clients are given, and who uses them.
  */
 export function NodePublicPortsCard({

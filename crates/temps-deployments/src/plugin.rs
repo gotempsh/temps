@@ -1167,7 +1167,7 @@ impl TempsPlugin for DeploymentsPlugin {
             ))
             .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
-            // ADR-142: environments can hold public TCP and UDP ports.
+            // ADR-143: environments can hold public TCP and UDP ports.
             let public_ports =
                 std::sync::Arc::new(crate::services::public_ports::PublicPortRollout::new(
                     context.require_service::<sea_orm::DatabaseConnection>(),
@@ -1855,7 +1855,7 @@ impl TempsPlugin for DeploymentsPlugin {
                         context.get_service::<dyn temps_core::ProjectAccessChecker>(),
                 },
             )))
-            // Public TCP and UDP ports of an environment (ADR-142).
+            // Public TCP and UDP ports of an environment (ADR-143).
             .merge(handlers::public_ports::routes().with_state(Arc::new(
                 handlers::public_ports::EnvironmentPublicPortsAppState {
                     service: Arc::new(crate::services::public_ports::EnvironmentPublicPorts::new(

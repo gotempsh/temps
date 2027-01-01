@@ -762,7 +762,7 @@ pub struct DeployImageJob {
     /// it is created so its first connection already finds it.
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     /// The environment's claimed public ports, and the previous container's
-    /// place in handing them over (ADR-142).
+    /// place in handing them over (ADR-143).
     public_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on the image, asked before every create.
     image_admission: Option<Arc<dyn ImageAdmission>>,
@@ -3260,7 +3260,7 @@ impl DeployImageJob {
     /// This method inspects the built image and extracts exposed ports, but
     /// only when neither scope explicitly configures a port.
     /// `claimed` are the container's own TCP ports that have a public port
-    /// (ADR-142). A game's port is in its `EXPOSE` too, and is not where it
+    /// (ADR-143). A game's port is in its `EXPOSE` too, and is not where it
     /// answers HTTP, so those are not guessed from; a configured port is
     /// taken as it is.
     async fn resolve_container_port(
@@ -5102,7 +5102,7 @@ pub struct DeployImageJobBuilder {
     node_scheduler: Option<Arc<crate::services::NodeScheduler>>,
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     /// The environment's claimed public ports, and the previous container's
-    /// place in handing them over (ADR-142).
+    /// place in handing them over (ADR-143).
     public_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on the image, asked before every create.
     image_admission: Option<Arc<dyn ImageAdmission>>,
@@ -5526,7 +5526,7 @@ impl DeployImageJobBuilder {
         self
     }
 
-    /// How the environment's public ports change hands (ADR-142). Without
+    /// How the environment's public ports change hands (ADR-143). Without
     /// it, a deployment publishes none.
     pub(crate) fn public_ports(
         mut self,

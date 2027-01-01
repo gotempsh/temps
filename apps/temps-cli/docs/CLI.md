@@ -346,7 +346,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--manual` | Create a manual (non-git) service - deploy via Docker image or static files | - | No |
 | `--source-type <type>` | Manual deployment method: manual (flexible), docker_image, or static_files | - | No |
 | `--image <image>` | Docker image for the first deployment (manual mode) | - | No |
-| `--port <port>` | Application/container port (manual mode, default: 3000) | - | No |
+| `--port <port>` | Application/container port (manual mode, default: 3000); "none" for an app without a web page, such as a game server | - | No |
 | `--external` | The app runs elsewhere (Vercel, Netlify, a VPS): Temps only receives its telemetry and never deploys it (needs --name with --yes) | - | No |
 | `--delivery-provider <provider>` | Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`) | - | No |
 | `--api-access <access>` | What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, full unless changed; change it later with `projects deployment-access`) | - | No |

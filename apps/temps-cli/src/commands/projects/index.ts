@@ -58,7 +58,7 @@ export function registerProjectsCommands(program: Command): void {
         'Manual deployment method: manual (flexible), docker_image, or static_files'
       )
       .option('--image <image>', 'Docker image for the first deployment (manual mode)')
-      .option('--port <port>', 'Application/container port (manual mode, default: 3000)')
+      .option('--port <port>', 'Application/container port (manual mode, default: 3000); "none" for an app without a web page, such as a game server')
       .option('--external', 'The app runs elsewhere (Vercel, Netlify, a VPS): Temps only receives its telemetry and never deploys it (needs --name with --yes)')
       .option(
         '--delivery-provider <provider>',

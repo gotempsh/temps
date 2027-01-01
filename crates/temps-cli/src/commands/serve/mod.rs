@@ -667,7 +667,7 @@ impl ServeCommand {
             self.host_policy.as_deref(),
             "temps serve",
         )?;
-        // ADR-142: whether this host may publish ports to the internet. A
+        // ADR-143: whether this host may publish ports to the internet. A
         // value that is not a boolean stops the server rather than being read
         // as off.
         temps_core::public_ports::init_process(

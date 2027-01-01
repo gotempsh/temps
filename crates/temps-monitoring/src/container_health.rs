@@ -223,7 +223,7 @@ struct ContainerCheckJob {
     public_ports: Arc<PublicTcpPorts>,
 }
 
-/// The TCP ports projects claimed (ADR-142), by server, port clients dial
+/// The TCP ports projects claimed (ADR-143), by server, port clients dial
 /// and container port.
 #[derive(Default)]
 struct PublicTcpPorts(std::collections::HashSet<(Option<i32>, i32, i32)>);

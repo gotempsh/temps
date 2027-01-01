@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Claimed public ports (ADR-142) of an image deployment.
+//! Claimed public ports (ADR-143) of an image deployment.
 
 use bollard::Docker;
 use temps_core::public_ports::PublicPortsHost;

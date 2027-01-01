@@ -11,7 +11,7 @@ use sea_orm::EntityTrait;
 /// The grace period an environment's containers get between SIGTERM and
 /// SIGKILL whenever Temps stops one that served traffic: the environment's
 /// stop timeout, else the project's, else 60 s when it has a public port
-/// (ADR-142) and the platform default (10 s) when it does not. A
+/// (ADR-143) and the platform default (10 s) when it does not. A
 /// failed lookup falls back to the default, with a warning: the stop must
 /// still happen.
 pub(crate) async fn environment_stop_grace(

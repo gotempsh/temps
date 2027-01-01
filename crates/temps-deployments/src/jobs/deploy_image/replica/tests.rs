@@ -1798,7 +1798,7 @@ async fn a_port_probe_on_a_portless_worker_is_refused_and_stays_tracked() {
 }
 
 /// A game server with no HTTP port: its only TCP port is a public one
-/// (ADR-142), on the address of the server it runs on.
+/// (ADR-143), on the address of the server it runs on.
 #[tokio::test]
 async fn a_tcp_probe_knocks_on_a_port_that_is_only_public() {
     let health = HealthCheckConfig {
@@ -1833,6 +1833,7 @@ async fn a_tcp_probe_knocks_on_a_port_that_is_only_public() {
             protocol: Protocol::Tcp,
             host_ip: Some("127.0.0.1".to_string()),
         }),
+        closes_tcp: false,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let open = listener.local_addr().unwrap().port();
@@ -1847,6 +1848,58 @@ async fn a_tcp_probe_knocks_on_a_port_that_is_only_public() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("health.type: tcp"), "{error}");
+}
+
+/// Removing the last public port: a deployment that failed here would bring
+/// back the version that has it open.
+#[tokio::test]
+async fn a_tcp_probe_does_not_keep_the_port_it_used_open() {
+    let health = HealthCheckConfig {
+        probe_type: Some("tcp".to_string()),
+        stable_for: 1,
+        ..Default::default()
+    };
+    let job = builder()
+        .configured_port(None)
+        .build(Arc::new(ScriptedDeployer::default()))
+        .unwrap();
+    let writer = Arc::new(RecordingLogWriter::default());
+    let context = context_writing_to(&writer);
+    let assignment = NodeAssignment::Local;
+    for (closes_tcp, status, ready) in [
+        (true, DeployerContainerStatus::Running, true),
+        (true, DeployerContainerStatus::Exited, false),
+        (false, DeployerContainerStatus::Running, false),
+    ] {
+        let deployer: Arc<dyn ContainerDeployer> =
+            Arc::new(ScriptedDeployer::inspecting([state(status.clone())]));
+        let replica = CreatedReplica {
+            context: &context,
+            deployer: &deployer,
+            assignment: &assignment,
+            result: DeployResult {
+                container_id: CONTAINER_ID.to_string(),
+                container_name: "web".to_string(),
+                container_port: 0,
+                host_port: 0,
+                status: status.clone(),
+                docker_socket_mounted: false,
+            },
+            container_port: None,
+            public_tcp: None,
+            closes_tcp,
+        };
+        let clock = StartupClock::start(Duration::from_secs(5));
+        let result = job
+            .wait_for_replica_ready(&replica, &health, None, &clock)
+            .await;
+        assert_eq!(result.is_ok(), ready, "{closes_tcp} {status:?}: {result:?}");
+    }
+    let lines = writer.lines.lock().unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("no port left to")),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]

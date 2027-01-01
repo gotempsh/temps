@@ -270,6 +270,11 @@ export function environmentLiveStatus(
       signals.monitorStatus === 'operational'
         ? 'Serving its current deployment; uptime monitors are passing.'
         : 'Serving its current deployment.',
+    // No web port, so no address to judge: a game server or a queue worker
+    // that reports no health is still not a website nobody can reach.
+    ...(signals.monitorStatus === 'not_applicable' && {
+      healthSource: 'worker' as const,
+    }),
   }
 }
 

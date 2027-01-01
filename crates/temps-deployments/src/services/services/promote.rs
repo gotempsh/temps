@@ -696,7 +696,7 @@ impl DeploymentService {
         }
         .await;
         // Opened by the version that runs now, or given back to the one it
-        // stopped (ADR-142).
+        // stopped (ADR-143).
         if let Some(rollout) = self.public_ports.get() {
             rollout
                 .finish(

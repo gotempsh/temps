@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A client of a claimed public port (ADR-142), for the tests of the two ways
+//! A client of a claimed public port (ADR-143), for the tests of the two ways
 //! a port is published. It asks from a container of its own, so what it hears
 //! came through the published port and not from inside the workload's network.
 

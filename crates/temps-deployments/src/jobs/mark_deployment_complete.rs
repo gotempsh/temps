@@ -563,10 +563,8 @@ impl MarkDeploymentCompleteJob {
                     });
 
                 // Use per-container port if available (compose), otherwise use shared port
-                let effective_port = container_ports_list
-                    .as_ref()
-                    .and_then(|ports| ports.get(index).copied())
-                    .or(container_port);
+                let effective_port =
+                    recorded_port(container_ports_list.as_deref(), index, container_port);
 
                 let host_port = host_ports
                     .as_ref()
@@ -3037,6 +3035,31 @@ impl MarkDeploymentCompleteJobBuilder {
 impl Default for MarkDeploymentCompleteJobBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The web port of the container at `index`: its own in a Compose stack
+/// (`ports`), the `shared` one otherwise. Compose reports `0` for a service
+/// without one, which is stored as none: it answers no HTTP, and nothing
+/// monitors it or asks for a domain as if it did.
+fn recorded_port(ports: Option<&[i32]>, index: usize, shared: Option<i32>) -> Option<i32> {
+    ports
+        .and_then(|ports| ports.get(index).copied())
+        .or(shared)
+        .filter(|port| *port != 0)
+}
+
+#[cfg(test)]
+mod recorded_port_tests {
+    use super::recorded_port;
+
+    #[test]
+    fn a_compose_service_without_a_web_port_has_none() {
+        let stack = [0, 8080];
+        assert_eq!(recorded_port(Some(&stack), 0, Some(0)), None);
+        assert_eq!(recorded_port(Some(&stack), 1, Some(0)), Some(8080));
+        assert_eq!(recorded_port(None, 0, Some(3000)), Some(3000));
+        assert_eq!(recorded_port(None, 0, None), None);
     }
 }
 

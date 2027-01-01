@@ -17674,7 +17674,7 @@ async fn test_error_group_environments_are_backfilled_and_reverse() -> anyhow::R
     Ok(())
 }
 
-/// ADR-142: an upgrade opens nothing, the database settles who has a port,
+/// ADR-143: an upgrade opens nothing, the database settles who has a port,
 /// and a claim goes with the environment and the server it is on.
 #[tokio::test]
 async fn test_public_ports_migration_up_down_up() -> anyhow::Result<()> {

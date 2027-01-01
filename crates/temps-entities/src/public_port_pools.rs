@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The ports an administrator opened on one server for workloads to claim
-//! (ADR-142).
+//! (ADR-143).
 
 use sea_orm::entity::prelude::*;
 use sea_orm::FromJsonQueryResult;

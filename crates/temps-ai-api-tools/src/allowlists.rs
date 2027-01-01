@@ -1201,7 +1201,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // setting, never a variable's name or value. Changing it is withheld
     // (see `EXCLUDED`).
     "get_environment_credential_delivery",
-    // Public TCP and UDP ports (ADR-142): an environment's claimed ports, the
+    // Public TCP and UDP ports (ADR-143): an environment's claimed ports, the
     // address clients use and whether each is open (EnvironmentsRead on the
     // project, narrowed to it), and, for instance administrators, the ports
     // each server gives out and who holds them. Ports and addresses, no

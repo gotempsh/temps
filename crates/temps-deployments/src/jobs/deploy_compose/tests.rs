@@ -8,6 +8,14 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[test]
+fn a_stack_has_no_web_port_only_when_none_of_its_services_has_one() {
+    assert!(has_no_web_port(&[0]));
+    assert!(has_no_web_port(&[0, 0]));
+    assert!(!has_no_web_port(&[0, 3000]));
+    assert!(!has_no_web_port(&[8080]));
+}
+
+#[test]
 fn group_compose_output_keeps_order_and_separates_error_runs() {
     let groups = group_compose_output(vec![
         "#1 [internal] load build definition".to_string(),

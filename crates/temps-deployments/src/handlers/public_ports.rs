@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! An environment's public TCP and UDP ports (ADR-142).
+//! An environment's public TCP and UDP ports (ADR-143).
 //!
 //! - `GET /projects/{project_id}/environments/{environment_id}/public-ports`:
 //!   the ports it holds, and whether it can have more (and if not, why).

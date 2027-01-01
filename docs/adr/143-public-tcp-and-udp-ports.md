@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-142: Public TCP and UDP ports for deployments
+# ADR-143: Public TCP and UDP ports for deployments
 
 **Status:** Accepted (phase 1 implemented; phase 2 needs its own spike and ADR)
 **Date:** 2026-12-31

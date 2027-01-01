@@ -443,7 +443,7 @@ impl DeploymentService {
         let ceiling = teardown_budget(ENVIRONMENT_TEARDOWN_STOP_TIMEOUT, grace);
         let mut write_failure = None;
         // A container that may still run may still publish its public ports,
-        // so it keeps its row, and the environment its ports (ADR-142).
+        // so it keeps its row, and the environment its ports (ADR-143).
         let holds_ports = match self.public_ports.get() {
             Some(rollout) => rollout.stops_first(env_id).await.unwrap_or(true),
             None => false,

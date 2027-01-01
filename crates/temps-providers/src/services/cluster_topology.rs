@@ -190,7 +190,7 @@ pub(super) fn cluster_member_host_port(base: u16, ordinal: i32, is_monitor: bool
 }
 
 /// Host ports held by members of every cluster other than `service_id`, and
-/// the public TCP ports projects claimed (ADR-142), on whichever server: a
+/// the public TCP ports projects claimed (ADR-143), on whichever server: a
 /// member may move to it later.
 pub(super) async fn used_cluster_ports<C: sea_orm::ConnectionTrait>(
     conn: &C,
@@ -407,7 +407,7 @@ mod tests {
     use crate::services::test_support::*;
     use std::collections::BTreeSet;
 
-    /// ADR-142: a cluster member is never given a port a project opened.
+    /// ADR-143: a cluster member is never given a port a project opened.
     #[tokio::test]
     async fn claimed_public_tcp_ports_are_not_given_to_cluster_members() {
         use sea_orm::ConnectionTrait;

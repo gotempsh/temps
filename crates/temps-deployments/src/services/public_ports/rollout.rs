@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! How an environment's public ports pass from one deployment to the next
-//! (ADR-142 D5).
+//! (ADR-143 D5).
 //!
 //! Two containers cannot hold one port, and two game servers must not write
 //! one world. An environment with a public port is therefore deployed by
@@ -294,6 +294,11 @@ impl PublicPortRollout {
     /// stop before the next one starts.
     pub async fn stops_first(&self, environment_id: i32) -> Result<bool, RolloutError> {
         Ok(self.ports.holds_any(workload(environment_id)).await?)
+    }
+
+    /// The container's TCP ports that were public until this deployment.
+    pub async fn closing_tcp(&self, environment_id: i32) -> Result<Vec<u16>, RolloutError> {
+        Ok(self.ports.closing_tcp(workload(environment_id)).await?)
     }
 
     /// How long the running version gets to save and exit.

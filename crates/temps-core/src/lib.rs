@@ -82,7 +82,7 @@ pub mod project_ip_gate;
 pub mod project_metrics;
 pub mod public_hostname;
 pub mod public_hostname_resolver;
-/// The host-level gate for public TCP and UDP ports (ADR-142).
+/// The host-level gate for public TCP and UDP ports (ADR-143).
 pub mod public_ports;
 pub mod public_status_page;
 pub mod registry_prefix;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Publishing the public ports an environment claimed (ADR-142).
+//! Publishing the public ports an environment claimed (ADR-143).
 //!
 //! The `published_ports` check stays as it is: a Compose file, the
 //! repository's or the one typed into the override, still cannot open a port

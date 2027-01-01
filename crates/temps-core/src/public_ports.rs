@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The host-level gate for public TCP and UDP ports (ADR-142 D0).
+//! The host-level gate for public TCP and UDP ports (ADR-143 D0).
 //!
 //! A public port sends traffic straight to a container: the proxy's TLS,
 //! sign-in, IP rules and rate limits never see it. Whether a machine may do
@@ -178,7 +178,7 @@ static PROCESS: OnceLock<PublicPortsHost> = OnceLock::new();
 /// once at startup, and stop if it fails.
 #[allow(
     clippy::disallowed_methods,
-    reason = "documented host-level operator policy: TEMPS_PUBLIC_PORTS_ENABLED (docs/reference/environment-variables.md, ADR-142)"
+    reason = "documented host-level operator policy: TEMPS_PUBLIC_PORTS_ENABLED (docs/reference/environment-variables.md, ADR-143)"
 )]
 pub fn init_process(
     denied_by_host_policy: bool,

@@ -144,7 +144,7 @@ fn ensure_replaceable(
 }
 
 /// Refuses a request for public ports on a host that publishes none
-/// (ADR-142).
+/// (ADR-143).
 fn ensure_public_ports_allowed(
     host: &temps_core::public_ports::PublicPortsHost,
     request: &DeployRequest,
@@ -969,7 +969,7 @@ impl ContainerDeployer for DockerRuntime {
         self.install_overlay_peer_routes(&container.id).await;
 
         // The app's own port for the result, which the proxy routes to. A
-        // public port beside it is not routed (ADR-142).
+        // public port beside it is not routed (ADR-143).
         let (container_port, requested_host_port) = request
             .port_mappings
             .iter()

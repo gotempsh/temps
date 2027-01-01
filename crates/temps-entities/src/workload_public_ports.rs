@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! One public TCP or UDP port a workload claimed on one server (ADR-142).
+//! One public TCP or UDP port a workload claimed on one server (ADR-143).
 
 use sea_orm::entity::prelude::*;
 use sea_orm::QuerySelect;
