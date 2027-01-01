@@ -269,6 +269,17 @@ test('the filter asks the server for that state, from the first page', async () 
     page: '1',
     page_size: '25',
   })
+  // The rows are the selected tab's panel, and only that tab points at it.
+  const panel = view.getByRole('tabpanel', { name: 'Active bans' })
+  within(panel).getAllByText(/^Automatic ban 2, ends in/)
+  const tabs = lists(view).getAllByRole('tab')
+  expect(tabs.map((tab) => tab.getAttribute('aria-controls'))).toEqual([
+    null,
+    panel.id,
+    null,
+    null,
+    null,
+  ])
 
   await chooseFilter(view, 'All')
   await waitFor(() => expect(latest(requests)?.state).toBeUndefined())

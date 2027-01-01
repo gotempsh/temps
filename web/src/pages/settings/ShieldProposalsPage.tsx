@@ -26,7 +26,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { EmptyState } from '@/components/ui/empty-state'
 import { ReadFailure } from '@/components/ui/read-failure'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { shieldVerdictBadge } from '@/lib/shield'
@@ -554,6 +554,7 @@ export function ShieldProposalsPage() {
           </Callout>
         )}
         <Tabs
+          className="space-y-4"
           value={state}
           onValueChange={(value) =>
             url.patch({
@@ -574,115 +575,125 @@ export function ShieldProposalsPage() {
               </TabsTrigger>
             ))}
           </TabsList>
-        </Tabs>
-        <FilterBar
-          schema={proposalFilters}
-          state={filters}
-          noun="bans and proposals"
-          trailing={
-            selected.length > 0 ? (
-              <div
-                role="group"
-                aria-label="Selected"
-                className="flex flex-wrap items-center gap-2"
-              >
-                <span className="text-sm text-muted-foreground">
-                  {selected.length.toLocaleString()} selected
-                </span>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={deciding}
-                  title={
-                    allActive
-                      ? 'Keep blocking or challenging every selected row, as it is now, until it expires'
-                      : 'Block or challenge every selected row, as it shows, until it expires'
-                  }
-                  onClick={() => decideSelected('approved')}
-                >
-                  {allActive ? 'Keep banned' : 'Approve selected'}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={deciding}
-                  title="Reject every selected row, ending its ban"
-                  onClick={() => decideSelected('rejected')}
-                >
-                  {allActive ? 'Unban selected' : 'Reject selected'}
-                </Button>
-              </div>
-            ) : undefined
-          }
-        />
-        {proposals.error ? (
-          <ReadFailure
-            resource="Bans and proposals"
-            error={proposals.error}
-            cached={proposals.data !== undefined}
-            onRetry={() => proposals.refetch()}
-            retrying={proposals.isFetching}
-          />
-        ) : null}
-      </div>
-      {!isLoading && rows.length === 0 ? (
-        proposals.error ? null : (
-          <EmptyState
-            size="compact"
-            icon={Inbox}
-            title={isFiltered ? 'Nothing matches' : EMPTY_COPY[state].title}
-            description={
-              isFiltered
-                ? `No address or fingerprint here contains “${q}”.`
-                : EMPTY_COPY[state].description
-            }
-            action={
-              isFiltered ? (
-                <Button variant="outline" onClick={() => filters.clear()}>
-                  Clear search
-                </Button>
-              ) : state === 'review' ? (
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    url.patch({ state: 'active', page: undefined })
-                  }
-                >
-                  View active bans
-                </Button>
-              ) : undefined
-            }
-          />
-        )
-      ) : (
-        <DataTable
-          columns={columns}
-          rows={rows}
-          rowKey={(proposal) => proposal.id}
-          isLoading={isLoading}
-          pagination={
-            total > 0
-              ? {
-                  page: Math.min(page, totalPages),
-                  pageSize,
-                  total,
-                  totalPages,
-                  pageSizeOptions: PAGE_SIZES,
-                  ariaLabel: 'Proposals pagination',
-                  pageSizeAriaLabel: 'Proposals per page',
-                  onPageChange: (next) =>
-                    url.patch({ page: next === 1 ? undefined : next }),
-                  onPageSizeChange: (next) =>
-                    url.patch({
-                      per_page: next === DEFAULT_PAGE_SIZE ? undefined : next,
-                      page: undefined,
-                    }),
+          {/* One panel, that of the list shown: the search, the rows and
+              their pages are what the selected tab controls. The search box
+              is its first stop, so the panel itself takes no focus. */}
+          <TabsContent value={state} tabIndex={-1} className="mt-0 space-y-6">
+            <div className="space-y-4">
+              <FilterBar
+                schema={proposalFilters}
+                state={filters}
+                noun="bans and proposals"
+                trailing={
+                  selected.length > 0 ? (
+                    <div
+                      role="group"
+                      aria-label="Selected"
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      <span className="text-sm text-muted-foreground">
+                        {selected.length.toLocaleString()} selected
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={deciding}
+                        title={
+                          allActive
+                            ? 'Keep blocking or challenging every selected row, as it is now, until it expires'
+                            : 'Block or challenge every selected row, as it shows, until it expires'
+                        }
+                        onClick={() => decideSelected('approved')}
+                      >
+                        {allActive ? 'Keep banned' : 'Approve selected'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={deciding}
+                        title="Reject every selected row, ending its ban"
+                        onClick={() => decideSelected('rejected')}
+                      >
+                        {allActive ? 'Unban selected' : 'Reject selected'}
+                      </Button>
+                    </div>
+                  ) : undefined
                 }
-              : undefined
-          }
-        />
-      )}
+              />
+              {proposals.error ? (
+                <ReadFailure
+                  resource="Bans and proposals"
+                  error={proposals.error}
+                  cached={proposals.data !== undefined}
+                  onRetry={() => proposals.refetch()}
+                  retrying={proposals.isFetching}
+                />
+              ) : null}
+            </div>
+            {!isLoading && rows.length === 0 ? (
+              proposals.error ? null : (
+                <EmptyState
+                  size="compact"
+                  icon={Inbox}
+                  title={
+                    isFiltered ? 'Nothing matches' : EMPTY_COPY[state].title
+                  }
+                  description={
+                    isFiltered
+                      ? `No address or fingerprint here contains “${q}”.`
+                      : EMPTY_COPY[state].description
+                  }
+                  action={
+                    isFiltered ? (
+                      <Button variant="outline" onClick={() => filters.clear()}>
+                        Clear search
+                      </Button>
+                    ) : state === 'review' ? (
+                      <Button
+                        variant="outline"
+                        onClick={() =>
+                          url.patch({ state: 'active', page: undefined })
+                        }
+                      >
+                        View active bans
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              )
+            ) : (
+              <DataTable
+                columns={columns}
+                rows={rows}
+                rowKey={(proposal) => proposal.id}
+                isLoading={isLoading}
+                pagination={
+                  total > 0
+                    ? {
+                        page: Math.min(page, totalPages),
+                        pageSize,
+                        total,
+                        totalPages,
+                        pageSizeOptions: PAGE_SIZES,
+                        ariaLabel: 'Proposals pagination',
+                        pageSizeAriaLabel: 'Proposals per page',
+                        onPageChange: (next) =>
+                          url.patch({ page: next === 1 ? undefined : next }),
+                        onPageSizeChange: (next) =>
+                          url.patch({
+                            per_page:
+                              next === DEFAULT_PAGE_SIZE ? undefined : next,
+                            page: undefined,
+                          }),
+                      }
+                    : undefined
+                }
+              />
+            )}
+          </TabsContent>
+        </Tabs>
+      </div>
     </div>
   )
 }
