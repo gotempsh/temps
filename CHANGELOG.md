@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **containers:** Open a terminal in a container from the console ([#2809](https://github.com/gotempsh/temps/issues/2809))
 - **domains:** Warn about certificates browsers refuse before they expire ([#2808](https://github.com/gotempsh/temps/issues/2808))
 - **cloud:** Give a hosted server the domain its apps are served under ([#2823](https://github.com/gotempsh/temps/issues/2823))
+- **deployer:** Build apps without a Dockerfile on Podman ([#2824](https://github.com/gotempsh/temps/issues/2824))
+- **containers:** Require the project admin or owner role to enter containers ([#2816](https://github.com/gotempsh/temps/issues/2816))
+- **shield:** Ban attackers automatically for a limited time, longer on each repeat ([#2817](https://github.com/gotempsh/temps/issues/2817))
 
 ### Build
 
@@ -31,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 - **release:** Add the late changes to the v0.1.0-beta.71 notes ([#2810](https://github.com/gotempsh/temps/issues/2810))
+- **release:** Add the latest changes to v0.1.0-beta.71 ([#2827](https://github.com/gotempsh/temps/issues/2827))
+- **readme:** Lead the banner with owning the platform and coding agents ([#2830](https://github.com/gotempsh/temps/issues/2830))
 
 ### Fixed
 
