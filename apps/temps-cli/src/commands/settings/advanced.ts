@@ -180,9 +180,14 @@ const CLOUD_SUPPLIED_SETTINGS: Readonly<Record<string, string>> = {
   preview_domain: 'supplied_preview_domain',
 }
 
-/** Whether `value` is one nobody chose: empty, or the domain every installation starts with. */
+/**
+ * Whether `value` is one nobody chose: empty, or the domain every installation
+ * starts with, in any spelling the server takes for it.
+ */
 function isUnset(value: unknown): boolean {
-  return value === null || (typeof value === 'string' && ['', 'localho.st'].includes(value.trim()))
+  if (typeof value !== 'string') return value === null
+  const domain = value.trim().replace(/^(\*\.)+/, '').replace(/\.+$/, '').toLowerCase()
+  return domain === '' || domain === 'localho.st'
 }
 
 /**
