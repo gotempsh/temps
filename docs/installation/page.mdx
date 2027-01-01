@@ -202,16 +202,17 @@ or stop them; see
 ### Other container engines {{ anchor: true, id: 'container-engines' }}
 
 Temps uses the Docker API, so an engine that provides it can stand in for
-Docker. These were tested on macOS (Apple silicon) with the first-run checks:
-a public image, a Dockerfile from Git, a detected Node.js app, a Compose stack, a
-static site, and managed PostgreSQL and Redis.
+Docker. These were tested on ARM64 with the first-run checks: a public image, a
+Dockerfile from Git, a detected Node.js app, a Compose stack, a static site, and
+managed PostgreSQL and Redis linked to the app.
 
 | Engine | Result | Known limits |
 | --- | --- | --- |
-| Docker Engine 29.5 in Colima 0.10 | All checks pass, sandboxes run | None found |
-| Kiri 0.3.4 | All checks pass, sandboxes run | No [multi-node network](/docs/multi-node): Kiri does not let Temps name the bridge it needs |
-| Podman 6.2 (rootless, `podman machine`) | All checks pass | Sandboxes and workspaces do not start, because Podman does not apply the network isolation they need. Apps built without a Dockerfile of their own need Podman 6.0 or later. Needs the setting below |
-| OrbStack, Docker Desktop, Rancher Desktop, and Kiri or Podman on Linux | Not tested | |
+| Docker Engine 29.5 in Colima 0.10 (macOS) | All checks pass, sandboxes run | None found |
+| Kiri 0.3.4 (macOS) | All checks pass, sandboxes run | No [multi-node network](/docs/multi-node): Kiri does not let Temps name the bridge it needs |
+| Podman 6.2 on macOS (rootless, `podman machine`) and 6.1 on Linux (root and rootless) | All checks pass | Sandboxes and workspaces do not start, because Podman does not apply the network isolation they need. Needs the setting below |
+| Podman 5.8 on Linux (root) | Images, Dockerfiles, Compose and static sites work | Also does not build apps without a Dockerfile of their own: their build secrets need Podman 6.0 or later |
+| OrbStack, Docker Desktop, Rancher Desktop, and Kiri on Linux | Not tested | |
 
 Temps finds the engine through `DOCKER_HOST` or the active Docker context; see
 [Docker is not reachable](/docs/troubleshooting#startup). A worker's
@@ -220,11 +221,18 @@ same way, from the active Docker context of the user it runs as (`root`), and
 falls back to `/var/run/docker.sock`. To choose the engine yourself, set
 `DOCKER_HOST` with `sudo systemctl edit temps-agent`.
 
+On Linux, Podman listens only when its socket is enabled. Run
+`sudo systemctl enable --now podman.socket` and set
+`DOCKER_HOST=unix:///run/podman/podman.sock`. For rootless Podman, run
+`systemctl --user enable --now podman.socket` and set
+`DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock`.
+
 Podman does not let a container without extra capabilities listen on a port
 below 1024, which many images do (`listen tcp :80: bind: permission denied`).
-Allow it as Docker does, in
-`~/.config/containers/containers.conf.d/temps.conf` of the user that runs
-Podman (on macOS, inside `podman machine ssh`), then restart Podman:
+Allow it as Docker does, in `/etc/containers/containers.conf.d/temps.conf`, or
+for rootless Podman in `~/.config/containers/containers.conf.d/temps.conf` of
+the user that runs it (on macOS, inside `podman machine ssh`), then restart
+Podman:
 
 ```toml
 [containers]
