@@ -87,7 +87,10 @@ pub enum PublicPortError {
         holder: PortHolder,
     },
 
-    #[error("Every port in the pool of server '{server}' ({pool}) is taken")]
+    #[error(
+        "Every port in the pool of server '{server}' ({pool}) is taken. Remove a public port \
+         that is no longer needed, or ask an administrator to add ports to the pool"
+    )]
     PoolExhausted { server: String, pool: String },
 
     /// Somebody else saved it since the caller read it.

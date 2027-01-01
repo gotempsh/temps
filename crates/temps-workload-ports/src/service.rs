@@ -36,8 +36,9 @@ pub const MAX_NAME_LEN: usize = 32;
 const ASSIGN_ATTEMPTS: usize = 5;
 
 /// `pg_advisory_xact_lock` key that makes a pool change and the claims on it
-/// take turns ("TEMPPORT"), so a pool cannot shrink under a claim being made.
-const POOL_LOCK_KEY: i64 = 0x5445_4D50_504F_5254;
+/// take turns ("TEMPPORT"), so a pool cannot shrink under a claim being made,
+/// nor its address change under a deployment about to publish there.
+pub(crate) const POOL_LOCK_KEY: i64 = 0x5445_4D50_504F_5254;
 
 /// A port somebody asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,6 +743,9 @@ impl PublicPortService {
             .begin()
             .await
             .map_err(PublicPortError::db("taking up public ports"))?;
+        // Before the rows, as in `try_claim`. A change of the address either
+        // is read here or finds this deployment in the rows, and is refused.
+        lock(&txn, POOL_LOCK_KEY).await?;
         // Locked, so a claim being removed is either seen as released here or
         // sees this deployment in its row.
         let wanted = claims::Entity::find()

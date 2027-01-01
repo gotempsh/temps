@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter,
 };
 use temps_authz::{AuthContext, Role};
 use temps_core::public_ports::PublicPortsHost;
@@ -1155,6 +1156,48 @@ async fn an_automatic_port_is_found_past_many_that_other_processes_hold() {
         .await
         .unwrap();
     assert!(claimed.claims[0].public_port >= 21080);
+}
+
+/// A deployment reads the address while an administrator changes it.
+#[tokio::test]
+async fn a_deployment_publishes_on_the_address_that_was_saved() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    use temps_entities::public_port_pools;
+    let Some(f) = fixture().await else { return };
+    let node = Some(f.worker);
+    let mut before = pool(&[(20000, 20010)]);
+    before.publish_address = Some("198.51.100.9".into());
+    f.service.set_pool(node, before).await.unwrap();
+    let mut request = ask(&[UDP], 20001, None);
+    request.node = Some(node);
+    f.service.claim(f.first, request).await.unwrap();
+
+    let db = f.db();
+    let saving = db.begin().await.unwrap();
+    saving
+        .execute_unprepared(&format!(
+            "SELECT pg_advisory_xact_lock({})",
+            crate::service::POOL_LOCK_KEY
+        ))
+        .await
+        .unwrap();
+    let row = public_port_pools::Entity::find()
+        .filter(public_port_pools::Column::NodeId.eq(f.worker))
+        .one(&saving)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: public_port_pools::ActiveModel = row.into();
+    row.publish_address = Set(Some("198.51.100.4".into()));
+    row.update(&saving).await.unwrap();
+    let mut taken = Box::pin(f.service.take_up(f.first, 10));
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut taken).await;
+    assert!(waited.is_err(), "{waited:?}");
+    saving.commit().await.unwrap();
+    assert_eq!(
+        taken.await.unwrap()[0].publish_address,
+        Ipv4Addr::new(198, 51, 100, 4)
+    );
 }
 
 /// Creating a database cluster picks TCP ports under a lock of its own, and
