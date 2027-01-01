@@ -842,6 +842,43 @@ class WorkflowWiringTests(unittest.TestCase):
                     "needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'",
                 )
 
+    def test_every_integration_group_runs_each_of_its_shards_once(self) -> None:
+        # The matrix is groups x shards minus `exclude`, and an `include` entry
+        # is added to every shard left of its group. A group whose `shards`
+        # says 3 while only two survive would silently never run a third of
+        # its tests; one with four surviving would run shard 4 of 3.
+        job = self.jobs["integration-tests"]
+        matrix = job["strategy"]["matrix"]
+        entries = {entry["group"]: entry for entry in matrix["include"]}
+        self.assertEqual(len(entries), len(matrix["include"]), "a group is described twice")
+        self.assertEqual(list(entries), matrix["group"])
+        for excluded in matrix["exclude"]:
+            self.assertEqual(set(excluded), {"group", "shard"})
+            self.assertIn(excluded["group"], entries)
+            self.assertIn(excluded["shard"], matrix["shard"])
+        for group, entry in entries.items():
+            surviving = [
+                shard
+                for shard in matrix["shard"]
+                if {"group": group, "shard": shard} not in matrix["exclude"]
+            ]
+            with self.subTest(group=group):
+                self.assertIsInstance(entry["shards"], int)
+                self.assertEqual(surviving, list(range(1, entry["shards"] + 1)))
+                # An `include` entry that set `shard` would add a combination
+                # of its own instead of describing the ones above.
+                self.assertNotIn("shard", entry)
+        run = next(step for step in job["steps"] if "cargo nextest run" in str(step.get("run", "")))
+        self.assertIn(
+            "--partition hash:${{ matrix.shard }}/${{ matrix.shards }}", " ".join(run["run"].split())
+        )
+        # Shards of one group must not overwrite each other's report.
+        suffix = "${{ matrix.shards > 1 && format('-{0}', matrix.shard) || '' }}"
+        self.assertEqual(job["env"]["GROUP_SHARD"], suffix)
+        upload = next(step for step in job["steps"] if step.get("name") == "Upload JUnit report")
+        self.assertEqual(upload["with"]["name"], "nextest-junit-${{ matrix.group }}${{ env.GROUP_SHARD }}")
+        self.assertIn("matrix.shard", job["name"])
+
     def test_integration_groups_skip_every_step_without_their_archive(self) -> None:
         job = self.jobs["integration-tests"]
         self.assertIn("changes", self.needs(job))
