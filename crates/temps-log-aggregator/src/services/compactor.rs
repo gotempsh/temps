@@ -9,30 +9,31 @@
 //! compactor merges one container's chunks for one completed UTC day into as
 //! few objects as fit under [`MAX_COMPACTED_BYTES`], so the query planner's
 //! fan-out stays proportional to containers, not to flush ticks. The swap is:
-//! write the merged object (named after the manifest row this merge
-//! creates, so no other pass ever shares it) → insert its manifest → index
-//! it → retire the originals in one transaction, and only if every one of
-//! them is still live. If a purge or retention tombstoned an original
-//! meanwhile, the merged chunk is withdrawn instead, so compaction never
-//! republishes deleted lines. If the retirement fails, the merged chunk is
-//! withdrawn as well once the database confirms it did not commit; a failed
+//! insert the merged chunk's manifest, pending (live to no reader) → write its
+//! object (named after that row, so no other pass ever shares it) → index it →
+//! in one transaction, make it live and retire the originals, and only if
+//! every one of them is still live. If a purge or retention tombstoned an
+//! original meanwhile, the merged chunk is withdrawn instead, so compaction
+//! never republishes deleted lines. If the retirement fails, the merged chunk
+//! is withdrawn as well once the database confirms it did not commit; a failed
 //! COMMIT is resolved by looking up its transaction's status, and while that
-//! stays unknown the merged chunk is kept, since it may be the only live
-//! copy. A pass that lost its compaction lock stops before retiring
-//! anything. A crash, or an outcome left unknown, between inserting the
-//! manifest and retiring the originals leaves both readable: a duplicate,
-//! never a gap. The merged chunk's row records its originals until they are
-//! retired, so the next pass over the container finishes that swap before it
-//! selects anything to merge, instead of merging the duplicate lines a second
-//! time. It first reads the merged chunk back whole, and withdraws it instead
-//! if an original has gone or the merged object cannot serve its lines.
+//! stays unknown the merged chunk is kept, since it may be the only live copy.
+//! A pass that lost its compaction lock stops before retiring anything. A
+//! crash, or an outcome left unknown, between inserting the manifest and
+//! retiring the originals leaves the originals live and the merged chunk
+//! pending: neither a duplicate nor a gap. The merged chunk's row records its
+//! originals until they are retired, so the next pass over the container
+//! finishes that swap before it selects anything to merge, instead of merging
+//! the same lines a second time. It first reads the merged chunk back whole,
+//! and withdraws it instead if an original has gone or the merged object
+//! cannot serve its lines.
 //!
 //! **GC.** Nothing deletes an object while a reader might be mid-fetch.
 //! Retention and compaction only *tombstone* manifests (`deleted_at`); this
 //! service deletes the objects — and then the rows — once a tombstone is
 //! older than [`GC_GRACE`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,19 +42,20 @@ use tracing::{debug, error, info, warn};
 
 use crate::chunk::cache::{CacheTier, ChunkCache};
 use crate::chunk::format::{
-    decode_block, decode_footer, decode_trailer, decode_v1, BlockFilter, ChunkEncoder,
-    ChunkIdentity,
+    decode_block, decode_footer, decode_sources, decode_trailer, decode_v1, BlockFilter,
+    ChunkEncoder, ChunkIdentity,
 };
-use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
+use crate::chunk::{ChunkSource, DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
-use crate::storage::traits::{build_storage_key_v2, is_merged_chunk_key, MERGED_KEY_TAG};
+use crate::storage::traits::{
+    build_storage_key_v2, chunk_id, is_merged_chunk_id, is_merged_chunk_key, MERGED_KEY_TAG,
+};
 use crate::storage::LogStorage;
 use crate::store::manifest::{
     CompactionLease, Inserted, MergeState, MergeWithdrawal, Retirement, UnfinishedMerge,
 };
 use crate::store::manifest::{Manifest, ManifestRepo};
-use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
 
 /// A tombstoned manifest must be at least this old before its object is
@@ -70,6 +72,11 @@ const MIN_CHUNKS_TO_COMPACT: u32 = 4;
 
 /// Containers processed per compaction run.
 const CONTAINERS_PER_RUN: u32 = 200;
+
+/// Most chunks a merged chunk's footer may name as its sources (about 100 KB
+/// at 100 bytes each). Every search that reads the chunk reads its footer, so
+/// a merge that would name more is split instead.
+const MAX_RECORDED_SOURCES: usize = 1_000;
 
 /// Tombstones processed per GC run.
 const GC_BATCH: u32 = 500;
@@ -155,6 +162,54 @@ struct MergeGroup {
     sources: Vec<Manifest>,
     lines: Vec<DecodedLine>,
     resident: usize,
+    /// Every chunk whose lines the group holds: its sources, and the chunks
+    /// those were merged from. `None` once a source is a merged chunk of a
+    /// release that did not record them: a partial record would be taken for
+    /// the whole, so none is written.
+    holds: Option<Vec<ChunkSource>>,
+}
+
+impl MergeGroup {
+    fn new(identity: ChunkIdentity) -> Self {
+        Self {
+            identity,
+            sources: Vec::new(),
+            lines: Vec::new(),
+            resident: 0,
+            holds: Some(Vec::new()),
+        }
+    }
+
+    /// Whether `chunk`, taking `resident` bytes, may join under `max_bytes`.
+    fn fits(&self, chunk: &WholeChunk, resident: usize, max_bytes: usize) -> bool {
+        let named = self.holds.as_ref().map_or(0, Vec::len);
+        let more = 1 + chunk.recorded.as_ref().map_or(0, Vec::len);
+        self.resident + resident <= max_bytes && named + more <= MAX_RECORDED_SOURCES
+    }
+
+    fn push(&mut self, m: Manifest, chunk: WholeChunk, resident: usize) {
+        self.resident += resident;
+        self.lines.extend(chunk.lines);
+        let known = chunk.recorded.is_some() || !is_merged_chunk_key(&m.storage_key);
+        match &mut self.holds {
+            Some(holds) if known => {
+                holds.push(ChunkSource {
+                    id: chunk_id(&m.storage_key).to_string(),
+                    ended_at: m.labels.ended_at,
+                });
+                holds.extend(chunk.recorded.into_iter().flatten());
+            }
+            _ => self.holds = None,
+        }
+        self.sources.push(m);
+    }
+}
+
+/// Every line of a chunk, and the chunks it was merged from if its footer
+/// records them.
+struct WholeChunk {
+    lines: Vec<DecodedLine>,
+    recorded: Option<Vec<ChunkSource>>,
 }
 
 /// What a step that fails for a reason a retry may fix (an index or
@@ -196,9 +251,14 @@ impl CompactionReport {
 #[derive(Debug, Default, Clone)]
 pub struct ReconcileReport {
     pub adopted: u64,
-    /// Merged chunks' objects with no manifest left unadopted, since live
-    /// chunks still lie within their span.
+    /// Merged chunks' objects with no manifest left unadopted for now: live
+    /// chunks may hold their lines, or the container is being compacted.
     pub unadopted_merges: u64,
+    /// Objects with no manifest whose every line a live merged chunk holds.
+    pub held_elsewhere: u64,
+    /// Objects with no manifest that hold lines a purge or retention deleted.
+    /// They are neither adopted nor deleted.
+    pub purged: u64,
     pub tombstoned: u64,
     pub failed: u64,
 }
@@ -206,9 +266,12 @@ pub struct ReconcileReport {
 /// What [`CompactorService::adopt`] did with an object no manifest names.
 enum Adoption {
     Adopted,
-    /// A merged chunk's object, left unadopted while live chunks lie within
-    /// its span.
+    /// A merged chunk's object, left unadopted for now.
     Deferred(UnadoptedMerge),
+    /// A live merged chunk was merged from it, or from the same chunks.
+    HeldElsewhere,
+    /// It holds lines a purge or retention deleted.
+    Purged,
 }
 
 /// `t` as a manifest row stores it: event times are kept to the nanosecond
@@ -224,17 +287,34 @@ struct UnadoptedMerge {
     container_id: String,
     started_at: DateTime<Utc>,
     ended_at: DateTime<Utc>,
+    /// The chunks it holds, if its footer records them.
+    holds: Option<HashSet<String>>,
 }
 
 impl UnadoptedMerge {
-    /// Whether every line `m` can hold lies in this merged chunk's span. A
+    /// Whether this merged chunk holds `m`'s lines, as its footer says, or,
+    /// if it does not, whether every line `m` can hold lies in its span. A
     /// merge reads its sources from the store it writes to, so this object
     /// is proof that the store is the one that held such a chunk.
     fn covers(&self, m: &Manifest) -> bool {
+        if let Some(holds) = &self.holds {
+            return holds.contains(chunk_id(&m.storage_key));
+        }
         self.container_id == m.labels.container_id
             && self.started_at <= m.labels.started_at
             && m.labels.ended_at <= self.ended_at
     }
+}
+
+/// How an object no manifest names compares with the live chunks of its
+/// container ([`CompactorService::compare_with_live`]).
+enum Standing {
+    /// A live merged chunk holds every one of its lines.
+    HeldElsewhere,
+    /// It holds every line of these live chunks (none, often).
+    Replaces(Vec<uuid::Uuid>),
+    /// A live chunk shares lines with it and holds others.
+    Conflicts,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -262,20 +342,40 @@ pub(crate) async fn read_all_lines(
     storage: &dyn LogStorage,
     m: &Manifest,
 ) -> Result<Vec<DecodedLine>, LogAggregatorError> {
-    if m.format_version < 2 {
-        let raw = storage.read_chunk(&m.storage_key).await?;
-        return decode_v1(&raw);
-    }
+    Ok(read_whole_chunk(storage, m).await?.lines)
+}
+
+/// The footer bytes of a v2 chunk and where they start.
+async fn read_footer(
+    storage: &dyn LogStorage,
+    m: &Manifest,
+) -> Result<(Vec<u8>, u64), LogAggregatorError> {
     let (Some(off), Some(len)) = (m.footer_offset, m.footer_len) else {
         return Err(LogAggregatorError::ChunkFormat {
             reason: format!("manifest {} has no footer location", m.id),
         });
     };
-    let footer_bytes = storage
+    let bytes = storage
         .read_chunk_range(&m.storage_key, off, Some(off + u64::from(len)))
         .await?;
+    Ok((bytes, off))
+}
+
+async fn read_whole_chunk(
+    storage: &dyn LogStorage,
+    m: &Manifest,
+) -> Result<WholeChunk, LogAggregatorError> {
+    if m.format_version < 2 {
+        let raw = storage.read_chunk(&m.storage_key).await?;
+        return Ok(WholeChunk {
+            lines: decode_v1(&raw)?,
+            recorded: None,
+        });
+    }
+    let (footer_bytes, off) = read_footer(storage, m).await?;
     let trailer = decode_trailer(&footer_bytes)?;
     let footer = decode_footer(&footer_bytes, &trailer)?;
+    let recorded = decode_sources(&footer_bytes, &trailer)?;
     // The body is contiguous: one read for all blocks.
     let body = storage
         .read_chunk_range(&m.storage_key, 0, Some(off))
@@ -292,7 +392,10 @@ pub(crate) async fn read_all_lines(
             })?;
         out.extend(decode_block(slice, meta, &unfiltered)?);
     }
-    Ok(out)
+    Ok(WholeChunk {
+        lines: out,
+        recorded,
+    })
 }
 
 /// Rebuild a [`LogLine`] from a decoded line plus its chunk's labels.
@@ -342,7 +445,7 @@ impl CompactorService {
     }
 
     /// Take back a merged chunk whose swap did not finish: tombstone its
-    /// row, so readers stop seeing it and GC removes the object after the
+    /// row, so no pass swaps it in and GC removes the object after the
     /// grace period, and forget its index rows. The tombstone and the
     /// forget's queue entry commit together ([`ManifestRepo::withdraw_merge`]),
     /// so a stop before the forget runs leaves it to `ForgetSweeper`. A
@@ -363,7 +466,7 @@ impl CompactorService {
         let withdrawal = match retry.retry(|| self.manifests.withdraw_merge(id)).await {
             Ok(withdrawal) => withdrawal,
             Err(e) => {
-                error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; it stays live next to its sources");
+                error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; its swap stays unfinished for a later pass");
                 return Err(e);
             }
         };
@@ -382,9 +485,10 @@ impl CompactorService {
 
     /// Finish, or take back, every merge of `container_id` that a pass left
     /// unfinished (a restart, or a lost compaction lock, between inserting
-    /// the merged chunk and retiring its sources). Both stay live until
-    /// then; a merge over them would write each of those lines twice. A
-    /// merge whose sources are all live is swapped in once its chunk reads
+    /// the merged chunk and retiring its sources). The sources stay live
+    /// until then, and so does the merged chunk if an earlier release
+    /// inserted it; a merge over both would write each of those lines twice.
+    /// A merge whose sources are all live is swapped in once its chunk reads
     /// back whole, indexing it first if the stopped pass did not; one with a
     /// source gone (a purge, retention, or a later merge retired it) is
     /// withdrawn, since it holds lines that were deleted or are already live
@@ -606,8 +710,7 @@ impl CompactorService {
         match self.line_index.index_chunk(seq, labels, &segments).await {
             Ok(IndexOutcome::Indexed) => {
                 if let Err(e) = self.manifests.mark_indexed(seq).await {
-                    // The sources are untouched; without this the merged
-                    // chunk and its sources would both stay live.
+                    // The sources are untouched and stay live.
                     self.settle_unretired(
                         Retirement::NotApplied(e),
                         id,
@@ -709,24 +812,29 @@ impl CompactorService {
                 "another pass had already retired the sources in favour of the merged chunk"
             }
             Err(_) => match self.manifests.merge_state(id).await {
-                Ok(None | Some(MergeState { live: false, .. })) => {
-                    "the sources stay and the merged chunk is no longer live, though withdrawing \
-                     it reported an error"
+                Ok(
+                    None
+                    | Some(MergeState {
+                        withdrawn: true, ..
+                    }),
+                ) => {
+                    "the sources stay and the merged chunk was withdrawn, though withdrawing it \
+                     reported an error"
                 }
                 Ok(Some(MergeState {
-                    live: true,
+                    withdrawn: false,
                     unfinished: true,
                 })) => {
                     "the sources stay, and so does the merged chunk until a later pass finishes \
                      or withdraws it: withdrawing it failed"
                 }
                 Ok(Some(MergeState {
-                    live: true,
+                    withdrawn: false,
                     unfinished: false,
                 })) => "another pass had already retired the sources in favour of the merged chunk",
                 Err(_) => {
-                    "the sources stay; withdrawing the merged chunk failed, and whether it is \
-                     still live could not be read"
+                    "the sources stay; withdrawing the merged chunk failed, and where it stands \
+                     could not be read"
                 }
             },
         }
@@ -790,8 +898,15 @@ impl CompactorService {
                 );
                 // A purge may have tombstoned the merged chunk after its own
                 // forget ran and before this pass indexed it; a tombstoned
-                // chunk's index rows must go either way.
-                if let Ok(None) = self.manifests.by_seq(&LogAccessScope::All, seq).await {
+                // chunk's index rows must go either way. Those of a merge
+                // still pending stay: a later pass swaps it in with them.
+                if let Ok(
+                    None
+                    | Some(MergeState {
+                        withdrawn: true, ..
+                    }),
+                ) = self.manifests.merge_state(id).await
+                {
                     self.forget_in_index(&[seq], "withdrawn").await;
                 }
                 Err(e)
@@ -951,25 +1066,24 @@ impl CompactorService {
 
         // Group consecutive chunks by the memory their decoded lines take,
         // measured as each chunk is read, and merge a group as soon as the
-        // next chunk would take it over the cap. Only one group's lines (and
-        // the chunk being read) are ever held.
+        // next chunk would take it over the cap, or over the number of chunks
+        // a footer may name. Only one group's lines (and the chunk being
+        // read) are ever held.
         let mut group: Option<MergeGroup> = None;
         for m in chunks {
-            let lines = self.read_all(&m).await?;
+            let chunk = read_whole_chunk(self.storage.as_ref(), &m).await?;
             let identity = identity_of(&m);
-            let resident: usize = lines.iter().map(|l| resident_bytes(l, &identity)).sum();
-            if let Some(g) = group.take_if(|g| g.resident + resident > self.max_merge_bytes) {
+            let resident: usize = chunk
+                .lines
+                .iter()
+                .map(|l| resident_bytes(l, &identity))
+                .sum();
+            if let Some(g) = group.take_if(|g| !g.fits(&chunk, resident, self.max_merge_bytes)) {
                 report.add(&self.merge_group_under(g, lease).await?);
             }
-            let g = group.get_or_insert_with(|| MergeGroup {
-                identity,
-                sources: Vec::new(),
-                lines: Vec::new(),
-                resident: 0,
-            });
-            g.resident += resident;
-            g.lines.extend(lines);
-            g.sources.push(m);
+            group
+                .get_or_insert_with(|| MergeGroup::new(identity))
+                .push(m, chunk, resident);
         }
         if let Some(g) = group {
             report.add(&self.merge_group_under(g, lease).await?);
@@ -1001,6 +1115,7 @@ impl CompactorService {
             identity,
             sources: run,
             mut lines,
+            holds,
             ..
         } = group;
         if run.len() < 2 || lines.is_empty() {
@@ -1030,6 +1145,9 @@ impl CompactorService {
             })
             .collect();
         let mut encoder = ChunkEncoder::new(identity.clone());
+        if let Some(holds) = holds {
+            encoder = encoder.with_sources(holds);
+        }
         for l in &log_lines {
             encoder.push(l)?;
         }
@@ -1055,10 +1173,7 @@ impl CompactorService {
             &identity.container_id,
             Some(&format!("{MERGED_KEY_TAG}-{}", id.simple())),
         );
-        let size = self
-            .storage
-            .write_chunk(&storage_key, &encoded.bytes)
-            .await?;
+        let size = encoded.bytes.len() as u64;
 
         let trailer = &encoded.trailer;
         let meta = ChunkMeta {
@@ -1092,7 +1207,9 @@ impl CompactorService {
         // it is not this pass's: nothing is retired or withdrawn for it. The
         // row records the sources until they are retired, so a pass that
         // stops before then leaves the next one a swap to finish rather than
-        // a duplicate to merge again.
+        // a duplicate to merge again. It goes in before the object does, so
+        // no stop leaves an object that no row names: such an object cannot
+        // be told from one a restored database lost the row of.
         let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
         let seq = match self.manifests.insert_merged(&meta, &ids).await? {
             Inserted::Created(seq) => seq,
@@ -1107,6 +1224,12 @@ impl CompactorService {
                 return Ok(CompactionReport::default());
             }
         };
+        if let Err(e) = self.storage.write_chunk(&storage_key, &encoded.bytes).await {
+            // A failed withdrawal is logged there; the write error is the one
+            // reported.
+            let _ = self.withdraw_replacement(id, seq, &storage_key).await;
+            return Err(e);
+        }
 
         if !self
             .index_replacement(
@@ -1178,9 +1301,9 @@ impl CompactorService {
     /// Reconcile manifests with the bucket, in both directions (ADR-046
     /// §8a.3). Objects without a manifest — a crash between PUT and commit,
     /// or a restored/older Postgres — are re-adopted from their own footer
-    /// (the file is self-describing). A merged chunk's object is adopted
-    /// only once no live chunk of its container lies within its time span
-    /// ([`Self::adopt`]). Live manifests whose object no longer
+    /// (the file is self-describing), in place of the chunks they were merged
+    /// from and never next to them, and not if they hold lines a purge or
+    /// retention deleted ([`Self::adopt`]). Live manifests whose object no longer
     /// exists are tombstoned so searches skip them instead of failing, but
     /// only when the store's listing worked and holds an older live chunk,
     /// or a merged chunk's unadopted object that covers it.
@@ -1330,14 +1453,25 @@ impl CompactorService {
             warn!(
                 objects = report.unadopted_merges,
                 "reconcile: the log store holds merged chunks with no manifest whose lines live \
-                 chunks still hold, from merges that stopped before recording them; left \
-                 unadopted until those chunks are gone"
+                 chunks may hold; left unadopted for a later run"
             );
         }
-        if report.adopted > 0 || report.tombstoned > 0 || report.failed > 0 {
+        if report.purged > 0 {
+            warn!(
+                objects = report.purged,
+                "reconcile: the log store holds chunks with no manifest whose lines a purge or \
+                 retention deleted; they stay out of search, and their objects are kept"
+            );
+        }
+        if report.adopted > 0
+            || report.tombstoned > 0
+            || report.failed > 0
+            || report.held_elsewhere > 0
+        {
             info!(
                 adopted = report.adopted,
                 tombstoned = report.tombstoned,
+                held_elsewhere = report.held_elsewhere,
                 failed = report.failed,
                 "log chunk reconcile completed"
             );
@@ -1359,6 +1493,14 @@ impl CompactorService {
             Ok(Adoption::Deferred(merge)) => {
                 report.unadopted_merges += 1;
                 unadopted.push(merge);
+            }
+            Ok(Adoption::HeldElsewhere) => report.held_elsewhere += 1,
+            Ok(Adoption::Purged) => {
+                debug!(
+                    storage_key = key,
+                    "reconcile: object holds deleted lines; not adopted"
+                );
+                report.purged += 1;
             }
             Err(e) => {
                 warn!(storage_key = key, error = %e, "reconcile: could not adopt object");
@@ -1441,19 +1583,23 @@ impl CompactorService {
     }
 
     /// Insert a manifest for an object from its footer alone, and say
-    /// whether it did. A merged chunk's object with no row is left alone
-    /// while a live chunk of its container lies within its time span: a
-    /// merge that stopped before its row committed (or is committing it
-    /// right now) never retired its sources, which hold every one of its
-    /// lines, and adopted, it would serve each line twice, and the next
-    /// compaction would store them twice. Its row alone records those
-    /// sources, so the span is the test: a merged chunk spans its sources'
-    /// lines, so each source lies within it. A live chunk that only overlaps
-    /// it cannot be one of them: with late events two merges over different
-    /// sources overlap, and once one of them is adopted after a restore the
-    /// other must be too. Once no live chunk lies within it (a Postgres
-    /// restored from before the merge, whose sources' objects GC has deleted
-    /// since), it is the only copy and is adopted. It is never deleted here.
+    /// whether it did. It is never deleted here.
+    ///
+    /// An object that holds lines of a chunk a purge or retention deleted
+    /// ([`ManifestRepo::purged_before`]) is left alone: adopted, it would
+    /// bring them back. A merged chunk is judged by each chunk it holds.
+    ///
+    /// A merged chunk whose footer records the chunks it holds takes the place
+    /// of the live ones among them ([`Self::adopt_by_sources`]).
+    ///
+    /// One of an earlier release does not record them. It is left alone while
+    /// a live chunk of its container lies within its time span: a merge that
+    /// stopped before its row committed never retired its sources, which hold
+    /// every one of its lines. The span is the test: a merged chunk spans its
+    /// sources' lines, so each source lies within it, and a live chunk that
+    /// only overlaps it cannot be one of them. Once no live chunk lies within
+    /// it (a Postgres restored from before the merge, whose sources' objects
+    /// GC has deleted since), it is the only copy and is adopted.
     async fn adopt(&self, key: &str) -> Result<Adoption, LogAggregatorError> {
         // Adoption is rare, so reading the whole object is fine.
         let bytes = self.storage.read_chunk(key).await?;
@@ -1473,6 +1619,8 @@ impl CompactorService {
                     reason: format!("{key}: footer range outside object"),
                 })?;
         let footer = decode_footer(footer_bytes, &trailer)?;
+        let merged = is_merged_chunk_key(key);
+        let recorded = decode_sources(footer_bytes, &trailer)?;
         let l = &footer.labels;
         let meta = ChunkMeta {
             id: uuid::Uuid::new_v4(),
@@ -1506,30 +1654,218 @@ impl CompactorService {
         // nanosecond.
         let started_at = at_manifest_precision(l.started_at);
         let ended_at = at_manifest_precision(l.ended_at);
-        if is_merged_chunk_key(key)
-            && self
-                .manifests
-                .live_chunk_within(&l.container_id, started_at, ended_at)
-                .await?
+        if let Some(cutoff) = self.manifests.purged_before(l.project_id).await? {
+            let purged = match &recorded {
+                Some(holds) => holds.iter().any(|held| held.ended_at < cutoff),
+                // Which chunks it was merged from is not known: any that
+                // ended before the cutoff started before it.
+                None if merged => started_at < cutoff,
+                None => ended_at < cutoff,
+            };
+            if purged {
+                return Ok(Adoption::Purged);
+            }
+        }
+        let span = UnadoptedMerge {
+            container_id: l.container_id.clone(),
+            started_at,
+            ended_at,
+            holds: recorded.map(|holds| {
+                holds
+                    .into_iter()
+                    .map(|held| held.id)
+                    .collect::<HashSet<_>>()
+            }),
+        };
+        if !merged || span.holds.is_some() {
+            return self.adopt_by_sources(&meta, span).await;
+        }
+        if self
+            .manifests
+            .live_chunk_within(&l.container_id, started_at, ended_at)
+            .await?
         {
             debug!(
                 storage_key = key,
                 container_id = l.container_id,
                 "reconcile: live chunks lie within a merged chunk with no manifest; not adopted"
             );
-            return Ok(Adoption::Deferred(UnadoptedMerge {
-                container_id: l.container_id.clone(),
-                started_at,
-                ended_at,
-            }));
+            return Ok(Adoption::Deferred(span));
         }
-        self.manifests.insert(&meta).await?;
+        self.insert_adopted(&meta).await
+    }
+
+    async fn insert_adopted(&self, meta: &ChunkMeta) -> Result<Adoption, LogAggregatorError> {
+        self.manifests.insert(meta).await?;
         debug!(
-            storage_key = key,
-            lines = l.line_count,
+            storage_key = meta.storage_key,
+            lines = meta.line_count,
             "reconcile: adopted orphaned chunk"
         );
         Ok(Adoption::Adopted)
+    }
+
+    /// Adopt an object whose lines' origin is known: a merged chunk that
+    /// records the chunks it holds (`object.holds`), or a chunk the writer
+    /// stored, which holds only itself. What live chunks hold decides, by id,
+    /// whatever their times:
+    ///
+    /// * a live merged chunk that holds all of it already serves its lines;
+    /// * live chunks it holds are retired in its favour, in the transaction
+    ///   that makes it live, as any merge's sources are;
+    /// * a live merged chunk that holds only some of it shares lines with it
+    ///   and has others of its own, so neither can take the other's place.
+    ///
+    /// For a merged chunk this runs under the container's compaction lock,
+    /// after the merges an earlier pass left unfinished are settled, so that
+    /// no chunk it compares with is about to be replaced.
+    async fn adopt_by_sources(
+        &self,
+        meta: &ChunkMeta,
+        object: UnadoptedMerge,
+    ) -> Result<Adoption, LogAggregatorError> {
+        if object.holds.is_none() {
+            return match self.compare_with_live(meta, &object).await? {
+                Standing::HeldElsewhere => Ok(Adoption::HeldElsewhere),
+                Standing::Replaces(_) | Standing::Conflicts => self.insert_adopted(meta).await,
+            };
+        }
+        let Some(mut lease) = self
+            .manifests
+            .try_lock_compaction(&meta.container_id)
+            .await?
+        else {
+            return Ok(Adoption::Deferred(object));
+        };
+        let adoption = self.adopt_merged_under(meta, object, &mut lease).await;
+        lease.release().await;
+        adoption
+    }
+
+    async fn adopt_merged_under(
+        &self,
+        meta: &ChunkMeta,
+        object: UnadoptedMerge,
+        lease: &mut CompactionLease,
+    ) -> Result<Adoption, LogAggregatorError> {
+        self.settle_unfinished_merges(&meta.container_id, lease)
+            .await?;
+        let replaced = match self.compare_with_live(meta, &object).await? {
+            Standing::HeldElsewhere => return Ok(Adoption::HeldElsewhere),
+            Standing::Conflicts => return Ok(Adoption::Deferred(object)),
+            Standing::Replaces(replaced) => replaced,
+        };
+        if replaced.is_empty() {
+            return self.insert_adopted(meta).await;
+        }
+        // The merge ran before the backup this database was restored from
+        // could record it: record it now, and finish it like any other.
+        self.manifests.insert_merged(meta, &replaced).await?;
+        let pending = self
+            .manifests
+            .unfinished_merges(&meta.container_id)
+            .await?
+            .into_iter()
+            .find(|merge| merge.manifest.storage_key == meta.storage_key);
+        let Some(pending) = pending else {
+            return Ok(Adoption::Deferred(object));
+        };
+        let swapped = self.settle_unfinished_merge(pending, lease).await?;
+        Ok(if swapped.chunks_out == 1 {
+            info!(
+                container_id = meta.container_id,
+                storage_key = meta.storage_key,
+                sources = replaced.len(),
+                "reconcile: a merged chunk with no manifest took the place of its sources"
+            );
+            Adoption::Adopted
+        } else {
+            Adoption::Deferred(object)
+        })
+    }
+
+    /// Where the lines of `object`, which no manifest names, stand among the
+    /// live chunks of its container.
+    async fn compare_with_live(
+        &self,
+        meta: &ChunkMeta,
+        object: &UnadoptedMerge,
+    ) -> Result<Standing, LogAggregatorError> {
+        let own = chunk_id(&meta.storage_key);
+        let nothing = HashSet::new();
+        let holds = object.holds.as_ref().unwrap_or(&nothing);
+        // The chunks the writer stored: what a line's origin comes down to.
+        let mut written: HashSet<&str> = holds
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !is_merged_chunk_id(id))
+            .collect();
+        if object.holds.is_none() {
+            written.insert(own);
+        }
+        let mut replaced = Vec::new();
+        let mut conflicts = false;
+        for live in self
+            .manifests
+            .live_overlapping(&object.container_id, object.started_at, object.ended_at)
+            .await?
+        {
+            let m = &live.manifest;
+            if holds.contains(chunk_id(&m.storage_key)) {
+                conflicts |= live.unfinished_merge;
+                replaced.push(m.id);
+                continue;
+            }
+            if !is_merged_chunk_key(&m.storage_key) {
+                continue;
+            }
+            // One that does not record its sources is none of this object's,
+            // which would name it: it holds other lines.
+            let Some(theirs) = self.recorded_sources(m).await? else {
+                continue;
+            };
+            let theirs: HashSet<&str> = theirs.iter().map(|held| held.id.as_str()).collect();
+            if theirs.contains(own) || written.iter().all(|id| theirs.contains(id)) {
+                return Ok(Standing::HeldElsewhere);
+            }
+            if !written.iter().any(|id| theirs.contains(id)) {
+                continue;
+            }
+            let covered = theirs
+                .iter()
+                .filter(|id| !is_merged_chunk_id(id))
+                .all(|id| written.contains(id));
+            conflicts |= !covered || live.unfinished_merge;
+            replaced.push(m.id);
+        }
+        Ok(if conflicts {
+            Standing::Conflicts
+        } else {
+            Standing::Replaces(replaced)
+        })
+    }
+
+    /// The chunks the live merged chunk `m` records it was merged from.
+    /// `None` when it records none, and when its object is gone or cannot be
+    /// decoded: it serves no lines then, so nothing stands in for it.
+    async fn recorded_sources(
+        &self,
+        m: &Manifest,
+    ) -> Result<Option<Vec<ChunkSource>>, LogAggregatorError> {
+        let read = async {
+            let (bytes, _) = read_footer(self.storage.as_ref(), m).await?;
+            let trailer = decode_trailer(&bytes)?;
+            decode_footer(&bytes, &trailer)?;
+            decode_sources(&bytes, &trailer)
+        };
+        match read.await {
+            Ok(recorded) => Ok(recorded),
+            Err(e) if is_unservable(&e) => Ok(None),
+            Err(e) => match self.storage.chunk_exists(&m.storage_key).await {
+                Ok(false) => Ok(None),
+                _ => Err(e),
+            },
+        }
     }
 
     /// Delete objects (then rows) of manifests tombstoned before `now - GC_GRACE`.

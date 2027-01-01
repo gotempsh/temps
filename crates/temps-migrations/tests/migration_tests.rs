@@ -15441,6 +15441,149 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
     Ok(())
 }
 
+/// The purge cutoffs table comes and goes without touching a stored chunk,
+/// and a rollback withdraws the merges left pending, which the previous
+/// release could neither finish nor remove. A live chunk, a finished merge
+/// and an already tombstoned one stay exactly as they were.
+#[tokio::test]
+async fn test_log_purge_cutoffs_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20270101_000001_log_purge_cutoffs";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping log purge cutoffs migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    sql.to_string(),
+                ))
+                .await?
+                .expect("a count");
+            row.try_get::<i64>("", "n")
+        }
+    };
+    const TABLE: &str =
+        "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'log_purge_cutoffs'";
+    const INDEXES: &str = "SELECT count(*) AS n FROM pg_indexes WHERE indexname IN \
+         ('idx_log_chunks_merging', 'idx_log_chunks_unfinished_merges')";
+    assert_eq!(count(TABLE).await?, 0);
+    // As the previous release builds it after boot.
+    db.execute_unprepared(
+        "CREATE INDEX idx_log_chunks_unfinished_merges ON log_chunks (container_id) \
+         WHERE deleted_at IS NULL AND merged_from IS NOT NULL",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(count(TABLE).await?, 1);
+    assert_eq!(count(INDEXES).await?, 0, "the old index is dropped");
+    db.execute_unprepared(
+        "CREATE INDEX idx_log_chunks_merging ON log_chunks (container_id) \
+         WHERE merged_from IS NOT NULL",
+    )
+    .await?;
+    db.execute_unprepared(
+        "INSERT INTO log_purge_cutoffs (project_id, purged_before) VALUES (1, now())",
+    )
+    .await?;
+    for (n, key, deleted_at, merged_from) in [
+        (1, "live", "NULL", "NULL"),
+        (2, "merged", "NULL", "NULL"),
+        (
+            3,
+            "tombstoned",
+            "'2026-01-01T00:00:00Z'",
+            "ARRAY[gen_random_uuid()]",
+        ),
+        (
+            4,
+            "pending",
+            "'9999-01-01T00:00:00Z'",
+            "ARRAY[gen_random_uuid()]",
+        ),
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO log_chunks (id, project_id, env, service, container_id, started_at, \
+             ended_at, storage_key, line_count, compressed_size_bytes, has_errors, line_offsets, \
+             format_version, deleted_at, merged_from) VALUES \
+             ('00000000-0000-0000-0000-00000000000{n}', 1, 'prod', 'api', 'c1', now(), now(), \
+             '{key}', 1, 1, false, '{{}}', 2, {deleted_at}, {merged_from})"
+        ))
+        .await?;
+    }
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(count(TABLE).await?, 0);
+    assert_eq!(count(INDEXES).await?, 0, "the new index is dropped");
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT c.storage_key, c.deleted_at > now() - interval '5 minutes' AND c.deleted_at <= now() AS recent, \
+                    b.chunk_seq IS NOT NULL AS forgets \
+             FROM log_chunks c LEFT JOIN log_line_forget_backlog b ON b.chunk_seq = c.seq \
+             ORDER BY c.storage_key"
+                .to_string(),
+        ))
+        .await?;
+    let rows: Vec<(String, Option<bool>, bool)> = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get("", "storage_key")?,
+                row.try_get("", "recent")?,
+                row.try_get("", "forgets")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("live".to_string(), None, false),
+            ("merged".to_string(), None, false),
+            ("pending".to_string(), Some(true), true),
+            ("tombstoned".to_string(), Some(false), false),
+        ],
+        "only the pending merge is withdrawn, now, and forgotten by the index"
+    );
+    Migrator::up(&db, None).await?;
+    assert_eq!(count(TABLE).await?, 1);
+    Ok(())
+}
+
 /// How many indexes named `idx_log_chunks_unfinished_merges` exist.
 async fn unfinished_merges_index_count(db: &DatabaseConnection) -> anyhow::Result<i64> {
     Ok(db

@@ -96,8 +96,17 @@ impl RetentionService {
         let ids: Vec<Uuid> = chunks.iter().map(|c| c.id).collect();
         let bytes: u64 = chunks.iter().map(|c| c.compressed_size_bytes as u64).sum();
         match self.manifests.mark_deleted_returning_seqs(&ids).await {
-            Ok(seqs) => {
+            Ok(mut seqs) => {
                 let n = seqs.len() as u64;
+                // A merge of these chunks that has not replaced them yet
+                // holds their lines too. If this fails, the next compaction
+                // pass finds its sources gone and withdraws it.
+                match self.manifests.withdraw_merges_of(&ids).await {
+                    Ok(merges) => seqs.extend(merges),
+                    Err(e) => {
+                        error!(error = %e, chunks = ids.len(), "could not withdraw unfinished merges of expired log chunks; the next compaction will")
+                    }
+                }
                 debug!(tombstoned = n, "Tombstoned expired log chunks");
                 // Durably queued before the immediate attempt (ADR-047 §8a):
                 // a failure here must not leave expired rows queryable in
@@ -170,6 +179,7 @@ impl RetentionService {
             "Starting retention cleanup"
         );
 
+        self.manifests.record_purge(project_id, cutoff).await?;
         let (deleted, failed, bytes) = self.tombstone(&expired_chunks).await;
 
         info!(
@@ -219,6 +229,9 @@ impl RetentionService {
             .find_expired_chunks(project_id, before)
             .await?;
 
+        // Recorded even when no chunk matched: the store may hold an object
+        // with these lines that no manifest names.
+        self.manifests.record_purge(project_id, before).await?;
         let (deleted, failed, bytes) = self.tombstone(&chunks).await;
 
         if let Some(guard) = project_purge_guard.as_mut() {

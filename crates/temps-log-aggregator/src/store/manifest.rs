@@ -26,6 +26,22 @@
 //! only for the GC grace period (ADR-046 §8a.3) and must never be visible to
 //! a reader; `mark_deleted`/`tombstoned_before`/`hard_delete`/`expired` are
 //! the only methods that see them.
+//!
+//! # Pending merges
+//!
+//! A merged chunk is stored before its sources are retired, and both hold the
+//! same lines. Until the swap its row is *pending*: `merged_from` names the
+//! sources and `deleted_at` is [`MERGE_PENDING`], an instant no clock
+//! reaches. Every release reads only rows whose `deleted_at` is null, and its
+//! GC only rows tombstoned an hour ago, so to all of them, the ones from
+//! before this state included, a pending merge is not live and not garbage:
+//! a server of an older release, next to this one or after a rollback of the
+//! binary, neither serves it, merges it nor deletes it. The transaction that
+//! retires the sources makes it live ([`ManifestRepo::retire_if_all_live`]).
+//!
+//! An earlier release inserted the merged chunk live, with `merged_from` set.
+//! Such a row is an unfinished merge too, and is settled the same way
+//! ([`unfinished_merge`]).
 
 use std::sync::Arc;
 
@@ -51,6 +67,27 @@ const MANIFEST_COLUMNS: &str = "id, seq, project_id, external_service_id, env, s
                                  ended_at, storage_key, line_count, compressed_size_bytes, \
                                  format_version, level_mask, footer_offset, footer_len, bloom_len, \
                                  level_counts";
+
+/// `deleted_at` of a pending merge, as a SQL expression. A real instant, not
+/// `infinity`, which releases that read the column as a timestamp cannot
+/// represent.
+pub(crate) const MERGE_PENDING: &str = "'9999-01-01T00:00:00Z'::timestamptz";
+
+/// SQL for "this row (of table `alias`, with its dot, or the only table) is a
+/// merged chunk whose sources are not retired yet": pending, or live as an
+/// earlier release inserted it.
+fn unfinished_merge(alias: &str) -> String {
+    format!(
+        "({alias}merged_from IS NOT NULL \
+         AND ({alias}deleted_at IS NULL OR {alias}deleted_at = {MERGE_PENDING}))"
+    )
+}
+
+/// SQL for "the line index may hold rows of this chunk": it is live, or a
+/// pending merge, which is indexed before its sources leave the index.
+pub(crate) fn indexable_chunk() -> String {
+    format!("(deleted_at IS NULL OR (deleted_at = {MERGE_PENDING} AND merged_from IS NOT NULL))")
+}
 
 /// One manifest row: everything the planner needs to decide whether a chunk
 /// is a candidate and, if so, where to range-GET its footer.
@@ -202,7 +239,7 @@ pub enum MergeWithdrawal {
     Missing,
 }
 
-/// A live merged chunk whose sources were never retired in its favour, from
+/// A merged chunk whose sources were never retired in its favour, from
 /// [`ManifestRepo::unfinished_merges`].
 #[derive(Debug, Clone)]
 pub struct UnfinishedMerge {
@@ -216,9 +253,18 @@ pub struct UnfinishedMerge {
 /// Where a merged chunk stands, from [`ManifestRepo::merge_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeState {
-    pub live: bool,
+    /// It was tombstoned: withdrawn, purged or retired.
+    pub withdrawn: bool,
     /// Its sources have not been retired in its favour.
     pub unfinished: bool,
+}
+
+/// A live chunk of one container, as adoption compares it with an object no
+/// manifest names ([`ManifestRepo::live_overlapping`]).
+#[derive(Debug, Clone)]
+pub struct LiveChunk {
+    pub manifest: Manifest,
+    pub unfinished_merge: bool,
 }
 
 /// Longest a reindexer write of one chunk's rows may take
@@ -813,10 +859,10 @@ impl ManifestRepo {
     }
 
     /// [`Self::insert_reporting`] for a merged chunk, recording the chunks
-    /// it replaces (`merged_from`) in the same row. Until
-    /// [`Self::retire_if_all_live`] retires them in its favour, the row
-    /// marks an unfinished swap that a later pass finishes or withdraws
-    /// ([`Self::unfinished_merges`]).
+    /// it replaces (`merged_from`) in the same row. The row is pending, not
+    /// live ([`MERGE_PENDING`]), until [`Self::retire_if_all_live`] retires
+    /// them in its favour; if that never happens, a later pass finishes or
+    /// withdraws it ([`Self::unfinished_merges`]).
     pub async fn insert_merged(
         &self,
         meta: &ChunkMeta,
@@ -830,16 +876,22 @@ impl ManifestRepo {
         meta: &ChunkMeta,
         merged_from: Option<&[Uuid]>,
     ) -> Result<Inserted, LogAggregatorError> {
-        let sql = "INSERT INTO log_chunks \
+        let deleted_at = if merged_from.is_some() {
+            MERGE_PENDING
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "INSERT INTO log_chunks \
                     (id, project_id, external_service_id, env, service, container_id, \
                      deploy_id, node_id, node_name, started_at, ended_at, storage_key, \
                      line_count, compressed_size_bytes, has_errors, line_offsets, \
                      format_version, level_mask, footer_offset, footer_len, bloom_len, \
-                     level_counts, merged_from) \
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) \
+                     level_counts, merged_from, deleted_at) \
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,{deleted_at}) \
                     ON CONFLICT (storage_key) WHERE format_version >= 2 DO NOTHING \
                     RETURNING seq"
-            .to_string();
+        );
         let values: Vec<Value> = vec![
             meta.id.into(),
             meta.project_id.into(),
@@ -979,9 +1031,10 @@ impl ManifestRepo {
     /// (`log_line_forget_backlog`) in the same transaction.
     ///
     /// With `merged`, the same transaction finishes that merged chunk's
-    /// swap: it clears its `merged_from`, and refuses unless the chunk is
-    /// still live and its swap unfinished, so its sources are never retired
-    /// in favour of a chunk another pass withdrew, and never twice.
+    /// swap: it makes the chunk live and clears its `merged_from`, and
+    /// refuses unless its swap is still unfinished, so its sources are never
+    /// retired in favour of a chunk another pass withdrew, and never twice.
+    /// Readers see either the sources or the merged chunk, never both.
     ///
     /// The answer is always definite about what happened except when the
     /// commit itself fails: the database can apply a commit and lose the
@@ -1023,8 +1076,11 @@ impl ManifestRepo {
             let finished = match txn
                 .execute(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
-                    "UPDATE log_chunks SET merged_from = NULL \
-                     WHERE id = $1 AND deleted_at IS NULL AND merged_from IS NOT NULL",
+                    format!(
+                        "UPDATE log_chunks SET merged_from = NULL, deleted_at = NULL \
+                         WHERE id = $1 AND {}",
+                        unfinished_merge("")
+                    ),
                     [Value::from(merged)],
                 ))
                 .await
@@ -1192,8 +1248,10 @@ impl ManifestRepo {
         let txn = self.db.begin().await?;
         txn.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE log_chunks SET deleted_at = now() \
-             WHERE id = $1 AND deleted_at IS NULL AND merged_from IS NOT NULL",
+            format!(
+                "UPDATE log_chunks SET deleted_at = now() WHERE id = $1 AND {}",
+                unfinished_merge("")
+            ),
             [Value::from(id)],
         ))
         .await?;
@@ -1237,23 +1295,25 @@ impl ManifestRepo {
     pub async fn merge_state(&self, id: Uuid) -> Result<Option<MergeState>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT deleted_at IS NULL AS live, merged_from IS NOT NULL AS unfinished \
-                 FROM log_chunks WHERE id = $1"
-                    .to_string(),
+                format!(
+                    "SELECT deleted_at IS NOT NULL AND deleted_at <> {MERGE_PENDING} AS withdrawn, \
+                            merged_from IS NOT NULL AS unfinished \
+                     FROM log_chunks WHERE id = $1"
+                ),
                 vec![id.into()],
             )
             .await?;
         rows.first()
             .map(|row| {
                 Ok(MergeState {
-                    live: row.try_get("", "live")?,
+                    withdrawn: row.try_get("", "withdrawn")?,
                     unfinished: row.try_get("", "unfinished")?,
                 })
             })
             .transpose()
     }
 
-    /// Live merged chunks of `container_id` whose swap never finished: a
+    /// Merged chunks of `container_id` whose swap never finished: a
     /// pass stopped (a restart, a lost compaction lock) between inserting
     /// the merged chunk and retiring its sources. Oldest first.
     pub async fn unfinished_merges(
@@ -1263,8 +1323,9 @@ impl ManifestRepo {
         let sql = format!(
             "SELECT {MANIFEST_COLUMNS}, merged_from, indexed_at IS NOT NULL AS indexed \
              FROM log_chunks \
-             WHERE deleted_at IS NULL AND container_id = $1 AND merged_from IS NOT NULL \
-             ORDER BY ended_at ASC"
+             WHERE container_id = $1 AND {} \
+             ORDER BY ended_at ASC",
+            unfinished_merge("")
         );
         self.query_all(sql, vec![container_id.into()])
             .await?
@@ -1279,8 +1340,8 @@ impl ManifestRepo {
             .collect()
     }
 
-    /// The ones among `ids` that a live merged chunk was merged from and
-    /// has not yet replaced: an unfinished merge's sources.
+    /// The ones among `ids` that a merged chunk was merged from and has not
+    /// yet replaced: an unfinished merge's sources.
     pub async fn unfinished_merge_sources_among(
         &self,
         ids: &[Uuid],
@@ -1290,11 +1351,12 @@ impl ManifestRepo {
         }
         let rows = self
             .query_all(
-                "SELECT DISTINCT source AS id \
-                 FROM log_chunks, unnest(merged_from) AS source \
-                 WHERE deleted_at IS NULL AND merged_from IS NOT NULL \
-                   AND merged_from && $1::uuid[] AND source = ANY($1::uuid[])"
-                    .to_string(),
+                format!(
+                    "SELECT DISTINCT source AS id \
+                     FROM log_chunks, unnest(merged_from) AS source \
+                     WHERE {} AND merged_from && $1::uuid[] AND source = ANY($1::uuid[])",
+                    unfinished_merge("")
+                ),
                 vec![Value::from(ids.to_vec())],
             )
             .await?;
@@ -1451,9 +1513,10 @@ impl ManifestRepo {
     ) -> Result<Vec<String>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT container_id FROM ( \
+                format!(
+                    "SELECT container_id FROM ( \
                      SELECT container_id, 0 AS rank FROM log_chunks \
-                     WHERE deleted_at IS NULL AND merged_from IS NOT NULL \
+                     WHERE {} \
                      GROUP BY container_id \
                    UNION ALL \
                      SELECT container_id, 1 AS rank FROM log_chunks \
@@ -1461,8 +1524,9 @@ impl ManifestRepo {
                        AND ended_at >= $1 AND ended_at < $2 \
                      GROUP BY container_id HAVING COUNT(*) >= $3 \
                  ) AS candidates \
-                 GROUP BY container_id ORDER BY min(rank) LIMIT $4"
-                    .to_string(),
+                 GROUP BY container_id ORDER BY min(rank) LIMIT $4",
+                    unfinished_merge("")
+                ),
                 vec![
                     start.into(),
                     end.into(),
@@ -1476,24 +1540,24 @@ impl ManifestRepo {
             .collect()
     }
 
-    /// Tombstone every live chunk of `project_id` ending before `before`;
-    /// returns the summed `line_count` of the chunks tombstoned, for the
-    /// operator-initiated purge endpoint's response.
     /// Tombstone every live chunk of `project_id` that ended before
-    /// `before`. Returns `(lines purged, seqs of the tombstoned chunks)`;
-    /// the seqs let the caller forget those rows in the line index.
+    /// `before`, and every unfinished merge made from one. Returns `(lines
+    /// purged, seqs of the tombstoned chunks)`; the seqs let the caller forget
+    /// those rows in the line index.
     pub async fn purge_project(
         &self,
         project_id: i32,
         before: DateTime<Utc>,
     ) -> Result<(u64, Vec<i64>), LogAggregatorError> {
+        self.record_purge(project_id, before).await?;
         let rows = self
             .query_all(
                 "WITH purged AS ( \
                      UPDATE log_chunks SET deleted_at = now() \
                      WHERE deleted_at IS NULL AND project_id = $1 AND ended_at < $2 \
-                     RETURNING seq, line_count \
+                     RETURNING id, seq, line_count \
                  ) SELECT COALESCE(SUM(line_count), 0)::bigint AS total, \
+                          COALESCE(array_agg(id), '{}')::uuid[] AS ids, \
                           COALESCE(array_agg(seq), '{}')::bigint[] AS seqs FROM purged"
                     .to_string(),
                 vec![project_id.into(), before.into()],
@@ -1504,11 +1568,17 @@ impl ManifestRepo {
             .map(|r| r.try_get::<i64>("", "total"))
             .transpose()?
             .unwrap_or(0);
-        let seqs: Vec<i64> = rows
+        let mut seqs: Vec<i64> = rows
             .first()
             .map(|r| r.try_get::<Vec<i64>>("", "seqs"))
             .transpose()?
             .unwrap_or_default();
+        let ids: Vec<Uuid> = rows
+            .first()
+            .map(|r| r.try_get::<Vec<Uuid>>("", "ids"))
+            .transpose()?
+            .unwrap_or_default();
+        seqs.extend(self.withdraw_merges_of(&ids).await?);
         Ok((total.max(0) as u64, seqs))
     }
 
@@ -1531,6 +1601,106 @@ impl ManifestRepo {
             )
             .await?;
         Ok(!rows.is_empty())
+    }
+
+    /// The live chunks of `container_id` that overlap `[start, end]`, oldest
+    /// first: every chunk a merged chunk of that span may share a line with.
+    pub async fn live_overlapping(
+        &self,
+        container_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<LiveChunk>, LogAggregatorError> {
+        let sql = format!(
+            "SELECT {MANIFEST_COLUMNS}, merged_from IS NOT NULL AS unfinished_merge \
+             FROM log_chunks \
+             WHERE deleted_at IS NULL AND container_id = $1 \
+               AND started_at <= $3 AND ended_at >= $2 \
+             ORDER BY seq ASC"
+        );
+        self.query_all(sql, vec![container_id.into(), start.into(), end.into()])
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(LiveChunk {
+                    manifest: row_to_manifest(row)?,
+                    unfinished_merge: row.try_get("", "unfinished_merge")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Withdraw every unfinished merge made from one of the chunks `ids`,
+    /// which were just purged or expired: it holds their lines. Found by the
+    /// ids of its sources, never by its time span, which other chunks share.
+    /// Returns the withdrawn chunks' seqs for the line index forget. A merge
+    /// inserted after this ran finds its sources gone and is withdrawn by its
+    /// own pass ([`Self::retire_if_all_live`]).
+    pub async fn withdraw_merges_of(&self, ids: &[Uuid]) -> Result<Vec<i64>, LogAggregatorError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .query_all(
+                format!(
+                    "UPDATE log_chunks SET deleted_at = now() \
+                     WHERE {} AND merged_from && $1::uuid[] RETURNING seq",
+                    unfinished_merge("")
+                ),
+                vec![Value::from(ids.to_vec())],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<i64>("", "seq")?))
+            .collect()
+    }
+
+    /// Record that every chunk of `project_id` that ended before `before` is
+    /// being deleted, by a purge or by retention. It outlives the tombstones,
+    /// which GC removes, so reconciliation can still tell an object that holds
+    /// deleted lines from one a restored database lost the row of
+    /// ([`Self::purged_before`]). Recorded before the chunks are tombstoned: a
+    /// stop in between leaves an object unadopted, never deleted lines back.
+    ///
+    /// A `before` in the future deletes only what is stored now, so the
+    /// cutoff recorded stops at now, or after the project's newest chunk.
+    pub async fn record_purge(
+        &self,
+        project_id: i32,
+        before: DateTime<Utc>,
+    ) -> Result<(), LogAggregatorError> {
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_purge_cutoffs (project_id, purged_before) \
+                 VALUES ($1, LEAST($2, GREATEST(now(), \
+                     (SELECT max(ended_at) + interval '1 microsecond' FROM log_chunks \
+                      WHERE project_id = $1)))) \
+                 ON CONFLICT (project_id) DO UPDATE SET \
+                     purged_before = GREATEST(log_purge_cutoffs.purged_before, EXCLUDED.purged_before), \
+                     updated_at = now()",
+                [project_id.into(), before.into()],
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Chunks of `project_id` that ended before this were deleted, if any
+    /// were ([`Self::record_purge`]).
+    pub async fn purged_before(
+        &self,
+        project_id: i32,
+    ) -> Result<Option<DateTime<Utc>>, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT purged_before FROM log_purge_cutoffs WHERE project_id = $1".to_string(),
+                vec![project_id.into()],
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .map(|row| row.try_get::<DateTime<Utc>>("", "purged_before"))
+            .transpose()?)
     }
 
     /// Which of `keys` already have a manifest row (live or tombstoned).
@@ -1763,9 +1933,9 @@ impl ManifestRepo {
 
     /// Record which store the line index lives in (ADR-047 §8). Returns
     /// `true` when the backend changed since the last start, in which case
-    /// every live chunk has been marked un-indexed so the reindexer rebuilds
-    /// the index in the new store — rows left in the old store are never
-    /// queried again and age out by its own retention.
+    /// every live chunk, and every pending merge, has been marked un-indexed
+    /// so the reindexer rebuilds the index in the new store — rows left in the
+    /// old store are never queried again and age out by its own retention.
     ///
     /// The new backend and the cleared marks commit in one transaction. Were
     /// they two statements, a stop (or a failed attempt the caller retries)
@@ -1791,11 +1961,13 @@ impl ManifestRepo {
         // update actually wrote — i.e. first start or a real change.
         let changed = !rows.is_empty();
         if changed {
-            txn.execute(Statement::from_sql_and_values(
+            txn.execute(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "UPDATE log_chunks SET indexed_at = NULL \
-                 WHERE deleted_at IS NULL AND indexed_at IS NOT NULL",
-                [],
+                format!(
+                    "UPDATE log_chunks SET indexed_at = NULL \
+                     WHERE {} AND indexed_at IS NOT NULL",
+                    indexable_chunk()
+                ),
             ))
             .await?;
         }

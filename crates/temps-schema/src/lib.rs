@@ -683,7 +683,7 @@ mod tests {
                     "SELECT i.indisvalid AS is_valid, \
                             pg_get_expr(i.indpred, i.indrelid) AS predicate \
                      FROM pg_index i \
-                     WHERE i.indexrelid = to_regclass('idx_log_chunks_unfinished_merges')"
+                     WHERE i.indexrelid = to_regclass('idx_log_chunks_merging')"
                         .to_owned(),
                 ))
                 .await?;
@@ -704,12 +704,11 @@ mod tests {
         run_post_migration_indexes(db.as_ref()).await?;
         let (is_valid, predicate) = state(db.clone())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("idx_log_chunks_unfinished_merges was not built"))?;
+            .ok_or_else(|| anyhow::anyhow!("idx_log_chunks_merging was not built"))?;
         assert!(is_valid, "the index is valid");
         assert!(
-            predicate.contains("deleted_at IS NULL")
-                && predicate.contains("merged_from IS NOT NULL"),
-            "only unfinished merges are indexed: {predicate}"
+            predicate.contains("merged_from IS NOT NULL"),
+            "only merged chunks that record their sources are indexed: {predicate}"
         );
         Ok(())
     }
