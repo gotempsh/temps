@@ -94,6 +94,20 @@ export function pluginDatabaseName(serviceName: string): string {
 }
 
 /**
+ * What the server cannot create an engine without. It chooses the database
+ * name and user of the others itself; MongoDB is refused without both. They
+ * are named after the plugin's service, with no character a name cannot have.
+ */
+export function pluginDatabaseParameters(
+  engine: DatabaseEngine,
+  serviceName: string,
+): Record<string, string> | undefined {
+  if (engine !== "mongodb") return undefined;
+  const named = serviceName.replace(/[^a-z0-9]+/g, "_");
+  return { database: named, username: named };
+}
+
+/**
  * What the database options ask for, refusing what cannot be done before
  * anything is created. A database is set up with a new service, in the
  * request that creates it: an existing service is not changed from here.
@@ -137,10 +151,17 @@ async function existingDatabase(
     ? await getService({ client, path: { id: Number(service) } })
     : await getServiceBySlug({ client, path: { slug: service } });
   const found = result.data?.service;
-  if (result.error || !found)
+  if (result.error || !found) {
+    // Only "not found" means it is not there: a refusal or a failure says
+    // why the service could not be looked at.
+    if (result.response?.status === 404)
+      throw new PluginCommandError(
+        `No service ${service} was found, so nothing was created. List services with temps services list.`,
+      );
     throw new PluginCommandError(
-      `No service ${service} was found, so nothing was created. List services with temps services list.`,
+      `The service ${service} could not be looked up, so nothing was created: ${getErrorMessage(result.error)}`,
     );
+  }
   if (!(found.service_type in DATABASE_ENGINES))
     throw new PluginCommandError(
       `The service ${found.name} is ${found.service_type}, not a database a plugin is linked to (${Object.keys(DATABASE_ENGINES).join(", ")}). Nothing was created.`,
@@ -294,6 +315,10 @@ async function service(
     throw new PluginCommandError(
       `A service named ${name} already exists. To deploy this image to it, pass --project ${name}; to create another service, pass --name.`,
     );
+  const parameters =
+    database.kind === "new"
+      ? pluginDatabaseParameters(database.engine, name)
+      : undefined;
   const created = await createProject({
     client,
     body: {
@@ -313,6 +338,7 @@ async function service(
               {
                 name: pluginDatabaseName(name),
                 service_type: database.engine,
+                ...(parameters ? { parameters } : {}),
               },
             ],
           }
@@ -322,10 +348,23 @@ async function service(
         : {}),
     },
   });
-  if (created.error || !created.data)
+  if (created.error || !created.data) {
+    const reason = getErrorMessage(created.error);
+    const made = database.kind === "new" ? pluginDatabaseName(name) : undefined;
+    const status = created.response?.status;
+    // Only a refusal is the server's word that it made nothing. Without an
+    // answer, or with a failure of its own, it may have made the service,
+    // the database or both: creation goes on after a connection is lost,
+    // and a failed clean-up names what it left behind.
+    if (status !== undefined && status >= 400 && status < 500)
+      throw new PluginCommandError(
+        `The service ${name} could not be created${made ? `, and neither was its database ${made}` : ""}: ${reason}`,
+      );
     throw new PluginCommandError(
-      `The service ${name} could not be created${database.kind === "new" ? `, and neither was its database ${pluginDatabaseName(name)}` : ""}: ${getErrorMessage(created.error)}`,
+      `Whether the service ${name}${made ? ` and its database ${made} were` : " was"} created is not known: ${reason}. Look with temps projects list${made ? " and temps services list" : ""} before running this again. If the service is there, continue with --project ${name}${made ? `; a database left without its service has to be deleted first` : ""}.`,
+      EXIT_OUTCOME_UNKNOWN,
     );
+  }
   return { found: created.data, created: true };
 }
 
@@ -501,6 +540,13 @@ async function addFromImage(options: PluginImageOptions) {
       "--timeout is a whole number of seconds, like 300.",
     );
   const asked = databaseOption(options);
+  // A new service has one environment. Asked for another, it would be
+  // created, with its database, for a deployment that cannot happen.
+  const wanted = options.environment ?? "production";
+  if (!options.project && wanted !== "production")
+    throw new PluginCommandError(
+      `A new service has one environment, production, and not ${wanted}. Leave --environment out, or name a service that has ${wanted} with --project.`,
+    );
   // Refused before anything is created: a service is never left behind for
   // an image that is not there.
   const defaultName = options.project ? "" : defaultServiceName(source);
@@ -526,11 +572,10 @@ async function addFromImage(options: PluginImageOptions) {
       asked.kind === "existing" ? await existingDatabase(asked.service) : asked;
     const image = await builtImage(source, options, defaultName);
     const { found, created } = await service(options, defaultName, database);
-    const environment = await environmentOf(
-      found,
-      options.environment ?? "production",
-    );
+    // Said before anything else can fail: what exists now is known even
+    // when the run stops at the next step.
     if (created) console.log(createdLine(found, database));
+    const environment = await environmentOf(found, wanted);
     const bound = () => pluginOf(found, environment.id);
     const existing = created ? undefined : await bound();
     // Said before the update is deployed: the container it replaces takes

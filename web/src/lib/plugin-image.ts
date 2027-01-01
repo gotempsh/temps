@@ -65,6 +65,20 @@ export function pluginDatabaseName(serviceName: string): string {
   return `${serviceName}-db`
 }
 
+/**
+ * What the server cannot create an engine without. It chooses the database
+ * name and user of the others itself; MongoDB is refused without both. They
+ * are named after the plugin's service, with no character a name cannot have.
+ */
+export function pluginDatabaseParameters(
+  engine: PluginDatabaseEngine,
+  serviceName: string
+): Record<string, string> | undefined {
+  if (engine !== 'mongodb') return undefined
+  const named = serviceName.replace(/[^a-z0-9]+/g, '_')
+  return { database: named, username: named }
+}
+
 function sameDatabase(one: PluginDatabase, other: PluginDatabase): boolean {
   if (one.kind === 'new' && other.kind === 'new')
     return one.engine === other.engine
@@ -293,6 +307,10 @@ export async function addPluginFromImage(
         `A service named ${values.name} already exists. Choose another name, or deploy the image to that service and add it under "From a service".`
       )
     const database = values.database
+    const parameters =
+      database.kind === 'new'
+        ? pluginDatabaseParameters(database.engine, values.name)
+        : undefined
     const created = (
       await createProject({
         body: {
@@ -312,6 +330,7 @@ export async function addPluginFromImage(
                   {
                     name: pluginDatabaseName(values.name),
                     service_type: database.engine,
+                    ...(parameters ? { parameters } : {}),
                   },
                 ],
               }

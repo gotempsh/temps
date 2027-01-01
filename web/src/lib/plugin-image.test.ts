@@ -8,6 +8,7 @@ import {
   addPluginFromImage,
   imagePinnedByDigest,
   imageWithContent,
+  pluginDatabaseParameters,
   pluginImageCommand,
   pluginImageSteps,
   pluginServiceName,
@@ -475,6 +476,37 @@ test('a database is created with the service, in the one request that makes both
     '/x/plugins/services',
   ])
   expect(progress.database).toEqual({ kind: 'new', engine: 'postgres' })
+})
+
+test('MongoDB is created with the database and user the server requires', async () => {
+  const server = temps({})
+  await run(
+    {},
+    {
+      ...VALUES,
+      name: 'weekly-reports',
+      database: { kind: 'new', engine: 'mongodb' },
+    }
+  ).result.catch(() => {})
+
+  // The server refuses a MongoDB without both, and the form asks for neither.
+  expect(server.bodies.project).toMatchObject({
+    managed_services: [
+      {
+        name: 'weekly-reports-db',
+        service_type: 'mongodb',
+        parameters: { database: 'weekly_reports', username: 'weekly_reports' },
+      },
+    ],
+  })
+  // The other engines choose theirs themselves: nothing is sent for them.
+  for (const engine of ['postgres', 'mariadb', 'redis'] as const)
+    expect(pluginDatabaseParameters(engine, 'reports')).toBeUndefined()
+  await run({}, POSTGRES).result
+  expect(
+    (server.bodies.project as { managed_services: object[] })
+      .managed_services[0]
+  ).not.toHaveProperty('parameters')
 })
 
 test('an existing service is linked by the request that creates the plugin service', async () => {

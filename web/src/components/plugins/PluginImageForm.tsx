@@ -154,9 +154,13 @@ export function PluginImageForm({
   })
   // Listed only once they are asked for.
   const services = useAllServices(databaseChoice === 'existing')
-  const linkable = (services.data ?? []).filter((service) =>
-    isPluginDatabaseEngine(service.service_type)
-  )
+  // Only what the picker shows can be chosen: a list that could not be read
+  // again shows no service, so none of an earlier read is linked.
+  const linkable = services.isError
+    ? []
+    : (services.data ?? []).filter((service) =>
+        isPluginDatabaseEngine(service.service_type)
+      )
   const database = chosenDatabase(databaseChoice, existingService, linkable)
   // What the form would do, for a terminal: the same service name, port and
   // database.
@@ -164,8 +168,14 @@ export function PluginImageForm({
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
   // The database is set up with the service: once that exists, the choice
-  // is the one it was created with.
-  const serviceCreated = flow.at?.progress.projectId !== undefined
+  // is the one it was created with. Another name is another service, which
+  // is created with what is chosen now.
+  const created =
+    flow.at?.progress.projectId !== undefined &&
+    flow.at.progress.name === name.trim()
+      ? flow.at.progress
+      : undefined
+  const serviceCreated = created !== undefined
 
   async function submit(values: Values) {
     const chosen = chosenDatabase(
@@ -175,7 +185,9 @@ export function PluginImageForm({
     )
     if (!chosen) {
       form.setError('existingService', {
-        message: 'Choose the service the plugin is linked to.',
+        message: services.isError
+          ? 'No service is chosen while they cannot be listed. Retry, or choose another database.'
+          : 'Choose the service the plugin is linked to.',
       })
       return
     }
@@ -285,7 +297,14 @@ export function PluginImageForm({
               <ChoiceList
                 label="Database"
                 value={field.value}
-                onValueChange={field.onChange}
+                onValueChange={(value) => {
+                  // A service picked under "An existing service" belongs to
+                  // that choice: it is not kept, with what was said about
+                  // it, for the next time the choice is made.
+                  setValue('existingService', '')
+                  form.clearErrors('existingService')
+                  field.onChange(value)
+                }}
                 choices={databaseChoices(name.trim())}
                 disabled={!configured || flow.isPending || serviceCreated}
               />
@@ -311,7 +330,7 @@ export function PluginImageForm({
               )}
             />
           )}
-          {errors.existingService && (
+          {databaseChoice === 'existing' && errors.existingService && (
             <p role="alert" className="text-sm text-destructive">
               {errors.existingService.message}
             </p>
@@ -340,7 +359,7 @@ export function PluginImageForm({
       <div className="flex min-w-0 flex-col gap-4 border-t pt-6">
         <PluginImageSteps
           at={flow.at?.step ?? null}
-          database={flow.at?.progress.database ?? database}
+          database={created?.database ?? database}
           running={flow.isPending}
           failed={flow.isError}
         />

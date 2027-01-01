@@ -12,11 +12,14 @@ import {
   imageReference,
   imageSource,
   pinnedByDigest,
+  pluginDatabaseParameters,
   registerPluginImageCommands,
   serviceNameFor,
 } from "./image.js";
+import { PluginCommandError } from "./grants.js";
 import type { ServicePlugin } from "./services.js";
 import { handleError } from "../../utils/errors.js";
+import { EXIT_OUTCOME_UNKNOWN } from "../../utils/exit-status.js";
 
 const IMAGE = "registry.example.com/acme/reports:1.2.0";
 const DIGEST = `registry.example.com/acme/reports@sha256:${"a".repeat(64)}`;
@@ -107,7 +110,18 @@ interface Fake {
   services?: Array<{ id: number; name: string; service_type: string }>;
   /** The server refuses to create the service (and so its database). */
   refuseCreate?: boolean;
+  /** What creating the service answers instead; it may throw, as a lost connection does. */
+  createAnswer?: () => Response;
+  /** What looking a managed service up answers instead. */
+  lookupAnswer?: () => Response;
 }
+
+/** The server's answer to a request it refuses or cannot carry out. */
+const problem = (status: number, detail: string) =>
+  new Response(JSON.stringify({ title: "Problem", detail }), {
+    status,
+    headers: { "content-type": "application/problem+json" },
+  });
 
 /** A Temps that knows one service at most, and records every request. */
 function server(fake: Fake) {
@@ -168,11 +182,6 @@ function server(fake: Fake) {
   );
   let listed = 0;
   const project = { id: 7, name: "reports", slug: "reports" };
-  const problem = (status: number, detail: string) =>
-    new Response(JSON.stringify({ title: "Problem", detail }), {
-      status,
-      headers: { "content-type": "application/problem+json" },
-    });
   const fetch = spyOn(globalThis, "fetch").mockImplementation((async (
     input,
     init,
@@ -218,6 +227,8 @@ function server(fake: Fake) {
         { id: 10, name: "staging", is_preview: false },
       ]);
     const service = /^\/external-services\/(by-slug\/)?([^/]+)$/.exec(path);
+    if (request.method === "GET" && service && fake.lookupAnswer)
+      return fake.lookupAnswer();
     if (request.method === "GET" && service) {
       const found = (fake.services ?? []).find((entry) =>
         service[1]
@@ -228,6 +239,8 @@ function server(fake: Fake) {
         ? Response.json({ service: found })
         : problem(404, "No such service");
     }
+    if (request.method === "POST" && path === "/projects" && fake.createAnswer)
+      return fake.createAnswer();
     if (request.method === "POST" && path === "/projects")
       return fake.refuseCreate
         ? problem(409, "A service named reports-db already exists")
@@ -512,17 +525,30 @@ test("a refused image, an unknown service or environment and bad options stop be
   } finally {
     down.restore();
   }
+  const known = server({ existing: true });
+  try {
+    await expect(
+      run(["--image", IMAGE, "--project", "reports", "-e", "preview"]),
+    ).rejects.toThrow(
+      /no environment named preview. It has: production, staging/,
+    );
+    expect(known.posts()).toEqual([]);
+  } finally {
+    known.restore();
+  }
   const api = server({});
   try {
     await expect(
       run(["--image", IMAGE, "--project", "absent"]),
     ).rejects.toThrow(/No service absent was found/);
-    await expect(
-      run(["--image", IMAGE, "--environment", "preview"]),
-    ).rejects.toThrow(
-      /no environment named preview. It has: production, staging/,
-    );
     const before = api.requests.length;
+    // A new service has production only: asked for another environment,
+    // nothing is created for a deployment that cannot happen.
+    await expect(
+      run(["--image", IMAGE, "--environment", "staging"]),
+    ).rejects.toThrow(
+      /A new service has one environment, production, and not staging/,
+    );
     await expect(run(["--image", "two words"])).rejects.toThrow(/--image/);
     await expect(
       run(["--image", IMAGE, "--health-check-path", "health"]),
@@ -838,6 +864,167 @@ describe("a database for the plugin's data", () => {
     } finally {
       api.restore();
     }
+  });
+
+  test("a reply that never came is not taken for a refusal: what was created is not known", async () => {
+    const lost: Array<[string, () => Response, RegExp]> = [
+      [
+        "the connection closes",
+        () => {
+          throw new TypeError("The socket connection was closed unexpectedly");
+        },
+        /socket connection was closed/,
+      ],
+      ["a gateway gives up", () => problem(504, "Gateway Timeout"), /Gateway/],
+      [
+        // The server says itself what its clean-up left behind.
+        "the clean-up failed",
+        () => problem(500, "Could not remove managed service 9 (reports-db)"),
+        /Could not remove managed service 9 \(reports-db\)/,
+      ],
+    ];
+    for (const [, createAnswer, reason] of lost) {
+      const api = server({ createAnswer });
+      try {
+        const error = (await run([
+          "--image",
+          IMAGE,
+          "--database",
+          "postgres",
+        ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
+        expect(error).toBeInstanceOf(PluginCommandError);
+        expect(error.message).toContain(
+          "Whether the service reports and its database reports-db were created is not known",
+        );
+        expect(error.message).toMatch(reason);
+        expect(error.message).not.toContain("neither was its database");
+        // Where to look, and how to go on without making a second service.
+        expect(error.message).toContain(
+          "temps projects list and temps services list",
+        );
+        expect(error.message).toContain("--project reports");
+        expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
+      } finally {
+        api.restore();
+      }
+    }
+
+    // Without a database there is only the service to look for.
+    const plain = server({ createAnswer: () => problem(502, "Bad Gateway") });
+    try {
+      const error = (await run(["--image", IMAGE]).catch(
+        (thrown: unknown) => thrown,
+      )) as PluginCommandError;
+      expect(error.message).toContain(
+        "Whether the service reports was created is not known",
+      );
+      expect(error.message).not.toContain("temps services list");
+      expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
+    } finally {
+      plain.restore();
+    }
+  });
+
+  test("a service that cannot be looked up says why, and only a missing one is called missing", async () => {
+    const failures: Array<[() => Response, RegExp]> = [
+      [
+        () => problem(403, "Insufficient permissions"),
+        /Insufficient permissions/,
+      ],
+      [() => problem(500, "The database is unavailable"), /unavailable/],
+      [
+        () => {
+          throw new TypeError("Connection refused");
+        },
+        /Connection refused/,
+      ],
+    ];
+    for (const [lookupAnswer, reason] of failures) {
+      const api = server({ lookupAnswer });
+      try {
+        const error = (await run([
+          "--image",
+          IMAGE,
+          "--database-service",
+          "main-cluster",
+        ]).catch((thrown: unknown) => thrown)) as Error;
+        expect(error.message).toContain(
+          "The service main-cluster could not be looked up, so nothing was created",
+        );
+        expect(error.message).toMatch(reason);
+        expect(error.message).not.toContain("was found");
+        expect(api.posts()).toEqual([]);
+      } finally {
+        api.restore();
+      }
+    }
+  });
+
+  test("an environment a new service does not have is refused before its database is made", async () => {
+    const api = server({});
+    try {
+      await expect(
+        run([
+          "--image",
+          IMAGE,
+          "--database",
+          "postgres",
+          "--environment",
+          "staging",
+        ]),
+      ).rejects.toThrow(/A new service has one environment, production/);
+      expect(api.requests).toEqual([]);
+    } finally {
+      api.restore();
+    }
+  });
+
+  test("what was created is said before the next step can fail", async () => {
+    const api = server({ environmentsDown: true });
+    try {
+      await expect(
+        run(["--image", IMAGE, "--database", "postgres"]),
+      ).rejects.toThrow(
+        /environments of the service reports could not be read/,
+      );
+      // The database runs and is linked: the run says so, not only the error.
+      expect(api.printed()).toContain(
+        "Created the service reports with the PostgreSQL database reports-db, linked to it.",
+      );
+    } finally {
+      api.restore();
+    }
+  });
+
+  test("MongoDB is created with the database and user the server requires", async () => {
+    const api = server({});
+    try {
+      await run([
+        "--image",
+        IMAGE,
+        "--name",
+        "weekly-reports",
+        "--database",
+        "mongodb",
+      ]);
+      expect(created(api)).toMatchObject({
+        managed_services: [
+          {
+            name: "weekly-reports-db",
+            service_type: "mongodb",
+            parameters: {
+              database: "weekly_reports",
+              username: "weekly_reports",
+            },
+          },
+        ],
+      });
+    } finally {
+      api.restore();
+    }
+    // The other engines choose theirs themselves: nothing is sent for them.
+    for (const engine of ["postgres", "mariadb", "redis"] as const)
+      expect(pluginDatabaseParameters(engine, "reports")).toBeUndefined();
   });
 
   /** What the command wrote to stderr while it ran. */
