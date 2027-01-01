@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero/stop-paying-dark.svg">
-  <img alt="7 SaaS aracına para ödemeyi bırakın: Vercel, Sentry, PostHog, Pingdom, Resend, E2B ve Datadog, tek bir kendi sunucunuzda barındırılan Temps ikili dosyasıyla değiştirildi" src="assets/hero/stop-paying-light.svg" width="700">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero/own-your-platform-dark.svg">
+  <img alt="Dağıtım platformunuzun sahibi olun. Kodlama ajanlarınız onu yönetsin: Claude Code, Codex ve Cursor; CLI, beceriler ve MCP üzerinden Temps ile çalışır. Kendi sunucunuzda tek bir açık kaynak ikili dosya." src="assets/hero/own-your-platform-light.svg" width="700">
 </picture>
 
 [Web Sitesi](https://temps.sh/?utm_source=github&utm_medium=repo&utm_content=header_tr) · [Belgeler](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=header_tr) · [Tartışmalar](https://github.com/gotempsh/temps/discussions)
