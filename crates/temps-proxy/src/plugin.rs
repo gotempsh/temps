@@ -37,6 +37,10 @@ pub struct ProxyPlugin {
     /// `retention_resolver_slot`.
     project_ip_gate_slot: tokio::sync::OnceCell<Arc<temps_core::ProjectIpGateSlot>>,
     request_policy_gate_slot: tokio::sync::OnceCell<Arc<temps_core::RequestPolicyGateSlot>>,
+    /// Fleet learning starts in `register_services`, before the audit log its
+    /// automatic bans are recorded in may exist; `initialize_plugin_services`
+    /// hands that over.
+    shield_learning: tokio::sync::OnceCell<Arc<crate::shield::ShieldLearning>>,
 }
 
 impl TempsPlugin for ProxyPlugin {
@@ -209,7 +213,9 @@ impl TempsPlugin for ProxyPlugin {
                         Some(config) => learning.with_config(config.clone()),
                         None => learning,
                     };
-                    Arc::new(learning).spawn();
+                    let learning = Arc::new(learning);
+                    let _ = self.shield_learning.set(learning.clone());
+                    learning.spawn();
                 }
                 Err(e) => tracing::warn!(
                     error = %e,
@@ -250,6 +256,10 @@ impl TempsPlugin for ProxyPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(learning) = self.shield_learning.get() {
+                learning.set_audit_logger(context.require_service::<dyn temps_core::AuditLogger>());
+            }
+
             // Runs after every plugin has registered its services, so this is
             // the first point at which an optional plugin-provided
             // RetentionResolver (e.g. from a plugin implementing per-project
@@ -421,6 +431,7 @@ impl ProxyPlugin {
             retention_resolver_slot: tokio::sync::OnceCell::new(),
             project_ip_gate_slot: tokio::sync::OnceCell::new(),
             request_policy_gate_slot: tokio::sync::OnceCell::new(),
+            shield_learning: tokio::sync::OnceCell::new(),
         }
     }
 }

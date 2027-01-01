@@ -8,10 +8,12 @@
 
 import type { Command } from 'commander'
 import {
+  allowShieldProposal,
   approveShieldProposal,
   createPlatformShieldEntry,
   createProjectShieldEntry,
   createShieldToken,
+  decideShieldProposals,
   deletePlatformShieldEntry,
   deleteProjectShieldEntry,
   getPlatformShieldEntry,
@@ -24,6 +26,7 @@ import {
   listShieldProposals,
   listShieldTokens,
   lookupShieldClient,
+  previewShieldAutoBan,
   rejectShieldProposal,
   revokeShieldToken,
   updatePlatformShieldEntry,
@@ -142,7 +145,16 @@ export function registerShieldEndpoints(program: Command): void {
     name: "update-settings",
     description: "Change the platform Shield settings",
     body: {
-      share_observations: { kind: 'bool', help: "Whether what one environment's visitors did counts for every environment (D9): addresses and fingerprints..." },
+      auto_ban: { kind: 'json', help: "Automatic bans; what is left out keeps its value, e.g. {\"enabled\":true,\"probe_threshold\":5,\"first_ban_minutes\":60,\"backoff_multiplier\":24,\"max_ban_minutes\":10080,\"forget_after_days\":30}" },
+      share_observations: { kind: 'bool', help: "Whether an attack on one service proposes acting on the attacker for every service" },
+    },
+  })
+
+  endpoint(group, previewShieldAutoBan, {
+    name: "preview-auto-ban",
+    description: "Count what automatic bans would have banned in the last week",
+    query: {
+      probe_threshold: { kind: 'int', help: "Secret probes within an hour that ban, 1 to 1000; the saved setting when omitted" },
     },
   })
 
@@ -189,9 +201,10 @@ export function registerShieldEndpoints(program: Command): void {
 
   endpoint(group, listShieldProposals, {
     name: "list-proposals",
-    description: "List fleet learning's proposals",
+    description: "List Shield's bans and proposals",
     query: {
-      status: { kind: 'string', help: "Only proposals in this state; all of them when omitted", values: ["pending","approved","rejected"] },
+      state: { kind: 'string', help: "What it does now: 'review' waits for you, 'active' is banned, 'ended' is a ban that ran out", values: ["review","active","ended","rejected"] },
+      status: { kind: 'string', help: "Only proposals with this decision; all of them when omitted", values: ["pending","approved","rejected"] },
       q: { kind: 'string', help: "Only proposals whose address or fingerprint contains this text, ignoring case" },
       page: { kind: 'int', help: "Page number, from 1 (the default)" },
       page_size: { kind: 'int', help: "Proposals per page: 25 by default, at most 100" },
@@ -200,13 +213,28 @@ export function registerShieldEndpoints(program: Command): void {
 
   endpoint(group, approveShieldProposal, {
     name: "approve-proposal",
-    description: "Approve a proposal",
+    description: "Approve a proposal, or keep a banned address banned until it expires",
     path: { proposal_id: 'int' },
   })
 
   endpoint(group, rejectShieldProposal, {
     name: "reject-proposal",
-    description: "Reject a proposal",
+    description: "Reject a proposal, or lift a ban",
     path: { proposal_id: 'int' },
+  })
+
+  endpoint(group, allowShieldProposal, {
+    name: "allow-proposal",
+    description: "Lift a ban or reject a proposal, and always let its address through",
+    path: { proposal_id: 'int' },
+  })
+
+  endpoint(group, decideShieldProposals, {
+    name: "decide-proposals",
+    description: "Approve or reject several proposals at once",
+    body: {
+      proposal_ids: { kind: 'ints!', help: "The proposals to decide, 1 to 100" },
+      status: { kind: 'string!', help: "'approved' bans until they expire; 'rejected' also lifts running bans", values: ["approved","rejected"] },
+    },
   })
 }
