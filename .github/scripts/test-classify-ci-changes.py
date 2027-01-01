@@ -981,6 +981,26 @@ class WorkflowWiringTests(unittest.TestCase):
                 self.assertIn('"$BUILD_TEST_BINARIES" != success', first["run"])
                 self.assertIn("exit 1", first["run"])
 
+    def test_only_the_two_compile_jobs_can_move_to_another_runner(self) -> None:
+        # A repository variable names the runner; unset, the job runs on the
+        # image it was pinned to. No other job reads a variable for its
+        # runner, so setting one cannot move a job nobody meant to move.
+        movable = {
+            "build-test-binaries": "${{ vars.CI_RUNNER_TEST_BUILD || 'ubuntu-24.04' }}",
+            "build-binary": "${{ vars.CI_RUNNER_MUSL_BUILD || 'ubuntu-latest' }}",
+        }
+        for job_id, job in self.jobs.items():
+            with self.subTest(job=job_id):
+                if job_id in movable:
+                    self.assertEqual(job["runs-on"], movable[job_id])
+                else:
+                    self.assertNotIn("vars.", str(job.get("runs-on", "")))
+        # The variable decides where a job runs and nothing else.
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        for variable in ("CI_RUNNER_TEST_BUILD", "CI_RUNNER_MUSL_BUILD"):
+            with self.subTest(variable=variable):
+                self.assertEqual(workflow.count(f"vars.{variable}"), 1)
+
     def test_cargo_check_takes_a_runner_only_to_fail(self) -> None:
         job = self.jobs["check"]
         self.assertEqual(job["name"], "Cargo Check")

@@ -94,6 +94,24 @@ jobs:
   #     starts them, and the required checks of every open pull request get
   #     runners first.
   #
+  # Where the time goes once a job has a runner is the compiler. The two jobs
+  # that compile the workspace decide how long everything else waits: with
+  # main's build restored, build-test-binaries still spends 23 of its 34
+  # minutes (median) compiling and linking on a pull request, and
+  # build-binary 56 of its 67 building on `main`, both on the 4 vCPUs a
+  # standard runner has. So the runner of each is a repository variable
+  # (Settings -> Secrets and variables -> Actions -> Variables):
+  #   CI_RUNNER_TEST_BUILD  build-test-binaries; must be an Ubuntu 24.04 image
+  #                         (see the glibc note on that job)
+  #   CI_RUNNER_MUSL_BUILD  build-binary; any x86-64 Linux image with Docker,
+  #                         since the build runs in the toolchain container
+  # Unset, which is the default, each job runs where it always has. Set to the
+  # label of a larger runner (a GitHub larger runner, or a provider installed
+  # on the organisation), the job moves there with no change here, and
+  # deleting the variable moves it back. A runner from another provider keeps
+  # its own cache store, so the first `main` run after a switch builds from
+  # nothing and saves there; pull requests follow from the next run on.
+  #
   # Those suites do not run on a pull request unless it carries a label that
   # asks for them. They were 18 of the 30 jobs of a Rust pull request, against
   # 20 the organisation may run at once:
@@ -448,7 +466,10 @@ jobs:
       || (needs.changes.outputs.rust == 'false'
       && ((needs.changes.outputs.web != 'false' && needs.changes.outputs.e2e != 'false')
       || (needs.changes.outputs.cli != 'false' && needs.changes.outputs.scenarios != 'false')))) }}
-    runs-on: ubuntu-latest
+    # CI_RUNNER_MUSL_BUILD moves it to a larger runner (see the note on
+    # runners at the top). The compile runs inside the toolchain container, so
+    # the host image only has to provide Docker.
+    runs-on: ${{ vars.CI_RUNNER_MUSL_BUILD || 'ubuntu-latest' }}
     permissions:
       contents: read
       # Looks up main's rust-tests runs and downloads their binary artifact.
@@ -1227,7 +1248,10 @@ jobs:
     # newer glibc fails to load there (`GLIBC_x.y not found`). Building on
     # the oldest supported image keeps it loadable everywhere; the test
     # binaries also built here run on newer runners unchanged.
-    runs-on: ubuntu-24.04
+    #
+    # CI_RUNNER_TEST_BUILD moves it to a larger runner (see the note on
+    # runners at the top); whatever it names must be an Ubuntu 24.04 image too.
+    runs-on: ${{ vars.CI_RUNNER_TEST_BUILD || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
