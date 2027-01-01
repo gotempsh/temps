@@ -34,6 +34,9 @@ class SourceAttributionTests(unittest.TestCase):
         for missing in (sentry, temps, apache, changed):
             self.assertFalse(source_attribution.has_attribution(adapted, complete.replace(missing, "")))
 
+        rendered = source_attribution.render_header(adapted, "\n")
+        self.assertTrue(source_attribution.has_attribution(adapted, rendered))
+
         new = root / "crates/temps-sentry-protocol/src/lib.rs"
         self.assertTrue(source_attribution.has_attribution(new, temps + apache))
         self.assertFalse(source_attribution.has_attribution(new, temps + dual))
