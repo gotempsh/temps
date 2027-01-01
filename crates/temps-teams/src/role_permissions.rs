@@ -127,6 +127,10 @@ const ADMIN_ADDITIONS: &[Permission] = &[
     Permission::WorkflowsWrite,
     Permission::WorkflowRunsDelete,
     Permission::WorkflowPayloadsRead,
+    // A shell in a running container reads the environment's secrets and can
+    // change what it serves without a deployment. The instance role or API
+    // key has to include it too, which the `user` role does not.
+    Permission::ContainersExec,
 ];
 
 /// `admin` plus the one thing only an owner can do: delete the project.
@@ -262,6 +266,24 @@ mod tests {
                 "{role:?}"
             );
             assert!(perms.contains(&Permission::BackupsWrite), "{role:?}");
+        }
+    }
+
+    /// A shell in a production container is project administration, unlike one
+    /// in a shared workspace (`SandboxesExec`), which a deployer works in.
+    #[test]
+    fn only_admins_and_owners_enter_containers() {
+        for (role, expected) in [
+            (TeamRole::Viewer, false),
+            (TeamRole::Deployer, false),
+            (TeamRole::Admin, true),
+            (TeamRole::Owner, true),
+        ] {
+            assert_eq!(
+                as_set(role).contains(&Permission::ContainersExec),
+                expected,
+                "{role:?}"
+            );
         }
     }
 

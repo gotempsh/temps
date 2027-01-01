@@ -4,7 +4,8 @@
 //! Container exec and terminal handlers.
 //!
 //! Provides one-shot exec (POST) and persistent terminal (WebSocket) access
-//! to running containers. Both require the `ContainersExec` permission and
+//! to running containers. Both require the `ContainersExec` permission, from
+//! the instance role or API key and from the caller's role on the project, and
 //! the project must have `container_exec_enabled` set to true. A host policy
 //! file that denies `container_exec` refuses both (ADR-135). Both are recorded
 //! in the audit log, refused requests included, without the command.
@@ -17,7 +18,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_auth::{
+    permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
+    RequireAuth,
+};
 use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::websocket_origin::validate_websocket_origin;
@@ -77,7 +81,12 @@ async fn verify_container_exec_access(
         container_id,
     } = requested;
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
+    project_permission_guard!(
+        auth,
+        ContainersExec,
+        project_id,
+        state.project_access_checker
+    );
 
     // ADR-135: a control plane whose host policy denies `container_exec`
     // opens no session anywhere, since it relays every one. Refused before

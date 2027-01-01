@@ -1625,12 +1625,18 @@ pub async fn update_environment_settings(
     project_scope_guard!(auth, project_id);
     // Turning container exec on opens a shell in every container of the
     // environment, so changing it takes the permission that using it takes
-    // (#2463). `environments:write` alone lets a project member tune the
-    // environment, not grant themselves a shell the operator withheld. The
-    // check runs whenever the field is present, an explicit `null` included,
+    // (#2463), on the project as well: a deployer there opens no shell, so
+    // they do not decide whether others can. `environments:write` alone lets a
+    // project member tune the environment, not grant themselves a shell the
+    // operator withheld. The check runs whenever the field is present, an explicit `null` included,
     // so a caller without the permission cannot send it at all.
     if settings.container_exec_enabled.is_some() {
-        permission_guard!(auth, ContainersExec);
+        project_permission_guard!(
+            auth,
+            ContainersExec,
+            project_id,
+            state.project_access_checker
+        );
     }
     // ADR 045: `branch` is the environment-scoped twin of the project-level
     // `main_branch` field `update_project_settings_as` already gates, and
@@ -4712,6 +4718,78 @@ mod tests {
                 "the refusal names the missing permission: {body}"
             );
             assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// The setting follows the project role like the terminal it allows:
+        /// a deployer may save the environment's other settings, not this one.
+        #[tokio::test]
+        async fn only_a_project_admin_or_owner_changes_it() {
+            use temps_entities::TeamRole;
+
+            let caller = || {
+                test_api_key_context(vec![
+                    Permission::EnvironmentsWrite,
+                    Permission::ContainersExec,
+                ])
+            };
+            let with_role = |role| -> Option<Arc<dyn temps_core::ProjectAccessChecker>> {
+                Some(Arc::new(FixedProjectPermissions(Ok(Some(
+                    temps_teams::fixed_role_permissions(role),
+                )))))
+            };
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            let audit = Arc::new(RecordingAuditLogger::default());
+
+            for (enabled, role) in [(true, TeamRole::Admin), (false, TeamRole::Owner)] {
+                let (status, _, body) = put_settings(
+                    app(test_db.connection_arc(), audit.clone(), with_role(role)),
+                    project_id,
+                    env_id,
+                    serde_json::json!({ "container_exec_enabled": enabled }),
+                    Some(caller()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{role:?}: {body}");
+                assert_eq!(stored_exec_setting(&test_db, env_id).await, enabled);
+            }
+
+            audit.serialized_operations.lock().unwrap().clear();
+            let (status, headers, body) = put_settings(
+                app(
+                    test_db.connection_arc(),
+                    audit.clone(),
+                    with_role(TeamRole::Deployer),
+                ),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": true }),
+                Some(caller()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(is_problem(&headers), "403 must be Problem Details");
+            assert_eq!(body["title"], "Project Permission Denied", "{body}");
+            assert!(body.to_string().contains("containers:exec"), "{body}");
+            assert!(!stored_exec_setting(&test_db, env_id).await);
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+
+            let (status, _, body) = put_settings(
+                app(
+                    test_db.connection_arc(),
+                    audit,
+                    with_role(TeamRole::Deployer),
+                ),
+                project_id,
+                env_id,
+                serde_json::json!({ "session_recording_enabled": true }),
+                Some(caller()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
         }
 
         /// An explicit `null` is the field being sent, so it takes
