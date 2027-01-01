@@ -7,7 +7,7 @@ export const metadata = {
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-31
+> Generated on: 2027-01-01
 
 ## Installation
 
@@ -2047,6 +2047,7 @@ Manage environments and environment variables
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
 - `image-source` - The image an environment follows in a registry and redeploys when it changes
+- `ports` - Public TCP and UDP ports, for game servers and anything else that is not HTTP
 - `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
@@ -2589,6 +2590,57 @@ Scan again after a pause
 #### `environments image-source remove <environment>`
 
 Stop following the image; the environment keeps its current deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments ports`
+
+Public TCP and UDP ports, for game servers and anything else that is not HTTP
+
+**Subcommands:**
+
+- `list` (`ls`) - List the public ports of an environment and whether each is open
+- `add` - Open a public port; it takes effect at the next deployment
+- `remove` (`rm`) - Close a public port, given as its name, its id or \<public port>/\<protocol>; a port that is open closes with a new deployment
+
+#### `environments ports list <environment>` (alias: `ls`)
+
+List the public ports of an environment and whether each is open
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments ports add <environment>`
+
+Open a public port; it takes effect at the next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--container-port <port>` | Where your server listens inside the container | - | Yes |
+| `--protocol <protocol>` | One of: tcp, udp, both | - | Yes |
+| `--public-port <port>` | What clients connect to (default: the container's port when it is free, otherwise any free one) | - | No |
+| `--name <name>` | A label for the port (default: port-\<container port>) | - | No |
+| `--service <service>` | The Compose service that listens; needed when the stack has more than one | - | No |
+| `--node <node>` | The server to open it on (node id; 0 or "control-plane"), for an environment that is not tied to one yet | - | No |
+| `-y, --yes` | Accept what opening the port changes without being asked | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments ports remove <environment> <port>` (alias: `rm`)
+
+Close a public port, given as its name, its id or \<public port>/\<protocol>; a port that is open closes with a new deployment
 
 **Options:**
 
@@ -8995,6 +9047,7 @@ Worker nodes and workload placement
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
 - `host-policy` - Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
+- `public-ports` - TCP and UDP ports that projects can open on each server
 - `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
@@ -9265,6 +9318,38 @@ Show what each machine's host policy file refuses whatever the API is asked. Rea
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes public-ports`
+
+TCP and UDP ports that projects can open on each server
+
+**Subcommands:**
+
+- `list` (`ls`) - Show each server's ports, whether it opens any, and who uses them
+- `set` - Choose the ports projects can open on a server (node id; 0 or "control-plane"). What is left out keeps its value
+
+#### `nodes public-ports list` (alias: `ls`)
+
+Show each server's ports, whether it opens any, and who uses them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `nodes public-ports set <node>`
+
+Choose the ports projects can open on a server (node id; 0 or "control-plane"). What is left out keeps its value
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--ports <ranges>` | Ports and ranges, e.g. 20000-29999,25565; "none" gives out no ports | - | No |
+| `--public-address <address>` | What clients connect to: an IP address or a hostname; "auto" for the address ports are opened on | - | No |
+| `--publish-address <address>` | The IPv4 address of the server to open ports on; "auto" for its default one | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `nodes list` (alias: `ls`)

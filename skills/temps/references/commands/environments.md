@@ -22,6 +22,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`environments recording`](#environments-recording)
 - [`environments outbound`](#environments-outbound)
 - [`environments image-source`](#environments-image-source)
+- [`environments ports`](#environments-ports)
 - [`environments credential-delivery`](#environments-credential-delivery)
 - [`environments crons`](#environments-crons)
 - [`environments reachability`](#environments-reachability)
@@ -53,6 +54,7 @@ Manage environments and environment variables
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
 - `image-source` - The image an environment follows in a registry and redeploys when it changes
+- `ports` - Public TCP and UDP ports, for game servers and anything else that is not HTTP
 - `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
@@ -671,6 +673,65 @@ Stop following the image; the environment keeps its current deployment
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `environments image-source remove <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments ports`
+
+Public TCP and UDP ports, for game servers and anything else that is not HTTP
+
+**Subcommands:**
+
+- `list` (`ls`) - List the public ports of an environment and whether each is open
+- `add` - Open a public port; it takes effect at the next deployment
+- `remove` (`rm`) - Close a public port, given as its name, its id or <public port>/<protocol>; a port that is open closes with a new deployment
+
+#### `environments ports list` (alias: `ls`)
+
+List the public ports of an environment and whether each is open
+
+**Usage:** `environments ports list <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments ports add`
+
+Open a public port; it takes effect at the next deployment
+
+**Usage:** `environments ports add <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--container-port <port>` | Where your server listens inside the container | - | Yes |
+| `--protocol <protocol>` | One of: tcp, udp, both | - | Yes |
+| `--public-port <port>` | What clients connect to (default: the container's port when it is free, otherwise any free one) | - | No |
+| `--name <name>` | A label for the port (default: port-<container port>) | - | No |
+| `--service <service>` | The Compose service that listens; needed when the stack has more than one | - | No |
+| `--node <node>` | The server to open it on (node id; 0 or "control-plane"), for an environment that is not tied to one yet | - | No |
+| `-y, --yes` | Accept what opening the port changes without being asked | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments ports remove` (alias: `rm`)
+
+Close a public port, given as its name, its id or <public port>/<protocol>; a port that is open closes with a new deployment
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `environments ports remove <environment> <port> [options]`
 
 **Options:**
 
