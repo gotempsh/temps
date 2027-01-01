@@ -668,6 +668,7 @@
     "aistudio.google.com": "Where a built-in price was read",
     "api-dashboard.search.brave.com": "Link to the page where a credential is created or described",
     "api.slack.com": "Link to the page where a credential is created or described",
+    "api.stripe.com": "Recognised in the reports browsers send, to leave card details out of tags",
     "api.together.ai": "Link to the page where a credential is created or described",
     "app.asana.com": "Link to the page where a credential is created or described",
     "app.circleci.com": "Link to the page where a credential is created or described",
