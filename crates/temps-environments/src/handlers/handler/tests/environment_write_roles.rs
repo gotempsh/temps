@@ -5,6 +5,7 @@ use super::dismiss_secret_suggestion_route::{
     app, insert_project, is_problem, test_database, untouchable_db,
 };
 use super::*;
+use crate::handlers::domain_changes::require_domain_role;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use sea_orm::{EntityTrait, PaginatorTrait};
@@ -63,79 +64,83 @@ fn role_checker(role: Option<TeamRole>) -> Option<Arc<dyn temps_core::ProjectAcc
     Some(checker(Ok(role.map(temps_teams::fixed_role_permissions))))
 }
 
-/// Each route, a body it accepts, and the permission it takes.
-fn routes() -> Vec<(&'static str, &'static str, serde_json::Value, &'static str)> {
+/// A route that changes something, and what the project role must include.
+struct Write {
+    method: &'static str,
+    path: &'static str,
+    body: serde_json::Value,
+    permission: &'static str,
+    /// What a deployer lacks for it, if anything.
+    deployer_lacks: Option<&'static str>,
+}
+
+fn writes() -> Vec<Write> {
+    let write = |method, path, body, permission, deployer_lacks| Write {
+        method,
+        path,
+        body,
+        permission,
+        deployer_lacks,
+    };
+    let (creates, changes, deletes) = (
+        "environments:create",
+        "environments:write",
+        "environments:delete",
+    );
+    let domains = Some("domains:write");
+    let new_environment = json!({ "name": "staging", "branch": "develop" });
+    let domain = json!({ "domain": "a.example.test", "is_primary": false });
+    let subdomain = json!({ "subdomain": "shop" });
+    let secret = json!({ "key": "API_TOKEN", "value": "x" });
+    let none = || json!({});
     vec![
-        (
-            "POST",
-            "environments/7/domains",
-            json!({ "domain": "a.example.test", "is_primary": false }),
-            "environments:write",
-        ),
-        (
+        write("POST", "environments", new_environment, creates, None),
+        write("DELETE", "environments/7", none(), deletes, Some(deletes)),
+        write("POST", "environments/7/domains", domain, changes, domains),
+        write(
             "DELETE",
             "environments/7/domains/9",
-            json!({}),
-            "environments:delete",
+            none(),
+            deletes,
+            Some(deletes),
         ),
-        (
+        write(
             "PATCH",
             "environments/7/subdomain",
-            json!({ "subdomain": "shop" }),
-            "environments:write",
+            subdomain,
+            changes,
+            domains,
         ),
-        (
-            "POST",
-            "environments/7/wake",
-            json!({}),
-            "environments:write",
-        ),
-        (
-            "POST",
-            "environments/7/sleep",
-            json!({}),
-            "environments:write",
-        ),
-        ("DELETE", "environments/7", json!({}), "environments:delete"),
-        (
-            "POST",
-            "secrets",
-            json!({ "key": "API_TOKEN", "value": "x" }),
-            "environments:create",
-        ),
-        (
-            "PUT",
-            "secrets/5",
-            json!({ "value": "y" }),
-            "environments:write",
-        ),
-        ("DELETE", "secrets/5", json!({}), "environments:delete"),
+        write("POST", "environments/7/wake", none(), changes, None),
+        write("POST", "environments/7/sleep", none(), changes, None),
+        write("POST", "secrets", secret, creates, None),
+        write("PUT", "secrets/5", json!({ "value": "y" }), changes, None),
+        write("DELETE", "secrets/5", none(), deletes, Some(deletes)),
     ]
 }
 
-/// A viewer changes nothing, a deployer creates and changes, and deleting
-/// takes an admin. The refusal comes before the database is read: it has no
-/// answer prepared, so a request that gets past the guard ends in an error of
-/// another kind.
+/// A viewer changes nothing. A deployer creates and changes, but deleting and
+/// changing public hostnames take an admin. The refusal comes before the
+/// database is read: it has no answer prepared, so a request that gets past
+/// the guards ends in an error of another kind.
 #[tokio::test]
 async fn changing_an_environment_takes_a_project_role_that_includes_it() {
-    for (method, path, body, permission) in routes() {
-        let deletes = permission == "environments:delete";
-        for (role, allowed) in [
-            (Some(TeamRole::Viewer), false),
-            (Some(TeamRole::Deployer), !deletes),
-            (Some(TeamRole::Admin), true),
-            (Some(TeamRole::Owner), true),
+    for write in writes() {
+        for (role, lacks) in [
+            (Some(TeamRole::Viewer), Some(write.permission)),
+            (Some(TeamRole::Deployer), write.deployer_lacks),
+            (Some(TeamRole::Admin), None),
+            (Some(TeamRole::Owner), None),
             // Shared with no team: the account or key alone decides.
-            (None, true),
+            (None, None),
         ] {
-            let case = format!("{method} {path} as {role:?}");
+            let case = format!("{} {} as {role:?}", write.method, write.path);
             let audit = Arc::new(RecordingAuditLogger::default());
             let (status, headers, answer) = send(
                 app(untouchable_db(), audit.clone(), role_checker(role)),
-                method,
-                &format!("/projects/3/{path}"),
-                body.clone(),
+                write.method,
+                &format!("/projects/3/{}", write.path),
+                write.body.clone(),
                 caller(),
             )
             .await;
@@ -143,39 +148,54 @@ async fn changing_an_environment_takes_a_project_role_that_includes_it() {
                 audit.serialized_operations.lock().unwrap().is_empty(),
                 "{case}"
             );
-            if allowed {
+            let Some(lacks) = lacks else {
                 assert_eq!(
                     status,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "{case}: {answer}"
                 );
+                assert_ne!(answer["title"], "Project Permission Check Failed", "{case}");
                 continue;
-            }
+            };
             assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {answer}");
             assert!(is_problem(&headers), "{case}");
             assert_eq!(answer["title"], "Project Permission Denied", "{case}");
-            assert!(answer.to_string().contains(permission), "{case}: {answer}");
+            assert_eq!(answer["required_permission"], lacks, "{case}: {answer}");
         }
     }
+}
+
+/// The hostname check narrows a member's role. It does not stop an instance
+/// administrator, and a role that cannot be read stops everyone else.
+#[tokio::test]
+async fn changing_a_hostname_reads_the_role_of_whoever_it_restricts() {
+    let viewer = role_checker(Some(TeamRole::Viewer));
+    let admin = test_auth_context(temps_auth::Role::Admin);
+    require_domain_role(viewer.as_ref(), &admin, 3)
+        .await
+        .expect("an instance administrator is not restricted by a project role");
+
+    let unreadable = Some(checker(Err(())));
+    let problem = require_domain_role(unreadable.as_ref(), &caller(), 3)
+        .await
+        .expect_err("a role that cannot be read allows nothing");
+    assert_eq!(
+        problem.into_response().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }
 
 /// Without credentials, no route gets as far as the database.
 #[tokio::test]
 async fn changing_an_environment_takes_credentials() {
-    let create = (
-        "POST",
-        "environments",
-        json!({ "name": "staging", "branch": "develop" }),
-        "environments:create",
-    );
-    for (method, path, body, _) in routes().into_iter().chain([create]) {
-        let case = format!("{method} {path}");
+    for write in writes() {
+        let case = format!("{} {}", write.method, write.path);
         let audit = Arc::new(RecordingAuditLogger::default());
         let (status, _, answer) = send(
             app(untouchable_db(), audit.clone(), None),
-            method,
-            &format!("/projects/3/{path}"),
-            body,
+            write.method,
+            &format!("/projects/3/{}", write.path),
+            write.body,
             None,
         )
         .await;
@@ -223,6 +243,18 @@ async fn a_new_environment_and_its_domain_changes_are_audit_logged() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{domain}");
+
+    // Asking again changes nothing, so it is nobody's change.
+    let (status, _, repeated) = send(
+        app.clone(),
+        "POST",
+        &domains,
+        json!({ "domain": "staging.example.test", "is_primary": false }),
+        caller(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{repeated}");
+    assert_eq!(repeated["id"], domain["id"]);
 
     let (status, _, body) = send(
         app,
@@ -291,4 +323,51 @@ async fn an_environment_is_created_even_if_its_audit_entry_fails() {
         .await
         .unwrap();
     assert_eq!(stored, 1);
+}
+
+/// An audit log that is slow to answer: it reports that it was called, and
+/// records once released.
+#[derive(Default)]
+struct SlowAuditLogger {
+    called: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    recorded: tokio::sync::Notify,
+}
+
+#[temps_core::async_trait::async_trait]
+impl AuditLogger for SlowAuditLogger {
+    async fn create_audit_log(&self, _: &dyn AuditOperation) -> temps_core::AuditResult<()> {
+        self.called.notify_one();
+        self.release.notified().await;
+        self.recorded.notify_one();
+        Ok(())
+    }
+}
+
+/// The environment is saved before it is logged, so a client that leaves in
+/// between must not take the log entry with it.
+#[tokio::test]
+async fn a_change_is_audit_logged_after_its_client_disconnects() {
+    let Some(test_db) = test_database().await else {
+        return;
+    };
+    let project_id = insert_project(&test_db).await;
+    let audit = Arc::new(SlowAuditLogger::default());
+    let uri = format!("/projects/{project_id}/environments");
+    let mut request = Box::pin(send(
+        app(test_db.connection_arc(), audit.clone(), None),
+        "POST",
+        &uri,
+        json!({ "name": "staging", "branch": "develop" }),
+        caller(),
+    ));
+    tokio::select! {
+        (status, _, body) = &mut request => panic!("answered before it was logged: {status} {body}"),
+        _ = audit.called.notified() => {}
+    }
+    drop(request);
+    audit.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), audit.recorded.notified())
+        .await
+        .expect("the change must still be logged");
 }

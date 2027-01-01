@@ -455,6 +455,14 @@ fn hostname_is_inside_zone(host: &str, zone: &str) -> bool {
     host == zone || host.ends_with(&format!(".{zone}"))
 }
 
+/// The hostname an add request asked for, and whether that request attached it
+/// or found it already there.
+#[derive(Debug)]
+pub struct AttachedDomain {
+    pub domain: environment_domains::Model,
+    pub newly_attached: bool,
+}
+
 #[derive(Clone)]
 pub struct EnvironmentService {
     db: Arc<temps_database::DbConnection>,
@@ -1933,7 +1941,7 @@ impl EnvironmentService {
         project_id_p: i32,
         env_id: i32,
         domain: String,
-    ) -> Result<environment_domains::Model, EnvironmentError> {
+    ) -> Result<AttachedDomain, EnvironmentError> {
         let environment = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id_p))
             .filter(environments::Column::Id.eq(env_id))
@@ -2001,7 +2009,10 @@ impl EnvironmentService {
                      hosts; it cannot also be added as the environment's own domain"
                 )));
             }
-            return Ok(existing);
+            return Ok(AttachedDomain {
+                domain: existing,
+                newly_attached: false,
+            });
         }
 
         let new_domain = environment_domains::ActiveModel {
@@ -2037,7 +2048,10 @@ impl EnvironmentService {
         match inserted {
             Ok(domain) => {
                 txn.commit().await?;
-                Ok(domain)
+                Ok(AttachedDomain {
+                    domain,
+                    newly_attached: true,
+                })
             }
             Err(e) => {
                 let _ = txn.rollback().await;
@@ -2066,11 +2080,13 @@ impl EnvironmentService {
                 .await?;
 
             if let Some(domain) = domain_to_delete {
-                environment_domains::Entity::delete_by_id(domain_id)
+                let deleted = environment_domains::Entity::delete_by_id(domain_id)
                     .exec(self.db.as_ref())
                     .await?;
-
-                return Ok(domain);
+                // Nothing left to delete: another request removed it first.
+                if deleted.rows_affected > 0 {
+                    return Ok(domain);
+                }
             }
         }
 
