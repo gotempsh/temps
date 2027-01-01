@@ -30,73 +30,8 @@ use crate::types::*;
 /// How long a stream whose caller disconnected is read for its token counts.
 const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Attempts at writing a reply's usage row, and the wait before the first
-/// retry (doubled for each next one). A short outage of the database is
-/// ridden out; a longer one is logged and its spend kept in the ledger.
-const USAGE_WRITE_ATTEMPTS: u32 = 4;
-const USAGE_WRITE_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
-
+pub(crate) use crate::services::usage_recording::record_usage;
 pub(crate) use crate::services::usage_replay::UsageEntry;
-use crate::services::usage_replay::UsageRecord;
-
-/// Write a reply's usage row and settle its budget hold at what it cost.
-///
-/// The reply is already paid for, so its spend must count even when the row
-/// cannot be written: the write is retried with backoff, and if every attempt
-/// fails the row is kept and written once the database is back (see
-/// [`crate::services::usage_replay`]). Until then its cost counts against the
-/// project's budget and the project's paid requests are refused, so the
-/// project cannot spend past its budget while its rows are missing.
-pub(crate) async fn record_usage(
-    usage_service: &UsageService,
-    reservation: Option<BudgetReservation>,
-    entry: UsageEntry,
-) {
-    let record = UsageRecord::now(entry);
-    let retry = temps_core::retry::RetryConfig::new(USAGE_WRITE_ATTEMPTS)
-        .with_base_delay(USAGE_WRITE_FIRST_RETRY)
-        .with_max_delay(USAGE_WRITE_FIRST_RETRY * 8);
-    let attempts = std::sync::atomic::AtomicU32::new(0);
-    let written = retry
-        .retry(|| {
-            // An attempt that failed may still have committed the row.
-            let retried = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
-            usage_service.write_record(&record, retried)
-        })
-        .await;
-    match written {
-        Ok(cost) => settle(reservation, cost),
-        Err(write_error) => {
-            let entry = &record.entry;
-            let cost = usage_service
-                .request_cost_microcents(
-                    &entry.provider,
-                    &entry.model,
-                    entry.input_tokens,
-                    entry.output_tokens,
-                    entry.cache,
-                )
-                .await;
-            error!(
-                project_id = ?entry.ai_context.project_id,
-                token_id = ?entry.ai_context.token_id,
-                user_id = ?entry.user_id,
-                request_id = ?entry.ai_context.request_id,
-                provider = entry.provider,
-                model = entry.model,
-                input_tokens = entry.input_tokens,
-                output_tokens = entry.output_tokens,
-                cost_microcents = cost,
-                attempts = USAGE_WRITE_ATTEMPTS,
-                error = %write_error,
-                "Could not record AI usage; keeping it to write once the database is back, \
-                 and pausing the project's paid requests until then"
-            );
-            let spend = reservation.map(|reservation| reservation.keep_unrecorded(cost));
-            usage_service.keep_unwritten(record, cost, spend);
-        }
-    }
-}
 
 /// Extract BYOK overrides from request headers.
 pub(crate) fn extract_byok(headers: &HeaderMap) -> ByokOverride {
@@ -771,13 +706,6 @@ pub(crate) fn log_failed_request(
     });
 }
 
-/// Record what a request cost against the budget held for it.
-pub(crate) fn settle(reservation: Option<BudgetReservation>, cost_microcents: i64) {
-    if let Some(reservation) = reservation {
-        reservation.settle(cost_microcents);
-    }
-}
-
 /// Refuse a deployment-token request that is over its project's rate limit or
 /// monthly budget. Human callers (sessions, API keys) are not limited here.
 ///
@@ -1440,10 +1368,11 @@ mod tests {
                 // looks for a row an attempt may have written, then the price
                 // of the cost kept unrecorded. Then a first replay fails.
                 .append_query_errors((0..7).map(|_| failing()))
-                // The database is back: no row was written, so it is priced
-                // and written.
+                // The database is back: no row was written, so it is priced,
+                // locked and written.
                 .append_query_results([Vec::<temps_entities::ai_usage_logs::Model>::new()])
                 .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_results([vec![write_lock(true)]])
                 .append_query_results([vec![usage_row(0)]])
                 .into_connection(),
         );
@@ -1483,16 +1412,22 @@ mod tests {
         assert!(ledger.reserve(7, 1_000_000_000, 10).is_ok());
     }
 
+    /// What taking the lock on a usage row's write id answers.
+    fn write_lock(held: bool) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        [("held", held.into())].into()
+    }
+
     #[tokio::test]
     async fn a_usage_write_that_succeeds_on_a_retry_settles_normally() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 // Price lookup, then a failed insert. The retry finds no row,
-                // so it prices the request and writes it.
+                // so it prices the request, locks the row and writes it.
                 .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
                 .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
                 .append_query_results([Vec::<temps_entities::ai_usage_logs::Model>::new()])
                 .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_results([vec![write_lock(true)]])
                 .append_query_results([vec![usage_row(0)]])
                 .into_connection(),
         );
@@ -2659,7 +2594,8 @@ mod tests {
                 assert_eq!(inserts.len(), 1, "exactly one usage insert");
                 let statement = inserts[0];
                 assert!(statement.sql.starts_with("INSERT INTO \"ai_usage_logs\""));
-                let values = &statement.values.as_ref().expect("insert bindings").0;
+                // After the write id and time the insert is conditional on.
+                let values = &statement.values.as_ref().expect("insert bindings").0[2..];
                 assert_eq!(values[4], sea_orm::Value::BigInt(Some(74122)));
                 assert_eq!(values[5], sea_orm::Value::BigInt(Some(32989)));
                 // Cache read and write follow the token counts.

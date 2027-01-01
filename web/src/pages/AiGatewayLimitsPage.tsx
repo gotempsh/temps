@@ -13,6 +13,7 @@ import {
 import type {
   LimitSettingsBody,
   ProjectLimitOverride,
+  UnwrittenUsageStatus,
 } from '@/api/client/types.gen'
 import { AiLimitDialog } from '@/components/ai/AiLimitDialog'
 import {
@@ -25,6 +26,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -63,16 +65,19 @@ import {
   limitsToFormValues,
   monthStartIso,
   pageAfterRemoval,
+  unwrittenUsageLines,
 } from '@/lib/ai-gateway-limits'
 import { extractProblemDetails } from '@/utils/errorHandling'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Gauge, Pencil, Plus, RotateCcw } from 'lucide-react'
+import { Gauge, Pencil, Plus, RotateCcw, TriangleAlert } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 
 const OVERRIDES_PAGE_SIZE = 20
 const PROJECT_PICKER_SIZE = 100
 const SPEND_ROWS = 50
+/** Waiting usage is written, and its spend corrected, while the page is open. */
+const USAGE_REFRESH_MS = 30_000
 
 const EMPTY_LIMITS: LimitFormValues = {
   requestsPerMinute: '',
@@ -112,6 +117,23 @@ function BudgetUsage({
   )
 }
 
+/** Finished requests whose usage the database has not stored, if any. */
+function UnwrittenUsageNotice({ usage }: { usage: UnwrittenUsageStatus }) {
+  const lines = unwrittenUsageLines(usage)
+  if (lines.length === 0) return null
+  return (
+    <Alert variant="warning">
+      <TriangleAlert className="size-4" />
+      <AlertTitle>Some AI usage is not recorded</AlertTitle>
+      <AlertDescription className="space-y-1">
+        {lines.map((line) => (
+          <p key={line}>{line}</p>
+        ))}
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 function mutationMessage(error: unknown, fallback: string): string {
   const problem = extractProblemDetails(error)
   return problem?.detail ?? problem?.title ?? fallback
@@ -142,6 +164,7 @@ export function AiGatewayLimitsPage() {
       return data
     },
     placeholderData: (previous) => previous,
+    refetchInterval: USAGE_REFRESH_MS,
   })
 
   // The picker only knows the overrides on the current page, so the chosen
@@ -188,6 +211,7 @@ export function AiGatewayLimitsPage() {
       })
       return data
     },
+    refetchInterval: USAGE_REFRESH_MS,
   })
 
   const projectNames = useMemo(() => {
@@ -311,6 +335,10 @@ export function AiGatewayLimitsPage() {
         />
       ) : (
         <>
+          {/* Missing from a server older than this console, after a rollback. */}
+          {data?.unwritten_usage && (
+            <UnwrittenUsageNotice usage={data.unwritten_usage} />
+          )}
           <Card>
             <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
               <div>

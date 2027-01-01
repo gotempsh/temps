@@ -17,8 +17,9 @@ use utoipa::OpenApi as OpenApiTrait;
 use crate::{
     handlers::{self, create_ai_gateway_app_state, AiGatewayAppState},
     services::{
-        CodingAgentService, GatewayService, ModelCatalogService, ProviderKeyService,
-        ProviderModelService, ProviderPreferenceService, StructuredOutputService, UsageService,
+        budget_reservation::SpendLedger, CodingAgentService, GatewayService, ModelCatalogService,
+        ProviderKeyService, ProviderModelService, ProviderPreferenceService,
+        StructuredOutputService, UsageService,
     },
 };
 
@@ -441,6 +442,26 @@ async fn bootstrap_provider_models(
     }
 }
 
+/// The usage service. Rows the database refuses are kept in a journal under
+/// the data directory until they are written, across restarts, and what they
+/// cost counts in `spend_ledger`, which the limits service checks budgets
+/// against.
+fn usage_service(
+    context: &ServiceRegistrationContext,
+    db: &Arc<sea_orm::DatabaseConnection>,
+    spend_ledger: &Arc<SpendLedger>,
+) -> Arc<UsageService> {
+    let journal = context
+        .require_service::<temps_config::ConfigService>()
+        .get_data_subdir("ai-gateway")
+        .join("unwritten-usage.jsonl");
+    Arc::new(
+        UsageService::new(db.clone())
+            .with_unwritten_usage_journal(journal)
+            .with_spend_ledger(spend_ledger.clone()),
+    )
+}
+
 impl TempsPlugin for AiGatewayPlugin {
     fn name(&self) -> &'static str {
         "ai_gateway"
@@ -506,15 +527,8 @@ impl TempsPlugin for AiGatewayPlugin {
             // gateway handler, so it needs the usage service to record tokens
             // for them; otherwise assistant traffic would be invisible in
             // AI Gateway usage and spend views.
-            // Usage rows the database refuses are kept in a journal under the
-            // data directory until they are written, across restarts.
-            let unwritten_usage_journal = context
-                .require_service::<temps_config::ConfigService>()
-                .get_data_subdir("ai-gateway")
-                .join("unwritten-usage.jsonl");
-            let usage_service = Arc::new(
-                UsageService::new(db.clone()).with_unwritten_usage_journal(unwritten_usage_journal),
-            );
+            let spend_ledger = Arc::new(SpendLedger::default());
+            let usage_service = usage_service(context, &db, &spend_ledger);
             context.register_service(usage_service.clone());
             let gateway_ai_service = Arc::new(
                 crate::services::GatewayAiService::new(gateway_service.clone(), db.clone())
@@ -732,6 +746,7 @@ impl TempsPlugin for AiGatewayPlugin {
                 model_catalog_service,
                 coding_agent_service,
                 usage_service,
+                spend_ledger,
                 audit_service,
                 telemetry,
                 structured_output_service,

@@ -307,7 +307,13 @@ pub struct AiLimitsService {
 }
 
 impl AiLimitsService {
-    pub fn new(db: Arc<DatabaseConnection>, usage_service: Arc<UsageService>) -> Self {
+    /// `ledger` is the one `usage_service` counts requests in whose rows it
+    /// could not write ([`UsageService::with_spend_ledger`]), held for or not.
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        usage_service: Arc<UsageService>,
+        ledger: Arc<SpendLedger>,
+    ) -> Self {
         Self {
             db,
             usage_service,
@@ -320,9 +326,17 @@ impl AiLimitsService {
                 .max_capacity(MAX_TRACKED_PROJECTS)
                 .time_to_live(SPEND_CACHE_TTL)
                 .build(),
-            ledger: Arc::new(SpendLedger::default()),
+            ledger,
             started: std::time::Instant::now(),
         }
+    }
+
+    /// A service over `db` with a usage service and a ledger of its own.
+    #[cfg(test)]
+    pub(crate) fn over(db: Arc<DatabaseConnection>) -> Self {
+        let usage_service = Arc::new(UsageService::new(db.clone()));
+        let ledger = usage_service.spend_ledger();
+        Self::new(db, usage_service, ledger)
     }
 
     /// Admit or refuse one gateway request from `project_id`'s deployment
@@ -553,6 +567,11 @@ impl AiLimitsService {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn ledger(&self) -> Arc<SpendLedger> {
+        self.ledger.clone()
+    }
+
     /// A project's `(recorded, reserved, settled)` spend in the ledger.
     #[cfg(test)]
     pub(crate) fn ledger_spend(&self, project_id: i32) -> (i64, i64, i64) {
@@ -647,7 +666,7 @@ impl AiLimitsService {
     /// refused them, holding their cost against each project's budget again,
     /// and start writing them. Called once at startup; returns how many.
     pub fn resume_unwritten_usage(&self) -> usize {
-        self.usage_service.resume_unwritten(&self.ledger)
+        self.usage_service.resume_unwritten()
     }
 
     /// What the limits view reports as spent this month: the usage rows,
@@ -810,7 +829,7 @@ mod tests {
 
     fn service_with(db: DatabaseConnection) -> AiLimitsService {
         let db = Arc::new(db);
-        AiLimitsService::new(db.clone(), Arc::new(UsageService::new(db)))
+        AiLimitsService::over(db)
     }
 
     async fn no_cost() -> i64 {
@@ -1431,7 +1450,7 @@ mod tests {
                 .append_query_results([vec![config_row("project:7", Some(60), None)]])
                 .into_connection(),
         );
-        let service = AiLimitsService::new(db.clone(), Arc::new(UsageService::new(db.clone())));
+        let service = AiLimitsService::over(db.clone());
 
         let (overrides, total) = service.list_project_overrides(1, 20).await.unwrap();
         assert_eq!(total, 1);
@@ -1478,7 +1497,7 @@ mod tests {
                 .append_query_results([vec![sum]])
                 .into_connection(),
         );
-        let service = AiLimitsService::new(db.clone(), Arc::new(UsageService::new(db.clone())));
+        let service = AiLimitsService::over(db.clone());
         let (a, b, c) = tokio::join!(
             service.month_spend(5),
             service.month_spend(5),
