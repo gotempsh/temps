@@ -39,13 +39,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { openSettingsSection } from '@/hooks/useOpenSectionFromHash'
 import { problemDetail } from '@/lib/api-problem'
-import { httpStatusOf } from '@/lib/http-error-status'
 import {
   addPortBody,
   addPortSchema,
   defaultPortName,
   formatPortRanges,
+  PORT_TAKEN_PROBLEM,
   portInPool,
   type AddPortValues,
   type PortServer,
@@ -134,19 +135,30 @@ function AddPublicPortForm({
   // Read while rendering: react-hook-form only tracks what a render reads.
   const { dirtyFields, errors, isSubmitted, isSubmitting } = form.formState
 
+  /** The container's own port is offered where the server gives it out. */
+  const suggestPublicPort = (port: number, on: PortServer | undefined) => {
+    if (dirtyFields.publicPort) return
+    form.setValue(
+      'publicPort',
+      on && portInPool(port, on.pool) ? port : Number.NaN,
+      { shouldValidate: isSubmitted }
+    )
+  }
+
+  const setServer = (nodeId: number) => {
+    form.setValue('serverId', nodeId, { shouldDirty: true })
+    suggestPublicPort(
+      form.getValues('containerPort'),
+      servers.find((s) => s.nodeId === nodeId)
+    )
+  }
+
   /** Fill what follows from the container port, unless it was typed. */
   const setContainerPort = (port: number | undefined) => {
     form.setValue('containerPort', port ?? Number.NaN, {
       shouldValidate: isSubmitted,
     })
-    if (!dirtyFields.publicPort) {
-      form.setValue(
-        'publicPort',
-        port !== undefined && server && portInPool(port, server.pool)
-          ? port
-          : Number.NaN
-      )
-    }
+    suggestPublicPort(port ?? Number.NaN, server)
     if (!dirtyFields.name) {
       form.setValue('name', defaultPortName(data.ports, port))
     }
@@ -162,7 +174,9 @@ function AddPublicPortForm({
       await onAdd(addPortBody(values, data))
     } catch (error) {
       const detail = problemDetail(error, 'The server refused the port.')
-      if (httpStatusOf(error) === 409) {
+      // Another refusal, such as a server with no free port left, is not
+      // solved by leaving the port to Temps.
+      if ((error as { type?: unknown })?.type === PORT_TAKEN_PROBLEM) {
         form.setError('publicPort', {
           message: `${detail}${/[.!?]$/.test(detail) ? '' : '.'} Leave it empty to get a free port.`,
         })
@@ -184,7 +198,7 @@ function AddPublicPortForm({
                 <FormLabel>Server</FormLabel>
                 <Select
                   value={String(field.value)}
-                  onValueChange={(value) => field.onChange(Number(value))}
+                  onValueChange={(value) => setServer(Number(value))}
                 >
                   <FormControl>
                     <SelectTrigger>
@@ -372,6 +386,13 @@ function AddPublicPortForm({
           data={data}
           server={server}
           losesData={losesData && server?.nodeId !== 0}
+          onShowStopTimeout={() => {
+            onClose()
+            // The page does not scroll until the dialog has let go of it.
+            requestAnimationFrame(() =>
+              openSettingsSection('setting-environment-stop-timeout')
+            )
+          }}
         />
 
         {needsAcknowledgement ? (
@@ -438,10 +459,12 @@ function Consequences({
   data,
   server,
   losesData,
+  onShowStopTimeout,
 }: {
   data: PublicPortsResponse
   server: PortServer | undefined
   losesData: boolean
+  onShowStopTimeout: () => void
 }): ReactNode {
   // All of it already holds once the environment has a port.
   if (data.ports.length > 0) return null
@@ -454,9 +477,9 @@ function Consequences({
       <Callout tone="warning" title="Deployments will have downtime">
         Each deployment stops the running container before starting the new one.
         It gets {data.stop_timeout_seconds} seconds to save and exit (
-        <a href="#setting-environment-stop-timeout" className="underline">
+        <button type="button" className="underline" onClick={onShowStopTimeout}>
           stop timeout
-        </a>
+        </button>
         ). Back up saved data before an upgrade: rolling back does not undo
         changes to it.
       </Callout>

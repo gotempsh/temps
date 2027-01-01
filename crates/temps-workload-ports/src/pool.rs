@@ -138,13 +138,24 @@ pub fn holds(ranges: &[PoolRange], port: u16) -> bool {
 /// the pool has it free, since many clients assume the protocol's default,
 /// otherwise the lowest free one.
 pub fn first_free(ranges: &[PoolRange], taken: &BTreeSet<u16>, preferred: u16) -> Option<u16> {
-    if holds(ranges, preferred) && !taken.contains(&preferred) {
-        return Some(preferred);
-    }
-    ranges
-        .iter()
-        .flat_map(|range| range.start..=range.end)
-        .find(|port| !taken.contains(port))
+    free(ranges, taken, preferred).next()
+}
+
+/// Every free port, the best one to give first: see [`first_free`].
+pub fn free<'a>(
+    ranges: &'a [PoolRange],
+    taken: &'a BTreeSet<u16>,
+    preferred: u16,
+) -> impl Iterator<Item = u16> + 'a {
+    std::iter::once(preferred)
+        .filter(|port| holds(ranges, *port))
+        .chain(
+            ranges
+                .iter()
+                .flat_map(|range| range.start..=range.end)
+                .filter(move |port| *port != preferred),
+        )
+        .filter(|port| !taken.contains(port))
 }
 
 /// `1000-2000, 25565`, for messages.
@@ -211,6 +222,8 @@ pub fn parse_public_address(raw: &str) -> Result<String, PoolRefused> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
+    // `play.example.com.` is the same name, spelled in full.
+    let address = address.strip_suffix('.').unwrap_or(address);
     // All digits and dots is a mistyped IP address, not a name.
     let numeric = address.chars().all(|c| c.is_ascii_digit() || c == '.');
     if numeric || address.len() > 253 || !address.split('.').all(label) {
@@ -366,6 +379,10 @@ mod tests {
             "play.example.com"
         );
         assert_eq!(parse_public_address("203.0.113.7").unwrap(), "203.0.113.7");
+        assert_eq!(
+            parse_public_address("play.example.com.").unwrap(),
+            "play.example.com"
+        );
         for refused in [
             "",
             "0.0.0.0",
@@ -374,6 +391,9 @@ mod tests {
             "https://play.example.com",
             "play.example.com:7777",
             "play example.com",
+            ".",
+            "play.example.com..",
+            "203.0.113.7.",
             "-play.example.com",
         ] {
             assert!(parse_public_address(refused).is_err(), "{refused}");

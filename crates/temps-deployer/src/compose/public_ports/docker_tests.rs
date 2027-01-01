@@ -115,6 +115,8 @@ impl Drop for Stack {
 /// is asked to stop.
 fn game(version: &str, on_stop: &str) -> String {
     let script = game_script(version, on_stop).join("\n        ");
+    // What the author publishes has to answer before the stack is ready.
+    let script = format!("nc -ll -p 9000 -e echo web &\n        {script}");
     format!(
         "services:
   game:

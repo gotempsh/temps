@@ -1797,6 +1797,58 @@ async fn a_port_probe_on_a_portless_worker_is_refused_and_stays_tracked() {
     assert_tracked_and_removable(&job, &context, &deployer).await;
 }
 
+/// A game server with no HTTP port: its only TCP port is a public one
+/// (ADR-142), on the address of the server it runs on.
+#[tokio::test]
+async fn a_tcp_probe_knocks_on_a_port_that_is_only_public() {
+    let health = HealthCheckConfig {
+        probe_type: Some("tcp".to_string()),
+        ..Default::default()
+    };
+    let job = builder()
+        .configured_port(None)
+        .build(Arc::new(ScriptedDeployer::default()));
+    let job = job.unwrap();
+    let context = context_writing_to(&Arc::default());
+    let deployer: Arc<dyn ContainerDeployer> = Arc::new(ScriptedDeployer::inspecting([state(
+        DeployerContainerStatus::Running,
+    )]));
+    let assignment = remote_on("10.0.0.9");
+    let replica = |host_port| CreatedReplica {
+        context: &context,
+        deployer: &deployer,
+        assignment: &assignment,
+        result: DeployResult {
+            container_id: CONTAINER_ID.to_string(),
+            container_name: "web".to_string(),
+            container_port: 0,
+            host_port: 0,
+            status: DeployerContainerStatus::Running,
+            docker_socket_mounted: false,
+        },
+        container_port: None,
+        public_tcp: Some(PortMapping {
+            host_port,
+            container_port: 25565,
+            protocol: Protocol::Tcp,
+            host_ip: Some("127.0.0.1".to_string()),
+        }),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open = listener.local_addr().unwrap().port();
+    let clock = StartupClock::start(Duration::from_secs(5));
+    job.wait_for_replica_ready(&replica(open), &health, None, &clock)
+        .await
+        .unwrap();
+
+    let clock = StartupClock::start(Duration::from_secs(1));
+    let error = job
+        .wait_for_replica_ready(&replica(closed_port().await), &health, None, &clock)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("health.type: tcp"), "{error}");
+}
+
 #[tokio::test]
 async fn a_failed_exec_probe_writes_the_startup_logs_and_stays_tracked() {
     let deployer = Arc::new(ScriptedDeployer {

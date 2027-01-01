@@ -88,7 +88,10 @@ export function parsePortRanges(value: string): PortRange[] {
   return ranges
 }
 
-/** The server replaces its whole pool, so what was not given keeps its value. */
+/**
+ * The server replaces its whole pool, so what was not given keeps its value,
+ * and `revision` makes it refuse if that value changed since it was read.
+ */
 export function buildPoolRequest(options: SetPoolOptions, current: PublicPortPool): UpdatePublicPortPoolRequest {
   const address = (given: string | undefined, kept: string | null | undefined) => {
     if (given === undefined) return kept ?? null
@@ -99,6 +102,7 @@ export function buildPoolRequest(options: SetPoolOptions, current: PublicPortPoo
     ranges: options.ports === undefined ? current.ranges : parsePortRanges(options.ports),
     public_address: address(options.publicAddress, current.public_address),
     publish_address: address(options.publishAddress, current.publish_address),
+    revision: current.revision,
   }
 }
 

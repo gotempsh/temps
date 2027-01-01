@@ -426,6 +426,13 @@ impl DeploymentService {
         let grace = environment_stop_grace(self.db.as_ref(), env_id).await;
         let ceiling = teardown_budget(ENVIRONMENT_TEARDOWN_STOP_TIMEOUT, grace);
         let mut write_failure = None;
+        // A container that may still run may still publish its public ports,
+        // so it keeps its row, and the environment its ports (ADR-142).
+        let holds_ports = match self.public_ports.get() {
+            Some(rollout) => rollout.stops_first(env_id).await.unwrap_or(true),
+            None => false,
+        };
+        let mut may_still_run = false;
 
         // Stop all containers for all deployments
         for deployment in &deployments {
@@ -466,6 +473,10 @@ impl DeploymentService {
                             "Failed to stop container {} during teardown: {} (continuing)",
                             container.container_id, e
                         );
+                        if holds_ports {
+                            may_still_run = true;
+                            continue;
+                        }
                     }
                     Err(_) => {
                         warn!(
@@ -473,6 +484,10 @@ impl DeploymentService {
                             container.container_id,
                             ceiling.as_secs()
                         );
+                        if holds_ports {
+                            may_still_run = true;
+                            continue;
+                        }
                         // Its workload may not have been retired yet: keep the
                         // row of a plane replica (or of one that cannot be
                         // classified) so a later cleanup retires it.
@@ -515,7 +530,7 @@ impl DeploymentService {
             active_deployment.state = Set("stopped".to_string());
             active_deployment.update(self.db.as_ref()).await?;
         }
-        if let Some(rollout) = self.public_ports.get() {
+        if let Some(rollout) = self.public_ports.get().filter(|_| !may_still_run) {
             rollout.torn_down(env_id).await;
         }
 

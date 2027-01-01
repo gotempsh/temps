@@ -170,6 +170,39 @@ pub async fn environments_with_claims<C: ConnectionTrait>(
         .collect())
 }
 
+/// Lets go of a deleted environment's ports. One nothing ever published is
+/// free at once. Any other stays held until its containers are known to be
+/// gone, which the cleanup that follows the deletion reports.
+pub async fn release_deleted_environment<C: ConnectionTrait>(
+    conn: &C,
+    environment_id: i32,
+) -> Result<(), DbErr> {
+    Entity::delete_many()
+        .filter(Column::EnvironmentId.eq(environment_id))
+        .filter(Column::DeploymentId.is_null())
+        .exec(conn)
+        .await?;
+    Entity::update_many()
+        .col_expr(
+            Column::State,
+            sea_orm::sea_query::Expr::value(PublicPortState::Releasing.as_str()),
+        )
+        .col_expr(
+            Column::StateReason,
+            sea_orm::sea_query::Expr::value(Some(
+                "Held until the containers of the deleted environment are gone",
+            )),
+        )
+        .col_expr(
+            Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+        )
+        .filter(Column::EnvironmentId.eq(environment_id))
+        .exec(conn)
+        .await?;
+    Ok(())
+}
+
 /// Why `config` cannot be an environment's while its public ports are on
 /// `node` (`None` is the control plane): one port reaches one replica, on the
 /// server it was claimed on, and no connection to it wakes a sleeping one.

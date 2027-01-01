@@ -20,6 +20,7 @@ function pool(overrides: Partial<PublicPortPool> = {}): PublicPortPool {
     public_address: 'play.example.com',
     ephemeral_range: { start: 32768, end: 60999 },
     ports: [],
+    revision: 41,
     ...overrides,
   }
 }
@@ -46,11 +47,13 @@ test('what was not given keeps its value, and "auto" clears an address', () => {
     ranges: [{ start: 20000, end: 29999 }],
     public_address: null,
     publish_address: '10.0.0.4',
+    revision: 41,
   })
   expect(buildPoolRequest({ ports: '7777' }, pool())).toEqual({
     ranges: [{ start: 7777, end: 7777 }],
     public_address: 'play.example.com',
     publish_address: '10.0.0.4',
+    revision: 41,
   })
 })
 
@@ -70,6 +73,7 @@ describe('temps nodes public-ports', () => {
           ranges: [{ start: 7000, end: 7999 }],
           public_address: 'play.example.com',
           publish_address: '10.0.0.4',
+          revision: 41,
         },
       },
     ])

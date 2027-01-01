@@ -98,6 +98,9 @@ describe('findPort', () => {
 
   test('a name two ports share is not guessed', () => {
     expect(() => findPort(ports, 'game')).toThrow('names more than one port')
+    const numbered = [port({ id: 12 }), port({ id: 13, name: '12', public_port: 27015 })]
+    expect(() => findPort(numbered, '12')).toThrow('27777/udp (game, id 12), 27015/udp (12, id 13)')
+    expect(findPort(numbered, '13').name).toBe('12')
     expect(() => findPort(ports, 'nope')).toThrow('There are: 27777/udp (game, id 1)')
     expect(() => findPort([], 'game')).toThrow('has no public ports')
   })

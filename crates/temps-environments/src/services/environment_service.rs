@@ -1481,7 +1481,8 @@ impl EnvironmentService {
         let mut deployment_config = environment.deployment_config.clone().unwrap_or_default();
         let changes_where_it_runs = settings.replicas.is_some()
             || settings.on_demand.is_some()
-            || settings.target_nodes.is_some();
+            || settings.target_nodes.is_some()
+            || settings.target_labels.is_some();
 
         // Update only the fields that are provided. These four use double-Option
         // semantics: `Some(inner)` means "apply" (inner `None` clears the column →
@@ -1606,13 +1607,21 @@ impl EnvironmentService {
         } else {
             None
         };
-        if let Some(reason) = claimed.and_then(|node| {
-            temps_entities::workload_public_ports::refuses_deployment_config(
+        if let Some(node) = claimed {
+            let refused = temps_entities::workload_public_ports::refuses_deployment_config(
                 &deployment_config,
                 node,
-            )
-        }) {
-            return Err(EnvironmentError::InvalidInput(reason));
+            );
+            let refused = match refused {
+                None => {
+                    Self::refuses_target_labels(&txn, project_id_param, &deployment_config, node)
+                        .await?
+                }
+                refused => refused,
+            };
+            if let Some(reason) = refused {
+                return Err(EnvironmentError::InvalidInput(reason));
+            }
         }
         // Validate the deployment config
         deployment_config.validate().map_err(|e| {
@@ -2276,12 +2285,7 @@ impl EnvironmentService {
         // source locks this row too, so none is written behind this delete.
         Self::forget_image_source(txn, project_id, env_id).await?;
 
-        // Its public ports are free again (ADR-142). Deleted by the
-        // environment's key; the row itself stays, so nothing cascades.
-        temps_entities::workload_public_ports::Entity::delete_many()
-            .filter(temps_entities::workload_public_ports::Column::EnvironmentId.eq(Some(env_id)))
-            .exec(txn)
-            .await?;
+        temps_entities::workload_public_ports::release_deleted_environment(txn, env_id).await?;
 
         // Soft-delete: set deleted_at and clear current_deployment_id
         let environment_name = environment.name.clone();
@@ -2290,6 +2294,47 @@ impl EnvironmentService {
         active_env.current_deployment_id = Set(None);
         active_env.update(txn).await?;
         Ok(Some(environment_name))
+    }
+}
+
+impl EnvironmentService {
+    /// Why the labels that apply to an environment with `config` cannot be
+    /// its own while its public ports are on `node` (ADR-142): a deployment
+    /// would find no server.
+    async fn refuses_target_labels<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        project_id: i32,
+        config: &temps_entities::deployment_config::DeploymentConfig,
+        node: Option<i32>,
+    ) -> Result<Option<String>, EnvironmentError> {
+        let selector = match config.configured_target_labels() {
+            Some(selector) => Some(selector.clone()),
+            None => projects::Entity::find_by_id(project_id)
+                .one(conn)
+                .await?
+                .and_then(|project| project.deployment_config)
+                .and_then(|config| config.configured_target_labels().cloned()),
+        };
+        let Some(selector) = selector else {
+            return Ok(None);
+        };
+        // The control plane has no labels, so no selector matches it.
+        let matches = match node {
+            None => false,
+            Some(node_id) => temps_entities::nodes::Entity::find_by_id(node_id)
+                .one(conn)
+                .await?
+                .is_some_and(|row| {
+                    temps_entities::nodes::node_matches_labels(&row.labels, &selector)
+                }),
+        };
+        Ok((!matches).then(|| {
+            format!(
+                "This environment has a public port on server {}, which these target labels do \
+                 not match. Remove its public ports first",
+                node.unwrap_or(CONTROL_PLANE_NODE_ID)
+            )
+        }))
     }
 }
 
@@ -2865,6 +2910,10 @@ pub(crate) mod tests {
             (serde_json::json!({ "replicas": 2 }), "2 replicas"),
             (serde_json::json!({ "on_demand": true }), "scale to zero"),
             (serde_json::json!({ "target_nodes": [] }), "another server"),
+            (
+                serde_json::json!({ "target_labels": { "region": "eu" } }),
+                "target labels",
+            ),
         ] {
             match save(settings).await {
                 Err(EnvironmentError::InvalidInput(reason)) => {
@@ -2878,15 +2927,48 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+        // One more, which a container publishes: until that is gone nobody
+        // else may be given the port.
+        let open = workload_public_ports::ActiveModel {
+            workload_kind: Set("deployment".to_string()),
+            workload_id: Set(arena.into()),
+            project_id: Set(project.id),
+            environment_id: Set(Some(arena)),
+            transport: Set(PublicPortTransport::Tcp),
+            public_port: Set(7777),
+            container_port: Set(7777),
+            name: Set("query".to_string()),
+            state: Set(workload_public_ports::PublicPortState::Active),
+            deployment_id: Set(Some(41)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
         service.delete_environment(project.id, arena).await.unwrap();
         let left: Vec<_> = workload_public_ports::Entity::find()
+            .order_by_asc(workload_public_ports::Column::Id)
             .all(db.as_ref())
             .await
             .unwrap()
             .into_iter()
-            .map(|claim| (claim.environment_id, claim.public_port))
+            .map(|claim| (claim.environment_id, claim.id == open.id, claim.state))
             .collect();
-        assert_eq!(left, [(Some(staging), 7778)]);
+        assert_eq!(
+            left,
+            [
+                (
+                    Some(staging),
+                    false,
+                    workload_public_ports::PublicPortState::Pending
+                ),
+                (
+                    Some(arena),
+                    true,
+                    workload_public_ports::PublicPortState::Releasing
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2929,8 +3011,13 @@ pub(crate) mod tests {
                 Vec::<temps_entities::domain_delivery_bindings::Model>::new(),
             ])
             // Scoped API keys deactivated, then the image source removed, then
-            // the public ports given up.
+            // the public ports given up: freed, or held until their
+            // containers are gone.
             .append_exec_results([
+                MockExecResult {
+                    rows_affected: 0,
+                    last_insert_id: 0,
+                },
                 MockExecResult {
                     rows_affected: 0,
                     last_insert_id: 0,
@@ -4148,10 +4235,14 @@ pub(crate) mod tests {
             .append_query_results([vec![env]])
             .append_query_results([Vec::<temps_entities::domain_delivery_bindings::Model>::new()])
             // Two scoped API keys deactivated, then one image source removed,
-            // then one public port given up.
+            // then one public port freed and one held.
             .append_exec_results([
                 MockExecResult {
                     rows_affected: 2,
+                    last_insert_id: 0,
+                },
+                MockExecResult {
+                    rows_affected: 1,
                     last_insert_id: 0,
                 },
                 MockExecResult {

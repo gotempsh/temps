@@ -36,6 +36,8 @@ pub enum ServerRefusal {
          {PUBLIC_PORTS_ENV}=true where it starts"
     )]
     NotReported,
+    #[error("it runs no projects: it is reserved for builds, or only passes web traffic on")]
+    NoWorkloads,
     #[error("its host policy denies `public_ports`. {HOST_POLICY_CHANGE_INSTRUCTIONS}")]
     DeniedByHostPolicy,
     #[error("no ports are open for projects on it. An administrator can open some")]
@@ -52,6 +54,7 @@ impl ServerRefusal {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::OffOnControlPlane | Self::OffOnWorker | Self::NotReported => "turned_off",
+            Self::NoWorkloads => "no_workloads",
             Self::DeniedByHostPolicy => "denied_by_host_policy",
             Self::NoPool => "no_pool",
             Self::NoAddress => "no_address",
@@ -73,10 +76,15 @@ pub struct Server {
     /// predates the feature.
     pub host: Option<PublicPortsHost>,
     pub denied_by_policy: bool,
+    /// Whether projects are ever placed on it.
+    pub runs_workloads: bool,
     pub ranges: Vec<PoolRange>,
     /// What the pool sets, when it sets one.
     pub configured_publish_address: Option<String>,
     pub configured_public_address: Option<String>,
+    /// Which version of the pool this is: it changes with every save. `0`
+    /// while none was ever saved.
+    pub pool_revision: i64,
     /// Ports in use by Temps on this server besides the ones reserved
     /// everywhere, with what uses them.
     pub own_ports: Vec<(u16, String)>,
@@ -85,6 +93,9 @@ pub struct Server {
 impl Server {
     /// Why this server publishes nothing at all, pool or not.
     fn closed(&self) -> Option<ServerRefusal> {
+        if !self.runs_workloads {
+            return Some(ServerRefusal::NoWorkloads);
+        }
         match &self.host {
             None => Some(ServerRefusal::NotReported),
             Some(host) if !host.enabled => Some(if self.node_id.is_none() {
@@ -181,6 +192,10 @@ fn runs_workloads(node: &nodes::Model) -> bool {
     !temps_core::node_labels::is_edge_node(&node.role, &node.labels) && role != Some("builder")
 }
 
+fn revision(pool: Option<&public_port_pools::Model>) -> i64 {
+    pool.map_or(0, |pool| pool.updated_at.timestamp_micros())
+}
+
 fn control_plane_server(
     control_plane: &ControlPlane,
     pool: Option<public_port_pools::Model>,
@@ -190,6 +205,8 @@ fn control_plane_server(
         name: CONTROL_PLANE_NODE_NAME.to_string(),
         host: Some(control_plane.host.clone()),
         denied_by_policy: control_plane.policy.denies(HostCapability::PublicPorts),
+        runs_workloads: true,
+        pool_revision: revision(pool.as_ref()),
         own_ports: Vec::new(),
         ranges: pool
             .as_ref()
@@ -223,6 +240,8 @@ fn worker_server(
         }
     }
     Server {
+        runs_workloads: runs_workloads(&node),
+        pool_revision: revision(pool.as_ref()),
         node_id: Some(node.id),
         name: node.name,
         host: PublicPortsHost::from_capacity(&node.capacity),

@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
 import {
   couldNotClose,
+  dnsRecordFor,
   portLabel,
   PROTOCOL_LABEL,
   publicPortStatus,
@@ -66,9 +67,17 @@ export function PublicPortRow({
         {port.state === 'active' ? (
           <Disclosure label="Use a domain">
             <p>
-              Point an A record at{' '}
-              <code>{server.public_address ?? 'this server'}</code>, DNS only,
-              not proxied. Clients then use{' '}
+              {server.public_address ? (
+                <>
+                  Point{' '}
+                  {dnsRecordFor(server.public_address) === 'CNAME' ? 'a' : 'an'}{' '}
+                  {dnsRecordFor(server.public_address)} record at{' '}
+                  <code>{server.public_address}</code>
+                </>
+              ) : (
+                <>Point an A record at this server&apos;s public IPv4 address</>
+              )}
+              , DNS only, not proxied. Clients then use{' '}
               <code>your-domain:{port.public_port}</code>. If your cloud has a
               firewall, open {portLabel(port)} there.
             </p>

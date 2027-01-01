@@ -724,12 +724,17 @@ pub struct RemoteNodeDeployer {
 /// answer.
 const STOP_REQUEST_MARGIN: Duration = Duration::from_secs(60);
 
+/// How long a connection to a worker stays silent before the worker is asked
+/// whether it is still there.
+const AGENT_KEEP_ALIVE: Duration = Duration::from_secs(30);
+
 impl RemoteNodeDeployer {
     pub fn new(agent_url: String, token: String, node_name: String) -> Result<Self, DeployerError> {
         // Strict TLS by default; operators with self-signed agent certs
         // on a trusted internal network can opt in via the
         // `insecure_tls` toggle in the application settings UI.
         let client = reqwest::Client::builder()
+            .tcp_keepalive(AGENT_KEEP_ALIVE)
             .timeout(Duration::from_secs(300))
             .danger_accept_invalid_certs(temps_core::tls::insecure_tls_enabled())
             .build()
@@ -785,6 +790,7 @@ impl RemoteNodeDeployer {
                 ))
             })?;
         let client = reqwest::Client::builder()
+            .tcp_keepalive(AGENT_KEEP_ALIVE)
             .timeout(Duration::from_secs(300))
             .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
@@ -846,6 +852,7 @@ impl RemoteNodeDeployer {
             ))
         })?;
         let client = reqwest::Client::builder()
+            .tcp_keepalive(AGENT_KEEP_ALIVE)
             .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())
             .use_preconfigured_tls(tls)

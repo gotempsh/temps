@@ -189,10 +189,6 @@ pub(super) fn cluster_member_host_port(base: u16, ordinal: i32, is_monitor: bool
     }
 }
 
-/// `pg_advisory_xact_lock` key serializing cluster port-block reservation
-/// ("TEMPSPRT"), so two concurrent creations cannot pick the same block.
-pub(super) const CLUSTER_PORT_LOCK_KEY: i64 = 0x5445_4D50_5350_5254;
-
 /// Host ports held by members of every cluster other than `service_id`, and
 /// the public TCP ports projects claimed (ADR-142), on whichever server: a
 /// member may move to it later.

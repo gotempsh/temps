@@ -21,7 +21,7 @@ use bollard::models::ContainerSummary;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::{ComposeError, ComposeExecutor, ComposePortBinding};
+use super::{ComposeDeployRequest, ComposeError, ComposeExecutor};
 use temps_core::public_ports::STOP_TIMEOUT_WITH_PORT_SECONDS;
 
 /// Seconds a container gets between SIGTERM and SIGKILL.
@@ -57,32 +57,9 @@ pub struct ClaimedPort {
 }
 
 impl ClaimedPorts {
-    fn holds(&self, binding: &ComposePortBinding) -> bool {
-        self.ports.iter().any(|port| {
-            port.public_port == binding.host_port
-                && port.container_port == binding.container_port
-                && port.protocol.eq_ignore_ascii_case(&binding.protocol)
-        })
-    }
-
-    /// Whether the TCP binding `host_port` -> `container_port` was claimed.
-    pub(super) fn publishes_tcp(&self, host_port: u16, container_port: u16) -> bool {
-        self.holds(&ComposePortBinding {
-            host_port,
-            container_port,
-            protocol: "tcp".to_string(),
-        })
-    }
-
-    /// Takes the claimed bindings out of what a service publishes. What is
-    /// left is for the proxy: a route must not go through a public port.
-    pub(super) fn strip_from(&self, bindings: &mut Vec<ComposePortBinding>) {
-        if !self.ports.is_empty() {
-            bindings.retain(|binding| !self.holds(binding));
-        }
-    }
-
-    /// Whether `container` publishing `binding` is what was claimed.
+    /// Whether `service` publishing `container_port` (`7777/udp`) on exactly
+    /// that address and port is what was claimed. The author may publish the
+    /// same number on loopback, which is another binding.
     pub(super) fn allows(
         &self,
         service: &str,
@@ -188,6 +165,20 @@ impl ClaimedPorts {
                 STOP_TIMEOUT_WITH_PORT_SECONDS.unsigned_abs().into(),
             ))
             .min(MAX_STOP_TIMEOUT)
+    }
+}
+
+impl ComposeDeployRequest {
+    /// The services something outside the stack is sent to, by the proxy or
+    /// by a claimed port, so each of them has to keep running.
+    pub(super) fn long_running_services(&self) -> Vec<String> {
+        let mut services = self.routed_services.clone();
+        for port in &self.public_ports.ports {
+            if !services.contains(&port.service) {
+                services.push(port.service.clone());
+            }
+        }
+        services
     }
 }
 
@@ -443,20 +434,39 @@ mod tests {
     }
 
     #[test]
-    fn a_route_never_uses_a_claimed_port() {
-        let binding = |host_port, container_port, protocol: &str| ComposePortBinding {
-            host_port,
-            container_port,
-            protocol: protocol.to_string(),
+    fn a_claim_is_one_service_on_one_address() {
+        let allows = |service, port, ip| game().allows(service, port, Some(ip), Some("7601"));
+        assert!(allows("game", "27015/tcp", "203.0.113.7"));
+        for (service, port, ip) in [
+            ("db", "27015/tcp", "203.0.113.7"),
+            ("game", "27015/udp", "203.0.113.7"),
+            ("game", "27016/tcp", "203.0.113.7"),
+            ("game", "27015/tcp", "127.0.0.1"),
+            ("game", "27015/tcp", ""),
+        ] {
+            assert!(!allows(service, port, ip), "{service} {port} {ip}");
+        }
+    }
+
+    /// One that exits has nobody left to answer on its port, also with
+    /// status 0, so it is no one-shot task, and it comes back after a crash.
+    #[test]
+    fn a_service_with_a_public_port_has_to_keep_running() {
+        let mut request = deploy_request(
+            "services:\n  game:\n    image: game\n  migrate:\n    image: game\n",
+            "docker-compose.yml",
+        );
+        let game_runs = |request: &ComposeDeployRequest| {
+            let expected = ComposeExecutor::deployment_expectations(request);
+            assert!(expected.why_long_running("migrate").is_none());
+            (
+                expected.why_long_running("game").is_some(),
+                expected.restart.applied.contains("game"),
+            )
         };
-        let mut bindings = vec![
-            binding(7601, 27015, "tcp"),
-            binding(41000, 27015, "tcp"),
-            binding(7600, 7777, "udp"),
-        ];
-        game().strip_from(&mut bindings);
-        let left: Vec<u16> = bindings.iter().map(|binding| binding.host_port).collect();
-        assert_eq!(left, [41000]);
+        assert_eq!(game_runs(&request), (false, false));
+        request.public_ports = game();
+        assert_eq!(game_runs(&request), (true, true));
     }
 
     #[test]

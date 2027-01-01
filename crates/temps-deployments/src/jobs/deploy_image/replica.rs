@@ -24,6 +24,8 @@ use crate::services::NodeAssignment;
 struct PreparedReplica {
     request: DeployRequest,
     container_port: Option<u16>,
+    /// The first TCP port it publishes publicly (ADR-142).
+    public_tcp: Option<PortMapping>,
     health: HealthCheckConfig,
     /// Node name recorded in the ADR 045 audit and in operator messages.
     node_name: String,
@@ -36,6 +38,7 @@ struct CreatedReplica<'a> {
     assignment: &'a NodeAssignment,
     result: DeployResult,
     container_port: Option<u16>,
+    public_tcp: Option<PortMapping>,
 }
 
 /// The readiness budget, shared by the wait-for-running and health phases.
@@ -159,6 +162,22 @@ fn replica_url(
     }
 }
 
+/// Where a `tcp` check finds a port that is only published publicly: next to
+/// the container when this process shares its network, and otherwise on the
+/// address of the server it is published on, never on loopback.
+fn public_tcp_address(
+    assignment: &NodeAssignment,
+    container_name: &str,
+    public: &PortMapping,
+) -> String {
+    match &public.host_ip {
+        Some(address) if !(assignment.is_local() && temps_core::DeploymentMode::is_docker()) => {
+            format!("{address}:{}", public.host_port)
+        }
+        _ => format!("{container_name}:{}", public.container_port),
+    }
+}
+
 /// Stream container logs into the deployment log for a bounded time and line
 /// count. Runs detached, so its write failures are ignored: a lost log line
 /// never fails a deployment from here.
@@ -260,6 +279,7 @@ impl DeployImageJob {
         let PreparedReplica {
             request,
             container_port,
+            public_tcp,
             health,
             node_name,
         } = self
@@ -285,6 +305,7 @@ impl DeployImageJob {
             assignment,
             result: self.create_tracked_container(request, deployer).await?,
             container_port,
+            public_tcp,
         };
 
         if let Some(checked) = &checked_image {
@@ -357,6 +378,10 @@ impl DeployImageJob {
         let mut port_mappings = self
             .replica_port_mappings(context, assignment, container_port)
             .await?;
+        let public_tcp = public_ports
+            .iter()
+            .find(|port| matches!(port.protocol, Protocol::Tcp))
+            .cloned();
         // After the app's own, which is the one the route uses.
         port_mappings.extend(public_ports);
         let resource_limits = self.replica_resource_limits();
@@ -447,6 +472,7 @@ impl DeployImageJob {
         Ok(PreparedReplica {
             request,
             container_port,
+            public_tcp,
             health,
             node_name,
         })
@@ -639,15 +665,15 @@ impl DeployImageJob {
         {
             return Ok(());
         }
-        let previous = rollout
-            .previous(context.environment_id, context.deployment_id)
+        let stopping = rollout
+            .begin_stop(context.environment_id, context.deployment_id)
             .await
             .map_err(failed)?;
-        if previous.is_empty() {
+        let names = stopping.names();
+        if names.is_empty() {
             return Ok(());
         }
         let grace = rollout.stop_grace(context.environment_id).await;
-        let names: Vec<&str> = previous.iter().map(|container| container.name()).collect();
         self.log(
             context,
             format!(
@@ -658,15 +684,7 @@ impl DeployImageJob {
             ),
         )
         .await?;
-        let killed = rollout
-            .stop_previous(
-                context.environment_id,
-                context.deployment_id,
-                &previous,
-                grace,
-            )
-            .await
-            .map_err(failed)?;
+        let killed = stopping.stop(grace).await.map_err(failed)?;
         if killed.is_empty() {
             return self
                 .log(context, "The running version stopped".to_string())
@@ -1514,7 +1532,11 @@ impl DeployImageJob {
     ) -> Result<(), WorkflowError> {
         let effective_health_path = self.effective_replica_health_path(health_check_override);
         let kind = health.kind(replica.container_port.is_some());
-        if matches!(kind, "http" | "tcp") && replica.container_port.is_none() {
+        // A game whose only TCP port is public has no route, and still a port
+        // that a `tcp` check can knock on.
+        let listens =
+            replica.container_port.is_some() || (kind == "tcp" && replica.public_tcp.is_some());
+        if matches!(kind, "http" | "tcp") && !listens {
             return Err(WorkflowError::JobValidationFailed(format!("health.type: {kind} requires a declared port; for a background worker set health.type: process")));
         }
         if kind != "http" {
@@ -1538,16 +1560,25 @@ impl DeployImageJob {
         health: &HealthCheckConfig,
         clock: &StartupClock,
     ) -> Result<(), WorkflowError> {
-        let address = replica.container_port.map(|port| {
-            let url = replica_url(
+        let address = match (replica.container_port, &replica.public_tcp) {
+            (Some(port), _) => {
+                let url = replica_url(
+                    replica.assignment,
+                    &replica.result.container_name,
+                    port,
+                    replica.result.host_port,
+                    None,
+                );
+                Some(url.trim_start_matches("http://").to_string())
+            }
+            // Only when asked for: without a route the default is `process`.
+            (None, Some(public)) if health.kind(false) == "tcp" => Some(public_tcp_address(
                 replica.assignment,
                 &replica.result.container_name,
-                port,
-                replica.result.host_port,
-                None,
-            );
-            url.trim_start_matches("http://").to_string()
-        });
+                public,
+            )),
+            (None, _) => None,
+        };
         let mut observed_exit_code = None;
         if let Err(error) = wait_for_non_http_probe_observing(
             replica.deployer.as_ref(),

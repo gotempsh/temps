@@ -153,20 +153,21 @@ impl PublicPortsHost {
     /// The one startup line that says whether this host opens ports. Logged
     /// either way: "off" is the answer an operator with a refused claim needs.
     pub fn log_startup(&self, process: &str) {
-        if self.enabled {
-            tracing::info!(
+        match self.allow_publishing() {
+            Ok(()) => tracing::info!(
                 process,
                 env = PUBLIC_PORTS_ENV,
                 address = ?self.address,
                 "Public TCP and UDP ports: on. Containers on this host may publish the ports \
                  their projects claimed, outside the Temps proxy"
-            );
-        } else {
-            tracing::info!(
+            ),
+            // The variable can be set and the host policy still deny it.
+            Err(reason) => tracing::info!(
                 process,
                 env = PUBLIC_PORTS_ENV,
-                "Public TCP and UDP ports: off. No container on this host gets a public port"
-            );
+                %reason,
+                "Public TCP and UDP ports: off. No container on this host gets a new public port"
+            ),
         }
     }
 }

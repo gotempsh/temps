@@ -16063,7 +16063,9 @@ export const nodeDockerDiskUsageGetOptions = (options: Options<NodeDockerDiskUsa
  * Replaces the server's pool: the TCP and UDP ports projects may claim on
  * it. Opening a port here opens nothing by itself; a project has to claim
  * it. Ports Temps uses, and the range the server gives to outgoing
- * connections, are refused. So is dropping a port a project holds.
+ * connections, are refused. So is dropping a port a project holds, or
+ * changing the address ports are published on while one is open. Send the
+ * `revision` you read, so a change somebody made meanwhile is not undone.
  */
 export const updatePublicPortPoolMutation = (options?: Partial<Options<UpdatePublicPortPoolData>>): UseMutationOptions<UpdatePublicPortPoolResponse, UpdatePublicPortPoolError, Options<UpdatePublicPortPoolData>> => {
     const mutationOptions: UseMutationOptions<UpdatePublicPortPoolResponse, UpdatePublicPortPoolError, Options<UpdatePublicPortPoolData>> = {

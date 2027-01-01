@@ -43,6 +43,7 @@ function pool(overrides: Partial<PublicPortPool> = {}): PublicPortPool {
     public_address: null,
     ephemeral_range: { start: 32768, end: 60999 },
     ports: [],
+    revision: 41,
     ...overrides,
   }
 }
@@ -109,6 +110,7 @@ test('an empty pool opens the suggested range in one click', async () => {
       ranges: [{ start: 20000, end: 29999 }],
       publish_address: null,
       public_address: null,
+      revision: 41,
     })
   )
   await view.findByRole('button', { name: 'Save' })
@@ -140,6 +142,53 @@ test('the server says which ports it cannot take back', async () => {
   fireEvent.click(view.getByRole('button', { name: 'Save' }))
   await view.findByText(detail)
   expect((ports as HTMLInputElement).value).toBe('')
+})
+
+test('what somebody else saved meanwhile is shown before it is replaced', async () => {
+  const sent: { revision?: number }[] = []
+  const theirs = pool({ ranges: [{ start: 7000, end: 7999 }], revision: 42 })
+  mockApi({
+    [`GET ${POOLS}`]: () =>
+      jsonResponse({ servers: [sent.length ? theirs : pool()] }),
+    'PUT /nodes/0/public-port-pool': async (request) => {
+      const body = (await request.json()) as { revision?: number }
+      sent.push(body)
+      return body.revision === 42
+        ? jsonResponse(
+            pool({ ranges: [{ start: 25565, end: 25565 }], revision: 43 })
+          )
+        : jsonResponse(
+            {
+              type: 'https://temps.sh/probs/public-port-pool-changed',
+              title: 'Pool Changed Meanwhile',
+              detail: 'The pool was changed by somebody else.',
+            },
+            409
+          )
+    },
+  })
+  const view = renderAs('admin', controlPlane)
+  const ports = (await view.findByLabelText('Ports')) as HTMLInputElement
+  fireEvent.change(ports, { target: { value: '25565' } })
+  fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  await view.findByText(/Now saved: 7000-7999\./)
+  expect(ports.value).toBe('25565')
+  await waitFor(() => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    expect(sent[sent.length - 1]?.revision).toBe(42)
+  })
+  expect(sent[0].revision).toBe(41)
+})
+
+test('a server that runs no projects has nothing to set', async () => {
+  const reason = "'control-plane' only builds images."
+  mockApi({
+    [`GET ${POOLS}`]: () =>
+      jsonResponse({ servers: [pool(closed('no_workloads', reason))] }),
+  })
+  const view = renderAs('admin', controlPlane)
+  await view.findByText(reason)
+  expect(view.queryByLabelText('Ports')).toBeNull()
 })
 
 test('a private address for clients is pointed out', async () => {

@@ -272,11 +272,21 @@ impl WorkflowExecutionService {
     /// Finishes the public port handovers (ADR-142) of deployments that ended
     /// before `ended_by` without doing it, because the process running them
     /// died: removes what they left running, then starts the version they had
-    /// stopped. Failures are logged, and the next pass tries again.
+    /// stopped. Then it goes on with the ports being closed that nothing is
+    /// closing any more. Failures are logged, and the next pass tries again.
     pub(crate) async fn recover_public_ports(&self, ended_by: DateTime<Utc>) {
         let Some(rollout) = self.public_ports.get() else {
             return;
         };
+        self.finish_interrupted_handovers(rollout, ended_by).await;
+        rollout.resume_removals(ended_by).await;
+    }
+
+    async fn finish_interrupted_handovers(
+        &self,
+        rollout: &crate::services::public_ports::PublicPortRollout,
+        ended_by: DateTime<Utc>,
+    ) {
         let interrupted = match rollout.interrupted(ended_by).await {
             Ok(interrupted) if interrupted.is_empty() => return,
             Ok(interrupted) => interrupted,

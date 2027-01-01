@@ -37472,6 +37472,11 @@ export type PublicPortPool = {
      * Empty: no port is open for projects.
      */
     ranges: Array<PortRange>;
+    /**
+     * Changes with every save. Send it back with a change, which is then
+     * refused if somebody else saved one in between.
+     */
+    revision: number;
 };
 
 export type PublicPortPoolsResponse = {
@@ -37543,7 +37548,8 @@ export type PublicPortsCapability = {
     configured: boolean;
     reason?: string | null;
     /**
-     * `turned_off`, `denied_by_host_policy`, `no_pool` or `no_address`.
+     * `turned_off`, `no_workloads`, `denied_by_host_policy`, `no_pool` or
+     * `no_address`.
      */
     reason_code?: string | null;
     /**
@@ -51479,6 +51485,11 @@ export type UpdatePublicPortPoolRequest = {
      * At most 64 after merging. Empty closes the pool.
      */
     ranges: Array<PortRange>;
+    /**
+     * The `revision` this change was made from. Left out, it replaces
+     * whatever is there.
+     */
+    revision?: number | null;
 };
 
 export type UpdateReadOnlyRootRequest = {
@@ -85945,7 +85956,7 @@ export type UpdatePublicPortPoolErrors = {
      */
     404: ProblemDetails;
     /**
-     * A project holds a port this would drop
+     * A project holds a port this would drop or move, or the pool changed since `revision`
      */
     409: ProblemDetails;
     /**

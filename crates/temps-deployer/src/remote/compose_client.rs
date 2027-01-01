@@ -33,10 +33,13 @@ const COMPOSE_PREPARE_REQUEST_TIMEOUT: Duration = Duration::from_secs(
 /// project's startup timeout; this outlasts any value the setting allows.
 const COMPOSE_DEPLOY_REQUEST_TIMEOUT: Duration = Duration::from_secs(61 * 60);
 const COMPOSE_LIFECYCLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// `docker compose down`/`stop` give each container 30 seconds to exit, and
-/// one that holds a public port as long as its stop timeout says, which can be
-/// an hour.
-const COMPOSE_STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(75 * 60);
+/// Stopping gives each container 30 seconds to exit, and one that holds a
+/// public port as long as its stop timeout says, which can be an hour.
+/// Services that depend on each other stop one after the other, and an
+/// environment holds at most 32 public ports, so this outlasts all of them.
+/// The worker bounds every single stop itself, and one that goes away
+/// meanwhile is noticed by TCP keep-alive, not by this.
+const COMPOSE_STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(32 * 3600 + 15 * 60);
 
 /// What a terminal event resolved to for the operation that asked.
 enum Terminal {

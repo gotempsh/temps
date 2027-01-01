@@ -1071,17 +1071,14 @@ impl DeployComposeJob {
             if !rollout.stops_first(self.environment_id).await? {
                 return Ok(());
             }
-            let previous = rollout
-                .previous(self.environment_id, self.deployment_id)
+            let stopping = rollout
+                .begin_stop(self.environment_id, self.deployment_id)
                 .await?;
-            if previous.is_empty() {
+            if stopping.names().is_empty() {
                 return Ok(());
             }
             let grace = rollout.stop_grace(self.environment_id).await;
-            rollout
-                .stop_previous(self.environment_id, self.deployment_id, &previous, grace)
-                .await
-                .map(drop)
+            stopping.stop(grace).await.map(drop)
         };
         freed
             .await

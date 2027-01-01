@@ -44,4 +44,4 @@ mod tests;
 pub use adapter::{Blocker, PortsWorkload, Republish, ServerPin, WorkloadPortsAdapter};
 pub use error::PublicPortError;
 pub use plugin::WorkloadPortsPlugin;
-pub use service::{NewClaim, Outcome, PublicPortService, PublishedPort, Removal};
+pub use service::{Claimed, NewClaim, Outcome, PublicPortService, PublishedPort, Removal};

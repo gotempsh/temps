@@ -7,6 +7,7 @@ import {
   addPortBody,
   addPortSchema,
   defaultPortName,
+  dnsRecordFor,
   formatPortRanges,
   parsePortRanges,
   poolBody,
@@ -97,6 +98,23 @@ test('removing says who is cut off and what stays open', () => {
   const pending = removePortConsequence(port({ state: 'pending' }), [])
   expect(pending).not.toContain('disconnected')
   expect(pending).not.toContain('stays open')
+  const beside = removePortConsequence(udp, [
+    udp,
+    port({ id: 2, transport: 'tcp', state: 'pending' }),
+  ])
+  expect(beside).not.toContain('stays open')
+  // Its container is back, and so are the clients on it.
+  const stuck = port({
+    state: 'releasing',
+    state_reason: 'Still open: no image',
+  })
+  expect(removePortConsequence(stuck, [stuck])).toContain('are disconnected')
+})
+
+test('a domain points at an address by A or AAAA and at a name by CNAME', () => {
+  expect(
+    ['203.0.113.7', '2001:db8::7', 'play.example.com'].map(dnsRecordFor)
+  ).toEqual(['A', 'AAAA', 'CNAME'])
 })
 
 const SERVER = {
@@ -129,6 +147,7 @@ const pool = (overrides: Partial<PublicPortPool> = {}): PublicPortPool => ({
   public_address: null,
   ephemeral_range: { start: 32768, end: 60999 },
   ports: [],
+  revision: 41,
   ...overrides,
 })
 
@@ -254,10 +273,11 @@ describe('a server pool', () => {
   const form = { ports: '20000-29999', publicAddress: '', publishAddress: '' }
 
   test('an address left empty goes back to the automatic one', () => {
-    expect(poolBody(form)).toEqual({
+    expect(poolBody(form, 41)).toEqual({
       ranges: [{ start: 20000, end: 29999 }],
       publish_address: null,
       public_address: null,
+      revision: 41,
     })
   })
 
@@ -265,10 +285,31 @@ describe('a server pool', () => {
     ['ports', { ports: 'x' }],
     ['publishAddress', { publishAddress: '0.0.0.0' }],
     ['publishAddress', { publishAddress: 'eth0' }],
+    ['publishAddress', { publishAddress: '127.0.0.1' }],
+    ['publishAddress', { publishAddress: '224.0.0.1' }],
+    ['publishAddress', { publishAddress: '169.254.1.1' }],
+    ['publishAddress', { publishAddress: '255.255.255.255' }],
+    ['publicAddress', { publicAddress: 'play.example.com:7777' }],
+    ['publicAddress', { publicAddress: '203.0.113.7:7777' }],
+    ['publicAddress', { publicAddress: '203.0.113.700' }],
+    ['publicAddress', { publicAddress: '-play.example.com' }],
+    ['publicAddress', { publicAddress: '127.0.0.1' }],
+    ['publicAddress', { publicAddress: '::1' }],
     ['publicAddress', { publicAddress: 'https://play.example.com' }],
   ] as const)('refuses an invalid %s', (field, values) => {
     const result = poolSchema.safeParse({ ...form, ...values })
     expect(result.error?.issues.map((issue) => issue.path[0])).toEqual([field])
+  })
+
+  test.each([
+    { publishAddress: '10.0.0.4' },
+    { publishAddress: '203.0.113.7' },
+    { publicAddress: '203.0.113.7' },
+    { publicAddress: '2001:db8::7' },
+    { publicAddress: 'play.example.com.' },
+    { publicAddress: 'game-1' },
+  ])('accepts %p', (values) => {
+    expect(poolSchema.safeParse({ ...form, ...values }).success).toBe(true)
   })
 
   test('names why a server opens none', () => {
@@ -281,7 +322,15 @@ describe('a server pool', () => {
         'denied_by_host_policy',
         'no_address',
         'turned_off',
+        'no_workloads',
       ].map(label)
-    ).toEqual(['Open', 'No ports open', 'Refused', 'Needs an address', 'Off'])
+    ).toEqual([
+      'Open',
+      'No ports open',
+      'Refused',
+      'Needs an address',
+      'Off',
+      'Runs no projects',
+    ])
   })
 })

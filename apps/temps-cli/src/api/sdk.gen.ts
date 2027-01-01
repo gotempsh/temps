@@ -8270,7 +8270,9 @@ export const nodeDockerDiskUsageGet = <ThrowOnError extends boolean = false>(opt
  * Replaces the server's pool: the TCP and UDP ports projects may claim on
  * it. Opening a port here opens nothing by itself; a project has to claim
  * it. Ports Temps uses, and the range the server gives to outgoing
- * connections, are refused. So is dropping a port a project holds.
+ * connections, are refused. So is dropping a port a project holds, or
+ * changing the address ports are published on while one is open. Send the
+ * `revision` you read, so a change somebody made meanwhile is not undone.
  */
 export const updatePublicPortPool = <ThrowOnError extends boolean = false>(options: Options<UpdatePublicPortPoolData, ThrowOnError>): RequestResult<UpdatePublicPortPoolResponses, UpdatePublicPortPoolErrors, ThrowOnError> => (options.client ?? client).put<UpdatePublicPortPoolResponses, UpdatePublicPortPoolErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

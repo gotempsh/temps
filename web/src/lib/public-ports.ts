@@ -15,6 +15,9 @@ import type {
 /** What turns the feature on, where Temps starts on a machine. */
 export const PUBLIC_PORTS_SETTING = 'TEMPS_PUBLIC_PORTS_ENABLED=true'
 
+/** The type of the refusal that names a port somebody else holds. */
+export const PORT_TAKEN_PROBLEM = 'https://temps.sh/probs/public-port-taken'
+
 /** What an empty pool is offered as its first value. */
 export const SUGGESTED_POOL = '20000-29999'
 
@@ -122,14 +125,23 @@ export function publicPortsRefetchInterval(
     : false
 }
 
+/** Whether clients can be connected through the port now. */
+function isOpen(port: StatedPort): boolean {
+  return port.state === 'active' || couldNotClose(port)
+}
+
 /** What closing a port does, for the confirmation that names it. */
 export function removePortConsequence(
   port: PublicPort,
   ports: readonly PublicPort[]
 ): string {
-  const open = port.state === 'active'
+  // One that could not be closed still has the container that answers on it.
+  const open = isOpen(port)
   const twin = ports.find(
-    (other) => other.id !== port.id && other.public_port === port.public_port
+    (other) =>
+      other.id !== port.id &&
+      other.public_port === port.public_port &&
+      isOpen(other)
   )
   return [
     open
@@ -299,7 +311,7 @@ export const poolSchema = z
       .string()
       .trim()
       .refine(
-        (address) => !/[\s/]/.test(address),
+        (address) => !address || isClientAddress(address),
         'Enter an IP address or a hostname, without a port or scheme.'
       ),
     publishAddress: z
@@ -312,6 +324,10 @@ export const poolSchema = z
       .refine(
         (address) => address !== '0.0.0.0',
         'Choose one address of this server, not every one.'
+      )
+      .refine(
+        (address) => !isIpv4(address) || reachable(address),
+        'Choose an address that other machines can reach.'
       ),
   })
   .superRefine((values, context) => {
@@ -331,13 +347,60 @@ function isIpv4(text: string): boolean {
   )
 }
 
-/** The whole pool: an address left empty goes back to the server's own. */
-export function poolBody(values: PoolValues): UpdatePublicPortPoolRequest {
+/** Whether the server would publish on this IPv4 address. */
+function reachable(address: string): boolean {
+  const [a, b] = address.split('.').map(Number)
+  const multicast = a >= 224 && a < 240
+  return (
+    a !== 127 &&
+    !multicast &&
+    !(a === 169 && b === 254) &&
+    address !== '255.255.255.255'
+  )
+}
+
+const HOST_LABEL = /^(?!-)[a-z0-9_-]{1,63}(?<!-)$/i
+
+/** What clients can be given, by the rules the server has for it. */
+function isClientAddress(address: string): boolean {
+  if (isIpv4(address)) return address !== '0.0.0.0' && !/^127\./.test(address)
+  if (address.includes(':')) {
+    return (
+      z.ipv6().safeParse(address).success &&
+      address !== '::' &&
+      address !== '::1'
+    )
+  }
+  const name = address.replace(/\.$/, '')
+  return (
+    name.length <= 253 &&
+    // All digits and dots is a mistyped IP address.
+    !/^[\d.]+$/.test(name) &&
+    name.split('.').every((label) => HOST_LABEL.test(label))
+  )
+}
+
+/** Which DNS record a domain needs to reach `address`. */
+export function dnsRecordFor(address: string): 'A' | 'AAAA' | 'CNAME' {
+  if (isIpv4(address)) return 'A'
+  return address.includes(':') ? 'AAAA' : 'CNAME'
+}
+
+/**
+ * The whole pool: an address left empty goes back to the server's own.
+ * `revision` is the pool the values were changed from, which the server
+ * refuses once somebody else has saved another.
+ */
+export function poolBody(
+  values: PoolValues,
+  revision: number
+): UpdatePublicPortPoolRequest {
   const { ranges = [] } = parsePortRanges(values.ports)
   return {
     ranges,
     publish_address: values.publishAddress.trim() || null,
     public_address: values.publicAddress.trim() || null,
+    revision,
   }
 }
 
@@ -358,6 +421,8 @@ export function poolStatus(
       return { tone: 'warn', label: 'Refused' }
     case 'no_address':
       return { tone: 'warn', label: 'Needs an address' }
+    case 'no_workloads':
+      return { tone: 'idle', label: 'Runs no projects' }
     default:
       return { tone: 'idle', label: 'Off' }
   }

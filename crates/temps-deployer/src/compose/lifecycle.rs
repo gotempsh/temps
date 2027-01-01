@@ -406,15 +406,11 @@ impl ComposeExecutor {
         // would make an exited migration container the stack's "main"
         // container and a target for routing and monitoring.
         let containers = self
-            .discover_containers(&project_name)
+            .discover_containers(&project_name, &request.public_ports)
             .await
             .map_err(|error| Box::new(ComposeDeployFailure::without_containers(error)))?;
         let containers: Vec<ComposeServiceResult> = containers
             .into_iter()
-            .map(|mut container| {
-                request.public_ports.strip_from(&mut container.ports);
-                container
-            })
             .filter(|container| {
                 let completed = container.status == "exited"
                     && expectations.why_long_running(&container.service_name).is_none();

@@ -466,9 +466,10 @@ impl ComposeExecutor {
             &request.compose_content,
             request.compose_override.as_deref(),
         );
+        let long_running = request.long_running_services();
         ReadinessExpectations {
-            restart: Self::restart_defaults(content, inline, &request.routed_services),
-            ..Self::readiness_expectations(content, inline, &request.routed_services)
+            restart: Self::restart_defaults(content, inline, &long_running),
+            ..Self::readiness_expectations(content, inline, &long_running)
         }
     }
 
@@ -500,7 +501,7 @@ impl ComposeExecutor {
                 .filter(|publisher| {
                     publisher.published_port > 0
                         && (publisher.protocol.is_empty() || publisher.protocol == "tcp")
-                        && !claimed.publishes_tcp(publisher.published_port, publisher.target_port)
+                        && !publisher.is_claimed(&entry.service, claimed)
                 })
                 .map(|publisher| publisher.published_port)
                 .collect();
@@ -543,13 +544,13 @@ impl ComposeExecutor {
     pub(super) async fn discover_containers(
         &self,
         project_name: &str,
+        claimed: &ClaimedPorts,
     ) -> Result<Vec<ComposeServiceResult>, ComposeError> {
         let ps_entries = self.compose_ps(project_name).await?;
         let mut results = Vec::new();
 
         for ps_entry in ps_entries {
-            // Parse published ports
-            let ports = self.parse_publishers(&ps_entry.publishers);
+            let ports = self.parse_publishers(&ps_entry, claimed);
 
             // Resolve full container ID via Docker inspect (compose ps returns short IDs).
             // Best-effort: fall back to the short ID compose ps already gave us
@@ -591,7 +592,10 @@ impl ComposeExecutor {
         request: &ComposeDeployRequest,
         error: ComposeError,
     ) -> ComposeDeployFailure {
-        let mut containers = match self.discover_containers(project_name).await {
+        let containers = match self
+            .discover_containers(project_name, &request.public_ports)
+            .await
+        {
             Ok(containers) => containers,
             Err(discovery_error) => {
                 warn!(
@@ -609,9 +613,6 @@ impl ComposeExecutor {
             }
         };
 
-        for container in &mut containers {
-            request.public_ports.strip_from(&mut container.ports);
-        }
         for container in &containers {
             if let Err(retention_error) = self
                 .verify_labels(
@@ -676,10 +677,17 @@ impl ComposeExecutor {
         }
     }
 
-    fn parse_publishers(&self, publishers: &[ComposePsPublisher]) -> Vec<ComposePortBinding> {
-        publishers
+    /// What `entry` publishes for the proxy: a route must not go through a
+    /// public port, so the claimed ones are left out.
+    fn parse_publishers(
+        &self,
+        entry: &ComposePsEntry,
+        claimed: &ClaimedPorts,
+    ) -> Vec<ComposePortBinding> {
+        entry
+            .publishers
             .iter()
-            .filter(|p| p.published_port > 0)
+            .filter(|p| p.published_port > 0 && !p.is_claimed(&entry.service, claimed))
             .map(|p| ComposePortBinding {
                 host_port: p.published_port,
                 container_port: p.target_port,
@@ -946,12 +954,31 @@ pub(super) struct ComposePsEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ComposePsPublisher {
+    /// The host address, without a port.
+    #[serde(default, rename = "URL")]
+    host_ip: String,
     #[serde(default)]
     published_port: u16,
     #[serde(default)]
     target_port: u16,
     #[serde(default)]
     protocol: String,
+}
+
+impl ComposePsPublisher {
+    /// Whether this is a public port `service` claimed.
+    fn is_claimed(&self, service: &str, claimed: &ClaimedPorts) -> bool {
+        let protocol = match self.protocol.as_str() {
+            "" => "tcp",
+            protocol => protocol,
+        };
+        claimed.allows(
+            service,
+            &format!("{}/{protocol}", self.target_port),
+            Some(&self.host_ip),
+            Some(&self.published_port.to_string()),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1087,6 +1114,7 @@ mod tests {
     fn entry_with_publisher(service: &str, published_port: u16) -> ComposePsEntry {
         let mut e = entry(service, "running", "");
         e.publishers.push(ComposePsPublisher {
+            host_ip: "127.0.0.1".to_string(),
             published_port,
             target_port: published_port,
             protocol: "tcp".to_string(),
@@ -1135,6 +1163,7 @@ mod tests {
         // though nothing is listening on the (fake) published port here.
         let mut e = entry("web", "running", "healthy");
         e.publishers.push(ComposePsPublisher {
+            host_ip: "127.0.0.1".to_string(),
             published_port: 18292,
             target_port: 18292,
             protocol: "tcp".to_string(),
@@ -1160,6 +1189,7 @@ mod tests {
             stop_timeout_seconds: None,
         };
         let mut game = entry_with_publisher("game", 18293);
+        game.publishers[0].host_ip = "203.0.113.7".to_string();
         let reasons = ComposeExecutor::unreachable_published_ports(
             std::slice::from_ref(&game),
             LOOPBACK,
@@ -1170,6 +1200,7 @@ mod tests {
 
         // The author's own port still has to answer, on its own account.
         game.publishers.push(ComposePsPublisher {
+            host_ip: "127.0.0.1".to_string(),
             published_port: 18294,
             target_port: 8080,
             protocol: "tcp".to_string(),
@@ -1181,6 +1212,35 @@ mod tests {
             reasons[0].contains("18294") && !reasons[0].contains("18293"),
             "{reasons:?}"
         );
+    }
+
+    /// The author may publish the same number on loopback for the proxy, and
+    /// another service may too. Neither is the public port.
+    #[test]
+    fn a_route_is_never_a_public_port_and_keeps_its_own() {
+        let claimed = ClaimedPorts {
+            ports: vec![crate::compose::public_ports::ClaimedPort {
+                service: "game".into(),
+                protocol: "tcp".into(),
+                container_port: 7601,
+                public_port: 7601,
+                address: std::net::Ipv4Addr::new(203, 0, 113, 7),
+            }],
+            stop_timeout_seconds: None,
+        };
+        let executor = disabled_executor(PathBuf::from("/tmp/compose-data"));
+        let left = |service: &str, addresses: &[&str]| {
+            let mut entry = entry(service, "running", "");
+            for address in addresses {
+                let mut publisher = entry_with_publisher(service, 7601).publishers.remove(0);
+                publisher.host_ip = (*address).to_string();
+                entry.publishers.push(publisher);
+            }
+            executor.parse_publishers(&entry, &claimed).len()
+        };
+        assert_eq!(left("game", &["203.0.113.7"]), 0);
+        assert_eq!(left("game", &["127.0.0.1", "203.0.113.7"]), 1);
+        assert_eq!(left("web", &["127.0.0.1"]), 1);
     }
 
     #[tokio::test]
@@ -1214,20 +1274,23 @@ mod tests {
         }
         let executor = ComposeExecutor::new(Arc::new(docker.unwrap()), PathBuf::from("/tmp/test"));
 
-        let publishers = vec![
+        let mut web = entry("web", "running", "");
+        web.publishers = vec![
             ComposePsPublisher {
+                host_ip: "127.0.0.1".to_string(),
                 published_port: 8080,
                 target_port: 80,
                 protocol: "tcp".to_string(),
             },
             ComposePsPublisher {
+                host_ip: String::new(),
                 published_port: 0, // Not published
                 target_port: 6379,
                 protocol: "tcp".to_string(),
             },
         ];
 
-        let ports = executor.parse_publishers(&publishers);
+        let ports = executor.parse_publishers(&web, &ClaimedPorts::default());
         assert_eq!(ports.len(), 1); // Only the published port
         assert_eq!(ports[0].host_port, 8080);
         assert_eq!(ports[0].container_port, 80);

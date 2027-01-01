@@ -5,6 +5,7 @@
 //! that only remembers what runs.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use temps_deployer::{ContainerDeployer, ContainerInfo, ContainerStatus, DeployerError};
 use temps_entities::workload_public_ports::PublicPortState;
@@ -20,6 +21,10 @@ struct Runtime {
     containers: Mutex<BTreeMap<String, bool>>,
     /// Starting a container fails while this holds its name.
     broken: Mutex<Option<String>>,
+    /// This one starts, and is gone at the next look.
+    exits: Mutex<Option<String>>,
+    /// What was started, and whether it still ran then.
+    starts: Mutex<Vec<(String, bool)>>,
     graces: Mutex<Vec<u64>>,
 }
 
@@ -90,7 +95,9 @@ impl Runtime {
             if of.broken.lock().unwrap().as_deref() == Some(id) {
                 return Err(DeployerError::Other("port is already allocated".into()));
             }
-            of.set(id, true)
+            let ran = of.running().iter().any(|running| running == id);
+            of.starts.lock().unwrap().push((id.into(), ran));
+            of.set(id, of.exits.lock().unwrap().as_deref() != Some(id))
         });
         Arc::new(deployer)
     }
@@ -99,7 +106,7 @@ impl Runtime {
 struct Rig {
     f: Fixture,
     runtime: Arc<Runtime>,
-    rollout: PublicPortRollout,
+    rollout: Arc<PublicPortRollout>,
 }
 
 impl Rig {
@@ -117,7 +124,7 @@ impl Rig {
         .unwrap();
         let (queue, _receiver) =
             temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(8);
-        let rollout = PublicPortRollout::new(
+        let rollout = Arc::new(PublicPortRollout::new(
             db.clone(),
             f.ports.clone(),
             runtime.deployer(),
@@ -127,7 +134,7 @@ impl Rig {
             )),
             Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap()),
             queue,
-        );
+        ));
         let rig = Self {
             f,
             runtime,
@@ -189,12 +196,9 @@ impl Rig {
 
     async fn take_over(&self, id: i32) {
         self.rollout.take_up(STAGING, id).await.unwrap();
-        let previous = self.rollout.previous(STAGING, id).await.unwrap();
+        let stopping = self.rollout.begin_stop(STAGING, id).await.unwrap();
         let grace = self.rollout.stop_grace(STAGING).await;
-        self.rollout
-            .stop_previous(STAGING, id, &previous, grace)
-            .await
-            .unwrap();
+        stopping.stop(grace).await.unwrap();
     }
 
     async fn create(&self, id: i32, container: &str) {
@@ -512,6 +516,214 @@ async fn a_port_nothing_closes_any_more_says_so() {
     assert!(reason.contains("Still open"), "{reason}");
     assert_eq!(rig.runtime.running(), ["first"]);
     assert!(rig.interrupted().await.is_empty(), "said once");
+}
+
+/// Docker answers a start before the process behind it has lived a moment.
+#[tokio::test]
+async fn a_version_that_exits_right_after_its_start_does_not_count_as_back() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.deploy("second").await;
+    *rig.runtime.exits.lock().unwrap() = Some("first".into());
+    rig.fail(second, "second").await;
+    assert_eq!(
+        rig.container("first").await.status.as_deref(),
+        Some("stopped")
+    );
+    let reason = rig.claims().await[0].state_reason.clone().unwrap();
+    assert!(
+        reason.contains("exited right away with code 137"),
+        "{reason}"
+    );
+    assert_eq!(rig.interrupted().await, [second], "kept for the next pass");
+
+    *rig.runtime.exits.lock().unwrap() = None;
+    rig.rollout.finish(second, None).await;
+    assert_eq!(rig.runtime.running(), ["first"]);
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+}
+
+/// Cancelling a deployment drops its job in the middle of the stop, which the
+/// container runtime finishes all the same.
+#[tokio::test]
+async fn a_cancelled_deployment_waits_for_the_stop_it_began() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.begin().await;
+    rig.rollout.take_up(STAGING, second).await.unwrap();
+    let stopping = rig.rollout.begin_stop(STAGING, second).await.unwrap();
+    tokio::select! {
+        biased;
+        _ = stopping.stop(Duration::from_secs(60)) => panic!("stopped in no time"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert!(rig.runtime.graces.lock().unwrap().is_empty(), "not yet");
+    rig.state(second, "cancelled").await;
+    rig.rollout.finish(second, Some("cancelled".into())).await;
+    assert_eq!(
+        rig.runtime.graces.lock().unwrap().len(),
+        1,
+        "it was stopped"
+    );
+    assert_eq!(
+        *rig.runtime.starts.lock().unwrap(),
+        [("first".to_string(), false)],
+        "and started again after it had"
+    );
+    assert_eq!(
+        rig.container("first").await.status.as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+}
+
+/// The process that asked for the stop is gone, and the container is still
+/// saving its world.
+#[tokio::test]
+async fn a_container_still_stopping_after_a_restart_is_waited_for() {
+    let Some((rig, _)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.begin().await;
+    rig.rollout.take_up(STAGING, second).await.unwrap();
+    drop(rig.rollout.begin_stop(STAGING, second).await.unwrap());
+    let mut row: deployment_containers::ActiveModel = rig.container("first").await.into();
+    row.status = Set(Some("stopped".to_string()));
+    row.finished_at = Set(Some(chrono::Utc::now()));
+    row.update(rig.f.db().as_ref()).await.unwrap();
+    rig.state(second, "failed").await;
+    let runtime = rig.runtime.clone();
+    let exit = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        runtime.set("first", false).unwrap();
+    });
+    rig.rollout.finish(second, Some("interrupted".into())).await;
+    exit.await.unwrap();
+    assert_eq!(
+        *rig.runtime.starts.lock().unwrap(),
+        [("first".to_string(), false)]
+    );
+    assert_eq!(rig.runtime.running(), ["first"]);
+}
+
+/// The version before could not start again, and the next deployment begins
+/// while nothing runs: what was left stopped is its to settle now.
+#[tokio::test]
+async fn a_deployment_that_stops_nothing_takes_over_what_was_left_stopped() {
+    let Some((rig, _)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.deploy("second").await;
+    *rig.runtime.broken.lock().unwrap() = Some("first".into());
+    rig.fail(second, "second").await;
+    *rig.runtime.broken.lock().unwrap() = None;
+
+    let third = rig.begin().await;
+    rig.take_over(third).await;
+    assert_eq!(rig.handover().await.unwrap().deployment_id, third);
+    // The recovery pass had already seen the second one.
+    rig.rollout.finish(second, Some("interrupted".into())).await;
+    assert!(rig.runtime.running().is_empty(), "the port stays free");
+    rig.create(third, "third").await;
+    rig.go_live(third).await;
+    assert_eq!(rig.runtime.running(), ["third"]);
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(third))]
+    );
+    assert!(rig.handover().await.is_none());
+}
+
+/// Its containers are removed after the environment is deleted, and until
+/// they are they can still publish.
+#[tokio::test]
+async fn a_deleted_environment_frees_its_ports_with_its_last_container() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    rig.claim(20008).await;
+    let db = rig.f.db();
+    environments::ActiveModel {
+        id: Set(STAGING),
+        deleted_at: Set(Some(chrono::Utc::now())),
+        ..Default::default()
+    }
+    .update(db.as_ref())
+    .await
+    .unwrap();
+    workload_public_ports::release_deleted_environment(db.as_ref(), STAGING)
+        .await
+        .unwrap();
+    let held = [(20007, PublicPortState::Releasing, Some(first))];
+    assert_eq!(
+        rig.ports().await,
+        held,
+        "the one nothing published is free at once"
+    );
+    rig.rollout.torn_down(STAGING).await;
+    assert_eq!(rig.ports().await, held);
+    // Hidden before it is removed.
+    let mut row: deployment_containers::ActiveModel = rig.container("first").await.into();
+    row.deleted_at = Set(Some(chrono::Utc::now()));
+    row.status = Set(Some("removing".to_string()));
+    let row = row.update(db.as_ref()).await.unwrap();
+    rig.rollout.torn_down(STAGING).await;
+    assert_eq!(rig.ports().await, held);
+
+    let mut row: deployment_containers::ActiveModel = row.into();
+    row.status = Set(Some("removed".to_string()));
+    row.update(db.as_ref()).await.unwrap();
+    rig.rollout.torn_down(STAGING).await;
+    assert!(rig.ports().await.is_empty());
+}
+
+/// A container that would not stop may still publish the port.
+#[tokio::test]
+async fn a_teardown_that_could_not_stop_a_container_keeps_its_port() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let teardown = |stops: bool| {
+        let mut deployer = MockContainerDeployer::new();
+        deployer
+            .expect_stop_container_with_grace()
+            .returning(move |_, _| match stops {
+                true => Ok(()),
+                false => Err(DeployerError::Other("the server is away".into())),
+            });
+        deployer.expect_remove_container().returning(|_| Ok(()));
+        let (queue, _receiver) =
+            temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(8);
+        let service = crate::services::services::tests::create_cleanup_service_with_queue(
+            rig.f.db(),
+            Arc::new(deployer),
+            queue,
+        );
+        service.set_public_ports(rig.rollout.clone());
+        async move {
+            service
+                .teardown_environment(PROJECT, STAGING)
+                .await
+                .unwrap()
+        }
+    };
+    teardown(false).await;
+    assert!(rig.container("first").await.deleted_at.is_none());
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+    teardown(true).await;
+    assert!(rig.container("first").await.deleted_at.is_some());
+    assert_eq!(rig.ports().await, [(20007, PublicPortState::Pending, None)]);
 }
 
 #[tokio::test]

@@ -77316,12 +77316,18 @@
               "$ref": "#/components/schemas/PortRange"
             },
             "type": "array"
+          },
+          "revision": {
+            "description": "Changes with every save. Send it back with a change, which is then\nrefused if somebody else saved one in between.",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
           "node_id",
           "name",
           "capability",
+          "revision",
           "ranges",
           "ephemeral_range",
           "ports"
@@ -77465,7 +77471,7 @@
             ]
           },
           "reason_code": {
-            "description": "`turned_off`, `denied_by_host_policy`, `no_pool` or `no_address`.",
+            "description": "`turned_off`, `no_workloads`, `denied_by_host_policy`, `no_pool` or\n`no_address`.",
             "type": [
               "string",
               "null"
@@ -106372,6 +106378,14 @@
             },
             "maxItems": 1024,
             "type": "array"
+          },
+          "revision": {
+            "description": "The `revision` this change was made from. Left out, it replaces\nwhatever is there.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -164805,7 +164819,7 @@
     },
     "/nodes/{node_id}/public-port-pool": {
       "put": {
-        "description": "Replaces the server's pool: the TCP and UDP ports projects may claim on\nit. Opening a port here opens nothing by itself; a project has to claim\nit. Ports Temps uses, and the range the server gives to outgoing\nconnections, are refused. So is dropping a port a project holds.",
+        "description": "Replaces the server's pool: the TCP and UDP ports projects may claim on\nit. Opening a port here opens nothing by itself; a project has to claim\nit. Ports Temps uses, and the range the server gives to outgoing\nconnections, are refused. So is dropping a port a project holds, or\nchanging the address ports are published on while one is open. Send the\n`revision` you read, so a change somebody made meanwhile is not undone.",
         "operationId": "update_public_port_pool",
         "parameters": [
           {
@@ -164888,7 +164902,7 @@
                 }
               }
             },
-            "description": "A project holds a port this would drop"
+            "description": "A project holds a port this would drop or move, or the pool changed since `revision`"
           },
           "422": {
             "content": {

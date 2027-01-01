@@ -273,6 +273,7 @@ fn pool(ranges: &[(u16, u16)]) -> PoolChange {
                 end: *end,
             })
             .collect(),
+        revision: None,
         publish_address: None,
         public_address: None,
     }
@@ -302,6 +303,9 @@ fn code(error: &PublicPortError) -> &'static str {
         PublicPortError::InvalidPool { .. } => "invalid_pool",
         PublicPortError::PoolExhausted { .. } => "exhausted",
         PublicPortError::RepublishFailed { .. } => "republish",
+        PublicPortError::NotRedeployed { .. } => "not_redeployed",
+        PublicPortError::PoolChanged { .. } => "pool_changed",
+        PublicPortError::PublishAddressInUse { .. } => "address_in_use",
         PublicPortError::StillDeploying { .. } => "deploying",
         PublicPortError::WorkloadNotFound { .. }
         | PublicPortError::ClaimNotFound { .. }
@@ -349,8 +353,8 @@ async fn nothing_opens_until_the_variable_the_policy_and_the_pool_agree() {
         .is_empty());
 
     let made = f.service.claim(f.first, claim()).await.unwrap();
-    assert_eq!(made[0].public_port, 7777);
-    assert_eq!(made[0].state, PublicPortState::Pending);
+    assert_eq!(made.claims[0].public_port, 7777);
+    assert_eq!(made.claims[0].state, PublicPortState::Pending);
     assert_eq!(
         f.adapter.answers.lock().unwrap().pinned.last(),
         Some(&(f.first.id, None))
@@ -411,7 +415,10 @@ async fn a_worker_answers_for_itself() {
     .unwrap();
     let service = service_with(&f.db(), &f.adapter, true, true);
     let made = service.claim(f.first, request).await.unwrap();
-    assert_eq!((made[0].node_id, made[0].public_port), (node, 20000));
+    assert_eq!(
+        (made.claims[0].node_id, made.claims[0].public_port),
+        (node, 20000)
+    );
     let published = service.take_up(f.first, 5).await.unwrap();
     assert_eq!(published[0].publish_address, Ipv4Addr::new(198, 51, 100, 4));
 
@@ -489,7 +496,8 @@ async fn one_port_has_one_holder_per_server_and_transport() {
         .await
         .unwrap();
     assert_eq!(
-        both.iter()
+        both.claims
+            .iter()
             .map(|claim| claim.public_port)
             .collect::<Vec<_>>(),
         [7778, 7778]
@@ -542,7 +550,7 @@ async fn automatic_ports_differ_when_claimed_at_once() {
     );
     let ports: BTreeSet<i32> = [a, b, c]
         .into_iter()
-        .map(|claims| claims.unwrap()[0].public_port)
+        .map(|claimed| claimed.unwrap().claims[0].public_port)
         .collect();
     assert_eq!(ports, [20000, 20001, 20002].into());
 }
@@ -608,7 +616,7 @@ async fn a_claim_is_refused_with_what_is_in_the_way() {
     let error = f.service.claim(f.first, wrong).await.unwrap_err();
     assert!(error.to_string().contains("game, db"), "{error}");
     assert_eq!(
-        f.service.claim(f.first, named).await.unwrap()[0]
+        f.service.claim(f.first, named).await.unwrap().claims[0]
             .service_name
             .as_deref(),
         Some("game")
@@ -634,13 +642,15 @@ async fn a_port_stays_held_until_nothing_publishes_it() {
         .service
         .claim(f.first, ask(&[UDP], 7777, None))
         .await
-        .unwrap()[0]
+        .unwrap()
+        .claims[0]
         .id;
     let second = f
         .service
         .claim(f.first, ask(&[UDP], 7778, None))
         .await
-        .unwrap()[0]
+        .unwrap()
+        .claims[0]
         .id;
 
     // Never deployed: freed on the spot, and only by its own workload.
@@ -723,7 +733,8 @@ async fn a_port_its_own_deployment_is_opening_cannot_be_removed_yet() {
         .service
         .claim(f.first, ask(&[UDP], 7777, None))
         .await
-        .unwrap()[0]
+        .unwrap()
+        .claims[0]
         .id;
     f.service.take_up(f.first, 10).await.unwrap();
     {
@@ -767,7 +778,8 @@ async fn a_port_removed_during_its_own_deployment_is_not_freed_by_it() {
         .service
         .claim(f.first, ask(&[UDP], 7777, None))
         .await
-        .unwrap()[0]
+        .unwrap()
+        .claims[0]
         .id;
     f.service.take_up(f.first, 10).await.unwrap();
     f.service.remove(f.first, id).await.unwrap();
@@ -795,7 +807,8 @@ async fn a_removal_that_cannot_redeploy_says_so_and_can_be_repeated() {
         .service
         .claim(f.first, ask(&[UDP], 7777, None))
         .await
-        .unwrap()[0]
+        .unwrap()
+        .claims[0]
         .id;
     f.service.take_up(f.first, 10).await.unwrap();
     f.service
@@ -804,9 +817,14 @@ async fn a_removal_that_cannot_redeploy_says_so_and_can_be_repeated() {
         .unwrap();
 
     f.adapter.answers.lock().unwrap().republish_fails = true;
+    let Removal::Stuck { claim, error } = f.service.remove(f.first, id).await.unwrap() else {
+        panic!("nothing was redeployed")
+    };
+    assert_eq!((claim.id, code(&error)), (id, "republish"));
     assert_eq!(
-        code(&f.service.remove(f.first, id).await.unwrap_err()),
-        "republish"
+        error.to_string().matches("did not start").count(),
+        1,
+        "{error}"
     );
     let claim = f.service.status(f.first).await.unwrap().claims.remove(0);
     assert_eq!(claim.state, PublicPortState::Releasing);
@@ -964,7 +982,6 @@ async fn a_pool_keeps_the_ports_in_use_and_off_the_servers_own() {
 
     for (publish, public) in [
         (Some("0.0.0.0"), None),
-        (Some("203.0.113.99"), None),
         (None, Some("https://play.example.com")),
     ] {
         let mut change = pool(&[(7777, 7777)]);
@@ -1008,6 +1025,218 @@ async fn a_pool_keeps_the_ports_in_use_and_off_the_servers_own() {
         Some("production")
     );
     assert!(servers[1].1.is_empty());
+}
+
+#[tokio::test]
+async fn a_pool_change_made_from_an_older_pool_is_refused() {
+    let Some(f) = fixture().await else { return };
+    let node = Some(f.worker);
+    let read = |server: &crate::server::Server| server.pool_revision;
+    let (server, _) = f.service.server(node).await.unwrap();
+    assert_eq!(read(&server), 0, "never saved");
+
+    // Two administrators opened the same page.
+    let mut ranges = pool(&[(20000, 20010)]);
+    ranges.revision = Some(read(&server));
+    let mut address = pool(&[]);
+    address.revision = Some(read(&server));
+    address.public_address = Some("play.example.com".into());
+    let (before, after) = f.service.set_pool(node, ranges).await.unwrap();
+    assert_eq!((before.ranges.len(), after.ranges.len()), (0, 1));
+    let error = f.service.set_pool(node, address.clone()).await.unwrap_err();
+    assert_eq!(code(&error), "pool_changed", "{error}");
+    let (now, _) = f.service.server(node).await.unwrap();
+    assert_eq!(now.ranges, after.ranges, "the first change stands");
+
+    // Loaded again, or without saying what it was made from.
+    address.revision = Some(read(&now));
+    f.service.set_pool(node, address).await.unwrap();
+    f.open(node, &[(20000, 20020)]).await;
+}
+
+#[tokio::test]
+async fn open_ports_keep_their_server_on_its_address() {
+    let Some(f) = fixture().await else { return };
+    let node = Some(f.worker);
+    f.open(node, &[(20000, 20010)]).await;
+    let mut request = ask(&[UDP], 20001, None);
+    request.node = Some(node);
+    let id = f.service.claim(f.first, request).await.unwrap().claims[0].id;
+    let on = |address: &str| {
+        let mut change = pool(&[(20000, 20010)]);
+        change.publish_address = Some(address.into());
+        change
+    };
+    // Nothing publishes it yet, so it can still go anywhere.
+    f.service.set_pool(node, on("198.51.100.9")).await.unwrap();
+    f.service.take_up(f.first, 10).await.unwrap();
+    for elsewhere in [on("198.51.100.4"), pool(&[(20000, 20010)])] {
+        let error = f.service.set_pool(node, elsewhere).await.unwrap_err();
+        assert_eq!(code(&error), "address_in_use");
+        assert!(
+            error.to_string().contains("198.51.100.9") && error.to_string().contains("20001/udp"),
+            "{error}"
+        );
+    }
+    // What clients are told, and the same address, are no move.
+    let mut named = on("198.51.100.9");
+    named.public_address = Some("play.example.com".into());
+    f.service.set_pool(node, named).await.unwrap();
+    f.adapter.answers.lock().unwrap().nothing_running = true;
+    f.service.remove(f.first, id).await.unwrap();
+    f.service.set_pool(node, on("198.51.100.4")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_runs_no_projects_opens_no_ports() {
+    let Some(f) = fixture().await else { return };
+    let node = Some(f.worker);
+    f.open(node, &[(20000, 20010)]).await;
+    let mut request = ask(&[UDP], 7777, None);
+    request.node = Some(node);
+    for role in ["builder", "edge"] {
+        nodes::ActiveModel {
+            id: Set(f.worker),
+            labels: Set(serde_json::json!({ "temps.sh/role": role })),
+            ..Default::default()
+        }
+        .update(f.db().as_ref())
+        .await
+        .unwrap();
+        let error = f.service.claim(f.first, request.clone()).await.unwrap_err();
+        assert_eq!(code(&error), "no_workloads", "{role}: {error}");
+        let error = f
+            .service
+            .set_pool(node, pool(&[(20000, 20020)]))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "no_workloads", "{role}: {error}");
+        // Closing what it had is still possible.
+        f.open(node, &[]).await;
+        nodes::ActiveModel {
+            id: Set(f.worker),
+            labels: Set(serde_json::json!({})),
+            ..Default::default()
+        }
+        .update(f.db().as_ref())
+        .await
+        .unwrap();
+        f.open(node, &[(20000, 20010)]).await;
+    }
+    f.service.claim(f.first, request).await.unwrap();
+}
+
+/// A whole stretch of the pool can be in use by something else on the host.
+#[tokio::test]
+async fn an_automatic_port_is_found_past_many_that_other_processes_hold() {
+    let Some(f) = fixture().await else { return };
+    let service = PublicPortService::new(
+        f.db(),
+        PublicPortsHost {
+            address: Some(Ipv4Addr::LOCALHOST),
+            ..host(true)
+        },
+        LocalHostPolicy::control_plane(Arc::new(HostPolicy::from_denials(
+            None,
+            ComposePins::default(),
+        ))),
+    );
+    service.register(f.adapter.clone());
+    service
+        .set_pool(None, pool(&[(21000, 21099)]))
+        .await
+        .unwrap();
+    // Held by this test, or else already by another process: in use anyway.
+    let _held: Vec<_> = (21000..21080)
+        .filter_map(|port| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok())
+        .collect();
+    let claimed = service
+        .claim(f.first, ask(&[UDP], 7777, None))
+        .await
+        .unwrap();
+    assert!(claimed.claims[0].public_port >= 21080);
+}
+
+/// Creating a database cluster picks TCP ports under a lock of its own, and
+/// reads the claims there.
+#[tokio::test]
+async fn a_tcp_port_is_not_claimed_while_a_database_cluster_picks_its_own() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let Some(f) = fixture().await else { return };
+    f.open(None, &[(7777, 7779)]).await;
+    let db = f.db();
+    let picking = db.begin().await.unwrap();
+    picking
+        .execute_unprepared(&format!(
+            "SELECT pg_advisory_xact_lock({})",
+            temps_entities::service_members::PORT_LOCK_KEY
+        ))
+        .await
+        .unwrap();
+    f.service
+        .claim(f.second, ask(&[UDP], 7777, None))
+        .await
+        .unwrap();
+    let mut claim = Box::pin(f.service.claim(f.first, ask(&[TCP], 7777, None)));
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut claim).await;
+    assert!(waited.is_err(), "{waited:?}");
+    picking.commit().await.unwrap();
+    claim.await.unwrap();
+}
+
+/// The process can die between giving a port up and asking for the container
+/// without it.
+#[tokio::test]
+async fn a_removal_that_was_cut_off_goes_on() {
+    let Some(f) = fixture().await else { return };
+    f.open(None, &[(7777, 7779)]).await;
+    for (workload, port) in [(f.first, 7777), (f.second, 7778)] {
+        f.service
+            .claim(workload, ask(&[UDP], port, None))
+            .await
+            .unwrap();
+        f.service.take_up(workload, 10).await.unwrap();
+        f.service
+            .settle(workload, 10, &Outcome::Published)
+            .await
+            .unwrap();
+    }
+    let given_up = chrono::Utc::now();
+    use sea_orm::{ColumnTrait, QueryFilter};
+    claims::Entity::update_many()
+        .col_expr(
+            claims::Column::State,
+            sea_orm::sea_query::Expr::value(PublicPortState::Releasing.as_str()),
+        )
+        .col_expr(
+            claims::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(given_up),
+        )
+        .filter(claims::Column::WorkloadId.eq(f.first.id))
+        .exec(f.db().as_ref())
+        .await
+        .unwrap();
+    // One that was just given up may still be on its way.
+    let earlier = given_up - chrono::Duration::minutes(2);
+    assert!(f.service.resume_removals(earlier).await.unwrap().is_empty());
+    assert!(f.adapter.answers.lock().unwrap().republished.is_empty());
+
+    let later = given_up + chrono::Duration::minutes(2);
+    let resumed = f.service.resume_removals(later).await.unwrap();
+    assert!(matches!(resumed.as_slice(), [Removal::Releasing(_)]));
+    assert_eq!(f.adapter.answers.lock().unwrap().republished, [f.first.id]);
+
+    // One that cannot go on says why, and is left to its owner.
+    f.adapter.answers.lock().unwrap().republish_fails = true;
+    let resumed = f.service.resume_removals(later).await.unwrap();
+    assert!(matches!(resumed.as_slice(), [Removal::Stuck { .. }]));
+    let claim = f.service.status(f.first).await.unwrap().claims.remove(0);
+    assert!(claim.state_reason.unwrap().contains("image is gone"));
+    assert!(f.service.resume_removals(later).await.unwrap().is_empty());
+    assert_eq!(
+        f.states(f.second).await,
+        [(7778, PublicPortState::Active, Some(10))]
+    );
 }
 
 #[derive(Default)]

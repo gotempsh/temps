@@ -10,6 +10,7 @@ import {
   Callout,
   Disclosure,
   Field,
+  SaveRow,
   Status,
 } from '@temps-sdk/ds'
 import { Network } from 'lucide-react'
@@ -127,6 +128,16 @@ export function NodePublicPortsCard({
 
 function PoolDetails({ pool }: { pool: PublicPortPool }) {
   const code = pool.capability.reason_code
+  if (code === 'no_workloads') {
+    return (
+      <>
+        <p className="text-sm text-muted-foreground">
+          {pool.capability.reason}
+        </p>
+        {pool.ports.length > 0 ? <PortsInUse ports={pool.ports} /> : null}
+      </>
+    )
+  }
   if (code === 'turned_off' || code === 'denied_by_host_policy') {
     return (
       <>
@@ -171,6 +182,23 @@ function valuesOf(pool: PublicPortPool): PoolValues {
   }
 }
 
+const POOL_CHANGED_PROBLEM = 'https://temps.sh/probs/public-port-pool-changed'
+
+function isPoolChanged(error: unknown): boolean {
+  return (error as { type?: unknown } | null)?.type === POOL_CHANGED_PROBLEM
+}
+
+/** What is saved, in a line. */
+function describePool(pool: PublicPortPool): string {
+  return [
+    formatPortRanges(pool.ranges) || 'no ports',
+    pool.public_address ? `address for clients ${pool.public_address}` : '',
+    pool.publish_address ? `published on ${pool.publish_address}` : '',
+  ]
+    .filter(Boolean)
+    .join(', ')
+}
+
 function PoolForm({ pool }: { pool: PublicPortPool }) {
   const queryClient = useQueryClient()
   const empty = pool.ranges.length === 0
@@ -186,6 +214,10 @@ function PoolForm({ pool }: { pool: PublicPortPool }) {
     name: 'publicAddress',
   }).trim()
   const scope = publicAddress ? addressScope(publicAddress) : undefined
+  // The pool the edit started from. A refresh while typing brings in what
+  // somebody else saved, and saving over it has to be a choice.
+  const [revision, setRevision] = useState(pool.revision)
+  if (!isDirty && revision !== pool.revision) setRevision(pool.revision)
 
   const save = useMutation({
     ...updatePublicPortPoolMutation(),
@@ -201,22 +233,32 @@ function PoolForm({ pool }: { pool: PublicPortPool }) {
           }
       )
       form.reset(valuesOf(saved))
+      setRevision(saved.revision)
       toast.success(`Ports on ${pool.name} saved`)
     },
-    onSettled: () =>
-      Promise.all([
+    onSettled: async (_saved, error) => {
+      await Promise.all([
         queryClient.invalidateQueries({
           queryKey: listPublicPortPoolsOptions().queryKey,
         }),
         queryClient.invalidateQueries({
           queryKey: queryKeyPrefix(getEnvironmentPublicPortsQueryKey),
         }),
-      ]),
+      ])
+      // The refusal now shows what is saved, so saving again replaces that.
+      if (isPoolChanged(error)) {
+        const servers = queryClient.getQueryData(
+          listPublicPortPoolsOptions().queryKey
+        )?.servers
+        const now = servers?.find((server) => server.node_id === pool.node_id)
+        if (now) setRevision(now.revision)
+      }
+    },
   })
   const submit = form.handleSubmit((values) =>
     save.mutate({
       path: { node_id: pool.node_id },
-      body: poolBody(values),
+      body: poolBody(values, revision),
     })
   )
 
@@ -295,19 +337,30 @@ function PoolForm({ pool }: { pool: PublicPortPool }) {
       ) : null}
       {save.isError ? (
         <Callout tone="error" title="Could not save the ports">
-          {problemDetail(save.error, 'The server refused the change.')}
+          {isPoolChanged(save.error) ? (
+            <p>
+              Somebody else changed these ports while you were editing. Now
+              saved: {describePool(pool)}. Save again to replace it with what is
+              above.
+            </p>
+          ) : (
+            problemDetail(save.error, 'The server refused the change.')
+          )}
         </Callout>
       ) : null}
-      <ActionButton
-        type="submit"
-        size="sm"
-        className="w-full sm:w-auto"
-        busy={save.isPending}
-        busyLabel="Saving…"
-        disabled={!empty && !isDirty && !save.isPending}
-      >
-        {empty ? 'Open ports' : 'Save'}
-      </ActionButton>
+      {empty ? (
+        <ActionButton
+          type="submit"
+          size="sm"
+          className="w-full sm:w-auto"
+          busy={save.isPending}
+          busyLabel="Saving…"
+        >
+          Open ports
+        </ActionButton>
+      ) : (
+        <SaveRow dirty={isDirty} saving={save.isPending} />
+      )}
     </form>
   )
 }

@@ -90,6 +90,24 @@ pub enum PublicPortError {
     #[error("Every port in the pool of server '{server}' ({pool}) is taken")]
     PoolExhausted { server: String, pool: String },
 
+    /// Somebody else saved it since the caller read it.
+    #[error(
+        "The pool of server '{server}' was changed by somebody else in the meantime. Load it \
+         again, then make your change"
+    )]
+    PoolChanged { server: String },
+
+    #[error(
+        "The address ports are published on cannot change from {address} while server '{server}' \
+         has ports open there: {ports}. Their containers would stay on the old address. Remove \
+         those public ports from their environments first"
+    )]
+    PublishAddressInUse {
+        server: String,
+        address: String,
+        ports: String,
+    },
+
     #[error("Invalid port pool for server '{server}': {source}")]
     InvalidPool {
         server: String,
@@ -102,6 +120,15 @@ pub enum PublicPortError {
          public ports from their environments first"
     )]
     PoolInUse { server: String, ports: String },
+
+    /// What an adapter says of its own deployment. [`Self::RepublishFailed`]
+    /// says what it means for the port.
+    #[error("{noun} {id} could not be deployed again: {reason}")]
+    NotRedeployed {
+        noun: &'static str,
+        id: i64,
+        reason: String,
+    },
 
     #[error(
         "The port stays reserved and may still be open, because recreating the container of \

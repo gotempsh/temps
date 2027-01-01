@@ -93,7 +93,8 @@ impl From<PortRange> for PoolRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PublicPortsCapability {
     pub configured: bool,
-    /// `turned_off`, `denied_by_host_policy`, `no_pool` or `no_address`.
+    /// `turned_off`, `no_workloads`, `denied_by_host_policy`, `no_pool` or
+    /// `no_address`.
     pub reason_code: Option<String>,
     pub reason: Option<String>,
     /// The console page that fixes it. Only for callers who can use it, and
@@ -386,6 +387,9 @@ pub struct PublicPortPool {
     pub node_id: i32,
     pub name: String,
     pub capability: PublicPortsCapability,
+    /// Changes with every save. Send it back with a change, which is then
+    /// refused if somebody else saved one in between.
+    pub revision: i64,
     /// Empty: no port is open for projects.
     pub ranges: Vec<PortRange>,
     /// The local address ports are published on, when one was set.
@@ -406,6 +410,7 @@ impl PublicPortPool {
         let (start, end) = server.ephemeral();
         Self {
             node_id: server.node_id.unwrap_or(CONTROL_PLANE_NODE_ID),
+            revision: server.pool_revision,
             capability: PublicPortsCapability::of(&server, refusal.as_ref(), true),
             effective_publish_address: server.publish_address().map(|address| address.to_string()),
             ranges: server.ranges.iter().copied().map(Into::into).collect(),
@@ -431,6 +436,10 @@ pub struct UpdatePublicPortPoolRequest {
     /// At most 64 after merging. Empty closes the pool.
     #[schema(max_items = 1024)]
     pub ranges: Vec<PortRange>,
+    /// The `revision` this change was made from. Left out, it replaces
+    /// whatever is there.
+    #[serde(default)]
+    pub revision: Option<i64>,
     /// A local IPv4 address. Left out, the server's default-route address.
     #[serde(default)]
     pub publish_address: Option<String>,
@@ -444,6 +453,7 @@ impl From<UpdatePublicPortPoolRequest> for PoolChange {
     fn from(request: UpdatePublicPortPoolRequest) -> Self {
         Self {
             ranges: request.ranges.into_iter().map(Into::into).collect(),
+            revision: request.revision,
             publish_address: request.publish_address,
             public_address: request.public_address,
         }

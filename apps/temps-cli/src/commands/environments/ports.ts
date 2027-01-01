@@ -137,10 +137,8 @@ export function portLabel(port: PublicPort): string {
 /** The one port `ref` names, or an error that says what there is. */
 export function findPort(ports: PublicPort[], ref: string): PublicPort {
   const wanted = ref.trim().toLowerCase()
-  const byLabel = ports.filter((port) => portLabel(port) === wanted)
-  const byName = ports.filter((port) => port.name.toLowerCase() === wanted)
-  const byId = ports.filter((port) => String(port.id) === wanted)
-  const found = [byLabel, byName, byId].find((matches) => matches.length > 0) ?? []
+  // A name can be a number, so it can also be another port's id.
+  const found = ports.filter((port) => [portLabel(port), port.name.toLowerCase(), String(port.id)].includes(wanted))
   const list = (some: PublicPort[]) => some.map((port) => `${portLabel(port)} (${port.name}, id ${port.id})`).join(', ')
   const [port] = found
   if (port && found.length === 1) return port

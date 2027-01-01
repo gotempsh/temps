@@ -340,6 +340,7 @@ test('a port somebody took is said on its field, and the form stays', async () =
     [`POST ${PORTS}`]: () =>
       jsonResponse(
         {
+          type: 'https://temps.sh/probs/public-port-taken',
           title: 'Port taken',
           detail: "UDP port 7777 on server 'control-plane' is already taken",
         },
@@ -356,6 +357,107 @@ test('a port somebody took is said on its field, and the form stays', async () =
   await dialog.findByText(
     /is already taken\. Leave it empty to get a free port\./
   )
+})
+
+test('a server with no free port left is not solved by an empty field', async () => {
+  mockApi({
+    [`GET ${PORTS}`]: () => jsonResponse(response()),
+    [`POST ${PORTS}`]: () =>
+      jsonResponse(
+        {
+          title: 'No Free Public Port',
+          detail: "Every port of server 'control-plane' is taken.",
+        },
+        409
+      ),
+  })
+  const view = renderCard()
+  fireEvent.click(await view.findByRole('button', { name: 'Add port' }))
+  const dialog = within(await view.findByRole('dialog'))
+  fireEvent.click(dialog.getByRole('button', { name: '7777/udp' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Add port' }))
+  await dialog.findByText("Every port of server 'control-plane' is taken.")
+  expect(dialog.getByText('Could not add the port')).toBeTruthy()
+  expect(dialog.queryByText(/Leave it empty to get a free port\.$/)).toBeNull()
+})
+
+const OTHER_SERVER = {
+  node_id: 4,
+  name: 'worker-1',
+  capability: {
+    configured: true,
+    reason_code: null,
+    reason: null,
+    setup_path: null,
+  },
+  ranges: [{ start: 20000, end: 29999 }],
+  publish_address: null,
+  effective_publish_address: '10.0.0.4',
+  public_address: null,
+  ephemeral_range: { start: 32768, end: 60999 },
+  ports: [],
+  revision: 1,
+}
+
+test('a port that was only suggested follows the server', async () => {
+  const sent: { public_port?: number; node_id?: number }[] = []
+  mockApi({
+    [`GET ${PORTS}`]: () => jsonResponse(response({ can_choose_server: true })),
+    'GET /nodes/public-port-pools': () =>
+      jsonResponse({ servers: [OTHER_SERVER] }),
+    [`POST ${PORTS}`]: async (request) => {
+      sent.push(await request.json())
+      return jsonResponse({ ports: [port({ state: 'pending' })] }, 201)
+    },
+  })
+  const view = renderCard('admin')
+  fireEvent.click(await view.findByRole('button', { name: 'Add port' }))
+  const dialog = within(await view.findByRole('dialog'))
+  await dialog.findByRole('combobox')
+  fireEvent.click(dialog.getByRole('button', { name: '7777/udp' }))
+  const publicPort = dialog.getByLabelText(
+    'Public port (optional)'
+  ) as HTMLInputElement
+  expect(publicPort.value).toBe('7777')
+  fireEvent.keyDown(dialog.getByRole('combobox'), { key: 'ArrowDown' })
+  fireEvent.click(await view.findByRole('option', { name: /worker-1/ }))
+  await waitFor(() => expect(publicPort.value).toBe(''))
+  fireEvent.click(dialog.getByRole('button', { name: 'Add port' }))
+  await waitFor(() => expect(sent.length).toBe(1))
+  expect(sent[0].node_id).toBe(4)
+  expect(sent[0].public_port).toBeUndefined()
+})
+
+test('the stop timeout is reached by leaving the dialog', async () => {
+  mockApi({ [`GET ${PORTS}`]: () => jsonResponse(response()) })
+  const view = renderCard()
+  fireEvent.click(await view.findByRole('button', { name: 'Add port' }))
+  const dialog = within(await view.findByRole('dialog'))
+  fireEvent.click(dialog.getByRole('button', { name: 'stop timeout' }))
+  await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())
+})
+
+test('servers that could not be read are not servers without ports', async () => {
+  let fail = true
+  mockApi({
+    [`GET ${PORTS}`]: () =>
+      jsonResponse(
+        response({
+          can_choose_server: true,
+          capability: closed('no_pool', 'No ports are open.'),
+        })
+      ),
+    'GET /nodes/public-port-pools': () =>
+      fail
+        ? jsonResponse({ title: 'Error', detail: 'The database is away.' }, 500)
+        : jsonResponse({ servers: [OTHER_SERVER] }),
+  })
+  const view = renderCard('admin')
+  await view.findByText('Could not load the other servers')
+  fail = false
+  fireEvent.click(view.getByRole('button', { name: /retry|try again/i }))
+  await view.findByRole('button', { name: 'Add port' })
+  expect(view.queryByText('Could not load the other servers')).toBeNull()
 })
 
 test('a refused write turns the section read-only', async () => {

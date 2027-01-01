@@ -595,7 +595,7 @@ impl ComposeExecutor {
         let restart_defaults = Self::restart_defaults(
             &request.compose_content,
             request.compose_override.as_deref(),
-            &request.routed_services,
+            &request.long_running_services(),
         );
         let security_content = self.generate_security_override_with_image_init(
             &request.compose_content,

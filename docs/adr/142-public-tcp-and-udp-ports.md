@@ -73,7 +73,7 @@ A new table, `workload_public_ports`, holds one row per claimed port:
 | Column | Meaning |
 |---|---|
 | `workload_kind`, `workload_id` | `WorkloadRef`; for an environment, `deployment/<environment id>` |
-| `environment_id` | Set for an environment; the row is deleted with it |
+| `environment_id` | Set for an environment; when it is deleted, the row goes with its last container (D9) |
 | `node_id` | The server that holds the port; `NULL` is the control plane, and the API says `0`. The row goes with the server |
 | `transport` | `tcp` or `udp` |
 | `public_port` | What clients dial |
@@ -99,6 +99,9 @@ Each server has a list of port ranges it may give out, and the local address to 
 - A range may not overlap the server's ephemeral range (usually `32768-60999`). Temps takes replica ports from there, so a claimed port could be taken while its game is stopped.
 - Database clusters use port blocks from 6000 upwards (ADR-098). Their allocator must skip claimed ports, and a claim must skip theirs.
 - Shrinking a pool below an existing claim is refused, listing the claims.
+- The publish address cannot change while a container publishes a port on it: the container would stay on the old address while the console shows the new one.
+- A save carries the revision of the pool it was made from. If somebody else saved in between it is refused, and the console shows what is saved now.
+- A server that only builds images or only passes web traffic on runs no projects, so it has no pool to open.
 
 The publish address defaults to that of the interface holding the default route, as worker ingress does. It is never `0.0.0.0`. The address shown to players is separate, because on many clouds the public address is not on the interface. A server whose address Temps cannot tell opens no ports until an administrator sets one.
 
@@ -122,6 +125,7 @@ An environment with a claim runs exactly one replica on the claim's server.
 
 - The first claim writes its server into the environment's `target_nodes`, the setting people already use to pin one, so scheduling and drains need no second rule. Removing the last claim leaves the pin: the data is on that server.
 - Setting `replicas` above 1, choosing another target server, or enabling scale-to-zero is refused with the reason. Only an HTTP request wakes a sleeping environment, so a player could never wake one. The reverse is refused too: a claim on an environment that already has those settings.
+- A Compose stack has a recorded server of its own. The claim and that record are read and written under the same lock, so neither can name another server than the other.
 - Failover does not move it. If the server goes offline, the environment stays down and the alarm says why.
 - Preview environments cannot hold claims, and copying an environment does not copy them.
 
@@ -139,7 +143,7 @@ A rollback brings back the settings of the version it returns to, except that it
 
 Compose already works this way. **Image deployments do not**, and this is the largest piece of work in phase 1.
 
-**Recovery.** What was stopped is written to `public_port_handovers` before it is stopped. When a deployment fails, or a restarted control plane finds a switch that nobody finished, Temps starts the recorded containers again, unless a later deployment has taken over. If they do not start, the record stays, the claim says why, and each recovery pass tries again. Only containers of the environment's current deployment are ever started.
+**Recovery.** What was stopped is written to `public_port_handovers` before it is stopped. When a deployment fails, or a restarted control plane finds a switch that nobody finished, Temps starts the recorded containers again, unless a later deployment has taken over. If they do not start, or exit right away, the record stays, the claim says why, and each recovery pass tries again. A container that is still saving is waited for first: a cancelled deployment or a restarted control plane does not interrupt a stop that has begun. A later deployment takes the record over even when it finds nothing running to stop. Only containers of the environment's current deployment are ever started.
 
 **Compose** keeps its own rule for what it gives back. A new stack that Compose could not create gives the old one back. Once one of the new stack's containers has started, the old stack is not started again, because both would write the same volumes.
 
@@ -156,6 +160,7 @@ The existing kinds are enough: `http`, `tcp`, `process` and `exec`.
 - A Compose service without a health check has to answer on the ports its file publishes. Its claimed ports are not asked: they are not on loopback, and the control plane may not be able to reach the address they are on.
 - `exec` is recommended for a real check, such as a query tool in the image.
 - There is no UDP check. A server that ignores an unknown packet looks the same as one that is down.
+- `health.type: tcp` uses the HTTP port when there is one, and otherwise the first claimed TCP port, on the address it is published on.
 - `tcp` on a claimed port is weak where Docker's userspace relay accepts connections before the process listens. The form says so.
 
 ### D7. Compose, then Dockerfile
@@ -164,7 +169,7 @@ Both are part of phase 1. Compose is built first because it already stops before
 
 **Compose.** A claim names a service and a container port. Temps writes that one binding into the stack and moves every other published port to loopback, as today.
 
-The `published_ports` check stays enforced. It accepts exactly the bindings Temps wrote for this environment's claims and nothing the author wrote. A failed stack that holds a claimed port is removed, not kept for diagnosis, which is the existing rule for a stack with a public binding.
+The `published_ports` check stays enforced. It accepts exactly the bindings Temps wrote for this environment's claims and nothing the author wrote. A failed stack that holds a claimed port is kept for diagnosis like any other, and like any other it is stopped first, so it publishes nothing.
 
 Temps adds the binding in an override file of its own, after the author's files, and only for the service that was claimed. A claim on a service that does not exist, or that uses another container's or the host's network, is refused before the running stack is stopped.
 
@@ -185,7 +190,8 @@ The proxy's protections **do not apply**: TLS, password, sign-in, IP rules, rate
 Docker fixes bindings when it creates a container, so:
 
 - **Adding or changing** a claim takes effect at the next deployment. It is `pending` until then, and the console offers to redeploy.
-- **Removing** a claim must close the port, not wait. Temps deploys the environment's current version again without the binding, unless a newer deployment is already under way: that one leaves the port out, and is not cancelled to repeat the version before it. A claim that the deployment under way is itself opening cannot be removed until it ends. A claim that no container publishes is freed at once. The claim is `releasing`, and the port cannot be reused, until the server confirms the binding is gone.
+- **Removing** a claim must close the port, not wait. Temps deploys the environment's current version again without the binding, unless a newer deployment is already under way: that one leaves the port out, and is not cancelled to repeat the version before it. A claim that the deployment under way is itself opening cannot be removed until it ends. A claim that no container publishes is freed at once. The claim is `releasing`, and the port cannot be reused, until the server confirms the binding is gone. If Temps stops before it asked for that deployment, it asks again when it starts.
+- **Deleting the environment** frees the ports that nothing ever published at once, and the others when its last container is gone. Tearing an environment down keeps the port of a container that could not be stopped.
 
 ### D10. What the user sees
 

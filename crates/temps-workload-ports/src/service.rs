@@ -86,20 +86,35 @@ pub enum Outcome {
 }
 
 /// What removing a claim did.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum Removal {
     /// Nothing published it: the port is free.
     Freed(claims::Model),
     /// Its container is being recreated without it.
     Releasing(claims::Model),
+    /// Recreating it did not start, so the port is still held, and may still
+    /// be open. Its row says why, and it can be removed again.
+    Stuck {
+        claim: claims::Model,
+        error: PublicPortError,
+    },
 }
 
 impl Removal {
     pub fn claim(&self) -> &claims::Model {
         match self {
-            Self::Freed(claim) | Self::Releasing(claim) => claim,
+            Self::Freed(claim) | Self::Releasing(claim) | Self::Stuck { claim, .. } => claim,
         }
     }
+}
+
+/// Ports just claimed.
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    /// One per transport.
+    pub claims: Vec<claims::Model>,
+    /// The server they are on, as the claim saw it.
+    pub server: Server,
 }
 
 /// Who holds a port, for the server's page.
@@ -115,6 +130,9 @@ pub struct HeldPort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolChange {
     pub ranges: Vec<PoolRange>,
+    /// The [`Server::pool_revision`] it was made from, to refuse it when the
+    /// pool changed since. `None` replaces whatever is there.
+    pub revision: Option<i64>,
     pub publish_address: Option<String>,
     pub public_address: Option<String>,
 }
@@ -204,7 +222,7 @@ impl PublicPortService {
         &self,
         workload: WorkloadRef,
         request: NewClaim,
-    ) -> Result<Vec<claims::Model>, PublicPortError> {
+    ) -> Result<Claimed, PublicPortError> {
         let adapter = self.adapter(workload)?;
         let described = adapter.load(workload.id).await?;
         let noun = adapter.noun();
@@ -288,7 +306,7 @@ impl PublicPortService {
         workload: &PortsWorkload,
         server: &Server,
         request: &NewClaim,
-    ) -> Result<Vec<claims::Model>, PublicPortError> {
+    ) -> Result<Claimed, PublicPortError> {
         let noun = adapter.noun();
         let txn = self
             .db
@@ -300,7 +318,12 @@ impl PublicPortService {
         adapter
             .pin(&txn, workload.workload.id, server.node_id)
             .await?;
-        lock_pools(&txn).await?;
+        lock(&txn, POOL_LOCK_KEY).await?;
+        if request.transports.contains(&PublicPortTransport::Tcp) {
+            // Choosing a database cluster's ports reads the claims under this
+            // one, so neither takes a port the other is taking.
+            lock(&txn, service_members::PORT_LOCK_KEY).await?;
+        }
         // Read again under the lock: the pool may have shrunk since.
         let server = server::load(&txn, &self.control_plane, server.node_id).await?;
         if let Some(refusal) = server.refuses_claims(self.enabled()) {
@@ -415,7 +438,10 @@ impl PublicPortService {
         txn.commit()
             .await
             .map_err(PublicPortError::db("committing a public port claim"))?;
-        Ok(made)
+        Ok(Claimed {
+            claims: made,
+            server,
+        })
     }
 
     /// A free port, skipping ones another process on this host holds.
@@ -425,19 +451,12 @@ impl PublicPortService {
         taken: &BTreeMap<u16, (PublicPortTransport, PortHolder)>,
         request: &NewClaim,
     ) -> Option<u16> {
-        let mut skip: BTreeSet<u16> = taken.keys().copied().collect();
-        // Bounded: each pass either answers or rules one port out.
-        for _ in 0..64 {
-            let port = pool::first_free(&server.ranges, &skip, request.container_port)?;
-            if self
-                .in_use_here(server, port, &request.transports)
+        let taken: BTreeSet<u16> = taken.keys().copied().collect();
+        let port = pool::free(&server.ranges, &taken, request.container_port).find(|port| {
+            self.in_use_here(server, *port, &request.transports)
                 .is_none()
-            {
-                return Some(port);
-            }
-            skip.insert(port);
-        }
-        None
+        });
+        port
     }
 
     /// The transport on which another process of this machine already listens
@@ -524,10 +543,21 @@ impl PublicPortService {
         let Some(claim) = claim.releasing else {
             return Ok(Removal::Freed(claim.row));
         };
+        self.release(adapter.as_ref(), workload, claim).await
+    }
+
+    /// Gets `claim`, which is being given up, out of the container that
+    /// publishes it.
+    async fn release(
+        &self,
+        adapter: &dyn WorkloadPortsAdapter,
+        workload: WorkloadRef,
+        claim: claims::Model,
+    ) -> Result<Removal, PublicPortError> {
         match adapter.republish(workload.id).await {
             Ok(Republish::Started) => Ok(Removal::Releasing(claim)),
             Ok(Republish::NothingRunning) => {
-                self.delete_releasing(port_id).await?;
+                self.delete_releasing(claim.id).await?;
                 Ok(Removal::Freed(claim))
             }
             Err(error) => {
@@ -539,20 +569,61 @@ impl PublicPortService {
                         claims::Column::StateReason,
                         Expr::value(Some(reason.clone())),
                     )
-                    .filter(claims::Column::Id.eq(port_id))
+                    .filter(claims::Column::Id.eq(claim.id))
                     .filter(claims::Column::State.eq(PublicPortState::Releasing))
                     .exec(self.db.as_ref())
                     .await
                     .map_err(PublicPortError::db(
                         "recording why a public port stays open",
                     ))?;
-                Err(PublicPortError::RepublishFailed {
-                    noun: adapter.noun(),
-                    id: workload.id,
-                    reason,
+                Ok(Removal::Stuck {
+                    claim,
+                    error: PublicPortError::RepublishFailed {
+                        noun: adapter.noun(),
+                        id: workload.id,
+                        reason,
+                    },
                 })
             }
         }
+    }
+
+    /// Goes on with the removals from before `started_before` that nothing is
+    /// working on, because the process died between giving the port up and
+    /// asking for a container without it. Asking twice is harmless: a
+    /// deployment that is under way already counts. One that cannot be
+    /// started says so on the port, and is not tried again by itself.
+    pub async fn resume_removals(
+        &self,
+        started_before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Removal>, PublicPortError> {
+        let waiting = claims::Entity::find()
+            .filter(claims::Column::State.eq(PublicPortState::Releasing))
+            .filter(claims::Column::StateReason.is_null())
+            .filter(claims::Column::UpdatedAt.lt(started_before))
+            .order_by_asc(claims::Column::Id)
+            .all(self.db.as_ref())
+            .await
+            .map_err(PublicPortError::db("reading the public ports being closed"))?;
+        let adapters: Vec<_> = self
+            .adapters
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let mut resumed = Vec::with_capacity(waiting.len());
+        for claim in waiting {
+            let Some(adapter) = adapters
+                .iter()
+                .find(|adapter| adapter.kind().as_str() == claim.workload_kind)
+            else {
+                continue;
+            };
+            let workload = WorkloadRef::new(adapter.kind(), claim.workload_id);
+            resumed.push(self.release(adapter.as_ref(), workload, claim).await?);
+        }
+        Ok(resumed)
     }
 
     async fn start_removal(
@@ -980,12 +1051,16 @@ impl PublicPortService {
         node_id: Option<i32>,
     ) -> Result<(Server, Vec<HeldPort>), PublicPortError> {
         let server = server::load(self.db.as_ref(), &self.control_plane, node_id).await?;
-        let ports = self
+        Ok((server, self.held_on(node_id).await?))
+    }
+
+    /// The ports held on one server.
+    pub async fn held_on(&self, node_id: Option<i32>) -> Result<Vec<HeldPort>, PublicPortError> {
+        Ok(self
             .held_ports(Some(node_id))
             .await?
             .remove(&node_id)
-            .unwrap_or_default();
-        Ok((server, ports))
+            .unwrap_or_default())
     }
 
     async fn held_ports(
@@ -1038,19 +1113,28 @@ impl PublicPortService {
         Ok(held)
     }
 
-    /// Replaces a server's pool. Returns it as it was before.
+    /// Replaces a server's pool. Returns it as it was before, and as it is
+    /// now.
     pub async fn set_pool(
         &self,
         node_id: Option<i32>,
         change: PoolChange,
-    ) -> Result<Server, PublicPortError> {
+    ) -> Result<(Server, Server), PublicPortError> {
         let txn = self
             .db
             .begin()
             .await
             .map_err(PublicPortError::db("starting a port pool change"))?;
-        lock_pools(&txn).await?;
+        lock(&txn, POOL_LOCK_KEY).await?;
         let before = server::load(&txn, &self.control_plane, node_id).await?;
+        if change
+            .revision
+            .is_some_and(|revision| revision != before.pool_revision)
+        {
+            return Err(PublicPortError::PoolChanged {
+                server: before.name,
+            });
+        }
         // A pool can be closed on a server that opens no ports, never opened.
         if !change.ranges.is_empty() {
             let refusal = if self.enabled() {
@@ -1101,31 +1185,53 @@ impl PublicPortService {
             .transpose()
             .map_err(invalid)?;
 
-        let held: Vec<(i32, PublicPortTransport)> = claims::Entity::find()
+        let held: Vec<(i32, PublicPortTransport, Option<i32>)> = claims::Entity::find()
             .select_only()
             .column(claims::Column::PublicPort)
             .column(claims::Column::Transport)
+            .column(claims::Column::DeploymentId)
             .filter(on_server(claims::Column::NodeId, node_id))
             .order_by_asc(claims::Column::PublicPort)
             .into_tuple()
             .all(&txn)
             .await
             .map_err(PublicPortError::db("reading the ports in use on a server"))?;
-        let dropped: Vec<String> = held
-            .into_iter()
-            .filter(|(port, _)| {
+        let listed = |ports: Vec<&(i32, PublicPortTransport, Option<i32>)>| {
+            ports
+                .into_iter()
+                .map(|(port, transport, _)| format!("{port}/{}", transport.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let dropped: Vec<_> = held
+            .iter()
+            .filter(|(port, _, _)| {
                 // One that an earlier pool held and this server already
                 // dropped cannot be dropped again.
                 u16::try_from(*port).is_ok_and(|port| {
                     pool::holds(&before.ranges, port) && !pool::holds(&ranges, port)
                 })
             })
-            .map(|(port, transport)| format!("{port}/{}", transport.as_str()))
             .collect();
         if !dropped.is_empty() {
             return Err(PublicPortError::PoolInUse {
                 server: before.name,
-                ports: dropped.join(", "),
+                ports: listed(dropped),
+            });
+        }
+        // A container keeps the address it was created with, whatever the
+        // pool says from then on.
+        let new_address =
+            publish_address.or_else(|| before.host.as_ref().and_then(|host| host.address));
+        let bound: Vec<_> = held.iter().filter(|(_, _, by)| by.is_some()).collect();
+        if let Some(address) = before
+            .publish_address()
+            .filter(|address| !bound.is_empty() && new_address != Some(*address))
+        {
+            return Err(PublicPortError::PublishAddressInUse {
+                server: before.name,
+                address: address.to_string(),
+                ports: listed(bound),
             });
         }
 
@@ -1150,10 +1256,11 @@ impl PublicPortService {
         row.save(&txn)
             .await
             .map_err(PublicPortError::db("storing a server's port pool"))?;
+        let after = server::load(&txn, &self.control_plane, node_id).await?;
         txn.commit()
             .await
             .map_err(PublicPortError::db("committing a port pool change"))?;
-        Ok(before)
+        Ok((before, after))
     }
 }
 
@@ -1175,24 +1282,28 @@ fn of_workload(workload: WorkloadRef) -> Condition {
 /// Whether this machine has `address`. In a container the host's addresses
 /// are not visible, so an address the process does not have is believed.
 fn is_local_address(address: Ipv4Addr) -> bool {
-    match std::net::UdpSocket::bind((address, 0)) {
-        Ok(_) => true,
-        Err(error) => {
-            error.kind() != std::io::ErrorKind::AddrNotAvailable
-                || std::path::Path::new("/.dockerenv").exists()
-                || std::path::Path::new("/run/.containerenv").exists()
-        }
-    }
+    let in_container = std::path::Path::new("/.dockerenv").exists()
+        || std::path::Path::new("/run/.containerenv").exists();
+    believable(address, in_container)
 }
 
-async fn lock_pools(txn: &DatabaseTransaction) -> Result<(), PublicPortError> {
+fn believable(address: Ipv4Addr, in_container: bool) -> bool {
+    in_container
+        || !matches!(
+            std::net::UdpSocket::bind((address, 0)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable
+        )
+}
+
+/// Held until the transaction ends.
+async fn lock(txn: &DatabaseTransaction, key: i64) -> Result<(), PublicPortError> {
     txn.execute(sea_orm::Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
         "SELECT pg_advisory_xact_lock($1)",
-        [POOL_LOCK_KEY.into()],
+        [key.into()],
     ))
     .await
-    .map_err(PublicPortError::db("locking the port pools"))?;
+    .map_err(PublicPortError::db("locking the ports of the servers"))?;
     Ok(())
 }
 
@@ -1269,4 +1380,18 @@ fn validated(
         (true, Some(_)) | (false, None) => {}
     }
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_this_machine_lacks_is_only_believed_in_a_container() {
+        // TEST-NET-3: no machine has it.
+        let elsewhere = Ipv4Addr::new(203, 0, 113, 99);
+        assert!(!believable(elsewhere, false));
+        assert!(believable(elsewhere, true));
+        assert!(believable(Ipv4Addr::LOCALHOST, false));
+    }
 }

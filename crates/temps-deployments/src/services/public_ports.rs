@@ -32,12 +32,11 @@ use temps_entities::preset::Preset;
 use temps_entities::{
     compose_placements, deployment_containers, deployments, environments, ingress_access_policies,
     ingress_endpoints, nodes, project_ip_access_rules, projects,
-    workload_public_ports::{self, PublicPortTransport},
+    workload_public_ports::PublicPortTransport,
 };
 use temps_workload::{WorkloadKind, WorkloadRef};
 use temps_workload_ports::adapter::{SuggestedPort, WorkloadService};
-use temps_workload_ports::server::Server;
-use temps_workload_ports::service::WorkloadPorts;
+use temps_workload_ports::service::{Claimed, WorkloadPorts};
 use temps_workload_ports::{
     Blocker, NewClaim, PortsWorkload, PublicPortError, PublicPortService, Removal, Republish,
     ServerPin, WorkloadPortsAdapter,
@@ -50,7 +49,7 @@ use super::services::DeploymentService;
 mod rollout;
 
 pub(crate) use rollout::port_mapping;
-pub use rollout::{PublicPortRollout, RolloutError};
+pub use rollout::{PublicPortRollout, RolloutError, Stopping};
 
 const NOUN: &str = "environment";
 
@@ -292,17 +291,14 @@ impl EnvironmentPublicPorts {
             .collect()
     }
 
-    /// The new claims, and the server they are on.
     pub async fn claim(
         &self,
         project_id: i32,
         environment_id: i32,
         request: NewClaim,
-    ) -> Result<(Vec<workload_public_ports::Model>, Server), PublicPortError> {
+    ) -> Result<Claimed, PublicPortError> {
         let workload = workload(self.of_project(project_id, environment_id).await?.id);
-        let claims = self.ports.claim(workload, request).await?;
-        let server = self.ports.status(workload).await?.server;
-        Ok((claims, server))
+        self.ports.claim(workload, request).await
     }
 
     pub async fn remove(
@@ -370,11 +366,7 @@ impl EnvironmentPortsAdapter {
                 .await
                 .map_err(PublicPortError::db("reading where a Compose stack lives"))?;
             if let Some(placement) = placement {
-                let moving = placement.vacate_pending.then(|| Blocker {
-                    code: "several_servers",
-                    reason: "it is moving to another server. Redeploy it to finish the move first"
-                        .to_string(),
-                });
+                let moving = moving(&placement);
                 return Ok((ServerPin::Fixed(placement.node_id), moving));
             }
         }
@@ -470,6 +462,14 @@ impl EnvironmentPortsAdapter {
         }
         Ok(names)
     }
+}
+
+/// A stack that is leaving a server runs on one and belongs to another.
+fn moving(placement: &compose_placements::Model) -> Option<Blocker> {
+    placement.vacate_pending.then(|| Blocker {
+        code: "several_servers",
+        reason: "it is moving to another server. Redeploy it to finish the move first".to_string(),
+    })
 }
 
 /// The environment's target nodes, else the project's, as the scheduler
@@ -628,6 +628,28 @@ impl WorkloadPortsAdapter for EnvironmentPortsAdapter {
             id,
             reason,
         };
+        // Read again: a deployment or a move may have said where the stack
+        // lives since the claim looked, and both take the lock held here.
+        if project.preset == Preset::DockerCompose {
+            let placement = compose_placements::Entity::find_by_id(environment.id)
+                .one(txn)
+                .await
+                .map_err(PublicPortError::db("reading where a Compose stack lives"))?;
+            if let Some(blocker) = placement.as_ref().and_then(moving) {
+                return Err(PublicPortError::Blocked {
+                    noun: NOUN,
+                    name: environment.name,
+                    code: blocker.code,
+                    reason: blocker.reason,
+                });
+            }
+            if let Some(home) = placement.filter(|placement| placement.node_id != node) {
+                return Err(refuse(format!(
+                    "its stack runs on server {}, so its ports can only be there",
+                    home.node_id.unwrap_or(temps_core::CONTROL_PLANE_NODE_ID)
+                )));
+            }
+        }
         let node_id = node.unwrap_or(temps_core::CONTROL_PLANE_NODE_ID);
         let targets = target_nodes(&environment, &project);
         if targets
@@ -749,7 +771,7 @@ impl WorkloadPortsAdapter for EnvironmentPortsAdapter {
         self.deployments
             .redeploy_environment(environment.project_id, environment.id, deployment_id)
             .await
-            .map_err(|error| PublicPortError::RepublishFailed {
+            .map_err(|error| PublicPortError::NotRedeployed {
                 noun: NOUN,
                 id,
                 reason: error.to_string(),

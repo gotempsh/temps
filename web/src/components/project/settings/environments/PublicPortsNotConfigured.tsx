@@ -38,6 +38,8 @@ function title(reasonCode: string | null | undefined): string {
       return 'No ports are open for projects on this server'
     case 'no_address':
       return 'This server has no address to open ports on'
+    case 'no_workloads':
+      return 'This server does not run projects'
     default:
       return 'Public ports are unavailable'
   }

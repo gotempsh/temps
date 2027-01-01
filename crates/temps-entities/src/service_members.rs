@@ -7,6 +7,12 @@ use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
+/// `pg_advisory_xact_lock` key held while host ports are chosen for cluster
+/// members ("TEMPSPRT"), so two concurrent creations cannot pick the same
+/// block, and while a public TCP port is claimed (ADR-142), which may not be
+/// one of theirs.
+pub const PORT_LOCK_KEY: i64 = 0x5445_4D50_5350_5254;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "service_members")]
 pub struct Model {

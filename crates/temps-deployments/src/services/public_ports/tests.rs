@@ -15,6 +15,7 @@ use sea_orm::ActiveModelTrait;
 use temps_auth::{AuthContext, Role};
 use temps_core::public_ports::PublicPortsHost;
 use temps_entities::deployment_config::DeploymentConfig;
+use temps_entities::workload_public_ports;
 use temps_host_policy::LocalHostPolicy;
 use temps_workload_ports::service::PoolChange;
 use tower::ServiceExt;
@@ -122,6 +123,7 @@ fn pool(start: u16, end: u16) -> PoolChange {
         ranges: vec![temps_entities::public_port_pools::PoolRange { start, end }],
         publish_address: None,
         public_address: None,
+        revision: None,
     }
 }
 
@@ -426,6 +428,61 @@ async fn a_port_goes_to_a_server_the_environment_may_run_on() {
     assert_eq!(f.config(STAGING).await.target_nodes, Some(vec![worker]));
 }
 
+/// A deployment or a move can say where the stack lives after the claim
+/// looked at it, so the pin looks again.
+#[tokio::test]
+async fn a_port_is_not_pinned_away_from_the_stack_it_is_for() {
+    let Some(f) = fixture().await else { return };
+    let worker = f.seeded.worker;
+    let db = f.db();
+    projects::ActiveModel {
+        id: Set(PROJECT),
+        preset: Set(temps_entities::preset::Preset::DockerCompose),
+        ..Default::default()
+    }
+    .update(db.as_ref())
+    .await
+    .unwrap();
+    let now = chrono::Utc::now();
+    let home = temps_entities::compose_placements::ActiveModel {
+        environment_id: Set(STAGING),
+        node_id: Set(Some(worker)),
+        pinned_at: Set(now),
+        vacate_pending: Set(false),
+        vacate_node_id: Set(None),
+        updated_at: Set(now),
+    };
+    home.insert(db.as_ref()).await.unwrap();
+
+    let pin = |node| {
+        let (db, adapter) = (f.db(), f.adapter.clone());
+        async move {
+            let txn = sea_orm::TransactionTrait::begin(db.as_ref()).await.unwrap();
+            let result = adapter.pin(&txn, i64::from(STAGING), node).await;
+            txn.commit().await.unwrap();
+            result
+        }
+    };
+    let error = pin(None).await.unwrap_err();
+    assert!(
+        error.to_string().contains(&format!("server {worker}")),
+        "{error}"
+    );
+    assert_eq!(f.config(STAGING).await.target_nodes, None, "not pinned");
+    pin(Some(worker)).await.unwrap();
+
+    temps_entities::compose_placements::ActiveModel {
+        environment_id: Set(STAGING),
+        vacate_pending: Set(true),
+        ..Default::default()
+    }
+    .update(db.as_ref())
+    .await
+    .unwrap();
+    let error = pin(Some(worker)).await.unwrap_err();
+    assert!(error.to_string().contains("moving"), "{error}");
+}
+
 #[tokio::test]
 async fn protections_a_port_bypasses_have_to_be_acknowledged() {
     let Some(f) = fixture().await else { return };
@@ -549,6 +606,41 @@ async fn removing_an_open_port_redeploys_what_runs() {
         Republish::Started
     );
     jobs.try_recv().expect("a deployment was asked for");
+}
+
+/// The port is given up before its container is replaced, so the log says so
+/// also when the replacement does not start.
+#[tokio::test]
+async fn a_removal_whose_redeploy_did_not_start_is_audited() {
+    let Some(f) = fixture().await else { return };
+    let serving = f.run_production().await.deployment_id;
+    let path = url(PROJECT, PRODUCTION);
+    let (status, body) = f.send("POST", &path, game(), as_role(Role::User)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let of = workload(PRODUCTION);
+    f.ports.take_up(of, serving).await.unwrap();
+    let published = temps_workload_ports::Outcome::Published;
+    f.ports.settle(of, serving, &published).await.unwrap();
+    // Nothing to build it from again.
+    projects::ActiveModel {
+        id: Set(PROJECT),
+        repo_owner: Set(String::new()),
+        ..Default::default()
+    }
+    .update(f.db().as_ref())
+    .await
+    .unwrap();
+
+    let before = f.audit.0.lock().unwrap().len();
+    let id = body["ports"][0]["id"].as_i64().unwrap();
+    let (status, body) = f
+        .send("DELETE", &format!("{path}/{id}"), None, as_role(Role::User))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(f.audit.0.lock().unwrap().len(), before + 1, "audited once");
+    let claims = f.ports.status(of).await.unwrap().claims;
+    let claim = claims.iter().find(|claim| claim.id == id).unwrap();
+    assert!(claim.state_reason.is_some(), "and the port says it is open");
 }
 
 impl Fixture {

@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use temps_authz::{permission_guard, RequireAuth};
 use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
-use temps_core::{AuditContext, AuditLogger, RequestMetadata, CONTROL_PLANE_NODE_ID};
+use temps_core::{AuditContext, AuditLogger, RequestMetadata};
 use utoipa::OpenApi;
 
 use crate::audit::{AuditedPool, PublicPortPoolUpdatedAudit};
@@ -32,6 +32,8 @@ use crate::types::{
 
 /// A claim on a port somebody else holds.
 pub const PORT_TAKEN_PROBLEM_TYPE: &str = "https://temps.sh/probs/public-port-taken";
+/// A pool somebody else saved since it was read.
+pub const POOL_CHANGED_PROBLEM_TYPE: &str = "https://temps.sh/probs/public-port-pool-changed";
 /// A server that opens no ports, with `reason_code`.
 pub const UNAVAILABLE_PROBLEM_TYPE: &str = "https://temps.sh/probs/public-ports-unavailable";
 /// A claim that must acknowledge the protections it bypasses.
@@ -104,6 +106,18 @@ impl From<PublicPortError> for Problem {
                 .with_detail(detail),
             PublicPortError::PoolInUse { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Ports In Use")
+                .with_detail(detail),
+            PublicPortError::PublishAddressInUse { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Ports In Use")
+                    .with_detail(detail)
+            }
+            PublicPortError::PoolChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type(POOL_CHANGED_PROBLEM_TYPE)
+                .with_title("Pool Changed Meanwhile")
+                .with_detail(detail),
+            PublicPortError::NotRedeployed { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Redeploy Did Not Start")
                 .with_detail(detail),
             PublicPortError::RepublishFailed { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_type("https://temps.sh/probs/public-port-still-open")
@@ -212,7 +226,9 @@ async fn list_public_port_pools(
 /// Replaces the server's pool: the TCP and UDP ports projects may claim on
 /// it. Opening a port here opens nothing by itself; a project has to claim
 /// it. Ports Temps uses, and the range the server gives to outgoing
-/// connections, are refused. So is dropping a port a project holds.
+/// connections, are refused. So is dropping a port a project holds, or
+/// changing the address ports are published on while one is open. Send the
+/// `revision` you read, so a change somebody made meanwhile is not undone.
 #[utoipa::path(
     tag = "Nodes",
     put,
@@ -225,7 +241,7 @@ async fn list_public_port_pools(
         (status = 401, description = "Unauthorized", body = problemdetails::ProblemDetails),
         (status = 403, description = "Instance administrators only", body = problemdetails::ProblemDetails),
         (status = 404, description = "Server not found", body = problemdetails::ProblemDetails),
-        (status = 409, description = "A project holds a port this would drop", body = problemdetails::ProblemDetails),
+        (status = 409, description = "A project holds a port this would drop or move, or the pool changed since `revision`", body = problemdetails::ProblemDetails),
         (status = 422, description = "This server opens no public ports (`reason_code` says why)", body = problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error", body = problemdetails::ProblemDetails)
     ),
@@ -250,19 +266,21 @@ async fn update_public_port_pool(
         format!("change the public port pool of server {node_id}"),
         async move {
             let node = stored_node(node_id);
-            let previous = state.service.set_pool(node, request.into()).await?;
-            let (server, held) = state.service.server(node).await?;
+            // Both as the change's own transaction saw them: a later change
+            // must not end up in this one's entry.
+            let (previous, current) = state.service.set_pool(node, request.into()).await?;
             let event = PublicPortPoolUpdatedAudit {
                 context,
-                node_id: server.node_id.unwrap_or(CONTROL_PLANE_NODE_ID),
-                node_name: server.name.clone(),
+                node_id,
+                node_name: current.name.clone(),
                 previous: AuditedPool::from(&previous),
-                current: AuditedPool::from(&server),
+                current: AuditedPool::from(&current),
             };
             if let Err(error) = state.audit.create_audit_log(&event).await {
                 tracing::error!(%error, node_id, "public ports: failed to audit a pool change");
             }
-            Ok(PublicPortPool::of(server, held, state.service.enabled()))
+            let held = state.service.held_on(node).await?;
+            Ok(PublicPortPool::of(current, held, state.service.enabled()))
         },
     )
     .await?;

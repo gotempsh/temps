@@ -11,9 +11,9 @@
 //! 1. [`PublicPortRollout::take_up`] says which ports the new container
 //!    publishes. Everything that can fail before this leaves the running
 //!    container alone.
-//! 2. [`PublicPortRollout::stop_previous`] writes down which containers it is
-//!    about to stop (`public_port_handovers`), then stops them with the
-//!    environment's stop timeout.
+//! 2. [`PublicPortRollout::begin_stop`] writes down which containers are about
+//!    to stop (`public_port_handovers`), and [`Stopping::stop`] stops them
+//!    with the environment's stop timeout.
 //! 3. The deployment creates and checks its container as any other.
 //! 4. [`PublicPortRollout::finish`] settles it, however it ended: the new
 //!    version serves and the record is dropped, or what was stopped is
@@ -22,6 +22,10 @@
 //! A control plane that dies in between finds the record when it starts
 //! again and finishes from there
 //! (`WorkflowExecutionService::recover_public_ports`).
+//!
+//! Steps 2 and 4 of one environment take turns, whoever does them: a
+//! deployment finds what runs, and takes over what an earlier one left
+//! stopped, without a recovery starting it in between.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,6 +49,10 @@ use super::workload;
 /// network.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How much longer than its stop timeout a container gets before it counts
+/// as one that is not stopping.
+const STOP_MARGIN: Duration = Duration::from_secs(10);
+
 /// Exit code of a process killed with SIGKILL, which is how Docker ends one
 /// that outlives its stop timeout.
 const KILLED: i32 = 137;
@@ -61,6 +69,11 @@ pub enum RolloutError {
         server: i32,
         reason: String,
     },
+
+    #[error(
+        "Stopping what runs in environment {environment_id} ended without saying how: {reason}"
+    )]
+    StopLost { environment_id: i32, reason: String },
 
     #[error("Could not reach server {server} while handing over public ports: {reason}")]
     Server { server: i32, reason: String },
@@ -95,6 +108,46 @@ pub struct RunningContainer {
 impl RunningContainer {
     pub fn name(&self) -> &str {
         &self.row.container_name
+    }
+}
+
+/// What a deployment stops before it starts its own container, written down
+/// already. Until it is dropped or has stopped them, nothing else changes who
+/// holds the environment's ports.
+pub struct Stopping {
+    rollout: Arc<PublicPortRollout>,
+    environment_id: i32,
+    previous: Vec<RunningContainer>,
+    _changing: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Stopping {
+    /// The containers that run. Empty when there is nothing to stop.
+    pub fn names(&self) -> Vec<&str> {
+        self.previous.iter().map(RunningContainer::name).collect()
+    }
+
+    /// Stops them, giving each `grace` to save and exit. Returns the names of
+    /// those that did not make it and were killed.
+    ///
+    /// On a task of its own, because a deployment that is cancelled stops
+    /// waiting, and the runtime does not stop stopping: [`PublicPortRollout::finish`]
+    /// must not look at a container that is about to exit and call it
+    /// running. When it fails, `finish` starts again whatever was stopped.
+    pub async fn stop(self, grace: Duration) -> Result<Vec<String>, RolloutError> {
+        let environment_id = self.environment_id;
+        tokio::spawn(async move {
+            self.rollout
+                .stop_each(environment_id, &self.previous, grace)
+                .await
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(RolloutError::StopLost {
+                environment_id,
+                reason: error.to_string(),
+            })
+        })
     }
 }
 
@@ -279,7 +332,7 @@ impl PublicPortRollout {
     /// `deployment_id`'s own. Asks the runtimes, not the rows: what matters
     /// is who holds the port. One that cannot be asked is an error, since it
     /// may be running.
-    pub async fn previous(
+    async fn previous(
         &self,
         environment_id: i32,
         deployment_id: i32,
@@ -317,22 +370,32 @@ impl PublicPortRollout {
         }
     }
 
-    /// Writes down that `deployment_id` is about to stop `previous`, then
-    /// stops them, giving each the environment's stop timeout to save and
-    /// exit. Returns the names of those that did not make it and were killed.
-    ///
-    /// When it fails, or is cut off at any point, [`Self::finish`] starts
-    /// again whatever was stopped.
-    pub async fn stop_previous(
-        &self,
+    /// Finds what runs and writes down that `deployment_id` is about to stop
+    /// it. Also takes over what an earlier deployment stopped and never
+    /// settled, so that is needed even when nothing runs.
+    pub async fn begin_stop(
+        self: &Arc<Self>,
         environment_id: i32,
         deployment_id: i32,
+    ) -> Result<Stopping, RolloutError> {
+        let changing = self.changing(environment_id).lock_owned().await;
+        let previous = self.previous(environment_id, deployment_id).await?;
+        self.record(environment_id, deployment_id, &previous)
+            .await?;
+        Ok(Stopping {
+            rollout: self.clone(),
+            environment_id,
+            previous,
+            _changing: changing,
+        })
+    }
+
+    async fn stop_each(
+        &self,
+        environment_id: i32,
         previous: &[RunningContainer],
         grace: Duration,
     ) -> Result<Vec<String>, RolloutError> {
-        let changing = self.changing(environment_id);
-        let _changing = changing.lock().await;
-        self.record(environment_id, deployment_id, previous).await?;
         let mut killed = Vec::new();
         for RunningContainer { row } in previous {
             // Marked first: the health monitor must not report a container
@@ -455,7 +518,10 @@ impl PublicPortRollout {
         // The environment's own pointer decides who serves: a step that
         // failed after the new version went live did not bring the old one
         // back.
-        let serving = self.serving(environment_id).await?;
+        let (serving, deleted) = self.serving(environment_id).await?;
+        if deleted {
+            return self.release_deleted(environment_id).await;
+        }
         let workload = workload(environment_id);
         let mine = handover.filter(|handover| handover.deployment_id == deployment_id);
         if serving == Some(deployment_id) {
@@ -503,15 +569,55 @@ impl PublicPortRollout {
         Ok(())
     }
 
-    async fn serving(&self, environment_id: i32) -> Result<Option<i32>, RolloutError> {
+    /// The deployment traffic goes to, and whether the environment was
+    /// deleted.
+    async fn serving(&self, environment_id: i32) -> Result<(Option<i32>, bool), RolloutError> {
         Ok(environments::Entity::find_by_id(environment_id)
-            .select_only()
-            .column(environments::Column::CurrentDeploymentId)
-            .into_tuple::<Option<i32>>()
             .one(self.db.as_ref())
             .await
             .map_err(db("reading an environment", environment_id))?
-            .flatten())
+            .map_or((None, true), |environment| {
+                (
+                    environment.current_deployment_id,
+                    environment.deleted_at.is_some(),
+                )
+            }))
+    }
+
+    /// Frees the ports of a deleted environment once none of its containers
+    /// is left that could still publish them. Called with the environment's
+    /// turn.
+    async fn release_deleted(&self, environment_id: i32) -> Result<(), RolloutError> {
+        let left = deployment_containers::Entity::find()
+            .select_only()
+            .column(deployment_containers::Column::Id)
+            .join(
+                sea_orm::JoinType::InnerJoin,
+                sea_orm::RelationTrait::def(&deployment_containers::Relation::Deployment),
+            )
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .filter(
+                deployment_containers::Column::DeletedAt
+                    .is_null()
+                    // Hidden before it is removed, and kept so until it is.
+                    .or(deployment_containers::Column::Status.eq("removing")),
+            )
+            .limit(1)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await
+            .map_err(db(
+                "looking for containers of a deleted environment",
+                environment_id,
+            ))?;
+        if left.is_some() {
+            return Ok(());
+        }
+        handovers::Entity::delete_by_id(environment_id)
+            .exec(self.db.as_ref())
+            .await
+            .map_err(db("closing a public port handover", environment_id))?;
+        Ok(self.ports.stopped(workload(environment_id)).await?)
     }
 
     /// `deployment_id`, when its containers are still there. Running or not:
@@ -582,8 +688,10 @@ impl PublicPortRollout {
             .map_err(db("reading the environment's public ports", environment_id))?
             .into_iter()
             .collect();
+        let grace = self.stop_grace(environment_id).await;
         for row in &rows {
             let deployer = self.deployer(row.node_id).await?;
+            await_exit(deployer.as_ref(), row, grace).await?;
             tokio::time::timeout(CALL_TIMEOUT, deployer.start_container(&row.container_id))
                 .await
                 .unwrap_or_else(|_| Err(no_answer()))
@@ -591,6 +699,14 @@ impl PublicPortRollout {
             let info = inspect(deployer.as_ref(), &row.container_id)
                 .await
                 .map_err(|error| container_error("inspect", row, error))?;
+            if info.status != ContainerStatus::Running {
+                // Nothing serves, so it is not written down as if it did.
+                let reason = match info.exit_code {
+                    Some(code) => format!("it exited right away with code {code}"),
+                    None => format!("it is {:?} right after it was started", info.status),
+                };
+                return Err(container_error("start", row, DeployerError::Other(reason)));
+            }
             let mut running: deployment_containers::ActiveModel = row.clone().into();
             // Docker gives a container that lets it choose a new host port on
             // every start, and the proxy dials the recorded one.
@@ -661,6 +777,25 @@ impl PublicPortRollout {
         .map_err(db("looking for unfinished port handovers", 0))
     }
 
+    /// Goes on with ports given up before `started_before` whose redeploy the
+    /// process died before asking for. Never fails: what cannot be done now
+    /// is logged, and tried again by the next recovery pass.
+    pub async fn resume_removals(&self, started_before: chrono::DateTime<chrono::Utc>) {
+        match self.ports.resume_removals(started_before).await {
+            Ok(resumed) => {
+                for removal in resumed {
+                    let claim = removal.claim();
+                    info!(
+                        environment_id = claim.workload_id,
+                        public_port = claim.public_port,
+                        "public ports: went on closing a port"
+                    );
+                }
+            }
+            Err(error) => warn!(%error, "Could not go on closing public ports"),
+        }
+    }
+
     /// Containers of the environment were torn down. Its ports are closed
     /// when the serving version was among them. Never fails the teardown.
     pub async fn torn_down(&self, environment_id: i32) {
@@ -668,12 +803,15 @@ impl PublicPortRollout {
             if !self.stops_first(environment_id).await? {
                 return Ok(());
             }
-            let serving = self.serving(environment_id).await?;
+            let changing = self.changing(environment_id);
+            let _changing = changing.lock().await;
+            let (serving, deleted) = self.serving(environment_id).await?;
+            if deleted {
+                return self.release_deleted(environment_id).await;
+            }
             if self.still_there(environment_id, serving).await?.is_some() {
                 return Ok(());
             }
-            let changing = self.changing(environment_id);
-            let _changing = changing.lock().await;
             handovers::Entity::delete_by_id(environment_id)
                 .exec(self.db.as_ref())
                 .await
@@ -688,6 +826,32 @@ impl PublicPortRollout {
 
 fn no_answer() -> DeployerError {
     DeployerError::Other(format!("no answer after {}s", CALL_TIMEOUT.as_secs()))
+}
+
+/// Waits while `row`'s container, which was asked to stop, still runs: the
+/// process that asked may be gone, and the runtime goes on stopping it. One
+/// that runs beyond its time was never asked, or refused, and stays as it is.
+async fn await_exit(
+    deployer: &dyn ContainerDeployer,
+    row: &deployment_containers::Model,
+    grace: Duration,
+) -> Result<(), RolloutError> {
+    let Some(asked) = row
+        .finished_at
+        .filter(|_| row.status.as_deref() == Some("stopped"))
+    else {
+        return Ok(());
+    };
+    let limit = chrono::Duration::from_std(grace + STOP_MARGIN).unwrap_or_default();
+    while chrono::Utc::now() < asked + limit {
+        match inspect(deployer, &row.container_id).await {
+            Ok(info) if info.status == ContainerStatus::Running => {}
+            Ok(_) => return Ok(()),
+            Err(error) => return Err(container_error("inspect", row, error)),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
 }
 
 async fn inspect(

@@ -1876,7 +1876,10 @@ async fn precreate_cluster_members(
     transaction
         .execute(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            format!("SELECT pg_advisory_xact_lock({CLUSTER_PORT_LOCK_KEY})"),
+            format!(
+                "SELECT pg_advisory_xact_lock({})",
+                service_members::PORT_LOCK_KEY
+            ),
         ))
         .await?;
     if replace_existing {

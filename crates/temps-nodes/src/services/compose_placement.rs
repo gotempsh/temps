@@ -84,8 +84,8 @@ pub enum ComposePlacementError {
     },
 
     #[error(
-        "Compose environment {environment_id} was pinned to {pinned} by another deployment while \
-         this one was starting on {expected}; redeploy so it goes to {pinned}"
+        "Compose environment {environment_id} was pinned to {pinned}, by another deployment or a \
+         public port, while this one was starting on {expected}; redeploy so it goes to {pinned}"
     )]
     PinnedConcurrently {
         environment_id: i32,
@@ -420,7 +420,34 @@ impl ComposePlacementService {
         environment_id: i32,
         node_id: Option<i32>,
     ) -> Result<(), ComposePlacementError> {
+        use sea_orm::TransactionTrait;
+        let database = |operation, source| ComposePlacementError::Database {
+            environment_id,
+            operation,
+            source,
+        };
         let now = chrono::Utc::now();
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(|source| database("starting to pin the Compose stack", source))?;
+        // ADR-142: a public port claimed since this deployment was planned
+        // may have decided the server. The claim takes this lock too.
+        temps_entities::deployment_config::lock_node_placements(&txn)
+            .await
+            .map_err(|source| database("locking node placements", source))?;
+        let claimed =
+            temps_entities::workload_public_ports::environment_claim_node(&txn, environment_id)
+                .await
+                .map_err(|source| database("reading the Compose stack's public ports", source))?;
+        if let Some(claimed) = claimed.filter(|claimed| *claimed != node_id) {
+            return Err(ComposePlacementError::PinnedConcurrently {
+                environment_id,
+                pinned: node_label(claimed, &format!("#{}", claimed.unwrap_or(0))),
+                expected: node_label(node_id, &format!("#{}", node_id.unwrap_or(0))),
+            });
+        }
         compose_placements::Entity::insert(compose_placements::ActiveModel {
             environment_id: Set(environment_id),
             node_id: Set(node_id),
@@ -434,13 +461,12 @@ impl ComposePlacementService {
                 .do_nothing()
                 .to_owned(),
         )
-        .exec_without_returning(self.db.as_ref())
+        .exec_without_returning(&txn)
         .await
-        .map_err(|source| ComposePlacementError::Database {
-            environment_id,
-            operation: "pinning the Compose stack",
-            source,
-        })?;
+        .map_err(|source| database("pinning the Compose stack", source))?;
+        txn.commit()
+            .await
+            .map_err(|source| database("committing the Compose stack's server", source))?;
         let pinned = self.get(environment_id).await?;
         match pinned {
             Some(placement) if placement.node_id == node_id => Ok(()),
@@ -661,6 +687,11 @@ impl ComposePlacementService {
             .begin()
             .await
             .map_err(|source| database("starting the Compose stack move", source))?;
+        // First, as a claim of a public port takes it, which reads where the
+        // stack is and writes where its ports are.
+        temps_entities::deployment_config::lock_node_placements(&txn)
+            .await
+            .map_err(|source| database("locking node placements", source))?;
         let current = compose_placements::Entity::find_by_id(environment_id)
             .lock_exclusive()
             .one(&txn)
@@ -1308,14 +1339,19 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         use sea_orm::{ActiveModelTrait, ModelTrait};
         use temps_entities::workload_public_ports::{self, PublicPortTransport};
-        let Ok(test_db) = TestDatabase::with_migrations().await else {
-            println!("Test database not available, skipping");
-            return Ok(());
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker unavailable, skipping: {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
         };
         let db = test_db.connection_arc();
         let (project, environment, node) = seed(&db).await?;
         let service = ComposePlacementService::new(db.clone());
-        service.pin(environment.id, None).await?;
         let claim = workload_public_ports::ActiveModel {
             workload_kind: Set("deployment".to_string()),
             workload_id: Set(environment.id.into()),
@@ -1331,6 +1367,18 @@ mod tests {
         }
         .insert(db.as_ref())
         .await?;
+
+        // Nor is it started elsewhere by a deployment planned before.
+        let error = service
+            .pin(environment.id, Some(node.id))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ComposePlacementError::PinnedConcurrently { .. }),
+            "{error}"
+        );
+        assert!(service.get(environment.id).await?.is_none());
+        service.pin(environment.id, None).await?;
 
         let error = service
             .move_stack(project.id, environment.id, node.id, true)

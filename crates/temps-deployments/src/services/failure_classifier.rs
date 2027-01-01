@@ -1317,7 +1317,7 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
                 "no node can take the first deployment of compose environment",
                 "compose stacks on worker nodes cannot reach linked services",
                 "was moved while deployment",
-                "by another deployment while this one was starting",
+                "by another deployment or a public port, while this one was starting",
             ],
         )
     {

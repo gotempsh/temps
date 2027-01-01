@@ -182,6 +182,9 @@ export function EnvironmentPublicPortsCard({
 
   const servers = portServers(data, poolsQuery.data?.servers)
   const configured = servers.length > 0
+  // Until the other servers are known, none of them being open is a guess.
+  const findingServers = !configured && poolsQuery.isLoading
+  const otherServersUnknown = !poolsQuery.data && poolsQuery.isError
   const blocked = data.blockers.length > 0
   const readOnly = writeDenied !== null
 
@@ -205,7 +208,21 @@ export function EnvironmentPublicPortsCard({
           </Callout>
         ) : null}
 
-        {configured ? (
+        {otherServersUnknown ? (
+          <ErrorAlert
+            title="Could not load the other servers"
+            description={problemDetail(
+              poolsQuery.error,
+              'Another server may be able to open ports for this environment.'
+            )}
+            retry={() => poolsQuery.refetch()}
+            retrying={poolsQuery.isFetching}
+          />
+        ) : null}
+
+        {findingServers ? (
+          <Skeleton className="h-14 w-full" aria-busy="true" />
+        ) : configured ? (
           <>
             {data.capability.configured ? (
               <ServerLine server={data.server} isAdmin={isAdmin} />

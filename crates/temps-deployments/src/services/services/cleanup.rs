@@ -639,7 +639,13 @@ impl temps_core::DeploymentContainerCleaner for DeploymentService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<u64, temps_core::ContainerCleanupError> {
-        self.cleanup_containers(project_id, Some(environment_id))
-            .await
+        let removed = self
+            .cleanup_containers(project_id, Some(environment_id))
+            .await?;
+        // Nothing publishes its public ports any more.
+        if let Some(rollout) = self.public_ports.get() {
+            rollout.torn_down(environment_id).await;
+        }
+        Ok(removed)
     }
 }

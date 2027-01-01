@@ -34,7 +34,7 @@ use temps_workload_ports::types::{
     PublicPortService as PublicPortServiceResponse, PublicPortStatus, PublicPortsCapability,
     PublicPortsResponse, RemovedPublicPort, SuggestedPublicPort,
 };
-use temps_workload_ports::{PublicPortError, Removal};
+use temps_workload_ports::{Claimed, PublicPortError, Removal};
 use utoipa::OpenApi;
 
 use crate::services::public_ports::{workload, EnvironmentPublicPorts};
@@ -197,7 +197,7 @@ pub async fn create_environment_public_port(
                 .service
                 .claim(project_id, environment_id, request.into())
                 .await;
-            let (claims, server) = match claimed {
+            let Claimed { claims, server } = match claimed {
                 Ok(claimed) => claimed,
                 Err(error) => {
                     let holder = match &error {
@@ -294,6 +294,8 @@ pub async fn delete_environment_public_port(
                 .remove(project_id, environment_id, port_id)
                 .await?;
             let freed = matches!(removal, Removal::Freed(_));
+            // Given up either way, so it is in the log also when what closes
+            // it did not start.
             let event = PublicPortRemovedAudit {
                 context,
                 project_id,
@@ -305,7 +307,12 @@ pub async fn delete_environment_public_port(
             if let Err(error) = state.audit_service.create_audit_log(&event).await {
                 tracing::error!(%error, project_id, environment_id, port_id, "public ports: failed to audit a removal");
             }
-            Ok(RemovedPublicPort { id: port_id, freed })
+            match removal {
+                Removal::Stuck { error, .. } => Err(error.into()),
+                Removal::Freed(_) | Removal::Releasing(_) => {
+                    Ok(RemovedPublicPort { id: port_id, freed })
+                }
+            }
         },
     )
     .await?;
