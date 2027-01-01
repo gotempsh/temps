@@ -202,12 +202,13 @@ impl Preset for NextJs {
         let go_mod_download = if go_version.is_some()
             && is_regular_file(&config.local_path.join("go.mod"))
         {
+            let download = "go mod download || echo 'warning: go mod download failed; next build will report dependency errors' >&2";
             let command = if config.use_buildkit {
                 format!(
-                    "RUN --mount=type=cache,target=/cache/go-mod,id=go_mod_{project_slug},sharing=locked go mod download\n"
+                    "RUN --mount=type=cache,target=/cache/go-mod,id=go_mod_{project_slug},sharing=locked {download}\n"
                 )
             } else {
-                "RUN go mod download\n".to_string()
+                format!("RUN {download}\n")
             };
             format!(
                 "\n# next build compiles Go routes offline, so populate the module cache first\n{command}"
@@ -605,12 +606,53 @@ fn next_app_uses_go_routes(root: &Path) -> bool {
     is_regular_file(&root.join("go.mod")) || next_go_routes_configured(root)
 }
 
+/// Remove JavaScript/TypeScript comments while preserving string literals.
+fn strip_js_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' || c == '`' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                let next = chars[i];
+                out.push(next);
+                i += 1;
+                if next == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if next == c {
+                    break;
+                }
+            }
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Whether `next.config.*` enables `experimental.goRoutes`.
 fn next_go_routes_configured(root: &Path) -> bool {
     NEXT_CONFIG_FILES.iter().any(|file| {
         let Some(contents) = read_planning_file(&root.join(file)) else {
             return false;
         };
+        let contents = strip_js_comments(&contents);
         let normalised: String = contents.chars().filter(|c| !c.is_whitespace()).collect();
         if normalised.contains("goRoutes:false")
             || normalised.contains("\"goRoutes\":false")
@@ -1340,6 +1382,7 @@ mod tests {
         assert!(dockerfile.contains(
             "RUN --mount=type=cache,target=/cache/go-mod,id=go_mod_test_project,sharing=locked go mod download"
         ));
+        assert!(dockerfile.contains("go mod download || echo"), "{dockerfile}");
         let copy = dockerfile.find("COPY . .").expect("sources copied");
         let download = dockerfile
             .find("go mod download")
@@ -1451,6 +1494,8 @@ mod tests {
         for config in [
             "const goRoutes = true;\nexport default { experimental: { goRoutes } };\n",
             "export default { experimental: { goRoutes: true } };\n",
+            "// Previously goRoutes: false\nexport default { experimental: { goRoutes: true } };\n",
+            "/* goRoutes: false */\nconst goRoutes = true;\nexport default { experimental: { goRoutes } };\n",
         ] {
             let app = tempfile::tempdir().unwrap();
             write(app.path(), "package.json", "{}");
