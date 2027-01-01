@@ -18,7 +18,9 @@ test('the image a listing offers reaches the add page', () => {
   })
 })
 
-test('a listing can say which engine the plugin keeps its data in', () => {
+// No listing names an engine yet: the catalogue does not carry one. What is
+// checked is that the state takes one and hands on only an engine Temps offers.
+test('the state that opens the add page can carry an engine, and only one that is offered', () => {
   const choice = {
     image: 'registry.example.com/acme/reports:1',
     name: 'reports',

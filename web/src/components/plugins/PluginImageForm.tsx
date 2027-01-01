@@ -286,9 +286,11 @@ export function PluginImageForm({
         </fieldset>
       </SettingsGroup>
       <SettingsGroup title="Database">
+        {/* A service's name is one long word: it breaks anywhere, so two
+            names that differ at the end are told apart on a narrow screen. */}
         <fieldset
           disabled={!configured || flow.isPending}
-          className="min-w-0 space-y-3"
+          className="min-w-0 space-y-3 [overflow-wrap:anywhere]"
         >
           <Controller
             control={form.control}

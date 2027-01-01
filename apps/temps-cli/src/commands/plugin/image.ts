@@ -11,6 +11,7 @@ import {
   getProjectBySlug,
   getService,
   getServiceBySlug,
+  listProjectServices,
 } from "../../api/sdk.gen.js";
 import { requireAuth } from "../../config/store.js";
 import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
@@ -88,9 +89,13 @@ type PluginDatabase =
   | { kind: "new"; engine: DatabaseEngine }
   | { kind: "existing"; id: number; name: string };
 
-/** The name of the managed service created for a plugin's service. */
+/**
+ * The name of the managed service created for a plugin's service. A service
+ * may be named with spaces and capitals; a managed service names containers
+ * and volumes, so it is named after the service in the characters those take.
+ */
 export function pluginDatabaseName(serviceName: string): string {
-  return `${serviceName}-db`;
+  return `${serviceSlug(serviceName) || "plugin"}-db`;
 }
 
 /**
@@ -103,7 +108,7 @@ export function pluginDatabaseParameters(
   serviceName: string,
 ): Record<string, string> | undefined {
   if (engine !== "mongodb") return undefined;
-  const named = serviceName.replace(/[^a-z0-9]+/g, "_");
+  const named = (serviceSlug(serviceName) || "plugin").replace(/-+/g, "_");
   return { database: named, username: named };
 }
 
@@ -125,10 +130,15 @@ export function databaseOption(
     throw new PluginCommandError(
       "Give the plugin one database: --database <engine> creates one, --database-service <service> links one that exists.",
     );
-  if (options.project)
+  if (options.project) {
+    // The link command takes a slug: an id given here is not one.
+    const slug = /^\d+$/.test(options.project.trim())
+      ? "<project-slug>"
+      : options.project;
     throw new PluginCommandError(
-      `${engine !== undefined ? "--database" : "--database-service"} sets a database up with a new service, and ${options.project} exists. Link one to it with temps services link --id <service-id> --project ${options.project}, then run this again without the option.`,
+      `${engine !== undefined ? "--database" : "--database-service"} sets a database up with a new service, and ${options.project} exists. Link one to it with temps services link --id <service-id> --project ${slug}, then run this again without the option.`,
     );
+  }
   if (existing !== undefined) {
     if (existing === "")
       throw new PluginCommandError(
@@ -143,25 +153,66 @@ export function databaseOption(
   return { kind: "new", engine: engine as DatabaseEngine };
 }
 
+/** A managed service as it is looked up, or why it was not found. */
+type Lookup =
+  | { found: { id: number; name: string; service_type: string } }
+  | { found?: undefined; missing: boolean; reason: string };
+
+function looked(result: {
+  data?: { service: { id: number; name: string; service_type: string } };
+  error?: unknown;
+  response?: Response;
+}): Lookup {
+  const found = result.data?.service;
+  if (!result.error && found) return { found };
+  // Only "not found" means it is not there: a refusal or a failure says why
+  // the service could not be looked at.
+  return {
+    missing: result.response?.status === 404,
+    reason: getErrorMessage(result.error),
+  };
+}
+
+/**
+ * The service the option names. A slug may be all digits, and so may be the
+ * id of another service: a number is looked up as both, and is refused when
+ * it names two services, before one of them is linked in place of the other.
+ */
+async function namedService(
+  service: string,
+): Promise<{ id: number; name: string; service_type: string }> {
+  const bySlug = () =>
+    getServiceBySlug({ client, path: { slug: service } }).then(looked);
+  const lookups = /^\d+$/.test(service)
+    ? await Promise.all([
+        getService({ client, path: { id: Number(service) } }).then(looked),
+        bySlug(),
+      ])
+    : [await bySlug()];
+  const failed = lookups.find((lookup) => !lookup.found && !lookup.missing);
+  if (failed && !failed.found)
+    throw new PluginCommandError(
+      `The service ${service} could not be looked up, so nothing was created: ${failed.reason}`,
+    );
+  const [first, second] = lookups.flatMap((lookup) =>
+    lookup.found ? [lookup.found] : [],
+  );
+  if (!first)
+    throw new PluginCommandError(
+      `No service ${service} was found, so nothing was created. List services with temps services list.`,
+    );
+  if (second && second.id !== first.id)
+    throw new PluginCommandError(
+      `${service} is the id of the service ${first.name} and the slug of the service ${second.name} (id ${second.id}), so it does not say which to link. Nothing was created. Link ${second.name} with --database-service ${second.id}, or ${first.name} by its slug.`,
+    );
+  return first;
+}
+
 /** The existing service a plugin is linked to, by id or slug. */
 async function existingDatabase(
   service: string,
 ): Promise<{ kind: "existing"; id: number; name: string }> {
-  const result = /^\d+$/.test(service)
-    ? await getService({ client, path: { id: Number(service) } })
-    : await getServiceBySlug({ client, path: { slug: service } });
-  const found = result.data?.service;
-  if (result.error || !found) {
-    // Only "not found" means it is not there: a refusal or a failure says
-    // why the service could not be looked at.
-    if (result.response?.status === 404)
-      throw new PluginCommandError(
-        `No service ${service} was found, so nothing was created. List services with temps services list.`,
-      );
-    throw new PluginCommandError(
-      `The service ${service} could not be looked up, so nothing was created: ${getErrorMessage(result.error)}`,
-    );
-  }
+  const found = await namedService(service);
   if (!(found.service_type in DATABASE_ENGINES))
     throw new PluginCommandError(
       `The service ${found.name} is ${found.service_type}, not a database a plugin is linked to (${Object.keys(DATABASE_ENGINES).join(", ")}). Nothing was created.`,
@@ -463,6 +514,30 @@ async function uploaded(
   return started;
 }
 
+/**
+ * Whether a database is linked to the plugin's service. What is linked to it
+ * is listed by name, and a bucket is linked like a database is: the engines
+ * are read when there is something linked. When they cannot be read, what is
+ * linked is taken for a database, and the update goes on without the note.
+ */
+async function hasDatabase(
+  found: Service,
+  plugin: ServicePlugin,
+): Promise<boolean> {
+  if (plugin.own_storage.length === 0) return false;
+  const linked = await listProjectServices({
+    client,
+    path: { project_id: found.id },
+    query: { page: 1, page_size: PLUGIN_PAGE_SIZE },
+  });
+  if (linked.error || !linked.data) return true;
+  // More than a page of links is more than was read: not called none.
+  if (linked.data.length >= PLUGIN_PAGE_SIZE) return true;
+  return linked.data.some(
+    (link) => link.service.service_type in DATABASE_ENGINES,
+  );
+}
+
 /** How many plugins are asked for at a time: the most the server gives. */
 const PLUGIN_PAGE_SIZE = 100;
 
@@ -580,7 +655,7 @@ async function addFromImage(options: PluginImageOptions) {
     const existing = created ? undefined : await bound();
     // Said before the update is deployed: the container it replaces takes
     // with it whatever the plugin kept there.
-    if (existing && existing.own_storage.length === 0)
+    if (existing && !(await hasDatabase(found, existing)))
       console.error(
         `Plugin ${existing.name} has no database linked. Whatever it keeps in its container, outside a volume, does not survive this update. Link one with temps services link --id <service-id> --project ${found.slug}.`,
       );
@@ -712,7 +787,7 @@ export function registerPluginImageCommands(plugin: Command) {
     )
     .option(
       "--database-service <service>",
-      "Link the new service to a database service that exists (a cluster, a service on another node), by id or slug",
+      "Link the new service to a database service that exists (a cluster, a service on another node), by id or slug; a number that is both is refused",
     )
     .option(
       "--health-check-path <path>",

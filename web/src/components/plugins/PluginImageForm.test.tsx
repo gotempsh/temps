@@ -7,7 +7,9 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { toast } from 'sonner'
+import { ALL_SERVICES_QUERY_KEY } from '@/hooks/useAllServices'
 import { useAddPluginFromImage } from '@/hooks/usePlugins'
+import { serverDatabasesQuery } from '@/lib/server-databases'
 import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -544,6 +546,40 @@ test('a service chosen before is not linked once the choice was changed', async 
   api.restore()
 })
 
+test("a database made with the service is read again by what lists the server's databases", async () => {
+  const { api } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  // What the sidebar's Server row and the pages that link databases read.
+  const lists = [serverDatabasesQuery().queryKey, ALL_SERVICES_QUERY_KEY]
+  for (const key of lists) view.client.setQueryData(key, [])
+  const stale = () =>
+    lists.map((key) => view.client.getQueryState(key)?.isInvalidated)
+
+  // Nothing is made for a plugin without a database: nothing is read again.
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByRole('button', { name: 'Try again' })
+  expect(stale()).toEqual([false, false])
+
+  // Made with another service, it is there although the deployment failed.
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'audit' },
+  })
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  fireEvent.click(view.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(stale()).toEqual([true, true]))
+  api.restore()
+})
+
+test('the names of services break where the screen ends', () => {
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  // The rule is inherited by the names and the descriptions under them.
+  expect(
+    view.getByRole('radiogroup', { name: 'Database' }).closest('fieldset')
+      ?.className
+  ).toContain('[overflow-wrap:anywhere]')
+})
+
 test('choosing an existing service again starts with none of them chosen', async () => {
   const { api } = temps()
   const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
@@ -622,7 +658,9 @@ test('what was said about a service not chosen is gone with that choice', async 
   api.restore()
 })
 
-test('a listing starts the form on the engine its plugin uses', () => {
+// Given directly: no listing names an engine yet, so nothing opens the form
+// this way today.
+test('a form opened with an engine starts on it', () => {
   const view = renderForm({
     initial: { image: IMAGE, name: 'reports', database: 'postgres' },
     onAdded: () => {},

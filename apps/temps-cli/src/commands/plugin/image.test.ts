@@ -12,6 +12,7 @@ import {
   imageReference,
   imageSource,
   pinnedByDigest,
+  pluginDatabaseName,
   pluginDatabaseParameters,
   registerPluginImageCommands,
   serviceNameFor,
@@ -107,7 +108,15 @@ interface Fake {
   /** The server does not set the service aside for a plugin. */
   refuseReserve?: boolean;
   /** The managed services of the installation. */
-  services?: Array<{ id: number; name: string; service_type: string }>;
+  services?: Array<{
+    id: number;
+    name: string;
+    service_type: string;
+    /** What it is looked up by, when that is not its name. */
+    slug?: string;
+  }>;
+  /** What is linked to the service, or why that cannot be read. */
+  linked?: Array<{ name: string; service_type: string }> | (() => Response);
   /** The server refuses to create the service (and so its database). */
   refuseCreate?: boolean;
   /** What creating the service answers instead; it may throw, as a lost connection does. */
@@ -226,13 +235,22 @@ function server(fake: Fake) {
         { id: 9, name: "production", is_preview: false },
         { id: 10, name: "staging", is_preview: false },
       ]);
+    if (request.method === "GET" && path === "/external-services/projects/7")
+      return typeof fake.linked === "function"
+        ? fake.linked()
+        : Response.json(
+            (fake.linked ?? []).map((linked, index) => ({
+              id: index + 1,
+              service: { id: index + 20, ...linked },
+            })),
+          );
     const service = /^\/external-services\/(by-slug\/)?([^/]+)$/.exec(path);
     if (request.method === "GET" && service && fake.lookupAnswer)
       return fake.lookupAnswer();
     if (request.method === "GET" && service) {
       const found = (fake.services ?? []).find((entry) =>
         service[1]
-          ? entry.name === service[2]
+          ? (entry.slug ?? entry.name) === service[2]
           : String(entry.id) === service[2],
       );
       return found
@@ -831,6 +849,21 @@ describe("a database for the plugin's data", () => {
       ).rejects.toThrow(
         /temps services link --id <service-id> --project reports/,
       );
+      // The link command takes a slug, and an id is not one: the id is not
+      // handed on as if it were.
+      const byId = (await run([
+        "--image",
+        IMAGE,
+        "--project",
+        "7",
+        "--database",
+        "redis",
+      ]).catch((thrown: unknown) => thrown)) as Error;
+      expect(byId.message).toContain("and 7 exists");
+      expect(byId.message).toContain(
+        "temps services link --id <service-id> --project <project-slug>",
+      );
+      expect(byId.message).not.toContain("--project 7");
       expect(api.requests).toEqual([]);
     } finally {
       api.restore();
@@ -864,6 +897,106 @@ describe("a database for the plugin's data", () => {
     } finally {
       api.restore();
     }
+  });
+
+  test("a number that is one service's id and another's slug links neither", async () => {
+    const services = [
+      { id: 4, name: "primary", service_type: "postgres" },
+      { id: 8, name: "four", slug: "4", service_type: "postgres" },
+    ];
+    const api = server({ services });
+    try {
+      const error = (await run([
+        "--image",
+        IMAGE,
+        "--database-service",
+        "4",
+      ]).catch((thrown: unknown) => thrown)) as Error;
+      expect(error.message).toContain(
+        "4 is the id of the service primary and the slug of the service four (id 8)",
+      );
+      expect(error.message).toContain("Nothing was created");
+      // Each is still named without the other: one by its id, one by its slug.
+      expect(error.message).toContain("--database-service 8");
+      expect(api.posts()).toEqual([]);
+
+      await run(["--image", IMAGE, "--database-service", "8"]);
+      expect(created(api)).toMatchObject({ storage_service_ids: [8] });
+    } finally {
+      api.restore();
+    }
+
+    // A slug of digits that is no service's id is the service it names.
+    const alone = server({ services: [services[1]!] });
+    try {
+      await run(["--image", IMAGE, "--database-service", "4"]);
+      expect(created(alone)).toMatchObject({ storage_service_ids: [8] });
+    } finally {
+      alone.restore();
+    }
+    // And a service whose slug is its own id is one service, not two.
+    const same = server({
+      services: [{ id: 4, name: "four", slug: "4", service_type: "redis" }],
+    });
+    try {
+      await run(["--image", IMAGE, "--database-service", "4"]);
+      expect(created(same)).toMatchObject({ storage_service_ids: [4] });
+    } finally {
+      same.restore();
+    }
+  });
+
+  test("a service named with spaces and capitals gets a database the server can name", async () => {
+    const api = server({});
+    try {
+      await run([
+        "--image",
+        IMAGE,
+        "--name",
+        "Monthly Reports",
+        "--database",
+        "mongodb",
+      ]);
+      // The service keeps its name; containers and volumes are named after
+      // the database, which takes letters, digits and hyphens.
+      expect(created(api)).toMatchObject({
+        name: "Monthly Reports",
+        managed_services: [
+          {
+            name: "monthly-reports-db",
+            service_type: "mongodb",
+            parameters: {
+              database: "monthly_reports",
+              username: "monthly_reports",
+            },
+          },
+        ],
+      });
+    } finally {
+      api.restore();
+    }
+    // What is said names the database that was asked for, not another.
+    const refused = server({ refuseCreate: true });
+    try {
+      await expect(
+        run([
+          "--image",
+          IMAGE,
+          "--name",
+          "Monthly Reports",
+          "--database",
+          "postgres",
+        ]),
+      ).rejects.toThrow(/neither was its database monthly-reports-db:/);
+    } finally {
+      refused.restore();
+    }
+    // A name with nothing a database can be named after still names one.
+    expect(pluginDatabaseName("報告")).toBe("plugin-db");
+    expect(pluginDatabaseParameters("mongodb", "報告")).toEqual({
+      database: "plugin",
+      username: "plugin",
+    });
   });
 
   test("a reply that never came is not taken for a refusal: what was created is not known", async () => {
@@ -1061,10 +1194,54 @@ describe("a database for the plugin's data", () => {
           [plugin({ own_storage: ["reports-db"] })],
           [{ ...waiting, own_storage: ["reports-db"] }],
         ],
+        linked: [{ name: "reports-db", service_type: "postgres" }],
       },
       ["--image", IMAGE, "--project", "reports"],
     );
     expect(warned).toBe("");
+  });
+
+  test("a bucket linked to a plugin is not its database", async () => {
+    const uploads = {
+      existing: true,
+      lists: [
+        [plugin({ own_storage: ["uploads"] })],
+        [{ ...waiting, own_storage: ["uploads"] }],
+      ],
+    };
+    const warned = await warnings(
+      { ...uploads, linked: [{ name: "uploads", service_type: "s3" }] },
+      ["--image", IMAGE, "--project", "reports"],
+    );
+    expect(warned).toContain("Plugin reports has no database linked.");
+
+    // Beside a database, it changes nothing.
+    expect(
+      await warnings(
+        {
+          ...uploads,
+          linked: [
+            { name: "uploads", service_type: "s3" },
+            { name: "sessions", service_type: "redis" },
+          ],
+        },
+        ["--image", IMAGE, "--project", "reports"],
+      ),
+    ).toBe("");
+  });
+
+  test("what is linked that cannot be read does not stop the update or guess at it", async () => {
+    const fake: Fake = {
+      existing: true,
+      lists: [
+        [plugin({ own_storage: ["uploads"] })],
+        [{ ...waiting, own_storage: ["uploads"] }],
+      ],
+      linked: () => problem(503, "The database is unavailable"),
+    };
+    expect(
+      await warnings(fake, ["--image", IMAGE, "--project", "reports"]),
+    ).toBe("");
   });
 
   test("a plugin that is added for the first time is told nothing about an update", async () => {

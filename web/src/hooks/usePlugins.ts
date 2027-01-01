@@ -17,7 +17,11 @@ import type {
   PluginServicesResponse,
   ReloadResponse,
 } from '@/api/client/types.gen'
-import { getProjectsQueryKey } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getProjectsQueryKey,
+  listServicesQueryKey,
+} from '@/api/client/@tanstack/react-query.gen'
+import { ALL_SERVICES_QUERY_KEY } from '@/hooks/useAllServices'
 import {
   addPluginFromImage,
   type PluginImageProgress,
@@ -123,11 +127,23 @@ export function useAddPluginFromImage() {
         setAt({ step, progress: done })
       ),
     retry: false,
-    // A service may have been created and deployed also when it failed.
-    onSettled: async () => {
+    // A service may have been created and deployed also when it failed, and
+    // so may its database: it is made with the service and kept with it, so
+    // what lists the server's databases reads them again.
+    onSettled: async (_added, _error, values) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: PLUGINS_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: getProjectsQueryKey() }),
+        ...(values.database.kind === 'new'
+          ? [
+              queryClient.invalidateQueries({
+                queryKey: ALL_SERVICES_QUERY_KEY,
+              }),
+              queryClient.invalidateQueries({
+                queryKey: listServicesQueryKey(),
+              }),
+            ]
+          : []),
       ])
     },
   })
