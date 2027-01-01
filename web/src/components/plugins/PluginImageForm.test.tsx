@@ -617,10 +617,14 @@ test('a service that has its database is tried again without the services being 
   expect(adds()).toBe(1)
   expect(projects[0]).toMatchObject({ storage_service_ids: [4] })
 
-  // The services cannot be listed any more, which a service that is linked
-  // already does not need.
+  // The services cannot be listed any more and what was read of them is
+  // gone, which a service that is linked already does not need: they are
+  // not asked for again.
   fail = true
-  await view.client.refetchQueries({ queryKey: ['external-services'] })
+  const listings = () =>
+    api.calls.filter(({ path }) => path === '/external-services').length
+  const listed = listings()
+  view.client.removeQueries({ queryKey: ['external-services'] })
   const cluster = view.getByRole('radio', { name: 'main-cluster' })
   expect((cluster as HTMLButtonElement).dataset.state).toBe('checked')
   expect((cluster as HTMLButtonElement).disabled).toBe(true)
@@ -635,6 +639,7 @@ test('a service that has its database is tried again without the services being 
   await waitFor(() => expect(adds()).toBe(2))
   expect(view.queryByText(/No service is chosen/)).toBeNull()
   expect(projects).toHaveLength(1)
+  expect(listings()).toBe(listed)
   api.restore()
 })
 

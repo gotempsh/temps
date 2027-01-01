@@ -153,8 +153,18 @@ export function databaseOption(
   return { kind: "new", engine: engine as DatabaseEngine };
 }
 
-/** The largest id the server gives a service: its ids are 32-bit. */
+/** The largest id the server gives: its ids are 32-bit. */
 const MAX_SERVICE_ID = 2 ** 31 - 1;
+
+/** Whether a value is an id the server can have given. */
+function isId(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_SERVICE_ID
+  );
+}
 
 /** A managed service as it is looked up, or why it was not found. */
 type Lookup =
@@ -366,11 +376,12 @@ async function service(
   }
   const name = options.name?.trim() || defaultName;
   // A plugin's image is never deployed over a service that merely shares
-  // its name: that has to be asked for with --project.
+  // its name: that has to be asked for with --project, by the id, which
+  // names one service whatever the others are called.
   const existing = await getProjectBySlug({ client, path: { slug: name } });
   if (existing.data)
     throw new PluginCommandError(
-      `A service named ${name} already exists. To deploy this image to it, pass --project ${name}; to create another service, pass --name.`,
+      `A service named ${name} already exists. To deploy this image to it, pass --project ${existing.data.id}; to create another service, pass --name.`,
     );
   const parameters =
     database.kind === "new"
@@ -410,7 +421,8 @@ async function service(
   const made = created.data as Partial<Service> | undefined;
   if (
     created.error ||
-    typeof made?.id !== "number" ||
+    !made ||
+    !isId(made.id) ||
     typeof made.name !== "string" ||
     typeof made.slug !== "string"
   ) {
@@ -428,11 +440,16 @@ async function service(
         `The service ${name} could not be created${kept ? `, and neither was its database ${kept}` : ""}: ${reason}`,
       );
     // Where to look is said so that it is found: the list shows ten
-    // services unless asked for more, with one never deployed last, and the
-    // name asked for may not be the slug the service was given. A database
-    // is a leftover only without its service: with it, it is linked.
+    // services unless asked for more, with one never deployed last, and
+    // shortens a long id. What to do goes by what is there: the server
+    // makes the service and its database together and undoes both, so one
+    // without the other is what an undoing left.
+    const look =
+      "temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2; --json gives a long id in full)";
     throw new PluginCommandError(
-      `Whether the service ${name}${kept ? ` and its database ${kept} were` : " was"} created is not known: ${reason}. Before running this again, look for the service with temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2)${kept ? " and for the database with temps services list" : ""}. If the service is there, continue with --project <its id in that list>${kept ? `: ${kept} is linked to it and stays. Only when the service is not there is ${kept} left over, and has to be deleted first` : ""}.`,
+      kept
+        ? `Whether the service ${name} and its database ${kept} were created is not known: ${reason}. Before running this again, look for the service with ${look} and for the database with temps services list. With both there, continue with --project <the service's id>. With the service there and ${kept} not, the server did not finish undoing it: delete the service, then run this again. With only ${kept} there, it is left over and has to be deleted first.`
+        : `Whether the service ${name} was created is not known: ${reason}. Before running this again, look for it with ${look}. If it is there, continue with --project <its id>.`,
       EXIT_OUTCOME_UNKNOWN,
     );
   }
@@ -528,7 +545,7 @@ async function uploaded(
   });
   if (!started)
     throw new PluginCommandError(
-      `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Run this again with --project ${found.slug} once the reason above is fixed.`,
+      `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Run this again with --project ${found.id} once the reason above is fixed.`,
     );
   // The upload leaves its progress line running for whoever goes on from
   // there. Left running, it would write over the deployment's progress and
@@ -617,7 +634,7 @@ async function reserve(found: Service) {
     });
   } catch (error) {
     throw new PluginCommandError(
-      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Run this again with --project ${found.slug} once that is fixed.`,
+      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Run this again with --project ${found.id} once that is fixed.`,
     );
   }
 }
@@ -701,12 +718,12 @@ async function addFromImage(options: PluginImageOptions) {
     });
     if (deployed.statusUnknown)
       throw new PluginCommandError(
-        `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, run this again with --project ${found.slug}.`,
+        `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, run this again with --project ${found.id}.`,
         EXIT_OUTCOME_UNKNOWN,
       );
     if (!deployed.success)
       throw new PluginCommandError(
-        `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and run this again with --project ${found.slug}.`,
+        `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and run this again with --project ${found.id}.`,
       );
 
     if (!existing) {
@@ -757,7 +774,7 @@ async function addFromImage(options: PluginImageOptions) {
     // refusing its deployment tokens: say so, and how that is undone.
     throw new PluginCommandError(
       setAside
-        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. Run this again with --project ${setAside.slug}, or give the service back with temps plugin release-service --project ${setAside.id}.`
+        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. Run this again with --project ${setAside.id}, or give the service back with temps plugin release-service --project ${setAside.id}.`
         : message,
       error instanceof PluginCommandError ? error.exitCode : EXIT_FAILURE,
     );

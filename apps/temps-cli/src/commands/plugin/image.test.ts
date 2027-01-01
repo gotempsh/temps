@@ -379,7 +379,7 @@ test("an image is never deployed over a service that only shares its name", asyn
   const api = server({ existing: true });
   try {
     await expect(run(["--image", IMAGE])).rejects.toThrow(
-      /already exists.*--project reports/,
+      /already exists.*--project 7;/,
     );
     expect(api.posts()).toEqual([]);
   } finally {
@@ -457,7 +457,7 @@ test("a service that cannot be set aside for a plugin gets no image", async () =
   const api = server({ refuseReserve: true });
   try {
     await expect(run(["--image", IMAGE])).rejects.toThrow(
-      /could not be set aside for a plugin, so nothing was deployed: .*reservation could not be saved.*--project reports/s,
+      /could not be set aside for a plugin, so nothing was deployed: .*reservation could not be saved.*--project 7 /s,
     );
     expect(api.posts()).toEqual(["/projects", "/x/plugins/services/reserve"]);
     expect(api.watched).toEqual([]);
@@ -490,7 +490,7 @@ test("a deployment that does not become live adds nothing and says how to try ag
     // The service was set aside before the image was deployed and stays so:
     // the refusal says that, and how the service is given back.
     await expect(run(["--image", IMAGE])).rejects.toThrow(
-      /did not become live: the container exited.*Nothing was added.*--project reports.*stays set aside for a plugin.*temps plugin release-service --project 7/s,
+      /did not become live: the container exited.*Nothing was added.*--project 7\..*stays set aside for a plugin.*temps plugin release-service --project 7/s,
     );
     expect(api.posts()).not.toContain("/x/plugins/services");
   } finally {
@@ -523,6 +523,14 @@ test("a deployment whose status is refused adds nothing and ends with exit code 
       "was started, but its status could not be read: HTTP 403",
     );
     expect(printed).toContain("stays set aside for a plugin");
+    // Both ways to go on name the service by its id, which is one service
+    // whatever the others are called.
+    expect(printed).toContain(
+      "Once the deployment is live, run this again with --project 7.",
+    );
+    expect(printed).toContain(
+      "Run this again with --project 7, or give the service back with temps plugin release-service --project 7.",
+    );
   } finally {
     stderr.mockRestore();
     exit.mockRestore();
@@ -732,7 +740,7 @@ test("a build or an upload that fails adds nothing and says what was left", asyn
   const refused = server({ localImages: ["reports:dev"], refuseUpload: true });
   try {
     await expect(run(["--local-image", "reports:dev"])).rejects.toThrow(
-      /was not uploaded to reports.*--project reports/,
+      /was not uploaded to reports.*--project 7 /,
     );
     expect(refused.watched).toEqual([]);
     expect(refused.posts()).toEqual([
@@ -1063,19 +1071,24 @@ describe("a database for the plugin's data", () => {
         expect(error.message).toMatch(reason);
         expect(error.message).not.toContain("neither was its database");
         // Where to look so that it is found: the list shows ten services
-        // unless asked for more, and one never deployed is the last.
+        // unless asked for more, one never deployed is the last, and a
+        // long id is shortened there.
         expect(error.message).toContain(
-          "look for the service with temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2) and for the database with temps services list",
+          "look for the service with temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2; --json gives a long id in full) and for the database with temps services list.",
         );
-        // A database is not a leftover while its service is there.
+        // What to do goes by what is there, and a database beside its
+        // service is not called a leftover.
         expect(error.message).toContain(
-          "reports-db is linked to it and stays. Only when the service is not there is reports-db left over, and has to be deleted first.",
+          "With both there, continue with --project <the service's id>.",
         );
-        // By its id from the list: a name may not be the slug it was
-        // given, and a name of digits is the id of another service.
         expect(error.message).toContain(
-          "continue with --project <its id in that list>",
+          "With the service there and reports-db not, the server did not finish undoing it: delete the service, then run this again.",
         );
+        expect(error.message).toContain(
+          "With only reports-db there, it is left over and has to be deleted first.",
+        );
+        // By its id: a name may not be the slug it was given, and a name
+        // of digits is the id of another service.
         expect(error.message).not.toContain("--project reports");
         expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
       } finally {
@@ -1087,6 +1100,9 @@ describe("a database for the plugin's data", () => {
     // service: nothing is deployed to what it does not name.
     for (const empty of [
       () => Response.json({}),
+      // A number no service has as its id names none either.
+      () => Response.json({ id: 1.5, name: "reports", slug: "reports" }),
+      () => Response.json({ id: 2 ** 31, name: "reports", slug: "reports" }),
       () =>
         new Response("", {
           status: 200,
@@ -1121,7 +1137,12 @@ describe("a database for the plugin's data", () => {
       expect(error.message).toContain(
         "Whether the service reports was created is not known",
       );
-      expect(error.message).toContain("temps projects list --per-page 100");
+      expect(error.message).toContain(
+        "look for it with temps projects list --per-page 100",
+      );
+      expect(error.message).toContain(
+        "If it is there, continue with --project <its id>.",
+      );
       expect(error.message).not.toContain("temps services list");
       expect(error.message).not.toContain("left over");
       expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
