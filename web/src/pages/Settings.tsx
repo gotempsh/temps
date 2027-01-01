@@ -378,6 +378,11 @@ export function Settings() {
                 Deployments will be accessible at subdomain.
                 {settings?.preview_domain || 'localho.st'}
               </p>
+              <CloudSuppliedUrlNote
+                current={settings?.preview_domain}
+                supplied={settings?.cloud?.supplied_preview_domain}
+                noun="domain"
+              />
               <PreviewDomainStatus />
             </div>
             <SettingsSection

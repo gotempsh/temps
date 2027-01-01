@@ -16,6 +16,7 @@ use temps_entities::{external_services, network_config, node_enrollment_tokens, 
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
+mod cloud_app_domain;
 mod cloud_external_url;
 mod hostname_claim;
 mod new_installation;
@@ -26,6 +27,7 @@ pub use new_installation::{
 };
 pub use second_factor_rule::another_administrator_has_mfa;
 
+pub use cloud_app_domain::{is_unset_preview_domain, rebase_on_cloud_app_domain, CloudAppDomain};
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
 
 // Well-known paths relative to data_dir
@@ -2478,6 +2480,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // validates and audits them.
         settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
         rebase_on_cloud_external_url(&mut settings, &locked_settings);
+        rebase_on_cloud_app_domain(&mut settings, &locked_settings);
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();

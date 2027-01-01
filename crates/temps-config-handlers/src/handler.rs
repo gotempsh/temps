@@ -3148,6 +3148,8 @@ struct CloudFieldsSent {
     telemetry_bulk_anomaly_factor: bool,
     /// Never written: it only shows which address of Cloud's the client read.
     supplied_external_url: bool,
+    /// Likewise, for the preview domain.
+    supplied_preview_domain: bool,
 }
 
 impl CloudFieldsSent {
@@ -3166,6 +3168,7 @@ impl CloudFieldsSent {
                 .contains_key("telemetry_bulk_rate_limit_spans_per_sec"),
             telemetry_bulk_anomaly_factor: cloud.contains_key("telemetry_bulk_anomaly_factor"),
             supplied_external_url: cloud.contains_key("supplied_external_url"),
+            supplied_preview_domain: cloud.contains_key("supplied_preview_domain"),
         }
     }
 }
@@ -3279,6 +3282,16 @@ fn preserve_cloud_settings_not_sent_by_every_client(
             .is_none_or(|url| url.trim().is_empty())
     {
         incoming.external_url = current.external_url.clone();
+    }
+    // The preview domain follows the same two rules. Its "unset" is the local
+    // domain every client falls back to.
+    temps_config::rebase_on_cloud_app_domain(incoming, current);
+    if !sent.supplied_preview_domain
+        && !revision_checked
+        && current.cloud.supplied_preview_domain.as_deref() == Some(&current.preview_domain)
+        && temps_config::is_unset_preview_domain(&incoming.preview_domain)
+    {
+        incoming.preview_domain = current.preview_domain.clone();
     }
 
     if !sent.backend_url {
@@ -7090,6 +7103,76 @@ pub(crate) mod tests {
         current.external_url = Some(chosen.to_string());
         let merged = merge_settings_body(serde_json::json!({ "external_url": null }), &current);
         assert_eq!(merged.external_url, None);
+    }
+
+    /// The preview domain Temps Cloud supplied: what a request may do to it
+    /// depends on which document the request was made from.
+    #[test]
+    fn a_save_keeps_or_replaces_the_preview_domain_cloud_supplied() {
+        let old = "b7t2qd.apps.example.com";
+        let cloud = "k3x9mw.apps.example.com";
+        let chosen = "apps.example.net";
+        let mut current = AppSettings {
+            preview_domain: cloud.to_string(),
+            ..AppSettings::default()
+        };
+        current.cloud.supplied_preview_domain = Some(cloud.to_string());
+
+        for (body, saved) in [
+            // From before Cloud's write, or possibly so.
+            (serde_json::json!({ "preview_domain": "localho.st" }), cloud),
+            (serde_json::json!({ "preview_domain": "" }), cloud),
+            (serde_json::json!({}), cloud),
+            (
+                serde_json::json!({
+                    "preview_domain": old,
+                    "cloud": { "supplied_preview_domain": old },
+                }),
+                cloud,
+            ),
+            // The operator's word.
+            (serde_json::json!({ "preview_domain": chosen }), chosen),
+            (
+                serde_json::json!({
+                    "preview_domain": "localho.st",
+                    "expected_revision": "r1",
+                    "cloud": { "supplied_preview_domain": cloud },
+                }),
+                "localho.st",
+            ),
+            (
+                serde_json::json!({
+                    "preview_domain": "localho.st",
+                    "cloud": { "supplied_preview_domain": cloud },
+                }),
+                "localho.st",
+            ),
+            // A request naming its own domain as Cloud's gains nothing.
+            (
+                serde_json::json!({
+                    "preview_domain": chosen,
+                    "cloud": { "supplied_preview_domain": chosen },
+                }),
+                cloud,
+            ),
+        ] {
+            let merged = merge_settings_body(body.clone(), &current);
+            assert_eq!(merged.preview_domain, saved, "{body}");
+            assert_eq!(merged.cloud.supplied_preview_domain.as_deref(), Some(cloud));
+        }
+
+        // On an instance Cloud never supplied one to, nothing is special.
+        let merged = merge_settings_body(
+            serde_json::json!({
+                "preview_domain": "localho.st",
+                "cloud": { "supplied_preview_domain": chosen },
+            }),
+            &AppSettings {
+                preview_domain: chosen.to_string(),
+                ..AppSettings::default()
+            },
+        );
+        assert_eq!(merged.cloud.supplied_preview_domain, None);
     }
 
     /// A settings row whose operator-tuned Cloud fields have all been moved off

@@ -154,6 +154,12 @@ fn sslip_zone_from_external_url(external_url: Option<&str>) -> Option<String> {
     host_lc.ends_with("sslip.io").then_some(host_lc)
 }
 
+/// Whether `domain` is a public DNS name, spelled the way it is stored: one
+/// certificates can be issued under.
+pub fn is_public_app_domain(domain: &str) -> bool {
+    public_preview_domain(Some(domain)).as_deref() == Some(domain)
+}
+
 /// The preview domain as a zone, or `None` when it cannot be a public one.
 fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
     let domain = preview_domain?

@@ -91,7 +91,7 @@ describe('settings apply helpers', () => {
   })
 
   test('what the server records about itself cannot be assigned', () => {
-    for (const field of ['supplied_external_url', 'telemetry_consent_bootstrapped']) {
+    for (const field of ['supplied_external_url', 'supplied_preview_domain', 'telemetry_consent_bootstrapped']) {
       for (const document of [current, { ...current, cloud: { [field]: null } }]) {
         expect(() => mergeSettings(document, undefined, settingsAssignments([`cloud.${field}=x`], undefined))).toThrow(
           `"cloud.${field}" is recorded by Temps itself and cannot be set`,

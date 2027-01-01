@@ -7549,6 +7549,13 @@ export type CloudSettings = {
      */
     supplied_external_url?: string | null;
     /**
+     * The `preview_domain` Temps Cloud last supplied to a server it hosts
+     * (ADR-045), under the same rule as `supplied_external_url`. Written only
+     * by `ConfigService::apply_cloud_app_domain`. `None` on a self-hosted
+     * instance.
+     */
+    supplied_preview_domain?: string | null;
+    /**
      * ADR-042 §6.3: how far a project's shipped bytes may exceed its pre-send
      * estimate before the bulk activation stops that project.
      *

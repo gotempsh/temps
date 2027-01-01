@@ -170,7 +170,7 @@ export const SERVER_RECORDED_SETTINGS: ReadonlySet<string> = new Set(['console_v
  * file may carry them, but a write never changes them.
  */
 export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
-  cloud: ['supplied_external_url', 'telemetry_consent_bootstrapped'],
+  cloud: ['supplied_external_url', 'supplied_preview_domain', 'telemetry_consent_bootstrapped'],
 }
 
 /**
