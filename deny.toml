@@ -98,6 +98,7 @@ deny = [
     # Present only when something enables reqwest's default OpenSSL backend:
     # one `reqwest` with default features turns it on for the whole workspace.
     { crate = "hyper-tls", reason = "every idle OpenSSL client keeps its own parsed copy of the system roots, about 1 MB each; use reqwest with rustls (default-features = false)" },
+    { name = "opentelemetry_sdk", version = "<0.32.1", reason = "GHSA-w9wp-h8wv-79jx; upgrade or drop the dependency that brings it in" },
 ]
 
 [sources]
