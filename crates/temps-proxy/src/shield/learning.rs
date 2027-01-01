@@ -110,6 +110,8 @@ pub enum LearningError {
     Compile(#[from] SourceError),
     #[error("Shield {job} took longer than {secs} s and was abandoned")]
     Timeout { job: &'static str, secs: u64 },
+    #[error("Shield {job} stopped before it finished: {reason}")]
+    Interrupted { job: &'static str, reason: String },
 }
 
 /// Where the events are: the same choice the request-log storage makes.
@@ -446,6 +448,20 @@ struct PassSettings {
     trusted_proxies: Vec<String>,
 }
 
+async fn record_bans(audit: Option<&dyn AuditLogger>, bans: &[Ban]) {
+    let Some(audit) = audit else {
+        warn!(
+            banned = bans.len(),
+            "Automatic Shield bans were not audited: no audit log"
+        );
+        return;
+    };
+    // The bans already apply; a failed audit entry is reported, not fatal.
+    if let Err(e) = audit.create_audit_log(&AutoBanAudit { bans }).await {
+        error!(banned = bans.len(), error = %e, "Failed to audit automatic Shield bans");
+    }
+}
+
 /// The audit record of one pass's automatic bans: the platform is the actor.
 #[derive(Debug, Serialize)]
 struct AutoBanAudit<'a> {
@@ -685,31 +701,28 @@ impl ShieldLearning {
         if bans.is_empty() {
             return Ok(Some(bans));
         }
-        let txn = self.db.begin().await?;
-        if !try_lock(&txn, PROMOTE_LOCK).await? {
-            return Ok(None);
-        }
-        let bans = auto_ban::store(&txn, bans).await?;
-        txn.commit().await?;
-        if !bans.is_empty() {
-            info!(banned = bans.len(), "Shield banned addresses");
-            self.record_bans(&bans).await;
-        }
-        Ok(Some(bans))
-    }
-
-    async fn record_bans(&self, bans: &[Ban]) {
-        let Some(audit) = self.audit.get() else {
-            warn!(
-                banned = bans.len(),
-                "Automatic Shield bans were not audited: no audit log"
-            );
-            return;
-        };
-        // The bans already apply; a failed audit entry is reported, not fatal.
-        if let Err(e) = audit.create_audit_log(&AutoBanAudit { bans }).await {
-            error!(banned = bans.len(), error = %e, "Failed to audit automatic Shield bans");
-        }
+        // Writing and auditing run in a task of their own, so the pass's
+        // time limit, which is spent mostly on the read above, cannot end
+        // them between the two: a ban that is stored is audited.
+        let db = self.db.clone();
+        let audit = self.audit.get().cloned();
+        let written = tokio::spawn(async move {
+            let txn = db.begin().await?;
+            if !try_lock(&txn, PROMOTE_LOCK).await? {
+                return Ok(None);
+            }
+            let bans = auto_ban::store(&txn, bans).await?;
+            txn.commit().await?;
+            if !bans.is_empty() {
+                info!(banned = bans.len(), "Shield banned addresses");
+                record_bans(audit.as_deref(), &bans).await;
+            }
+            Ok::<_, LearningError>(Some(bans))
+        });
+        written.await.map_err(|e| LearningError::Interrupted {
+            job: "automatic banning",
+            reason: e.to_string(),
+        })?
     }
 
     /// Read the window's evidence and upsert what it promotes. `None` when
@@ -1091,6 +1104,11 @@ mod postgres {
 
     /// What each address in `since` sent after its own instant, for those
     /// that sent an exploit or at least `probe_threshold` probes.
+    ///
+    /// An event carries the address as the listener gave it, which on a
+    /// dual-stack listener is `::ffff:a.b.c.d` for an IPv4 client, while a
+    /// proposal's subject is `a.b.c.d`. Both forms are looked up and counted
+    /// as the one address.
     pub(super) async fn offences<C: ConnectionTrait>(
         conn: &C,
         since: &[(String, i64)],
@@ -1102,13 +1120,18 @@ mod postgres {
         let rows = conn
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "WITH since AS ( \
+                "WITH asked AS ( \
                      SELECT subject, at FROM jsonb_to_recordset($1::jsonb) AS w(subject text, at bigint) \
+                 ), since AS ( \
+                     SELECT subject AS stored, subject, at FROM asked \
+                     UNION ALL \
+                     SELECT '::ffff:' || subject, subject, at FROM asked \
+                     WHERE strpos(subject, ':') = 0 \
                  ), events AS ( \
-                     SELECT e.ip, \
+                     SELECT w.subject AS ip, \
                          e.signature IN (SELECT jsonb_array_elements_text($3::jsonb)) AS probe, \
                          jsonb_build_array(left(e.user_agent, $4), COALESCE(e.ja4, '')) AS client \
-                     FROM since w JOIN shield_events e ON e.ip = w.subject \
+                     FROM since w JOIN shield_events e ON e.ip = w.stored \
                      WHERE e.timestamp > to_timestamp(0) + $2 * interval '1 millisecond' \
                        AND e.timestamp > to_timestamp(0) + w.at * interval '1 millisecond' \
                        AND e.kind = 'verdict' AND COALESCE(e.signature, '') <> '' \
@@ -1236,6 +1259,34 @@ mod ch {
     /// looks up by index. A first, empty entry keeps either array from
     /// being empty, whose type ClickHouse cannot infer; an address on no
     /// row finds index 0, which reads as 0.
+    /// ClickHouse's default `max_query_size`: the bytes of query text it
+    /// will parse.
+    const DEFAULT_MAX_QUERY_SIZE: usize = 262_144;
+
+    /// `query` allowed the text it has once `subjects` and `at` are written
+    /// into `sql`. The client inlines what is bound, so a few thousand
+    /// addresses pass the default and the query would fail to parse, for as
+    /// long as the attack that caused it lasts. Upper bound: every byte of a
+    /// subject escaped, plus quotes and a comma; 21 bytes for a number.
+    fn sized(
+        query: ::clickhouse::query::Query,
+        sql: &str,
+        subjects: &[String],
+        at: &[i64],
+    ) -> ::clickhouse::query::Query {
+        match max_query_size(sql, subjects, at) {
+            Some(size) => query.with_setting("max_query_size", size.to_string()),
+            None => query,
+        }
+    }
+
+    pub(super) fn max_query_size(sql: &str, subjects: &[String], at: &[i64]) -> Option<usize> {
+        let subjects_bytes: usize = subjects.iter().map(|s| 2 * s.len() + 3).sum();
+        // Headroom for the brackets and the query's other, small binds.
+        let needed = sql.len() + subjects_bytes + 21 * at.len() + 16_384;
+        (needed > DEFAULT_MAX_QUERY_SIZE).then_some(needed)
+    }
+
     fn since_arrays(since: &[(String, i64)], as_ip: bool) -> (Vec<String>, Vec<i64>) {
         let mut subjects = vec![String::new()];
         let mut at = vec![0];
@@ -1313,8 +1364,7 @@ mod ch {
             abandon_ms = millis(ABANDONED_AFTER),
             max_challenges = MAX_CHALLENGES_PER_ADDRESS,
         );
-        let rows = client
-            .query(&sql)
+        let rows = sized(client.query(&sql), &sql, &subjects, &at)
             .bind(subjects)
             .bind(at)
             .bind(window.judged_before_ms)
@@ -1377,8 +1427,7 @@ mod ch {
             max_clients = auto_ban::MAX_CLIENTS,
             max_chars = auto_ban::MAX_AGENT_CHARS,
         );
-        let rows = client
-            .query(&sql)
+        let rows = sized(client.query(&sql), &sql, &subjects, &at)
             .bind(subjects)
             .bind(at)
             .bind(auto_ban::probe_signatures())
@@ -1445,8 +1494,7 @@ mod ch {
              ORDER BY fingerprint, address \
              LIMIT ?"
         );
-        let rows = client
-            .query(&sql)
+        let rows = sized(client.query(&sql), &sql, &subjects, &at)
             .bind(subjects)
             .bind(at)
             .bind(window.start_ms)
@@ -2476,6 +2524,170 @@ mod tests {
         Ok(())
     }
 
+    /// A sign-in that stopped at its second factor, or at a required
+    /// password change, signed nobody in: its address is banned like any
+    /// other. One that was completed still protects its address.
+    #[tokio::test]
+    async fn an_unfinished_sign_in_protects_nobody() -> anyhow::Result<()> {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield automatic ban integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let sources = Arc::new(ShieldSources::with_feeds(db.clone(), &[]).unwrap());
+        let learning = ShieldLearning::new(db.clone(), EvidenceStore::Postgres, sources);
+        let on = ShieldAutoBanSettings {
+            enabled: true,
+            ..ShieldAutoBanSettings::default()
+        };
+        for address in ["45.33.42.1", "45.33.42.2", "45.33.42.3"] {
+            insert_postgres(&db, &[exploit(60, address, None)]).await;
+        }
+        db.execute_unprepared(
+            r#"INSERT INTO ip_geolocations (id, ip_address, country, is_eu, created_at, updated_at) VALUES
+                 (911, '45.33.42.1', 'Unknown', false, now(), now()),
+                 (912, '45.33.42.2', 'Unknown', false, now(), now()),
+                 (913, '45.33.42.3', 'Unknown', false, now(), now());
+               INSERT INTO audit_logs (user_agent, operation_type, ip_address_id, audit_date, created_at, data) VALUES
+                 ('ua', 'LOGIN_SUCCESS', 911, now() - interval '1 day', now(),
+                  '{"user_id":7,"success":true,"login_method":"password","pending_step":"second_factor"}'),
+                 ('ua', 'LOGIN_SUCCESS', 912, now() - interval '1 day', now(),
+                  '{"user_id":7,"success":true,"login_method":"password","pending_step":"password_change"}'),
+                 ('ua', 'LOGIN_SUCCESS', 913, now() - interval '1 day', now(),
+                  '{"user_id":7,"success":true,"login_method":"password","pending_step":null}')"#,
+        )
+        .await?;
+        learning.promote().await?.unwrap();
+        let bans = learning.ban(&on, &[]).await?.unwrap();
+        let mut banned: Vec<&str> = bans.iter().map(|ban| ban.subject.as_str()).collect();
+        banned.sort_unstable();
+        assert_eq!(banned, ["45.33.42.1", "45.33.42.2"]);
+        Ok(())
+    }
+
+    /// A dual-stack listener reports an IPv4 client as `::ffff:a.b.c.d` and
+    /// the event is stored so; the proposal is for `a.b.c.d`. The ban finds
+    /// the events under either form.
+    #[tokio::test]
+    async fn an_address_stored_in_its_mapped_form_is_banned() -> anyhow::Result<()> {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield automatic ban integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let sources = Arc::new(ShieldSources::with_feeds(db.clone(), &[]).unwrap());
+        let learning = ShieldLearning::new(db.clone(), EvidenceStore::Postgres, sources);
+        let on = ShieldAutoBanSettings {
+            enabled: true,
+            ..ShieldAutoBanSettings::default()
+        };
+        insert_postgres(
+            &db,
+            &[
+                exploit(60, "::ffff:45.33.43.1", None),
+                exploit(50, "45.33.43.1", None),
+                exploit(40, "::ffff:45.33.43.2", None),
+            ],
+        )
+        .await;
+        learning.promote().await?.unwrap();
+        let bans = learning.ban(&on, &[]).await?.unwrap();
+        let mut banned: Vec<&str> = bans.iter().map(|ban| ban.subject.as_str()).collect();
+        banned.sort_unstable();
+        assert_eq!(banned, ["45.33.43.1", "45.33.43.2"]);
+        Ok(())
+    }
+
+    /// The pass's time limit can run out while the audit entry of bans that
+    /// are already stored is being written. The entry is written all the same.
+    #[tokio::test]
+    async fn a_pass_that_runs_out_of_time_still_audits_its_bans() -> anyhow::Result<()> {
+        struct SlowAudits {
+            gate: tokio::sync::Semaphore,
+            recorded: RecordedAudits,
+        }
+
+        #[async_trait::async_trait]
+        impl AuditLogger for SlowAudits {
+            async fn create_audit_log(
+                &self,
+                operation: &dyn AuditOperation,
+            ) -> temps_core::AuditResult<()> {
+                if let Ok(permit) = self.gate.acquire().await {
+                    permit.forget();
+                }
+                self.recorded.create_audit_log(operation).await
+            }
+        }
+
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield automatic ban integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let sources = Arc::new(ShieldSources::with_feeds(db.clone(), &[]).unwrap());
+        let learning = ShieldLearning::new(db.clone(), EvidenceStore::Postgres, sources);
+        let audits = Arc::new(SlowAudits {
+            gate: tokio::sync::Semaphore::new(0),
+            recorded: RecordedAudits::default(),
+        });
+        learning.set_audit_logger(audits.clone());
+        let on = ShieldAutoBanSettings {
+            enabled: true,
+            ..ShieldAutoBanSettings::default()
+        };
+        insert_postgres(&db, &[exploit(60, "45.33.44.1", None)]).await;
+        learning.promote().await?.unwrap();
+
+        // The pass is given up on while the audit log is not answering.
+        let abandoned =
+            tokio::time::timeout(Duration::from_millis(1500), learning.ban(&on, &[])).await;
+        assert!(abandoned.is_err(), "the audit entry was not waited for");
+        assert!(audits.recorded.0.lock().unwrap().is_empty());
+
+        audits.gate.add_permits(1);
+        let written = async {
+            while audits.recorded.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), written).await?;
+        let recorded = audits.recorded.0.lock().unwrap();
+        assert_eq!(recorded[0].0, "SHIELD_ADDRESSES_BANNED");
+        assert_eq!(recorded[0].1["bans"][0]["subject"], "45.33.44.1");
+        Ok(())
+    }
+
+    /// A few thousand addresses written into a ClickHouse query pass the
+    /// text it parses by default; the query then asks for what it needs.
+    #[test]
+    fn a_clickhouse_query_naming_thousands_of_addresses_asks_for_room() {
+        let few = vec!["::ffff:45.33.40.7".to_string(); 100];
+        assert_eq!(ch::max_query_size("SELECT 1", &few, &[0; 100]), None);
+        let many: Vec<String> = (0..10_000u32)
+            .map(|n| format!("::ffff:45.{}.{}.7", n / 256, n % 256))
+            .collect();
+        let at = vec![1_800_000_000_000i64; many.len()];
+        let needed = ch::max_query_size("SELECT 1", &many, &at).expect("more than the default");
+        let written: usize = many.iter().map(|s| s.len() + 3).sum::<usize>() + 14 * at.len();
+        assert!(
+            needed > written && needed > 262_144,
+            "{needed} for {written}"
+        );
+    }
+
     /// While the evidence for a ban is being read, however slowly, the lock
     /// is free for the other control plane and no transaction is open.
     #[tokio::test]
@@ -2777,6 +2989,13 @@ mod tests {
             offences[&ip("45.33.50.8")].clients,
             [(CHROME.to_string(), String::new())]
         );
+        // More addresses than the text ClickHouse parses by default holds.
+        let many: Vec<(String, i64)> = (0..9_000u32)
+            .map(|n| (format!("45.{}.{}.9", 100 + n / 256, n % 256), now_ms))
+            .chain(since.iter().cloned())
+            .collect();
+        let offences = ch::offences(&client, &many, window.start_ms, 5).await?;
+        assert_eq!(offences.len(), 2, "{:?}", offences.keys());
 
         // The preview, on the same events as Postgres's.
         let stats_client = client.clone();

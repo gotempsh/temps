@@ -105,7 +105,7 @@ const EMPTY_COPY: Record<StateFilter, { title: string; description: string }> =
     ended: {
       title: 'No ended bans',
       description:
-        'A ban that ran out stays here until Shield forgets the address; its next ban lasts longer.',
+        'A ban that ran out stays here while its evidence lasts; its next ban lasts longer.',
     },
     rejected: {
       title: 'No rejected proposals',

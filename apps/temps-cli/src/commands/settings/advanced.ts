@@ -124,8 +124,9 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
       throw new ValidationError(`"${a.path.join('.')}" is recorded by Temps itself and cannot be set`)
     }
     // A generic save keeps these too, but they have a command that changes them.
+    // One inside such a field ("shield.auto_ban.enabled") is kept just the same.
     const command = OWN_COMMAND_SETTINGS[section as string]?.[rest[0] as string]
-    if (rest.length === 1 && command) {
+    if (rest.length >= 1 && command) {
       throw new ValidationError(`"${a.path.join('.')}" is not changed by a settings save. Use: ${command}`)
     }
     // A whole section assigned at once is checked like a settings file.
@@ -182,6 +183,10 @@ export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string
   private_server: {
     enabled: 'temps settings outbound --private | --public',
     public_address: 'temps settings outbound --public-address <ip>',
+  },
+  shield: {
+    auto_ban: `temps shield update-settings --auto-ban '{"enabled":true}'`,
+    share_observations: 'temps shield update-settings --share-observations | --no-share-observations',
   },
 }
 

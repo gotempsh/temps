@@ -35,7 +35,9 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Stat
 use serde::Serialize;
 use temps_config::ShieldAutoBanSettings;
 use temps_core::known_proxies::is_shared_egress;
-use temps_core::security_events::{SECOND_FACTOR_SIGN_IN_OPERATION, SIGN_IN_OPERATION};
+use temps_core::security_events::{
+    SECOND_FACTOR_SIGN_IN_OPERATION, SIGN_IN_OPERATION, SIGN_IN_PENDING_FIELD,
+};
 use temps_core::ways_in::cidr_is_private;
 use temps_shield::{browsers, crawlers, signatures, ListVerdict};
 use tracing::warn;
@@ -196,17 +198,23 @@ impl Protected {
                 "SELECT g.ip_address FROM ip_geolocations g \
                  WHERE g.ip_address IN (SELECT jsonb_array_elements_text($1::jsonb)) \
                    AND EXISTS (SELECT 1 FROM audit_logs a WHERE a.ip_address_id = g.id \
-                       AND a.operation_type IN ($3, $4) \
+                       AND (a.operation_type = $4 \
+                            OR (a.operation_type = $3 AND strpos(a.data, $5) = 0)) \
                        AND a.audit_date > now() - make_interval(days => $2))",
                 [
                     serde_json::to_value(&texts)
                         .map_err(|e| DbErr::Custom(e.to_string()))?
                         .into(),
                     SIGNED_IN_WITHIN_DAYS.into(),
-                    // A sign-in that asks for a second factor is recorded
-                    // only under the second.
+                    // A sign-in completed with a second factor is recorded
+                    // under the second.
                     SIGN_IN_OPERATION.into(),
                     SECOND_FACTOR_SIGN_IN_OPERATION.into(),
+                    // A row that names a step still to be completed (a
+                    // second factor, a password change) signed nobody in.
+                    // The payload is the compact JSON the audit log writes,
+                    // so a step that is named reads `"pending_step":"…"`.
+                    format!("\"{SIGN_IN_PENDING_FIELD}\":\"").into(),
                 ],
             ))
             .await?;

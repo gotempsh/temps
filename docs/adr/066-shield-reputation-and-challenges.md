@@ -471,7 +471,9 @@ address without waiting for an approval, for a limited time:
   address over.
 - Never banned: private addresses, CDN edges, trusted proxies, addresses a
   platform entry allows, and those somebody signed in to the console from in
-  the last 30 days, with a password or a second factor.
+  the last 30 days, with a password or a second factor. A sign-in that
+  stopped before its second factor or a required password change signed
+  nobody in and protects no address.
 - Challenged instead of blocked: addresses many people share (known VPN and
   relay exits), clients that look like a browser or the web view of an app,
   and clients that claim a search engine's crawler. Any page can make its

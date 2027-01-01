@@ -123,6 +123,34 @@ describe('settings apply helpers', () => {
     expect(mergeSettings(stored, { private_server: { enabled: true, public_address: null } }, [])).toEqual(stored)
   })
 
+  test('the Shield settings are refused with their own command, also one inside automatic bans', () => {
+    const autoBan = { enabled: false, probe_threshold: 5 }
+    const withShield = { ...current, shield: { share_observations: false, auto_ban: autoBan } }
+    for (const assignment of [
+      'shield.auto_ban.enabled=true',
+      'shield.auto_ban.probe_threshold=3',
+      'shield.auto_ban={"enabled":true}',
+    ]) {
+      expect(() => mergeSettings(withShield, undefined, settingsAssignments([assignment], undefined))).toThrow(
+        /is not changed by a settings save\. Use: temps shield update-settings --auto-ban/,
+      )
+    }
+    expect(() =>
+      mergeSettings(withShield, undefined, settingsAssignments(['shield.share_observations=true'], undefined)),
+    ).toThrow(
+      '"shield.share_observations" is not changed by a settings save. Use: temps shield update-settings --share-observations | --no-share-observations',
+    )
+    // A settings file or a whole section that turns the bans on is refused the same way.
+    expect(() => mergeSettings(withShield, { shield: { auto_ban: { ...autoBan, enabled: true } } }, [])).toThrow(
+      /The settings file changes "shield.auto_ban", which a settings save does not change\. Use: temps shield update-settings/,
+    )
+    expect(() =>
+      mergeSettings(withShield, undefined, settingsAssignments(['shield={"auto_ban":{"enabled":true}}'], undefined)),
+    ).toThrow(/"shield" changes "shield.auto_ban", which a settings save does not change/)
+    // A file saved from `temps settings get` carries the stored values and stays usable.
+    expect(mergeSettings(withShield, { shield: { share_observations: false, auto_ban: autoBan } }, [])).toEqual(withShield)
+  })
+
   test('a field with its own command is refused with that command', () => {
     const withGateway = { ...current, preview_gateway: { enabled: true, image: 'gateway:1' } }
     for (const value of ['false', 'true']) {
