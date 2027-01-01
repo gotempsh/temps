@@ -101441,6 +101441,14 @@ export type DeleteEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete`
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -101698,6 +101706,14 @@ export type AddEnvironmentDomainErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write` and `domains:write`
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -101737,6 +101753,14 @@ export type DeleteEnvironmentDomainData = {
 };
 
 export type DeleteEnvironmentDomainErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`
+     */
+    403: unknown;
     /**
      * Project, environment, or domain not found
      */
@@ -101918,6 +101942,14 @@ export type SleepEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
+    /**
      * Environment not found
      */
     404: unknown;
@@ -101961,6 +101993,14 @@ export type UpdateEnvironmentSubdomainErrors = {
      * Invalid subdomain or conflict with another environment
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write` and `domains:write`
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */
@@ -102037,6 +102077,14 @@ export type WakeEnvironmentErrors = {
      * On-demand not enabled for this environment
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
     /**
      * Environment not found
      */
@@ -115947,6 +115995,14 @@ export type CreateProjectSecretErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:create`
+     */
+    403: unknown;
+    /**
      * Key already exists in project
      */
     409: unknown;
@@ -115982,6 +116038,14 @@ export type DeleteProjectSecretData = {
 };
 
 export type DeleteProjectSecretErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete`
+     */
+    403: unknown;
     /**
      * Secret not found
      */
@@ -116066,6 +116130,14 @@ export type UpdateProjectSecretErrors = {
      * Value too large or an invalid compose service name
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
     /**
      * The secret, or a requested environment, was not found in the project
      */
