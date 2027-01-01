@@ -1348,5 +1348,59 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertEqual(sorted(classify.TEST_INPUT_DOCS - tracked), [])
 
 
+class StartersTriggerTests(unittest.TestCase):
+    """Starters runs on a pull request only for a change to what it tests.
+
+    It is not a required check, and the lockfile changes in about a third of
+    all pull requests, so a lockfile trigger there spent four runners on
+    changes that touch no preset. A dependency bump is still covered after the
+    merge (the push to main) and every night.
+    """
+
+    WORKFLOW = REPO_ROOT / ".github" / "workflows" / "starters.yml"
+    OWN_PATHS = ["crates/temps-presets/**", ".github/workflows/starters.yml"]
+    DEPENDENCY_PATHS = ["Cargo.toml", "Cargo.lock"]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Psych reads the bare key `on` as the boolean true, which JSON writes
+        # as the string "true".
+        dumped = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
+                str(cls.WORKFLOW),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        workflow = json.loads(dumped)
+        cls.triggers = workflow.get("on", workflow.get("true"))
+
+    def test_a_pull_request_runs_it_only_for_the_presets_and_the_workflow(self) -> None:
+        self.assertEqual(self.triggers["pull_request"]["paths"], self.OWN_PATHS)
+
+    def test_a_dependency_change_still_runs_it_on_main(self) -> None:
+        self.assertEqual(self.triggers["push"]["branches"], ["main"])
+        self.assertEqual(self.triggers["push"]["paths"], self.DEPENDENCY_PATHS + self.OWN_PATHS)
+
+    def test_it_still_runs_every_night_and_on_request(self) -> None:
+        self.assertEqual(len(self.triggers["schedule"]), 1)
+        self.assertIn("workflow_dispatch", self.triggers)
+
+    def test_the_paths_it_watches_exist(self) -> None:
+        tracked = [p for p in git(REPO_ROOT, "ls-files", "-z").split("\0") if p]
+        for pattern in self.DEPENDENCY_PATHS + self.OWN_PATHS:
+            prefix = pattern.removesuffix("**")
+            self.assertTrue(
+                any(path == pattern or (pattern.endswith("**") and path.startswith(prefix)) for path in tracked),
+                f"{pattern} matches no tracked file",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
