@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -103,6 +103,10 @@ interface Fake {
   failBuild?: boolean;
   /** The server does not set the service aside for a plugin. */
   refuseReserve?: boolean;
+  /** The managed services of the installation. */
+  services?: Array<{ id: number; name: string; service_type: string }>;
+  /** The server refuses to create the service (and so its database). */
+  refuseCreate?: boolean;
 }
 
 /** A Temps that knows one service at most, and records every request. */
@@ -213,8 +217,21 @@ function server(fake: Fake) {
         { id: 9, name: "production", is_preview: false },
         { id: 10, name: "staging", is_preview: false },
       ]);
+    const service = /^\/external-services\/(by-slug\/)?([^/]+)$/.exec(path);
+    if (request.method === "GET" && service) {
+      const found = (fake.services ?? []).find((entry) =>
+        service[1]
+          ? entry.name === service[2]
+          : String(entry.id) === service[2],
+      );
+      return found
+        ? Response.json({ service: found })
+        : problem(404, "No such service");
+    }
     if (request.method === "POST" && path === "/projects")
-      return Response.json(project, { status: 201 });
+      return fake.refuseCreate
+        ? problem(409, "A service named reports-db already exists")
+        : Response.json(project, { status: 201 });
     if (request.method === "POST" && /\/deploy\/image$/.test(path))
       return fake.refuseDeploy
         ? problem(400, "The image reference is not valid")
@@ -300,7 +317,7 @@ test("an image becomes a new service, is deployed like any image and is added as
     });
     expect(api.watched).toEqual([42]);
     const printed = api.printed();
-    expect(printed).toContain("Created the service reports.");
+    expect(printed).toContain("Created the service reports. ");
     expect(printed).toContain("named by a tag");
     expect(printed).toContain("pinned to deployment 42");
     expect(printed).toContain("It has no permissions yet");
@@ -463,7 +480,9 @@ test("a deployment whose status is refused adds nothing and ends with exit code 
     }
     expect(codes).toEqual([3, 1]);
     const printed = String(stderr.mock.calls[0]?.[0]);
-    expect(printed).toContain("was started, but its status could not be read: HTTP 403");
+    expect(printed).toContain(
+      "was started, but its status could not be read: HTTP 403",
+    );
     expect(printed).toContain("stays set aside for a plugin");
   } finally {
     stderr.mockRestore();
@@ -694,4 +713,174 @@ test("an uploaded image deployed to a service that is a plugin is an update that
   } finally {
     api.restore();
   }
+});
+
+describe("a database for the plugin's data", () => {
+  const created = (api: ReturnType<typeof server>) =>
+    api.requests.find(
+      ({ method, path }) => method === "POST" && path === "/projects",
+    )?.body;
+
+  test("--database creates one with the service, in the request that creates both", async () => {
+    const api = server({});
+    try {
+      await run(["--image", IMAGE, "--database", "Postgres"]);
+      // The server creates the service and its database or neither, and
+      // links them before the image first runs.
+      expect(created(api)).toMatchObject({
+        name: "reports",
+        managed_services: [{ name: "reports-db", service_type: "postgres" }],
+      });
+      expect(created(api)).not.toHaveProperty("storage_service_ids");
+      expect(api.posts()).toEqual([
+        "/projects",
+        "/x/plugins/services/reserve",
+        "/projects/7/environments/9/deploy/image",
+        "/x/plugins/services",
+      ]);
+      expect(api.printed()).toContain(
+        "Created the service reports with the PostgreSQL database reports-db, linked to it.",
+      );
+    } finally {
+      api.restore();
+    }
+  });
+
+  test("--database-service links one that exists, by id or by slug", async () => {
+    for (const named of ["4", "main-cluster"]) {
+      const api = server({
+        services: [{ id: 4, name: "main-cluster", service_type: "postgres" }],
+      });
+      try {
+        await run(["--image", IMAGE, "--database-service", named]);
+        expect(created(api)).toMatchObject({ storage_service_ids: [4] });
+        expect(created(api)).not.toHaveProperty("managed_services");
+        expect(api.printed()).toContain(
+          "Created the service reports, linked to the service main-cluster.",
+        );
+      } finally {
+        api.restore();
+      }
+    }
+  });
+
+  test("a service that is not there, or is no database, leaves nothing behind", async () => {
+    const api = server({
+      services: [{ id: 6, name: "uploads", service_type: "s3" }],
+    });
+    try {
+      await expect(
+        run(["--image", IMAGE, "--database-service", "missing"]),
+      ).rejects.toThrow(/No service missing was found, so nothing was created/);
+      await expect(
+        run(["--image", IMAGE, "--database-service", "6"]),
+      ).rejects.toThrow(/The service uploads is s3, not a database/);
+      expect(api.posts()).toEqual([]);
+    } finally {
+      api.restore();
+    }
+  });
+
+  test("what cannot be done is refused before the server is asked anything", async () => {
+    const api = server({ existing: true });
+    try {
+      await expect(
+        run(["--image", IMAGE, "--database", "oracle"]),
+      ).rejects.toThrow(
+        /--database is one of postgres, mariadb, mongodb, redis/,
+      );
+      await expect(
+        run([
+          "--image",
+          IMAGE,
+          "--database",
+          "postgres",
+          "--database-service",
+          "4",
+        ]),
+      ).rejects.toThrow(/Give the plugin one database/);
+      // An existing service is not changed from here: where it is, is said.
+      await expect(
+        run(["--image", IMAGE, "--project", "reports", "--database", "redis"]),
+      ).rejects.toThrow(
+        /temps services link --id <service-id> --project reports/,
+      );
+      expect(api.requests).toEqual([]);
+    } finally {
+      api.restore();
+    }
+  });
+
+  test("a database that cannot be created creates no service either, and says so", async () => {
+    const api = server({ refuseCreate: true });
+    try {
+      await expect(
+        run(["--image", IMAGE, "--database", "postgres"]),
+      ).rejects.toThrow(
+        /The service reports could not be created, and neither was its database reports-db: .*already exists/,
+      );
+      expect(api.posts()).toEqual(["/projects"]);
+    } finally {
+      api.restore();
+    }
+  });
+
+  test("a service created without one says what that means for the plugin's data", async () => {
+    const api = server({});
+    try {
+      await run(["--image", IMAGE]);
+      expect(created(api)).not.toHaveProperty("managed_services");
+      expect(created(api)).not.toHaveProperty("storage_service_ids");
+      expect(api.printed()).toContain(
+        "It has no database: what the plugin keeps in its container is discarded by every update.",
+      );
+      expect(api.printed()).toContain("--database <engine>");
+    } finally {
+      api.restore();
+    }
+  });
+
+  /** What the command wrote to stderr while it ran. */
+  async function warnings(fake: Fake, args: string[]): Promise<string> {
+    const stderr = spyOn(console, "error").mockImplementation(() => {});
+    const api = server(fake);
+    try {
+      await run(args);
+      return stderr.mock.calls.map((call) => String(call[0])).join("\n");
+    } finally {
+      api.restore();
+      stderr.mockRestore();
+    }
+  }
+
+  test("an update of a plugin without a database says what it discards, before it is deployed", async () => {
+    const warned = await warnings(
+      { existing: true, lists: [[plugin({})], [waiting]] },
+      ["--image", IMAGE, "--project", "reports"],
+    );
+    expect(warned).toContain(
+      "Plugin reports has no database linked. Whatever it keeps in its container, outside a volume, does not survive this update.",
+    );
+    expect(warned).toContain(
+      "temps services link --id <service-id> --project reports",
+    );
+  });
+
+  test("an update of a plugin that has a database says nothing about its data", async () => {
+    const warned = await warnings(
+      {
+        existing: true,
+        lists: [
+          [plugin({ own_storage: ["reports-db"] })],
+          [{ ...waiting, own_storage: ["reports-db"] }],
+        ],
+      },
+      ["--image", IMAGE, "--project", "reports"],
+    );
+    expect(warned).toBe("");
+  });
+
+  test("a plugin that is added for the first time is told nothing about an update", async () => {
+    expect(await warnings({}, ["--image", IMAGE])).toBe("");
+  });
 });

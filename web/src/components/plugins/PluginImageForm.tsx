@@ -1,19 +1,28 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { ExternalServiceInfo } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
+import { ChoiceList, type Choice } from '@/components/ui/choice-list'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Skeleton } from '@/components/ui/skeleton'
+import { useAllServices } from '@/hooks/useAllServices'
 import type { useAddPluginFromImage } from '@/hooks/usePlugins'
 import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import {
+  PLUGIN_DATABASE_ENGINES,
+  PLUGIN_DATABASE_ENGINE_NAMES,
   PLUGIN_DEFAULT_PORT,
-  PLUGIN_IMAGE_STEPS,
   PLUGIN_SERVICE_NAME_MAX,
   imagePinnedByDigest,
+  isPluginDatabaseEngine,
+  pluginDatabaseName,
   pluginImageCommand,
+  pluginImageSteps,
   pluginServiceName,
+  type PluginDatabase,
   type PluginImageProgress,
   type PluginImageStep,
 } from '@/lib/plugin-image'
@@ -22,7 +31,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { SettingsGroup } from '@temps-sdk/ds'
 import { AlertCircle, Check, Circle, Loader2 } from 'lucide-react'
 import { useId } from 'react'
-import { useForm, useWatch } from 'react-hook-form'
+import { Controller, useForm, useWatch } from 'react-hook-form'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -50,9 +59,55 @@ const schema = z.object({
     .int('A port is a whole number.')
     .min(1, 'A port is between 1 and 65535.')
     .max(65535, 'A port is between 1 and 65535.'),
+  database: z.enum(['none', ...PLUGIN_DATABASE_ENGINES, 'existing']),
+  /** The id of the service to link, as a radio value. */
+  existingService: z.string(),
 })
 
 type Values = z.infer<typeof schema>
+type DatabaseChoice = Values['database']
+
+/**
+ * The choice as the flow takes it. Undefined while "an existing service" is
+ * chosen and none of them is picked yet.
+ */
+function chosenDatabase(
+  choice: DatabaseChoice,
+  existingService: string,
+  services: ExternalServiceInfo[]
+): PluginDatabase | undefined {
+  if (choice === 'none') return { kind: 'none' }
+  if (choice !== 'existing') return { kind: 'new', engine: choice }
+  const service = services.find((entry) => String(entry.id) === existingService)
+  return service
+    ? { kind: 'existing', serviceId: service.id, name: service.name }
+    : undefined
+}
+
+function databaseChoices(serviceName: string): Choice<DatabaseChoice>[] {
+  const named = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(serviceName)
+    ? `Created as ${pluginDatabaseName(serviceName)} and linked`
+    : 'Created and linked'
+  return [
+    {
+      value: 'none',
+      label: 'None',
+      description:
+        "Every update replaces the plugin's container and the files in it.",
+    },
+    ...PLUGIN_DATABASE_ENGINES.map((engine) => ({
+      value: engine,
+      label: PLUGIN_DATABASE_ENGINE_NAMES[engine],
+      description: `${named} before the image first runs.`,
+    })),
+    {
+      value: 'existing',
+      label: 'An existing service',
+      description:
+        'A cluster, or a service on another node, that the plugin is linked to.',
+    },
+  ]
+}
 
 /**
  * Add a plugin from its image in one click: the service is created, the
@@ -83,6 +138,8 @@ export function PluginImageForm({
       image: initialImage,
       name: initial?.name || pluginServiceName(initialImage),
       port: PLUGIN_DEFAULT_PORT,
+      database: initial?.database ?? 'none',
+      existingService: '',
     },
   })
   const { setValue, register } = form
@@ -90,14 +147,45 @@ export function PluginImageForm({
   const image = useWatch({ control: form.control, name: 'image' })
   const name = useWatch({ control: form.control, name: 'name' })
   const port = useWatch({ control: form.control, name: 'port' })
-  // What the form would do, for a terminal: the same service name and port.
-  const command = pluginImageCommand(image, { name, port })
+  const databaseChoice = useWatch({ control: form.control, name: 'database' })
+  const existingService = useWatch({
+    control: form.control,
+    name: 'existingService',
+  })
+  // Listed only once they are asked for.
+  const services = useAllServices(databaseChoice === 'existing')
+  const linkable = (services.data ?? []).filter((service) =>
+    isPluginDatabaseEngine(service.service_type)
+  )
+  const database = chosenDatabase(databaseChoice, existingService, linkable)
+  // What the form would do, for a terminal: the same service name, port and
+  // database.
+  const command = pluginImageCommand(image, { name, port, database })
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
+  // The database is set up with the service: once that exists, the choice
+  // is the one it was created with.
+  const serviceCreated = flow.at?.progress.projectId !== undefined
 
   async function submit(values: Values) {
+    const chosen = chosenDatabase(
+      values.database,
+      values.existingService,
+      linkable
+    )
+    if (!chosen) {
+      form.setError('existingService', {
+        message: 'Choose the service the plugin is linked to.',
+      })
+      return
+    }
     try {
-      const { added } = await flow.mutateAsync(values)
+      const { added } = await flow.mutateAsync({
+        image: values.image,
+        name: values.name,
+        port: values.port,
+        database: chosen,
+      })
       toast.success(
         `${added.display_name ?? added.name} is now a plugin. It can use Temps only as far as you allow.`
       )
@@ -185,6 +273,57 @@ export function PluginImageForm({
           </div>
         </fieldset>
       </SettingsGroup>
+      <SettingsGroup title="Database">
+        <fieldset
+          disabled={!configured || flow.isPending}
+          className="min-w-0 space-y-3"
+        >
+          <Controller
+            control={form.control}
+            name="database"
+            render={({ field }) => (
+              <ChoiceList
+                label="Database"
+                value={field.value}
+                onValueChange={field.onChange}
+                choices={databaseChoices(name.trim())}
+                disabled={!configured || flow.isPending || serviceCreated}
+              />
+            )}
+          />
+          {databaseChoice === 'existing' && (
+            <Controller
+              control={form.control}
+              name="existingService"
+              render={({ field }) => (
+                <ExistingServices
+                  services={linkable}
+                  isPending={services.isPending}
+                  isError={services.isError}
+                  onRetry={() => void services.refetch()}
+                  value={field.value}
+                  onValueChange={(value) => {
+                    form.clearErrors('existingService')
+                    field.onChange(value)
+                  }}
+                  disabled={!configured || flow.isPending || serviceCreated}
+                />
+              )}
+            />
+          )}
+          {errors.existingService && (
+            <p role="alert" className="text-sm text-destructive">
+              {errors.existingService.message}
+            </p>
+          )}
+          {serviceCreated && (
+            <p className="text-xs text-muted-foreground">
+              The service was created with this choice. What is linked to it is
+              changed under its Storage.
+            </p>
+          )}
+        </fieldset>
+      </SettingsGroup>
       <SettingsGroup title="From a terminal">
         <div className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/40 py-1.5 pl-3 pr-1.5">
           {/* An image named by digest is one long word: it breaks anywhere. */}
@@ -201,6 +340,7 @@ export function PluginImageForm({
       <div className="flex min-w-0 flex-col gap-4 border-t pt-6">
         <PluginImageSteps
           at={flow.at?.step ?? null}
+          database={flow.at?.progress.database ?? database}
           running={flow.isPending}
           failed={flow.isError}
         />
@@ -239,20 +379,24 @@ export function PluginImageForm({
  */
 export function PluginImageSteps({
   at,
+  database,
   running,
   failed,
 }: {
   at: PluginImageStep | null
+  /** The database the run sets up, which its first step names. */
+  database?: PluginDatabase
   running: boolean
   failed: boolean
 }) {
   if (at === null) return null
-  const current = PLUGIN_IMAGE_STEPS.findIndex(({ step }) => step === at)
+  const steps = pluginImageSteps(database)
+  const current = steps.findIndex(({ step }) => step === at)
   // Not running and not failed: the last step finished too.
   const finished = !running && !failed
   return (
     <ol role="status" aria-label="Progress" className="space-y-1 text-sm">
-      {PLUGIN_IMAGE_STEPS.map(({ step, label }, index) => {
+      {steps.map(({ step, label }, index) => {
         const done = finished || index < current
         const state = done
           ? 'Done'
@@ -280,6 +424,71 @@ export function PluginImageSteps({
         )
       })}
     </ol>
+  )
+}
+
+/**
+ * The services a plugin can be linked to, one of which is chosen: loading,
+ * unreadable, none, or the list.
+ */
+function ExistingServices({
+  services,
+  isPending,
+  isError,
+  onRetry,
+  value,
+  onValueChange,
+  disabled,
+}: {
+  services: ExternalServiceInfo[]
+  isPending: boolean
+  isError: boolean
+  onRetry: () => void
+  value: string
+  onValueChange: (value: string) => void
+  disabled: boolean
+}) {
+  if (isPending)
+    return (
+      <div className="space-y-2" aria-hidden="true">
+        <Skeleton className="h-14 w-full" />
+        <Skeleton className="h-14 w-full" />
+      </div>
+    )
+  if (isError)
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="text-destructive">
+          The services could not be listed.
+        </span>
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          Retry
+        </Button>
+      </div>
+    )
+  if (services.length === 0)
+    return (
+      <p className="text-sm text-muted-foreground">
+        No PostgreSQL, MariaDB, MongoDB or Redis service exists yet. Choose one
+        above to create it with the plugin.
+      </p>
+    )
+  return (
+    <div className="max-h-72 overflow-y-auto">
+      <ChoiceList
+        label="Service"
+        value={value}
+        onValueChange={onValueChange}
+        disabled={disabled}
+        choices={services.map((service) => ({
+          value: String(service.id),
+          label: service.name,
+          description: isPluginDatabaseEngine(service.service_type)
+            ? PLUGIN_DATABASE_ENGINE_NAMES[service.service_type]
+            : service.service_type,
+        }))}
+      />
+    </div>
   )
 }
 

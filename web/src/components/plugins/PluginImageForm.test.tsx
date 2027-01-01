@@ -120,9 +120,23 @@ function renderForm(props: React.ComponentProps<typeof Harness>) {
   )
 }
 
-function temps({ status = 'completed', refuseAdd = false } = {}) {
+/** Services of the installation, as the list answers them. */
+const SERVICES = [
+  { id: 4, name: 'main-cluster', service_type: 'postgres', status: 'running' },
+  { id: 5, name: 'sessions', service_type: 'redis', status: 'running' },
+  // Object storage is not a database a plugin is given.
+  { id: 6, name: 'uploads', service_type: 's3', status: 'running' },
+]
+
+function temps({
+  status = 'completed',
+  refuseAdd = false,
+  services = SERVICES as unknown[] | Response,
+} = {}) {
   const sent: Record<string, unknown> = {}
   const api = mockApi({
+    'GET /external-services': () =>
+      services instanceof Response ? services : jsonResponse(services),
     'GET /projects/by-slug/reports': () =>
       jsonResponse({ title: 'Not found' }, 404),
     'GET /projects/by-slug/audit': () =>
@@ -334,4 +348,131 @@ test('the terminal command has its own row, with only a copy button beside it', 
       view.getByRole('button', { name: 'Copy command' })
     )
   ).toBe(true)
+})
+
+test('a plugin is given a database with its service, and the command says the same', async () => {
+  const { api, sent } = temps()
+  const added: string[] = []
+  const view = renderForm({
+    onAdded: (name) => added.push(name),
+    onCancel: () => {},
+  })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  // Nothing is created for a plugin that was not given one.
+  expect(
+    (view.getByRole('radio', { name: 'None' }) as HTMLButtonElement).dataset
+      .state
+  ).toBe('checked')
+
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  expect(view.getAllByText(/Created as reports-db and linked/)).toHaveLength(4)
+  expect(
+    view.getByText(`temps plugin add --image ${IMAGE} --database postgres`)
+  ).toBeTruthy()
+  // The installation's services are listed only when one of them is asked for.
+  expect(api.called('GET', '/external-services')).toBe(false)
+
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await waitFor(() => expect(added).toEqual(['reports']))
+  expect(sent.project).toMatchObject({
+    name: 'reports',
+    managed_services: [{ name: 'reports-db', service_type: 'postgres' }],
+  })
+  expect(view.getByRole('status').textContent).toContain(
+    'Create the service and its database: Done'
+  )
+  api.restore()
+})
+
+test('a plugin can be linked to a service that already exists', async () => {
+  const { api, sent } = temps()
+  const added: string[] = []
+  const view = renderForm({
+    onAdded: (name) => added.push(name),
+    onCancel: () => {},
+  })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
+
+  const cluster = await view.findByRole('radio', { name: 'main-cluster' })
+  expect(view.getByRole('radio', { name: 'sessions' })).toBeTruthy()
+  expect(view.queryByRole('radio', { name: 'uploads' })).toBeNull()
+
+  // Not chosen yet: nothing is created for a link to nothing.
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByText('Choose the service the plugin is linked to.')
+  expect(api.called('POST', '/projects')).toBe(false)
+
+  fireEvent.click(cluster)
+  expect(
+    view.queryByText('Choose the service the plugin is linked to.')
+  ).toBeNull()
+  expect(
+    view.getByText(`temps plugin add --image ${IMAGE} --database-service 4`)
+  ).toBeTruthy()
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await waitFor(() => expect(added).toEqual(['reports']))
+  expect(sent.project).toMatchObject({ storage_service_ids: [4] })
+  expect(sent.project).not.toHaveProperty('managed_services')
+  expect(view.getByRole('status').textContent).toContain(
+    'Create the service and link its database: Done'
+  )
+  api.restore()
+})
+
+test('services that cannot be listed say so and can be asked for again', async () => {
+  const { api } = temps({
+    services: jsonResponse({ title: 'Unavailable' }, 503),
+  })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
+
+  await view.findByText('The services could not be listed.')
+  const before = api.calls.length
+  fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(api.calls.length).toBeGreaterThan(before))
+  api.restore()
+})
+
+test('an installation without a database service says to create one with the plugin', async () => {
+  const { api } = temps({ services: [SERVICES[2]] })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
+  await view.findByText(
+    /No PostgreSQL, MariaDB, MongoDB or Redis service exists yet/
+  )
+  api.restore()
+})
+
+test('once the service exists its database is the one it was created with', async () => {
+  const { api } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('radio', { name: 'Redis' }))
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+
+  await view.findByRole('button', { name: 'Try again' })
+  await view.findByText(/The service was created with this choice/)
+  for (const radio of view.getAllByRole('radio'))
+    expect((radio as HTMLButtonElement).disabled).toBe(true)
+  // The rest of the form is still there to correct.
+  expect((view.getByLabelText('Image') as HTMLInputElement).disabled).toBe(
+    false
+  )
+  api.restore()
+})
+
+test('a listing starts the form on the engine its plugin uses', () => {
+  const view = renderForm({
+    initial: { image: IMAGE, name: 'reports', database: 'postgres' },
+    onAdded: () => {},
+    onCancel: () => {},
+  })
+  expect(
+    (view.getByRole('radio', { name: 'PostgreSQL' }) as HTMLButtonElement)
+      .dataset.state
+  ).toBe('checked')
+  expect(
+    view.getByText(`temps plugin add --image ${IMAGE} --database postgres`)
+  ).toBeTruthy()
 })

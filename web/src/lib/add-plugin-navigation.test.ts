@@ -18,6 +18,19 @@ test('the image a listing offers reaches the add page', () => {
   })
 })
 
+test('a listing can say which engine the plugin keeps its data in', () => {
+  const choice = {
+    image: 'registry.example.com/acme/reports:1',
+    name: 'reports',
+    database: 'postgres' as const,
+  }
+  expect(offeredImage(offeredImageState(choice))).toEqual(choice)
+  // An engine Temps does not offer a plugin is no choice at all.
+  expect(
+    offeredImage({ pluginImage: { image: 'a', database: 'oracle' } })
+  ).toEqual({ image: 'a', name: undefined, database: undefined })
+})
+
 test('each plugin has a page for its permissions and one for its update', () => {
   expect(pluginPermissionsUrl('reports')).toBe(
     '/settings/plugins/reports/permissions'

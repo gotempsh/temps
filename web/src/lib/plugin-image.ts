@@ -21,14 +21,76 @@ export const PLUGIN_SERVICE_NAME_MAX = 63
 export const PLUGIN_DEFAULT_PORT = 8080
 
 /**
+ * The engines a plugin can be given a database of. A plugin keeps its data
+ * there, not in its container: every update replaces the container.
+ */
+export const PLUGIN_DATABASE_ENGINES = [
+  'postgres',
+  'mariadb',
+  'mongodb',
+  'redis',
+] as const
+
+export type PluginDatabaseEngine = (typeof PLUGIN_DATABASE_ENGINES)[number]
+
+/** An engine's name as it is written. */
+export const PLUGIN_DATABASE_ENGINE_NAMES: Record<
+  PluginDatabaseEngine,
+  string
+> = {
+  postgres: 'PostgreSQL',
+  mariadb: 'MariaDB',
+  mongodb: 'MongoDB',
+  redis: 'Redis',
+}
+
+export function isPluginDatabaseEngine(
+  value: unknown
+): value is PluginDatabaseEngine {
+  return (PLUGIN_DATABASE_ENGINES as readonly unknown[]).includes(value)
+}
+
+/**
+ * Where a plugin keeps its data: nowhere Temps knows of, a managed service
+ * created with the plugin's service, or one that already exists (a cluster,
+ * a service on another node), which the plugin's service is linked to.
+ */
+export type PluginDatabase =
+  | { kind: 'none' }
+  | { kind: 'new'; engine: PluginDatabaseEngine }
+  | { kind: 'existing'; serviceId: number; name: string }
+
+/** The name of the managed service created for a plugin's service. */
+export function pluginDatabaseName(serviceName: string): string {
+  return `${serviceName}-db`
+}
+
+function sameDatabase(one: PluginDatabase, other: PluginDatabase): boolean {
+  if (one.kind === 'new' && other.kind === 'new')
+    return one.engine === other.engine
+  if (one.kind === 'existing' && other.kind === 'existing')
+    return one.serviceId === other.serviceId
+  return one.kind === other.kind
+}
+
+/** A database choice in words, as the end of "was created …". */
+function databaseInWords(database: PluginDatabase, serviceName: string) {
+  if (database.kind === 'new')
+    return `with the ${PLUGIN_DATABASE_ENGINE_NAMES[database.engine]} database ${pluginDatabaseName(serviceName)}`
+  if (database.kind === 'existing')
+    return `linked to the service ${database.name}`
+  return 'without a database'
+}
+
+/**
  * The command that adds a plugin from this image, for a terminal. A service
- * name or a port that the command would not choose on its own is passed to
- * it, so it adds the plugin a form with these choices would. A choice that
- * is not a valid one yet is left out.
+ * name, a port or a database that the command would not choose on its own
+ * is passed to it, so it adds the plugin a form with these choices would. A
+ * choice that is not a valid one yet is left out.
  */
 export function pluginImageCommand(
   image?: string,
-  choices: { name?: string; port?: number } = {}
+  choices: { name?: string; port?: number; database?: PluginDatabase } = {}
 ): string {
   const named = image?.trim()
   const command = [`temps plugin add --image ${named ? named : '<image>'}`]
@@ -48,6 +110,11 @@ export function pluginImageCommand(
     port !== PLUGIN_DEFAULT_PORT
   )
     command.push(`--port ${port}`)
+  const database = choices.database
+  if (database?.kind === 'new') command.push(`--database ${database.engine}`)
+  // By id: a service's name is not what the command looks it up by.
+  if (database?.kind === 'existing')
+    command.push(`--database-service ${database.serviceId}`)
   return command.join(' ')
 }
 
@@ -104,12 +171,33 @@ export const PLUGIN_IMAGE_STEPS: { step: PluginImageStep; label: string }[] = [
   { step: 'add', label: 'Add it as a plugin' },
 ]
 
+/**
+ * The steps of a run, in words: the first one also says what it sets up for
+ * the plugin's data.
+ */
+export function pluginImageSteps(database: PluginDatabase = { kind: 'none' }) {
+  const service =
+    database.kind === 'new'
+      ? 'Create the service and its database'
+      : database.kind === 'existing'
+        ? 'Create the service and link its database'
+        : 'Create the service'
+  return PLUGIN_IMAGE_STEPS.map((entry) =>
+    entry.step === 'service' ? { ...entry, label: service } : entry
+  )
+}
+
 export interface PluginImageValues {
   image: string
   /** Name of the service that is created. */
   name: string
   /** The port the plugin listens on. */
   port: number
+  /**
+   * Where the plugin keeps its data. It is set up with the service, in the
+   * request that creates it, so the image's first run already has it.
+   */
+  database: PluginDatabase
 }
 
 /**
@@ -123,6 +211,8 @@ export interface PluginImageProgress {
   projectSlug?: string
   /** The port the service was last told to route to. */
   port?: number
+  /** The database the service was created with. */
+  database?: PluginDatabase
   environmentId?: number
   image?: string
   deploymentId?: number
@@ -166,8 +256,9 @@ export interface AddedPluginFromImage {
 }
 
 /**
- * Create a service for a plugin's image, deploy the image, wait until it is
- * live and add the service as a plugin. `progress` is filled as it goes and
+ * Create a service for a plugin's image, with the database it keeps its data
+ * in when one is chosen, deploy the image, wait until it is live and add the
+ * service as a plugin. `progress` is filled as it goes and
  * read first, so calling this again after a failure continues where it
  * stopped.
  */
@@ -201,6 +292,7 @@ export async function addPluginFromImage(
         'A service with this name exists',
         `A service named ${values.name} already exists. Choose another name, or deploy the image to that service and add it under "From a service".`
       )
+    const database = values.database
     const created = (
       await createProject({
         body: {
@@ -212,6 +304,21 @@ export async function addPluginFromImage(
           project_type: 'docker',
           automatic_deploy: false,
           exposed_port: values.port,
+          // In the same request as the service: the server creates both or
+          // neither, and the image's first run has the database's variables.
+          ...(database.kind === 'new'
+            ? {
+                managed_services: [
+                  {
+                    name: pluginDatabaseName(values.name),
+                    service_type: database.engine,
+                  },
+                ],
+              }
+            : {}),
+          ...(database.kind === 'existing'
+            ? { storage_service_ids: [database.serviceId] }
+            : {}),
         },
         throwOnError: true,
       })
@@ -219,9 +326,20 @@ export async function addPluginFromImage(
     progress.projectId = created.id
     progress.projectSlug = created.slug
     progress.port = values.port
+    progress.database = database
   }
   const projectId = progress.projectId
   const projectSlug = progress.projectSlug
+
+  // A database is set up with the service and is not changed from here: a
+  // try that asks for another one says where that is done, instead of adding
+  // the plugin with a database it was not asked to have.
+  const made = progress.database ?? { kind: 'none' }
+  if (!sameDatabase(made, values.database))
+    throw new PluginImageError(
+      'The service has another database',
+      `The service ${projectSlug} was created ${databaseInWords(made, values.name)}. Choose that again to continue with it, change what is linked under the service's Storage, or choose another service name to start over.`
+    )
 
   // A port corrected after a failed try belongs to the service that was
   // made, and only another deployment routes to it.

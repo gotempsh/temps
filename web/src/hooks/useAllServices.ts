@@ -19,9 +19,13 @@ export async function collectAllServicePages(
   }
 }
 
-/** Load the complete database inventory used by project-creation selectors. */
-export function useAllServices() {
+/**
+ * Load the complete database inventory used by project-creation selectors.
+ * Pass `enabled: false` while nothing on the page lists them yet.
+ */
+export function useAllServices(enabled = true) {
   return useQuery({
+    enabled,
     queryKey: ['external-services', 'all-for-project-creation'],
     queryFn: ({ signal }) =>
       collectAllServicePages(async (page, pageSize) => {
