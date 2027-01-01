@@ -490,10 +490,16 @@ address the rule only challenged is approved as a challenge whether its ban
 still runs or ended a moment before the approval arrived, so approving never
 turns a challenge into a block. Only a ban of the proposal being decided
 counts: one from before the proposal was first seen belonged to an earlier
-proposal that expired, and the new one is approved as proposed. Allowing
-also adds a platform entry. Turning
+proposal that expired, and the new one is approved as proposed. A proposal
+is first seen no later than the database's clock says, whatever the clock of
+the ingress that reported it, so the two times compare. Allowing
+also adds a platform entry. A decision or a settings save that has started
+finishes and writes its audit entry even if the client disconnects. Turning
 automatic bans off ends the running ones on the next pass, also while
 learning is off or the event store cannot be read.
+A pass reads what to ban under no lock and on no open transaction, since
+the event store can be slow, and takes the lock only to write; the write
+leaves alone a row that was decided or banned in the meantime.
 Every pass that bans writes one `SHIELD_ADDRESSES_BANNED` audit entry, and
 `GET /settings/shield/auto-ban/preview` says how many addresses the rule
 would have banned in the last week before it is turned on. Banning whole

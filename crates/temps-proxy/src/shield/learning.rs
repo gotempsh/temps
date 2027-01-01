@@ -630,16 +630,21 @@ impl ShieldLearning {
     /// Ban the pending addresses whose latest events earn it, or, with
     /// automatic bans off, end those still running. Returns the bans made;
     /// `None` when another control plane holds the lock.
+    ///
+    /// What to ban is read on no transaction and under no lock: the evidence
+    /// store can be slow, and a lock held meanwhile would stall the other
+    /// control plane, a held connection the pool. Only the write takes the
+    /// lock, and it leaves alone a row that changed since it was read.
     pub async fn ban(
         &self,
         settings: &ShieldAutoBanSettings,
         trusted_proxies: &[String],
     ) -> Result<Option<Vec<Ban>>, LearningError> {
-        let txn = self.db.begin().await?;
-        if !try_lock(&txn, PROMOTE_LOCK).await? {
-            return Ok(None);
-        }
         if !settings.enabled {
+            let txn = self.db.begin().await?;
+            if !try_lock(&txn, PROMOTE_LOCK).await? {
+                return Ok(None);
+            }
             let lifted = auto_ban::lift_all(&txn).await?;
             txn.commit().await?;
             if lifted > 0 {
@@ -650,13 +655,14 @@ impl ShieldLearning {
             }
             return Ok(Some(Vec::new()));
         }
+        let db = self.db.as_ref();
         let window_start_ms = Utc::now().timestamp_millis() - millis(WINDOW);
-        let mut candidates = auto_ban::candidates(&txn, settings, window_start_ms).await?;
+        let mut candidates = auto_ban::candidates(db, settings, window_start_ms).await?;
         if candidates.is_empty() {
             return Ok(Some(Vec::new()));
         }
         let addresses: Vec<IpAddr> = candidates.iter().map(|c| c.ip).collect();
-        let protected = Protected::load(&txn, trusted_proxies, &addresses).await?;
+        let protected = Protected::load(db, trusted_proxies, &addresses).await?;
         candidates.retain(|candidate| !protected.covers(candidate.ip));
         let since: Vec<(String, i64)> = candidates
             .iter()
@@ -664,18 +670,25 @@ impl ShieldLearning {
             .collect();
         let offences = match &self.events {
             EvidenceStore::Postgres => {
-                postgres::offences(&txn, &since, window_start_ms, settings.probe_threshold).await?
+                postgres::offences(db, &since, window_start_ms, settings.probe_threshold).await?
             }
             EvidenceStore::ClickHouse(client) => {
                 ch::offences(client, &since, window_start_ms, settings.probe_threshold).await?
             }
         };
-        let bans = candidates
+        let bans: Vec<Ban> = candidates
             .iter()
             .filter_map(|candidate| {
                 auto_ban::decide(settings, candidate, offences.get(&candidate.ip)?)
             })
             .collect();
+        if bans.is_empty() {
+            return Ok(Some(bans));
+        }
+        let txn = self.db.begin().await?;
+        if !try_lock(&txn, PROMOTE_LOCK).await? {
+            return Ok(None);
+        }
         let bans = auto_ban::store(&txn, bans).await?;
         txn.commit().await?;
         if !bans.is_empty() {
@@ -918,6 +931,10 @@ struct UpsertRow<'a> {
 /// never of something other than what the admin saw, and only its evidence
 /// grows. An expired row starts over as a new pending proposal; how often it
 /// was banned automatically stays, for [`auto_ban`] to go on from.
+/// `first_seen` is never later than this database's clock. Events carry the
+/// time of the ingress that saw them, and a ban carries the database's; an
+/// ingress clock that runs ahead must not date a proposal after its own ban,
+/// which is how a ban is told from one of an earlier, expired proposal.
 async fn upsert(txn: &DatabaseTransaction, promotions: &[&Promotion]) -> Result<(), DbErr> {
     let rows: Vec<UpsertRow<'_>> = promotions
         .iter()
@@ -938,7 +955,7 @@ async fn upsert(txn: &DatabaseTransaction, promotions: &[&Promotion]) -> Result<
         "INSERT INTO shield_observed AS o \
              (kind, subject, verdict, reason, first_seen, last_seen, hits, expires_at) \
          SELECT p.kind, p.subject, p.verdict, p.reason, \
-             to_timestamp(0) + p.first_seen * interval '1 millisecond', \
+             LEAST(to_timestamp(0) + p.first_seen * interval '1 millisecond', now()), \
              to_timestamp(0) + p.last_seen * interval '1 millisecond', \
              p.hits, \
              to_timestamp(0) + p.expires_at * interval '1 millisecond' \
@@ -1074,15 +1091,15 @@ mod postgres {
 
     /// What each address in `since` sent after its own instant, for those
     /// that sent an exploit or at least `probe_threshold` probes.
-    pub(super) async fn offences(
-        txn: &DatabaseTransaction,
+    pub(super) async fn offences<C: ConnectionTrait>(
+        conn: &C,
         since: &[(String, i64)],
         window_start_ms: i64,
         probe_threshold: u32,
     ) -> Result<HashMap<IpAddr, Offence>, DbErr> {
         let probes = serde_json::to_value(auto_ban::probe_signatures())
             .map_err(|e| DbErr::Custom(e.to_string()))?;
-        let rows = txn
+        let rows = conn
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "WITH since AS ( \
@@ -2456,6 +2473,110 @@ mod tests {
             action(&latest_index(&db).await, "45.33.40.7", None),
             Action::Pass
         );
+        Ok(())
+    }
+
+    /// While the evidence for a ban is being read, however slowly, the lock
+    /// is free for the other control plane and no transaction is open.
+    #[tokio::test]
+    async fn a_slow_evidence_read_holds_no_lock() -> anyhow::Result<()> {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield automatic ban integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let sources = Arc::new(ShieldSources::with_feeds(db.clone(), &[]).unwrap());
+        db.execute_unprepared(
+            "INSERT INTO shield_observed (kind, subject, verdict, reason, first_seen, last_seen, \
+             hits, expires_at) VALUES ('ip', '45.33.40.7', 'block', 'exploit CVE-2021-41773', \
+             now(), now(), 1, now() + interval '7 days')",
+        )
+        .await?;
+
+        // An evidence store that takes the question and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (asked, was_asked) = tokio::sync::oneshot::channel();
+        let silent = tokio::spawn(async move {
+            let mut asked = Some(asked);
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+                if let Some(asked) = asked.take() {
+                    let _ = asked.send(());
+                }
+            }
+        });
+        let slow = ::clickhouse::Client::default().with_url(format!("http://127.0.0.1:{port}"));
+        let learning = Arc::new(ShieldLearning::new(
+            db.clone(),
+            EvidenceStore::ClickHouse(Box::new(slow)),
+            sources,
+        ));
+        let on = ShieldAutoBanSettings {
+            enabled: true,
+            ..ShieldAutoBanSettings::default()
+        };
+        let banning = tokio::spawn({
+            let learning = learning.clone();
+            async move { learning.ban(&on, &[]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), was_asked).await??;
+
+        let txn = db.begin().await?;
+        assert!(
+            try_lock(&txn, PROMOTE_LOCK).await?,
+            "the ban pass holds the lock while it reads the evidence"
+        );
+        drop(txn);
+        assert!(!banning.is_finished());
+        banning.abort();
+        silent.abort();
+        Ok(())
+    }
+
+    /// An ingress whose clock runs ahead stamps its events in this
+    /// database's future. Its proposal is still first seen no later than the
+    /// ban that follows, which is what tells that ban from an earlier
+    /// proposal's.
+    #[tokio::test]
+    async fn a_fast_ingress_clock_does_not_date_a_proposal_after_its_ban() -> anyhow::Result<()> {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping Shield automatic ban integration: Docker runtime unavailable");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let db = database.connection_arc();
+        let sources = Arc::new(ShieldSources::with_feeds(db.clone(), &[]).unwrap());
+        let learning = ShieldLearning::new(db.clone(), EvidenceStore::Postgres, sources);
+        let on = ShieldAutoBanSettings {
+            enabled: true,
+            ..ShieldAutoBanSettings::default()
+        };
+        // Ten minutes ahead of the database.
+        insert_postgres(&db, &[exploit(-600, "45.33.40.7", None)]).await;
+        learning.promote().await?.unwrap();
+        let bans = learning.ban(&on, &[]).await?.unwrap();
+        assert_eq!(bans.len(), 1, "{bans:?}");
+
+        let row = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT first_seen <= now() AS seen_by_now, \
+                     banned_at >= first_seen AS ban_is_its_own \
+                 FROM shield_observed WHERE subject = '45.33.40.7'",
+            ))
+            .await?
+            .expect("the proposal");
+        assert!(row.try_get::<bool>("", "seen_by_now")?);
+        assert!(row.try_get::<bool>("", "ban_is_its_own")?);
         Ok(())
     }
 

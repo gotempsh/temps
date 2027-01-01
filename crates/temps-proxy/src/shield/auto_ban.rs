@@ -266,12 +266,12 @@ pub(crate) async fn decided<C: ConnectionTrait>(
 
 /// Pending addresses proposed for a block, not banned now, with evidence
 /// newer than their last ban and inside the window.
-pub(super) async fn candidates(
-    txn: &DatabaseTransaction,
+pub(super) async fn candidates<C: ConnectionTrait>(
+    conn: &C,
     settings: &ShieldAutoBanSettings,
     window_start_ms: i64,
 ) -> Result<Vec<Candidate>, DbErr> {
-    let rows = txn
+    let rows = conn
         .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT id, subject, \
@@ -311,8 +311,9 @@ pub(super) async fn candidates(
     Ok(candidates)
 }
 
-/// Writes the bans. A row an admin decided meanwhile is left alone; the
-/// returned bans are the ones that took effect.
+/// Writes the bans. They were decided from rows read earlier, outside this
+/// transaction: a row an admin decided meanwhile, or another control plane
+/// banned, is left alone. The returned bans are the ones that took effect.
 pub(super) async fn store(txn: &DatabaseTransaction, bans: Vec<Ban>) -> Result<Vec<Ban>, DbErr> {
     #[derive(Serialize)]
     struct Row<'a> {
