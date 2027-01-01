@@ -798,10 +798,20 @@ const settingsNavItems: NavigationItem[] = [
     keywords: ['security', 'headers', 'csp', 'cors', 'protection'],
   },
   {
-    title: 'Shield proposals',
+    title: 'Shield bans & proposals',
     url: '/settings/shield-proposals',
     icon: ShieldCheck,
-    keywords: ['shield', 'learning', 'attackers', 'approve', 'block', 'review'],
+    keywords: [
+      'shield',
+      'learning',
+      'attackers',
+      'approve',
+      'ban',
+      'unban',
+      'fail2ban',
+      'block',
+      'review',
+    ],
   },
   {
     title: 'Rate limiting',

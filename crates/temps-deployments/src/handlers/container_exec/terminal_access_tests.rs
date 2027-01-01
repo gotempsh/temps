@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use temps_auth::{AuthContext, Permission, Role};
-use temps_entities::{api_keys, environments, roles, user_roles, users};
+use temps_entities::{api_keys, environments, roles, user_roles, users, TeamRole};
 use temps_host_policy::LocalHostPolicy;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -242,6 +242,29 @@ async fn an_open_terminal_ends_when_its_caller_loses_access() {
     server.assert_closed(terminal, "team membership").await;
     server.control_plane.member.store(true, Ordering::SeqCst);
 
+    // Still in the project, with a role that no longer includes it.
+    server.control_plane.set_role(Some(Ok(TeamRole::Admin)));
+    let terminal = server.open().await;
+    server.control_plane.set_role(Some(Ok(TeamRole::Deployer)));
+    server.assert_closed(terminal, "role on this project").await;
+    server.control_plane.set_role(None);
+
+    // The same when another server changed it, which this one still remembers
+    // the old answer for.
+    let remember = |role| *server.control_plane.remembered.lock().expect("remembered") = role;
+    remember(Some(TeamRole::Admin));
+    server.control_plane.set_role(Some(Ok(TeamRole::Admin)));
+    let terminal = server.open().await;
+    server.control_plane.set_role(Some(Ok(TeamRole::Deployer)));
+    server.assert_closed(terminal, "role on this project").await;
+    server.control_plane.set_role(Some(Ok(TeamRole::Admin)));
+    let terminal = server.open().await;
+    server.control_plane.member.store(false, Ordering::SeqCst);
+    server.assert_closed(terminal, "team membership").await;
+    server.control_plane.member.store(true, Ordering::SeqCst);
+    remember(None);
+    server.control_plane.set_role(None);
+
     let terminal = server.open().await;
     server.write_key(|key| key.is_active = Set(false)).await;
     server.assert_closed(terminal, "deactivated").await;
@@ -283,6 +306,12 @@ async fn an_open_terminal_survives_only_a_short_failure_to_check() {
     tokio::time::sleep(Duration::from_millis(900)).await;
     server.rename_table("api_keys_away", "api_keys").await;
     tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(echoes(&mut terminal).await, "access never ended");
+
+    // A project role that cannot be read is not a role without the permission.
+    server.control_plane.set_role(Some(Err(())));
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    server.control_plane.set_role(None);
     assert!(echoes(&mut terminal).await, "access never ended");
 
     server.rename_table("api_keys", "api_keys_away").await;

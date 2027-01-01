@@ -657,8 +657,8 @@ pub(crate) struct OperatorEntry {
     pub expires_at: Option<i64>,
 }
 
-/// An unexpired, approved `shield_observed` row: learning only proposes,
-/// so a row applies once an instance admin approves it.
+/// A `shield_observed` row that applies: learning only proposes, so either an
+/// instance admin approved it, or an automatic ban on it is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedEntry {
     /// `ip` or `ja4`.
@@ -701,8 +701,12 @@ async fn load_entries<C: ConnectionTrait>(
     let rows = conn
         .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT kind, subject, verdict, extract(epoch FROM expires_at)::bigint AS expires_at \
-             FROM shield_observed WHERE expires_at > now() AND status = 'approved' \
+            "SELECT kind, subject, \
+                 CASE WHEN status = 'approved' THEN verdict ELSE ban_verdict END AS verdict, \
+                 extract(epoch FROM CASE WHEN status = 'approved' \
+                     THEN expires_at ELSE banned_until END)::bigint AS expires_at \
+             FROM shield_observed WHERE expires_at > now() \
+               AND (status = 'approved' OR (status = 'pending' AND banned_until > now())) \
              ORDER BY last_seen DESC LIMIT $1",
             [MAX_OBSERVED.into()],
         ))

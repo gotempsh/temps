@@ -176,11 +176,20 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         description: 'Who can reach the console, and what Shield blocks.',
       },
       {
-        title: 'Shield proposals',
+        title: 'Bans & proposals',
         url: '/settings/shield-proposals',
         icon: ShieldCheck,
-        description: 'Approve what Shield learned from attacks.',
-        keywords: ['learning', 'attackers', 'approve', 'block', 'review'],
+        description: 'Who Shield bans, and what it proposes to ban.',
+        keywords: [
+          'shield',
+          'learning',
+          'attackers',
+          'approve',
+          'ban',
+          'unban',
+          'block',
+          'review',
+        ],
       },
       {
         title: 'Approvals',

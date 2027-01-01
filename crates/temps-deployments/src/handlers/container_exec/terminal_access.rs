@@ -88,7 +88,6 @@ impl TerminalAccess {
         }
         verify_container_exec_access(&self.state, &caller, self.requested.clone(), |_| {})
             .await
-            .map(|_| ())
             .map_err(|problem| {
                 let reason = told(&problem);
                 if problem.status_code.is_client_error() {
@@ -96,7 +95,43 @@ impl TerminalAccess {
                 } else {
                     Lost::Unverified(reason)
                 }
-            })
+            })?;
+        self.check_current_project_role(&caller).await
+    }
+
+    /// The guards of a request may answer from a cache, which a role lowered on
+    /// another server does not clear here. That delay would come on top of the
+    /// time between two checks, so this one reads the role as it is.
+    async fn check_current_project_role(&self, caller: &AuthContext) -> Result<(), Lost> {
+        if caller.is_deployment_token() || caller.bypasses_project_membership() {
+            return Ok(());
+        }
+        let (Some(checker), Some(user_id)) =
+            (&self.state.project_access_checker, caller.user_id_opt())
+        else {
+            return Ok(());
+        };
+        let project_id = self.requested.project_id;
+        let permissions = checker
+            .current_project_permissions(user_id, project_id)
+            .await
+            .map_err(|error| {
+                Lost::Unverified(format!(
+                    "Could not read the role of user {user_id} on project {project_id}: {error}"
+                ))
+            })?;
+        match permissions {
+            // Shared with no team, so no role narrows what they may do.
+            None => Ok(()),
+            Some(held) if held.contains(&Permission::ContainersExec.to_string()) => Ok(()),
+            Some(held) if held.is_empty() => Err(Lost::Refused(
+                "Your team membership does not include access to this project.".to_string(),
+            )),
+            Some(_) => Err(Lost::Refused(
+                "Your role on this project does not include the containers:exec permission."
+                    .to_string(),
+            )),
+        }
     }
 }
 

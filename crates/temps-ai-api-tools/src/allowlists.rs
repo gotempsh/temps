@@ -733,7 +733,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // id, scope, environment_id, created_by, name, and timestamps,
     // never the token or its hash. The event list and learning's
     // proposals stay out: they carry visitors' addresses, paths and user
-    // agents.
+    // agents. The automatic-ban preview answers with counts only.
+    "preview_shield_auto_ban",
     "get_shield_summary",
     "lookup_shield_client",
     "list_shield_tokens",
