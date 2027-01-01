@@ -4,6 +4,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -58,18 +59,17 @@ const closed = (reason_code: string, reason: string) => ({
   ranges: [],
 })
 
-function renderAs(role: string, card: ReactElement) {
+const newClient = () =>
+  new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  })
+
+function renderAs(role: string, card: ReactElement, client = newClient()) {
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({
-          defaultOptions: {
-            queries: { retry: false },
-            mutations: { retry: false },
-          },
-        })
-      }
-    >
+    <QueryClientProvider client={client}>
       <AuthContext.Provider
         value={{
           user: { id: 1, role } as unknown as UserResponse,
@@ -177,6 +177,33 @@ test('what somebody else saved meanwhile is shown before it is replaced', async 
     fireEvent.click(view.getByRole('button', { name: 'Save' }))
     expect(sent[sent.length - 1]?.revision).toBe(42)
   })
+  expect(sent[0].revision).toBe(41)
+})
+
+test('a refresh while typing does not make the edit one of the newer ports', async () => {
+  let current = pool()
+  const sent: { revision?: number }[] = []
+  mockApi({
+    [`GET ${POOLS}`]: () => jsonResponse({ servers: [current] }),
+    'PUT /nodes/0/public-port-pool': async (request) => {
+      sent.push((await request.json()) as { revision?: number })
+      return jsonResponse({ title: 'Pool Changed Meanwhile' }, 409)
+    },
+  })
+  const client = newClient()
+  const view = renderAs('admin', controlPlane, client)
+  const ports = (await view.findByLabelText('Ports')) as HTMLInputElement
+  fireEvent.change(ports, { target: { value: '25565' } })
+  current = pool({
+    ranges: [{ start: 7000, end: 7999 }],
+    public_address: 'play.example.com',
+    revision: 42,
+  })
+  await act(() => client.refetchQueries())
+  await view.findByDisplayValue('play.example.com')
+  expect(ports.value).toBe('25565')
+  fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(1))
   expect(sent[0].revision).toBe(41)
 })
 

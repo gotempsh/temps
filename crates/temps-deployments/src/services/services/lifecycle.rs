@@ -222,16 +222,32 @@ impl DeploymentService {
             );
             return Ok(());
         }
-        self.deployer_for_node(container.node_id)
+        match self
+            .deployer_for_node(container.node_id)
             .await?
             .stop_container_with_grace(&container.container_id, grace)
             .await
-            .map_err(|e| DeploymentError::ContainerOperation {
+        {
+            Ok(()) => Ok(()),
+            // Removed outside Temps: there is nothing left to stop, and
+            // nothing a later attempt could find.
+            Err(temps_deployer::DeployerError::ContainerNotFound(reason)) => {
+                warn!(
+                    deployment_id = container.deployment_id,
+                    container_id = container.container_id,
+                    node_id = container.node_id,
+                    "Container to tear down no longer exists on its node: {}",
+                    reason
+                );
+                Ok(())
+            }
+            Err(error) => Err(DeploymentError::ContainerOperation {
                 container_id: container.container_id.clone(),
                 operation: "stop",
                 location: container_location(container.node_id),
-                reason: e.to_string(),
-            })
+                reason: error.to_string(),
+            }),
+        }
     }
 
     /// The deployer of the node running `container`, with a failure to reach

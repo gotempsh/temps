@@ -208,7 +208,7 @@ function PoolForm({ pool }: { pool: PublicPortPool }) {
     values: valuesOf(pool),
     resetOptions: { keepDirtyValues: true },
   })
-  const { errors, isDirty } = form.formState
+  const { errors, isDirty, dirtyFields } = form.formState
   const publicAddress = useWatch({
     control: form.control,
     name: 'publicAddress',
@@ -217,7 +217,9 @@ function PoolForm({ pool }: { pool: PublicPortPool }) {
   // The pool the edit started from. A refresh while typing brings in what
   // somebody else saved, and saving over it has to be a choice.
   const [revision, setRevision] = useState(pool.revision)
-  if (!isDirty && revision !== pool.revision) setRevision(pool.revision)
+  // Not `isDirty`, which is false for a moment when a refresh comes in.
+  const editing = Object.keys(dirtyFields).length > 0
+  if (!editing && revision !== pool.revision) setRevision(pool.revision)
 
   const save = useMutation({
     ...updatePublicPortPoolMutation(),

@@ -137,8 +137,13 @@ impl Stopping {
     pub async fn stop(self, grace: Duration) -> Result<Vec<String>, RolloutError> {
         let environment_id = self.environment_id;
         tokio::spawn(async move {
-            self.rollout
-                .stop_each(environment_id, &self.previous, grace)
+            // All of it, lock included: using only its fields here would
+            // leave the lock with the caller, to be freed by a cancellation
+            // while this still stops containers.
+            let stopping = self;
+            stopping
+                .rollout
+                .stop_each(environment_id, &stopping.previous, grace)
                 .await
         })
         .await
@@ -234,7 +239,7 @@ impl PublicPortRollout {
         }
     }
 
-    fn changing(&self, environment_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn changing(&self, environment_id: i32) -> Arc<tokio::sync::Mutex<()>> {
         self.changing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
