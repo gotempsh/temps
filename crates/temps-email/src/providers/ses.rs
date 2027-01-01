@@ -50,28 +50,31 @@ fn ses_attachment(file: &EmailAttachment, has_html: bool) -> Result<Attachment, 
 /// The headers `email` adds, as SES takes them.
 ///
 /// SES refuses the whole email when a header has no value, so one without is
-/// left out. It also refuses one that is too long, with an error that does not
-/// say which; that is checked here, before any request.
+/// left out. It also refuses one that is too long, or one header too many,
+/// with an error that does not say which; that is checked here, before any
+/// request.
 fn ses_headers(email: &SendEmailRequest) -> Result<Vec<MessageHeader>, EmailError> {
-    email
+    // Encoding only makes a value longer, so a value already too long is
+    // refused without encoding it.
+    for (name, value) in email.headers.iter().flatten() {
+        check_ses_header_length(name, value)?;
+    }
+    let headers: Vec<_> = email
         .header_list("ses")?
         .into_iter()
         .filter(|(_, value)| !value.is_empty())
+        .collect();
+    if headers.len() > MAX_SES_HEADERS {
+        return Err(ses_header_refusal(format!(
+            "The email has {} headers, counting the In-Reply-To and References of a reply; \
+             Amazon SES accepts {MAX_SES_HEADERS}",
+            headers.len()
+        )));
+    }
+    headers
+        .into_iter()
         .map(|(name, value)| {
-            if name.len() > MAX_SES_HEADER_NAME_CHARS
-                || name.len() + value.len() > MAX_SES_HEADER_CHARS
-            {
-                let shown: String = name.chars().take(MAX_SES_HEADER_NAME_CHARS).collect();
-                return Err(EmailError::SendFailed {
-                    provider: "ses".to_string(),
-                    retryable: false,
-                    message: format!(
-                        "The header {shown} is too long for Amazon SES, which accepts \
-                         {MAX_SES_HEADER_NAME_CHARS} characters for a name and \
-                         {MAX_SES_HEADER_CHARS} for a name and its value together"
-                    ),
-                });
-            }
+            check_ses_header_length(&name, &value)?;
             MessageHeader::builder()
                 .name(&name)
                 .value(value)
@@ -81,6 +84,28 @@ fn ses_headers(email: &SendEmailRequest) -> Result<Vec<MessageHeader>, EmailErro
         .collect()
 }
 
+fn check_ses_header_length(name: &str, value: &str) -> Result<(), EmailError> {
+    if name.len() <= MAX_SES_HEADER_NAME_CHARS && name.len() + value.len() <= MAX_SES_HEADER_CHARS {
+        return Ok(());
+    }
+    let shown: String = name.chars().take(MAX_SES_HEADER_NAME_CHARS).collect();
+    Err(ses_header_refusal(format!(
+        "The header {shown} is too long for Amazon SES, which accepts \
+         {MAX_SES_HEADER_NAME_CHARS} characters for a name and \
+         {MAX_SES_HEADER_CHARS} for a name and its value together"
+    )))
+}
+
+fn ses_header_refusal(message: String) -> EmailError {
+    EmailError::SendFailed {
+        provider: "ses".to_string(),
+        retryable: false,
+        message,
+    }
+}
+
+/// Most headers SES accepts in one email.
+const MAX_SES_HEADERS: usize = 15;
 /// Longest header name SES accepts.
 const MAX_SES_HEADER_NAME_CHARS: usize = 126;
 /// Longest header SES accepts, name and value together.
@@ -1114,6 +1139,46 @@ mod tests {
                 }) => assert!(message.contains(expected), "{message}"),
                 other => panic!("expected a refusal, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_value_too_long_once_encoded_is_refused() {
+        // 800 bytes fit as they are, but not as encoded words.
+        let email = SendEmailRequest {
+            headers: Some(std::collections::HashMap::from([(
+                "X-Temps-Note".to_string(),
+                "é".repeat(400),
+            )])),
+            ..text_email()
+        };
+        let refusal = ses_headers(&email).expect_err("too long").to_string();
+        assert!(refusal.contains("X-Temps-Note"), "{refusal}");
+    }
+
+    #[test]
+    fn more_headers_than_ses_accepts_are_refused_before_any_request() {
+        let reply_with = |custom: usize| {
+            let mut headers: std::collections::HashMap<_, _> = (0..custom)
+                .map(|n| (format!("X-Temps-{n}"), "1".to_string()))
+                .collect();
+            // Left out of the message, so it does not count.
+            headers.insert("X-Temps-Empty".to_string(), String::new());
+            SendEmailRequest {
+                in_reply_to: Some("<first@example.net>".to_string()),
+                references: Some(vec!["<first@example.net>".to_string()]),
+                headers: Some(headers),
+                ..text_email()
+            }
+        };
+        assert_eq!(ses_headers(&reply_with(13)).expect("accepted").len(), 15);
+        match ses_headers(&reply_with(14)) {
+            Err(EmailError::SendFailed {
+                retryable: false,
+                message,
+                ..
+            }) => assert!(message.contains("16 headers"), "{message}"),
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
