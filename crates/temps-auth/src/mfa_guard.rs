@@ -5,6 +5,13 @@
 //! challenge, self-service enrolment, step-up, password change and MFA
 //! disable.
 //!
+//! An account's second factor is any mix of an authenticator app (TOTP) and
+//! passkeys (see [`crate::passkey_service`]), plus the recovery codes issued
+//! with the first of them. `users.mfa_enabled` is true while at least one of
+//! those factors is confirmed; [`totp_enrolment`] says what the TOTP half is
+//! doing. Passkey assertions are checked by the passkey service but share the
+//! failure counter and lockout kept here.
+//!
 //! Three properties are enforced here so no entry point can drift from the
 //! others:
 //!
@@ -30,6 +37,13 @@
 //! change hold the bare base32 seed; they are still accepted (base32 never
 //! contains `:`, so the two forms cannot be confused) and are re-encrypted in
 //! place the next time the factor is accepted ([`record_success`]).
+//!
+//! A seed whose enrolment has not been confirmed yet is stored behind
+//! [`MFA_SECRET_PENDING_PREFIX`]. The tag matters once an account can hold a
+//! passkey: `mfa_enabled` is then already true while an authenticator app is
+//! still being set up, and an unconfirmed seed must not verify anything. Rows
+//! written before the tag existed are pending exactly when `mfa_enabled` is
+//! false, which is what they always meant.
 //!
 //! # Locking contract
 //!
@@ -82,6 +96,52 @@ static RECOVERY_CHECK_SLOTS: LazyLock<Semaphore> =
 /// Marks an encrypted `users.mfa_secret` value. A legacy plaintext seed is
 /// RFC 4648 base32 (`A-Z2-7=`) and can never start with this.
 pub(crate) const MFA_SECRET_ENCRYPTED_PREFIX: &str = "enc:v1:";
+
+/// Marks a `users.mfa_secret` value whose enrolment is not confirmed yet. It
+/// wraps the encrypted form (`pending:enc:v1:<ciphertext>`); base32 never
+/// contains `:`, so no legacy seed can be mistaken for it.
+pub(crate) const MFA_SECRET_PENDING_PREFIX: &str = "pending:";
+
+/// What the authenticator-app half of a user's second factor is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TotpEnrolment {
+    /// No seed stored.
+    None,
+    /// A seed was issued and is waiting for its first code. It verifies
+    /// nothing except its own confirmation.
+    Pending,
+    /// The seed was confirmed with a code and is a usable second factor.
+    Confirmed,
+}
+
+/// Classify `users.mfa_secret` for `user`.
+///
+/// A tagged seed is always pending. An untagged one is confirmed only while
+/// `mfa_enabled` is set: before passkeys existed that flag was the whole
+/// state, so an untagged seed on an account without MFA is an enrolment
+/// started by an older version. Enabling MFA through a passkey must therefore
+/// never leave such a seed behind (see
+/// [`crate::passkey_service::PasskeyService::finish_registration`]).
+pub(crate) fn totp_enrolment(user: &users::Model) -> TotpEnrolment {
+    match user.mfa_secret.as_deref() {
+        None => TotpEnrolment::None,
+        Some(stored) if stored.starts_with(MFA_SECRET_PENDING_PREFIX) => TotpEnrolment::Pending,
+        Some(_) if user.mfa_enabled => TotpEnrolment::Confirmed,
+        Some(_) => TotpEnrolment::Pending,
+    }
+}
+
+/// What a second-factor check is for, which decides what may satisfy it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FactorCheck {
+    /// Proving possession of a factor the account already has: a code from
+    /// the confirmed authenticator app, or an unused recovery code.
+    Verification,
+    /// Confirming an authenticator-app enrolment: only a code from the
+    /// pending seed counts. Recovery codes stand in for an enrolled factor
+    /// and can never confirm a new one.
+    EnrolmentConfirmation,
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum MfaGuardError {
@@ -176,9 +236,28 @@ pub(crate) fn seal_mfa_secret(
     Ok(format!("{MFA_SECRET_ENCRYPTED_PREFIX}{ciphertext}"))
 }
 
+/// Encrypt a base32 TOTP seed for storage as an unconfirmed enrolment.
+pub(crate) fn seal_pending_mfa_secret(
+    encryption: &EncryptionService,
+    user_id: i32,
+    secret: &str,
+) -> Result<String, MfaGuardError> {
+    let sealed = seal_mfa_secret(encryption, user_id, secret)?;
+    Ok(format!("{MFA_SECRET_PENDING_PREFIX}{sealed}"))
+}
+
+/// The stored value without its pending tag: what `users.mfa_secret` holds
+/// once the enrolment is confirmed. A value that was never tagged is returned
+/// unchanged.
+pub(crate) fn confirmed_mfa_secret(stored: &str) -> &str {
+    stored
+        .strip_prefix(MFA_SECRET_PENDING_PREFIX)
+        .unwrap_or(stored)
+}
+
 /// Whether a stored `users.mfa_secret` value predates at-rest encryption.
 pub(crate) fn is_legacy_plaintext_secret(stored: &str) -> bool {
-    !stored.starts_with(MFA_SECRET_ENCRYPTED_PREFIX)
+    !confirmed_mfa_secret(stored).starts_with(MFA_SECRET_ENCRYPTED_PREFIX)
 }
 
 /// Recover the base32 TOTP seed from a stored `users.mfa_secret` value,
@@ -188,6 +267,7 @@ pub(crate) fn open_mfa_secret(
     user_id: i32,
     stored: &str,
 ) -> Result<String, MfaGuardError> {
+    let stored = confirmed_mfa_secret(stored);
     match stored.strip_prefix(MFA_SECRET_ENCRYPTED_PREFIX) {
         Some(ciphertext) => {
             encryption
@@ -209,15 +289,24 @@ fn unix_seconds(now: DateTime<Utc>) -> u64 {
 
 /// Decide whether `code` is an acceptable second factor for `user` right now.
 ///
+/// What may satisfy the check depends on `check`:
+///
+/// - [`FactorCheck::Verification`]: a code from the confirmed authenticator
+///   app, or an unused recovery code. An account whose only factor is a
+///   passkey has no authenticator app, so only its recovery codes can match
+///   here; a seed that is still pending is ignored.
+/// - [`FactorCheck::EnrolmentConfirmation`]: a code from the pending seed and
+///   nothing else. It is an error to ask for this when no enrolment is
+///   pending.
+///
 /// A TOTP code only counts when its step is newer than `last_totp_step`; a
 /// replayed code is rejected exactly like a wrong one, so the response never
-/// distinguishes "reused" from "wrong". Recovery codes are only considered
-/// when `allow_recovery_codes` is set (they are never valid for confirming a
-/// fresh enrolment), and are always checked, even when the TOTP check
-/// passed: legacy recovery codes are six digits too, and a value matching
-/// both must burn the recovery code rather than leave it usable for a second
-/// sign-in. Recovery codes are compared in [`normalize_recovery_code`] form;
-/// the TOTP check uses the code exactly as typed.
+/// distinguishes "reused" from "wrong". Recovery codes are always checked
+/// when the check allows them, even when the TOTP check passed: legacy
+/// recovery codes are six digits too, and a value matching both must burn the
+/// recovery code rather than leave it usable for a second sign-in. Recovery
+/// codes are compared in [`normalize_recovery_code`] form; the TOTP check
+/// uses the code exactly as typed.
 ///
 /// Performs no writes. Persist the outcome with [`record_success`] or
 /// [`record_failure`]. The recovery-code hashing runs on the blocking pool;
@@ -227,31 +316,48 @@ pub(crate) async fn check_factor(
     user: &users::Model,
     last_totp_step: Option<i64>,
     code: &str,
-    allow_recovery_codes: bool,
+    check: FactorCheck,
     now: DateTime<Utc>,
 ) -> Result<Option<AcceptedFactor>, MfaGuardError> {
-    let secret = user
-        .mfa_secret
-        .as_deref()
-        .ok_or(MfaGuardError::InvalidSecret {
-            user_id: user.id,
-            reason: "stored MFA secret is missing".to_string(),
-        })?;
-    let secret = open_mfa_secret(encryption, user.id, secret)?;
-    let totp = build_totp(user.id, &secret)?;
-
-    let fresh_totp_step = totp.check(code, unix_seconds(now)).filter(|step| {
-        match (last_totp_step, i64::try_from(*step)) {
-            (_, Err(_)) => false,
-            (None, Ok(_)) => true,
-            (Some(last), Ok(step)) => step > last,
+    let usable_secret = match (check, totp_enrolment(user)) {
+        (FactorCheck::Verification, TotpEnrolment::Confirmed)
+        | (FactorCheck::EnrolmentConfirmation, TotpEnrolment::Pending) => {
+            user.mfa_secret.as_deref()
         }
-    });
+        (FactorCheck::Verification, TotpEnrolment::None | TotpEnrolment::Pending) => None,
+        (FactorCheck::EnrolmentConfirmation, TotpEnrolment::None) => {
+            return Err(MfaGuardError::InvalidSecret {
+                user_id: user.id,
+                reason: "stored MFA secret is missing".to_string(),
+            });
+        }
+        (FactorCheck::EnrolmentConfirmation, TotpEnrolment::Confirmed) => {
+            return Err(MfaGuardError::InvalidSecret {
+                user_id: user.id,
+                reason: "the authenticator app is already confirmed; no enrolment is pending"
+                    .to_string(),
+            });
+        }
+    };
 
-    let recovery = if allow_recovery_codes {
-        match_recovery_code(user, code).await?
-    } else {
-        None
+    let fresh_totp_step = match usable_secret {
+        Some(stored) => {
+            let secret = open_mfa_secret(encryption, user.id, stored)?;
+            let totp = build_totp(user.id, &secret)?;
+            totp.check(code, unix_seconds(now)).filter(|step| {
+                match (last_totp_step, i64::try_from(*step)) {
+                    (_, Err(_)) => false,
+                    (None, Ok(_)) => true,
+                    (Some(last), Ok(step)) => step > last,
+                }
+            })
+        }
+        None => None,
+    };
+
+    let recovery = match check {
+        FactorCheck::Verification => match_recovery_code(user, code).await?,
+        FactorCheck::EnrolmentConfirmation => None,
     };
 
     Ok(match (recovery, fresh_totp_step) {
@@ -505,6 +611,29 @@ pub(crate) async fn record_success<C: ConnectionTrait>(
         })
 }
 
+/// Persist an accepted passkey assertion: clear the failure counter and any
+/// lockout. The TOTP step watermark is untouched, since no code was spent.
+/// Caller holds the `users` row lock.
+pub(crate) async fn record_passkey_success<C: ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+    guard: &GuardState,
+    now: DateTime<Utc>,
+) -> Result<(), MfaGuardError> {
+    store_guard(
+        conn,
+        user_id,
+        &GuardState {
+            last_totp_step: guard.last_totp_step,
+            failed_attempts: 0,
+            locked_until: None,
+        },
+        now,
+        "record an accepted passkey",
+    )
+    .await
+}
+
 /// The encrypted replacement for a legacy plaintext seed, or `None` when the
 /// stored value is already encrypted (or absent). Runs only after the factor
 /// was accepted, so the seed is known-good. An encryption failure is logged
@@ -515,7 +644,9 @@ fn upgrade_legacy_secret(encryption: &EncryptionService, user: &users::Model) ->
     if !is_legacy_plaintext_secret(stored) {
         return None;
     }
-    match seal_mfa_secret(encryption, user.id, stored) {
+    // Only a seed written before at-rest encryption is plaintext, and that
+    // predates the pending tag too, so there is no tag to carry over.
+    match seal_mfa_secret(encryption, user.id, confirmed_mfa_secret(stored)) {
         Ok(sealed) => {
             tracing::info!(
                 user_id = user.id,
@@ -710,7 +841,7 @@ mod tests {
         let code = code_at(&secret, now);
 
         let Some(AcceptedFactor::Totp { step }) =
-            check_factor(&enc(), &user, None, &code, true, now)
+            check_factor(&enc(), &user, None, &code, FactorCheck::Verification, now)
                 .await
                 .unwrap()
         else {
@@ -719,16 +850,30 @@ mod tests {
         let accepted = i64::try_from(step).unwrap();
 
         assert_eq!(
-            check_factor(&enc(), &user, Some(accepted), &code, true, now)
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &user,
+                Some(accepted),
+                &code,
+                FactorCheck::Verification,
+                now
+            )
+            .await
+            .unwrap(),
             None,
             "the same code must be rejected once its step was accepted"
         );
         assert_eq!(
-            check_factor(&enc(), &user, Some(accepted + 5), &code, true, now)
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &user,
+                Some(accepted + 5),
+                &code,
+                FactorCheck::Verification,
+                now
+            )
+            .await
+            .unwrap(),
             None,
             "a code older than the last accepted step must be rejected"
         );
@@ -739,10 +884,17 @@ mod tests {
         let secret = new_secret();
         let user = user(&secret, None);
         let now = Utc::now();
-        let first = check_factor(&enc(), &user, None, &code_at(&secret, now), false, now)
-            .await
-            .unwrap()
-            .expect("current code accepted");
+        let first = check_factor(
+            &enc(),
+            &user,
+            None,
+            &code_at(&secret, now),
+            FactorCheck::Verification,
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("current code accepted");
         let AcceptedFactor::Totp { step } = first else {
             panic!("expected TOTP");
         };
@@ -753,7 +905,7 @@ mod tests {
                 &user,
                 Some(step as i64),
                 &code_at(&secret, later),
-                false,
+                FactorCheck::Verification,
                 later
             )
             .await
@@ -766,9 +918,16 @@ mod tests {
     async fn recovery_code_is_matched_and_removed_from_remaining() {
         let secret = new_secret();
         let user = user(&secret, Some(vec!["111111", "222222"]));
-        let accepted = check_factor(&enc(), &user, None, "222222", true, Utc::now())
-            .await
-            .unwrap();
+        let accepted = check_factor(
+            &enc(),
+            &user,
+            None,
+            "222222",
+            FactorCheck::Verification,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         let Some(AcceptedFactor::RecoveryCode {
             remaining,
             totp_step: None,
@@ -793,7 +952,7 @@ mod tests {
         let Some(AcceptedFactor::RecoveryCode {
             remaining,
             totp_step: Some(step),
-        }) = check_factor(&enc(), &user, None, &code, true, now)
+        }) = check_factor(&enc(), &user, None, &code, FactorCheck::Verification, now)
             .await
             .unwrap()
         else {
@@ -806,34 +965,198 @@ mod tests {
         let mut after = user.clone();
         after.mfa_recovery_codes = Some(serde_json::to_string(&remaining).unwrap());
         assert_eq!(
-            check_factor(&enc(), &after, Some(step as i64), &code, true, now)
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &after,
+                Some(step as i64),
+                &code,
+                FactorCheck::Verification,
+                now
+            )
+            .await
+            .unwrap(),
             None,
             "the same value must not pass again as either factor"
         );
     }
 
     #[tokio::test]
-    async fn recovery_codes_are_ignored_when_not_allowed() {
+    async fn recovery_codes_cannot_confirm_an_enrolment() {
         let secret = new_secret();
-        let user = user(&secret, Some(vec!["333333"]));
+        let mut user = user(&secret, Some(vec!["333333"]));
+        user.mfa_enabled = false;
         assert_eq!(
-            check_factor(&enc(), &user, None, "333333", false, Utc::now())
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "333333",
+                FactorCheck::EnrolmentConfirmation,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             None
         );
     }
 
     #[tokio::test]
-    async fn missing_secret_is_a_configuration_error() {
+    async fn confirming_an_enrolment_without_a_seed_is_a_configuration_error() {
         let mut user = user(&new_secret(), None);
         user.mfa_secret = None;
+        user.mfa_enabled = false;
         assert!(matches!(
-            check_factor(&enc(), &user, None, "123456", true, Utc::now()).await,
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "123456",
+                FactorCheck::EnrolmentConfirmation,
+                Utc::now()
+            )
+            .await,
             Err(MfaGuardError::InvalidSecret { user_id: 42, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn confirming_an_already_confirmed_authenticator_is_refused() {
+        let secret = new_secret();
+        let user = user(&secret, None);
+        let now = Utc::now();
+        assert!(matches!(
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                &code_at(&secret, now),
+                FactorCheck::EnrolmentConfirmation,
+                now
+            )
+            .await,
+            Err(MfaGuardError::InvalidSecret { user_id: 42, .. })
+        ));
+    }
+
+    /// A passkey-only account has `mfa_enabled` set and no seed. Verifying it
+    /// with a code is not a configuration error: only its recovery codes can
+    /// match.
+    #[tokio::test]
+    async fn an_account_without_an_authenticator_app_verifies_by_recovery_code_only() {
+        let mut user = user(&new_secret(), Some(vec!["444444"]));
+        user.mfa_secret = None;
+        assert_eq!(totp_enrolment(&user), TotpEnrolment::None);
+
+        assert_eq!(
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "123456",
+                FactorCheck::Verification,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert!(matches!(
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "444444",
+                FactorCheck::Verification,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            Some(AcceptedFactor::RecoveryCode {
+                totp_step: None,
+                ..
+            })
+        ));
+    }
+
+    /// The case the pending tag exists for: the account already has a second
+    /// factor (a passkey), so `mfa_enabled` is true while an authenticator
+    /// app is still being set up. Its seed must verify nothing until the
+    /// enrolment is confirmed.
+    #[tokio::test]
+    async fn a_pending_seed_on_an_enrolled_account_only_confirms_itself() {
+        let secret = new_secret();
+        let pending = seal_pending_mfa_secret(&enc(), 42, &secret).unwrap();
+        assert!(pending.starts_with(MFA_SECRET_PENDING_PREFIX));
+        assert!(!is_legacy_plaintext_secret(&pending));
+        assert_eq!(open_mfa_secret(&enc(), 42, &pending).unwrap(), secret);
+
+        let user = user(&pending, None);
+        assert!(user.mfa_enabled);
+        assert_eq!(totp_enrolment(&user), TotpEnrolment::Pending);
+        let now = Utc::now();
+        let code = code_at(&secret, now);
+
+        assert_eq!(
+            check_factor(&enc(), &user, None, &code, FactorCheck::Verification, now)
+                .await
+                .unwrap(),
+            None,
+            "an unconfirmed seed must not satisfy a verification"
+        );
+        assert!(matches!(
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                &code,
+                FactorCheck::EnrolmentConfirmation,
+                now
+            )
+            .await
+            .unwrap(),
+            Some(AcceptedFactor::Totp { .. })
+        ));
+
+        let mut confirmed = user.clone();
+        confirmed.mfa_secret = Some(confirmed_mfa_secret(&pending).to_string());
+        assert_eq!(totp_enrolment(&confirmed), TotpEnrolment::Confirmed);
+        assert!(matches!(
+            check_factor(
+                &enc(),
+                &confirmed,
+                None,
+                &code,
+                FactorCheck::Verification,
+                now
+            )
+            .await
+            .unwrap(),
+            Some(AcceptedFactor::Totp { .. })
+        ));
+    }
+
+    #[test]
+    fn totp_enrolment_reads_legacy_rows_as_they_always_meant() {
+        let secret = new_secret();
+        let mut row = user(&secret, None);
+        assert_eq!(totp_enrolment(&row), TotpEnrolment::Confirmed);
+
+        // Written by a version without the tag: a seed on an account without
+        // MFA was an enrolment waiting for its first code.
+        row.mfa_enabled = false;
+        assert_eq!(totp_enrolment(&row), TotpEnrolment::Pending);
+
+        row.mfa_secret = None;
+        assert_eq!(totp_enrolment(&row), TotpEnrolment::None);
+        row.mfa_enabled = true;
+        assert_eq!(totp_enrolment(&row), TotpEnrolment::None);
+    }
+
+    #[test]
+    fn a_tagged_sealed_seed_is_never_re_sealed() {
+        let pending = seal_pending_mfa_secret(&enc(), 42, &new_secret()).unwrap();
+        let row = user(&pending, None);
+        assert_eq!(upgrade_legacy_secret(&enc(), &row), None);
     }
 
     #[test]
@@ -883,9 +1206,16 @@ mod tests {
         let user = user(&sealed, None);
         let now = Utc::now();
         assert!(matches!(
-            check_factor(&enc(), &user, None, &code_at(&secret, now), false, now)
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                &code_at(&secret, now),
+                FactorCheck::Verification,
+                now
+            )
+            .await
+            .unwrap(),
             Some(AcceptedFactor::Totp { .. })
         ));
     }
@@ -897,12 +1227,17 @@ mod tests {
         assert_eq!(open_mfa_secret(&enc(), 42, &secret).unwrap(), secret);
         let user = user(&secret, None);
         let now = Utc::now();
-        assert!(
-            check_factor(&enc(), &user, None, &code_at(&secret, now), false, now)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(check_factor(
+            &enc(),
+            &user,
+            None,
+            &code_at(&secret, now),
+            FactorCheck::Verification,
+            now
+        )
+        .await
+        .unwrap()
+        .is_some());
     }
 
     #[tokio::test]
@@ -911,7 +1246,15 @@ mod tests {
         let sealed = seal_mfa_secret(&other, 42, &new_secret()).unwrap();
         let user = user(&sealed, None);
         assert!(matches!(
-            check_factor(&enc(), &user, None, "123456", true, Utc::now()).await,
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "123456",
+                FactorCheck::Verification,
+                Utc::now()
+            )
+            .await,
             Err(MfaGuardError::InvalidSecret { user_id: 42, .. })
         ));
     }
@@ -968,18 +1311,32 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    check_factor(&enc(), &user, None, &typed, true, Utc::now())
-                        .await
-                        .unwrap(),
+                    check_factor(
+                        &enc(),
+                        &user,
+                        None,
+                        &typed,
+                        FactorCheck::Verification,
+                        Utc::now()
+                    )
+                    .await
+                    .unwrap(),
                     Some(AcceptedFactor::RecoveryCode { .. })
                 ),
                 "typed form {typed:?} must match the stored code"
             );
         }
         assert_eq!(
-            check_factor(&enc(), &user, None, "ABCDE-FGHJK", true, Utc::now())
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "ABCDE-FGHJK",
+                FactorCheck::Verification,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             None
         );
     }
@@ -988,9 +1345,16 @@ mod tests {
     async fn legacy_six_digit_recovery_code_still_verifies() {
         let user = user(&new_secret(), Some(vec!["482913"]));
         assert!(matches!(
-            check_factor(&enc(), &user, None, "482913", true, Utc::now())
-                .await
-                .unwrap(),
+            check_factor(
+                &enc(),
+                &user,
+                None,
+                "482913",
+                FactorCheck::Verification,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             Some(AcceptedFactor::RecoveryCode { .. })
         ));
     }

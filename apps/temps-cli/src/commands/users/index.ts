@@ -466,7 +466,7 @@ async function resetMfaAction(options: ResetMfaOptions): Promise<void> {
   }
 
   if (!options.yes) {
-    warning('Their authenticator and recovery codes stop working and they are signed out of every session. Their password and API keys keep working.')
+    warning('Their authenticator, passkeys and recovery codes stop working and they are signed out of every session. Their password and API keys keep working.')
     const confirmed = await promptConfirm({
       message: `Reset the MFA of user ${id}?`,
       default: false,

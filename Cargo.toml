@@ -307,6 +307,13 @@ argon2 = "0.6"
 aes-gcm = "0.11.0"
 hkdf = "0.13"
 totp-rs = "6.0.0"
+# WebAuthn relying party for passkey second factors. State serialisation is
+# needed because a ceremony's server-side state is kept in
+# `user_passkey_ceremonies` between its begin and finish requests, not in
+# process memory, so it survives a restart and works across console replicas.
+webauthn-rs = { version = "0.5.5", features = ["danger-allow-state-serialisation"] }
+# Test-only: a software authenticator that answers the ceremonies of `webauthn-rs`.
+webauthn-authenticator-rs = { version = "0.5.5", features = ["softpasskey"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 sha2 = "0.11.0"
 base64 = "0.23"

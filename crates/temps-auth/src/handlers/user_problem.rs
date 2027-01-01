@@ -13,7 +13,7 @@ use crate::user_service::UserServiceError;
 /// Response for a second-factor attempt refused because the account is in a
 /// lockout window. Deliberately says nothing about whether the code was
 /// right: it was not evaluated.
-pub(super) fn mfa_locked_problem(retry_after_seconds: i64) -> Problem {
+pub(crate) fn mfa_locked_problem(retry_after_seconds: i64) -> Problem {
     temps_core::error_builder::ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
         .type_("https://temps.sh/probs/mfa-locked")
         .title("Too Many Verification Attempts")
@@ -165,6 +165,17 @@ impl From<UserServiceError> for Problem {
                 retry_after_seconds,
                 ..
             } => mfa_locked_problem(retry_after_seconds),
+            UserServiceError::StepUpRequired { .. } => {
+                temps_authz::second_person::verification_required_problem(
+                    temps_core::SensitiveAction::ManageSecondFactors.as_str(),
+                    false,
+                )
+            }
+            UserServiceError::SecondFactorChanged { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Second Factors Changed")
+                .with_detail(
+                    "Your second factors changed while this request was in progress. Reload and try again.",
+                ),
             e @ UserServiceError::IngressGrantRevocation { .. } => {
                 let message = e.to_string();
                 error!("{}", message);

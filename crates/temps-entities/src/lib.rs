@@ -260,6 +260,8 @@ pub mod user_login_guards;
 pub mod user_mfa_enrollments;
 pub mod user_mfa_guards;
 pub mod user_oidc_identities;
+pub mod user_passkey_ceremonies;
+pub mod user_passkeys;
 pub mod user_password_recipients;
 pub mod user_roles;
 pub mod user_sign_in_networks;

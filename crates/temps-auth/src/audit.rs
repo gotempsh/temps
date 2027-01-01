@@ -203,6 +203,49 @@ pub struct MfaVerifiedAudit {
     pub administrator: Option<bool>,
 }
 
+/// A passkey registration was started from a verified session. The challenge
+/// itself is never part of the audit payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyRegistrationStartedAudit {
+    pub context: AuditContext,
+    pub username: String,
+}
+
+/// A passkey was added as a second factor. Only its label and row ID are
+/// recorded, never the credential.
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyRegisteredAudit {
+    pub context: AuditContext,
+    pub username: String,
+    pub passkey_id: i32,
+    pub passkey_name: String,
+    /// True when this passkey turned two-factor authentication on.
+    pub first_factor: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyRenamedAudit {
+    pub context: AuditContext,
+    pub username: String,
+    pub passkey_id: i32,
+    pub passkey_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyRemovedAudit {
+    pub context: AuditContext,
+    pub username: String,
+    pub passkey_id: i32,
+    pub passkey_name: String,
+}
+
+/// The authenticator app was removed while another second factor stayed.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthenticatorAppRemovedAudit {
+    pub context: AuditContext,
+    pub username: String,
+}
+
 /// Records attempts to elevate an authenticated browser session before a
 /// sensitive action. No credential or MFA code is ever serialized.
 #[derive(Debug, Clone, Serialize)]
@@ -675,6 +718,116 @@ impl AuditOperation for MfaDisabledAudit {
 impl AuditOperation for MfaVerifiedAudit {
     fn operation_type(&self) -> String {
         "MFA_VERIFIED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for PasskeyRegistrationStartedAudit {
+    fn operation_type(&self) -> String {
+        "PASSKEY_REGISTRATION_STARTED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for PasskeyRegisteredAudit {
+    fn operation_type(&self) -> String {
+        "PASSKEY_REGISTERED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for PasskeyRenamedAudit {
+    fn operation_type(&self) -> String {
+        "PASSKEY_RENAMED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for PasskeyRemovedAudit {
+    fn operation_type(&self) -> String {
+        "PASSKEY_REMOVED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for AuthenticatorAppRemovedAudit {
+    fn operation_type(&self) -> String {
+        "MFA_AUTHENTICATOR_APP_REMOVED".to_string()
     }
 
     fn user_id(&self) -> Option<i32> {

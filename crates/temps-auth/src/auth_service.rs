@@ -147,6 +147,14 @@ pub enum MfaChallengeError {
     VerificationClock { user_id: i32, reason: String },
     #[error("MFA verifier could not run for user {user_id}: {reason}")]
     VerifierUnavailable { user_id: i32, reason: String },
+    #[error(
+        "No passkey challenge is outstanding for the sign-in of user {user_id}; it expired or was already used"
+    )]
+    PasskeyChallengeMissing { user_id: i32 },
+    #[error("User {user_id} has no passkey to complete the sign-in with")]
+    PasskeyNotEnrolled { user_id: i32 },
+    #[error("Passkeys are not available on this instance: {0}")]
+    PasskeysUnavailable(#[from] crate::passkey_service::PasskeyUnavailable),
     /// The challenge was verified but the session it earns could not be
     /// issued, so the step was rolled back and the challenge is not spent.
     /// An `AuthError::Unauthorized` source means the single sign-on provider
@@ -194,6 +202,60 @@ impl MfaChallengeError {
             },
         }
     }
+
+    fn from_passkey(user_id: i32, error: crate::passkey_service::PasskeyError) -> Self {
+        use crate::passkey_service::PasskeyError;
+        match error {
+            PasskeyError::Database {
+                operation, source, ..
+            } => MfaChallengeError::Database {
+                operation,
+                user_id: Some(user_id),
+                source,
+            },
+            PasskeyError::Unavailable(reason) => MfaChallengeError::PasskeysUnavailable(reason),
+            PasskeyError::NoPasskeys { user_id } => {
+                MfaChallengeError::PasskeyNotEnrolled { user_id }
+            }
+            PasskeyError::Locked {
+                user_id,
+                retry_after_seconds,
+            } => MfaChallengeError::LockedOut {
+                user_id,
+                retry_after_seconds,
+            },
+            PasskeyError::InvalidStoredState { user_id, reason } => {
+                MfaChallengeError::VerifierConfiguration { user_id, reason }
+            }
+            other => MfaChallengeError::VerifierUnavailable {
+                user_id,
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+/// What the user offered to complete a pending sign-in challenge.
+pub(crate) enum ChallengeAnswer {
+    /// A TOTP code or a recovery code.
+    Code(String),
+    /// A passkey assertion answering the challenge issued by
+    /// [`AuthService::start_mfa_challenge_passkey`].
+    Passkey {
+        relying_party: Box<crate::passkey_service::RelyingParty>,
+        credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
+    },
+}
+
+/// Which second factors a pending sign-in challenge can be completed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MfaChallengeMethods {
+    /// A code from the authenticator app.
+    pub totp: bool,
+    /// One of the user's passkeys.
+    pub passkey: bool,
+    /// A recovery code.
+    pub recovery_code: bool,
 }
 
 /// Result of one sign-in challenge transaction. Rejections are `Ok` values so
@@ -725,6 +787,99 @@ impl AuthService {
             .map(|(user, _)| user)
     }
 
+    /// The still-pending sign-in challenge behind `session_token`, under the
+    /// same filters `verify_mfa_challenge` applies (token match, not expired,
+    /// `mfa_pending = true`).
+    async fn pending_mfa_session(
+        &self,
+        session_token: &str,
+    ) -> Result<temps_entities::sessions::Model, MfaChallengeError> {
+        temps_entities::sessions::Entity::find()
+            .filter(
+                temps_entities::sessions::Column::SessionToken
+                    .eq(stored_session_token(session_token)),
+            )
+            .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+            .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+            .one(self.db.as_ref())
+            .await
+            .map_err(|source| MfaChallengeError::Database {
+                operation: "load the pending session",
+                user_id: None,
+                source,
+            })?
+            .ok_or(MfaChallengeError::InvalidOrExpiredSession)
+    }
+
+    /// Which second factors the pending sign-in behind `session_token` can be
+    /// completed with, so the sign-in page offers only what can work.
+    ///
+    /// Only answered for a valid pending challenge, i.e. to someone who
+    /// already passed the first factor for that account.
+    pub async fn mfa_challenge_methods(
+        &self,
+        session_token: &str,
+    ) -> Result<MfaChallengeMethods, MfaChallengeError> {
+        let pending = self.pending_mfa_session(session_token).await?;
+        let user_id = pending.user_id;
+        let user = temps_entities::users::Entity::find_by_id(user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await
+            .map_err(|source| MfaChallengeError::Database {
+                operation: "load the challenge user",
+                user_id: Some(user_id),
+                source,
+            })?
+            .ok_or(MfaChallengeError::UserNotFound { user_id })?;
+
+        let totp = match crate::mfa_guard::totp_enrolment(&user) {
+            crate::mfa_guard::TotpEnrolment::Confirmed => true,
+            // A first-time enrolment is completed at this challenge with a
+            // code from the seed that was just issued.
+            crate::mfa_guard::TotpEnrolment::Pending => !user.mfa_enabled,
+            crate::mfa_guard::TotpEnrolment::None => false,
+        };
+        let passkey = user.mfa_enabled
+            && crate::passkey_service::has_passkeys(self.db.as_ref(), user_id)
+                .await
+                .map_err(|error| MfaChallengeError::from_passkey(user_id, error))?;
+        let recovery_code = user.mfa_enabled
+            && user
+                .mfa_recovery_codes
+                .as_deref()
+                .and_then(|stored| serde_json::from_str::<Vec<String>>(stored).ok())
+                .is_some_and(|codes| !codes.is_empty());
+        Ok(MfaChallengeMethods {
+            totp,
+            passkey,
+            recovery_code,
+        })
+    }
+
+    /// Issue a passkey challenge for the pending sign-in behind
+    /// `session_token`. The answer goes to
+    /// [`Self::complete_mfa_sign_in_with_passkey`].
+    pub(crate) async fn start_mfa_challenge_passkey(
+        &self,
+        session_token: &str,
+        relying_party: &crate::passkey_service::RelyingParty,
+    ) -> Result<webauthn_rs::prelude::RequestChallengeResponse, MfaChallengeError> {
+        let pending = self.pending_mfa_session(session_token).await?;
+        let user_id = pending.user_id;
+        if pending.mfa_failed_attempts >= crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE {
+            return Err(MfaChallengeError::InvalidOrExpiredSession);
+        }
+        crate::passkey_service::start_authentication(
+            self.db.as_ref(),
+            relying_party,
+            user_id,
+            pending.id,
+        )
+        .await
+        .map_err(|error| MfaChallengeError::from_passkey(user_id, error))
+    }
+
     /// Keep the verified challenge's origin until the final session is issued.
     /// OIDC MFA checks its issuing provider in the session-creation transaction.
     /// The sign-in path uses [`Self::complete_mfa_sign_in`], which issues the
@@ -813,13 +968,17 @@ impl AuthService {
     }
 
     /// Spend a pending sign-in challenge with a TOTP code or, once MFA is
-    /// enrolled, a recovery code.
+    /// enrolled, a recovery code. A passkey assertion takes the same steps
+    /// through [`Self::complete_mfa_sign_in_with_passkey`].
     ///
     /// Everything happens under the user's exclusive row lock:
     /// - a TOTP code is accepted only if its step is newer than the last
     ///   accepted one, so a code cannot sign in twice;
     /// - a recovery code is burned in the same transaction that accepts it;
-    /// - a wrong code is counted against the challenge (discarded after
+    /// - a passkey challenge is consumed before its assertion is evaluated,
+    ///   so it cannot be answered twice;
+    /// - a wrong answer of any kind is counted against the challenge
+    ///   (discarded after
     ///   [`crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE`] misses) and
     ///   against the user (locked out past
     ///   [`crate::mfa_guard::USER_LOCKOUT_THRESHOLD`]), and those counters are
@@ -832,8 +991,14 @@ impl AuthService {
         code: &str,
     ) -> Result<(temps_entities::users::Model, Option<String>), MfaChallengeError> {
         let transaction = self.begin_challenge().await?;
-        let (transaction, user, origin) =
-            spend_mfa_challenge(transaction, &self.encryption_service, session_token, code).await?;
+        let answer = ChallengeAnswer::Code(code.to_owned());
+        let (transaction, user, origin) = spend_mfa_challenge(
+            transaction,
+            &self.encryption_service,
+            session_token,
+            &answer,
+        )
+        .await?;
         commit_challenge(transaction, user.id).await?;
         Ok((user, origin))
     }
@@ -865,10 +1030,42 @@ impl AuthService {
         session_token: &str,
         code: &str,
     ) -> Result<(temps_entities::users::Model, String), MfaChallengeError> {
+        self.complete_mfa_sign_in_with(session_token, ChallengeAnswer::Code(code.to_owned()))
+            .await
+    }
+
+    /// [`Self::complete_mfa_sign_in`] with a passkey assertion answering the
+    /// challenge issued by [`Self::start_mfa_challenge_passkey`].
+    pub(crate) async fn complete_mfa_sign_in_with_passkey(
+        &self,
+        session_token: &str,
+        relying_party: crate::passkey_service::RelyingParty,
+        credential: webauthn_rs::prelude::PublicKeyCredential,
+    ) -> Result<(temps_entities::users::Model, String), MfaChallengeError> {
+        self.complete_mfa_sign_in_with(
+            session_token,
+            ChallengeAnswer::Passkey {
+                relying_party: Box::new(relying_party),
+                credential: Box::new(credential),
+            },
+        )
+        .await
+    }
+
+    async fn complete_mfa_sign_in_with(
+        &self,
+        session_token: &str,
+        answer: ChallengeAnswer,
+    ) -> Result<(temps_entities::users::Model, String), MfaChallengeError> {
         let transaction = self.begin_challenge().await?;
         lock_challenge_provider(&transaction, session_token).await?;
-        let (transaction, user, origin) =
-            spend_mfa_challenge(transaction, &self.encryption_service, session_token, code).await?;
+        let (transaction, user, origin) = spend_mfa_challenge(
+            transaction,
+            &self.encryption_service,
+            session_token,
+            &answer,
+        )
+        .await?;
         let session = self
             .create_session_on(
                 &transaction,
@@ -1438,6 +1635,30 @@ impl AuthService {
             .map_err(Into::into)
     }
 
+    /// Whether the fully authenticated session behind `session_token`
+    /// belongs to `user_id` and verified the second factor within the
+    /// step-up window.
+    async fn session_token_has_recent_step_up(
+        &self,
+        user_id: i32,
+        session_token: &str,
+    ) -> Result<bool, AuthError> {
+        let now = Utc::now();
+        let session = temps_entities::sessions::Entity::find()
+            .filter(
+                temps_entities::sessions::Column::SessionToken
+                    .eq(stored_session_token(session_token)),
+            )
+            .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+            .filter(temps_entities::sessions::Column::ExpiresAt.gt(now))
+            .filter(temps_entities::sessions::Column::MfaPending.eq(false))
+            .one(self.db.as_ref())
+            .await?;
+        Ok(session
+            .and_then(|session| session.step_up_expires_at)
+            .is_some_and(|expires_at| expires_at > now))
+    }
+
     /// The second-factor step a single sign-on of `user` takes before it
     /// gets a session: verify the factor the user has, enrol one because the
     /// instance requires it of them, or none.
@@ -1544,32 +1765,52 @@ impl AuthService {
         // and accepted by the same verifier used for login (TOTP or
         // recovery code). Recovery codes are single-use; verify_mfa_code
         // burns them on success — that's the desired audit trail.
+        //
+        // An account whose only factor is a passkey has no code to type, so a
+        // request without one is accepted from a session that verified the
+        // second factor recently (step-up, with a passkey or a code).
         if user.mfa_enabled {
-            let code = mfa_code
-                .filter(|c| !c.is_empty())
-                .ok_or(AuthError::MfaCodeRequired)?;
-            // Reuse the user_service verifier so behavior matches login
-            // exactly (TOTP skew window, recovery code burn-on-use).
-            let user_service = self.user_service();
-            let mfa_ok =
-                user_service
-                    .verify_mfa_code(user_id, code)
-                    .await
-                    .map_err(|e| match e {
-                        crate::user_service::UserServiceError::MfaLocked {
-                            user_id,
-                            retry_after_seconds,
-                        } => AuthError::MfaLockedOut {
-                            user_id,
-                            retry_after_seconds,
-                        },
-                        other => {
-                            error!("MFA verification error during password change: {}", other);
-                            AuthError::InvalidMfaCode
+            match mfa_code.filter(|c| !c.is_empty()) {
+                Some(code) => {
+                    // Reuse the user_service verifier so behavior matches login
+                    // exactly (TOTP skew window, recovery code burn-on-use).
+                    let user_service = self.user_service();
+                    let mfa_ok =
+                        user_service
+                            .verify_mfa_code(user_id, code)
+                            .await
+                            .map_err(|e| match e {
+                                crate::user_service::UserServiceError::MfaLocked {
+                                    user_id,
+                                    retry_after_seconds,
+                                } => AuthError::MfaLockedOut {
+                                    user_id,
+                                    retry_after_seconds,
+                                },
+                                other => {
+                                    error!(
+                                        "MFA verification error during password change: {}",
+                                        other
+                                    );
+                                    AuthError::InvalidMfaCode
+                                }
+                            })?;
+                    if !mfa_ok {
+                        return Err(AuthError::InvalidMfaCode);
+                    }
+                }
+                None => {
+                    let elevated = match current_session_token {
+                        Some(token) => {
+                            self.session_token_has_recent_step_up(user_id, token)
+                                .await?
                         }
-                    })?;
-            if !mfa_ok {
-                return Err(AuthError::InvalidMfaCode);
+                        None => false,
+                    };
+                    if !elevated {
+                        return Err(AuthError::MfaCodeRequired);
+                    }
+                }
             }
         }
 
@@ -1779,7 +2020,7 @@ async fn spend_mfa_challenge(
     transaction: sea_orm::DatabaseTransaction,
     encryption: &temps_core::EncryptionService,
     session_token: &str,
-    code: &str,
+    answer: &ChallengeAnswer,
 ) -> Result<
     (
         sea_orm::DatabaseTransaction,
@@ -1789,7 +2030,7 @@ async fn spend_mfa_challenge(
     MfaChallengeError,
 > {
     // An error drops the transaction, which rolls it back.
-    let outcome = spend_challenge(&transaction, encryption, session_token, code).await?;
+    let outcome = spend_challenge(&transaction, encryption, session_token, answer).await?;
     let (user_id, error) = match outcome {
         ChallengeOutcome::Verified(user, origin) => return Ok((transaction, *user, origin)),
         ChallengeOutcome::Rejected { user_id } => {
@@ -1873,13 +2114,14 @@ async fn commit_challenge(
 }
 
 /// One step of a pending sign-in challenge inside `transaction`: load it,
-/// check the code, count a failure or spend the challenge. Rejections are
-/// `Ok` outcomes so the caller commits their counters before reporting them.
+/// check the answer (a code or a passkey assertion), count a failure or spend
+/// the challenge. Rejections are `Ok` outcomes so the caller commits their
+/// counters before reporting them.
 async fn spend_challenge(
     transaction: &sea_orm::DatabaseTransaction,
     encryption: &temps_core::EncryptionService,
     session_token: &str,
-    code: &str,
+    answer: &ChallengeAnswer,
 ) -> Result<ChallengeOutcome, MfaChallengeError> {
     // Get the user from the temporary session. Require mfa_pending so a
     // real (fully authenticated) session token can never be spent as an
@@ -1968,24 +2210,96 @@ async fn spend_challenge(
         return Err(MfaChallengeError::InvalidOrExpiredSession);
     }
 
-    // Recovery codes stand in for an enrolled authenticator; they can
-    // never confirm a first-time enrolment.
-    let allow_recovery_codes = user.mfa_enabled;
-    let factor = crate::mfa_guard::check_factor(
-        encryption,
-        &user,
-        guard.last_totp_step,
-        code,
-        allow_recovery_codes,
-        now,
-    )
-    .await
-    .map_err(MfaChallengeError::from_guard)?;
-
-    let Some(factor) = factor else {
-        crate::mfa_guard::record_failure(transaction, user_id, &guard, now)
+    // `None` is a wrong answer whose failure is already recorded against the
+    // user in this transaction.
+    let accepted_user = match answer {
+        ChallengeAnswer::Code(code) => {
+            // An enrolled account proves a factor it has. An account sent here
+            // to enrol its first one (it has a pending seed and no MFA yet)
+            // confirms that seed; recovery codes stand in for an enrolled
+            // factor and can never do that.
+            let check = if user.mfa_enabled {
+                crate::mfa_guard::FactorCheck::Verification
+            } else {
+                crate::mfa_guard::FactorCheck::EnrolmentConfirmation
+            };
+            let factor = crate::mfa_guard::check_factor(
+                encryption,
+                &user,
+                guard.last_totp_step,
+                code,
+                check,
+                now,
+            )
             .await
             .map_err(MfaChallengeError::from_guard)?;
+            match factor {
+                Some(factor) => {
+                    let verified = crate::mfa_guard::record_success(
+                        transaction,
+                        encryption,
+                        user,
+                        &guard,
+                        &factor,
+                        now,
+                    )
+                    .await
+                    .map_err(MfaChallengeError::from_guard)?;
+                    if matches!(
+                        factor,
+                        crate::mfa_guard::AcceptedFactor::RecoveryCode { .. }
+                    ) {
+                        info!(user_id, "MFA challenge satisfied with a recovery code");
+                    }
+                    Some(verified)
+                }
+                None => {
+                    crate::mfa_guard::record_failure(transaction, user_id, &guard, now)
+                        .await
+                        .map_err(MfaChallengeError::from_guard)?;
+                    None
+                }
+            }
+        }
+        ChallengeAnswer::Passkey {
+            relying_party,
+            credential,
+        } => {
+            // A passkey is a factor the account already has; it can never
+            // stand in for a first-time enrolment.
+            if !user.mfa_enabled {
+                return Err(MfaChallengeError::PasskeyNotEnrolled { user_id });
+            }
+            match crate::passkey_service::verify_assertion(
+                transaction,
+                relying_party,
+                user_id,
+                session.id,
+                &guard,
+                credential,
+                now,
+            )
+            .await
+            .map_err(|error| MfaChallengeError::from_passkey(user_id, error))?
+            {
+                crate::passkey_service::AssertionOutcome::Accepted { passkey_id } => {
+                    info!(
+                        user_id,
+                        passkey_id, "MFA challenge satisfied with a passkey"
+                    );
+                    Some(user)
+                }
+                crate::passkey_service::AssertionOutcome::Rejected => None,
+                crate::passkey_service::AssertionOutcome::NoCeremony => {
+                    // Nothing was evaluated, so nothing is counted: the
+                    // sign-in page asks for a new passkey challenge.
+                    return Err(MfaChallengeError::PasskeyChallengeMissing { user_id });
+                }
+            }
+        }
+    };
+
+    let Some(mut verified_user) = accepted_user else {
         let attempts = session.mfa_failed_attempts.saturating_add(1);
         if attempts >= crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE {
             temps_entities::sessions::Entity::delete_by_id(session.id)
@@ -2016,20 +2330,16 @@ async fn spend_challenge(
         return Ok(ChallengeOutcome::Rejected { user_id });
     };
 
-    let mut verified_user =
-        crate::mfa_guard::record_success(transaction, encryption, user, &guard, &factor, now)
-            .await
-            .map_err(MfaChallengeError::from_guard)?;
-    if matches!(
-        factor,
-        crate::mfa_guard::AcceptedFactor::RecoveryCode { .. }
-    ) {
-        info!(user_id, "MFA challenge satisfied with a recovery code");
-    }
-
     if !verified_user.mfa_enabled {
+        // The pending seed was just confirmed: it is now the account's
+        // authenticator app, stored without its tag.
+        let confirmed_secret = verified_user
+            .mfa_secret
+            .as_deref()
+            .map(|stored| crate::mfa_guard::confirmed_mfa_secret(stored).to_string());
         let mut user_update: temps_entities::users::ActiveModel = verified_user.into();
         user_update.mfa_enabled = Set(true);
+        user_update.mfa_secret = Set(confirmed_secret);
         verified_user = user_update.update(transaction).await.map_err(|source| {
             MfaChallengeError::Database {
                 operation: "enable MFA for the challenge user",

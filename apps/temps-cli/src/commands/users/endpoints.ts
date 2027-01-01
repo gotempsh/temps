@@ -38,7 +38,7 @@ export function registerUsersEndpoints(program: Command): void {
     name: "disable-mfa",
     description: "Disable mfa",
     body: {
-      code: 'string!',
+      code: { kind: 'string', help: "TOTP code or recovery code" },
     },
     confirm: "This will disable mfa.",
   })

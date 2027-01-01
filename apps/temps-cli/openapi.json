@@ -13698,7 +13698,7 @@
             "type": "string"
           },
           "mfa_code": {
-            "description": "TOTP code (or recovery code). Required iff the user has MFA enabled.",
+            "description": "TOTP code (or recovery code). Needed when the account has a second\nfactor and the session was not verified recently; without either the\nrequest is answered with a `STEP_UP_REQUIRED` challenge.",
             "example": "123456",
             "type": [
               "string",
@@ -30639,12 +30639,13 @@
       "DisableMfaRequest": {
         "properties": {
           "code": {
-            "type": "string"
+            "description": "A TOTP code or an unused recovery code. Optional: omit it when the\nsession was verified recently (`POST /auth/step-up` or its passkey\nvariant), which is the only way for an account whose second factors\nare all passkeys.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "code"
-        ],
         "type": "object"
       },
       "DiscoverProviderModelsRequest": {
@@ -59911,6 +59912,36 @@
         ],
         "type": "object"
       },
+      "MfaChallengeMethodsResponse": {
+        "description": "Ways the pending sign-in can be completed.",
+        "properties": {
+          "passkey": {
+            "description": "One of the account's passkeys.",
+            "type": "boolean"
+          },
+          "passkey_unavailable_reason": {
+            "description": "Set when the account has passkeys but this instance can no longer\naccept them (its external URL changed or was removed).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recovery_code": {
+            "description": "A recovery code.",
+            "type": "boolean"
+          },
+          "totp": {
+            "description": "A code from the authenticator app.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "totp",
+          "passkey",
+          "recovery_code"
+        ],
+        "type": "object"
+      },
       "MfaRequiredResponse": {
         "properties": {
           "requires_mfa": {
@@ -68439,6 +68470,158 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "PasskeyAssertionRequest": {
+        "properties": {
+          "credential": {
+            "description": "The assertion `navigator.credentials.get()` returned, in the\nspecification's JSON form.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "credential"
+        ],
+        "type": "object"
+      },
+      "PasskeyAuthenticationOptionsResponse": {
+        "properties": {
+          "options": {
+            "description": "WebAuthn credential request options (`{ \"publicKey\": { ... } }`) in\nthe specification's JSON form, for `navigator.credentials.get()`.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "options"
+        ],
+        "type": "object"
+      },
+      "PasskeyCapabilityResponse": {
+        "description": "Whether this instance can offer passkeys, and what to change when it\ncannot.",
+        "properties": {
+          "configured": {
+            "description": "Passkeys can be registered and used on this instance.",
+            "type": "boolean"
+          },
+          "origin": {
+            "description": "Page origin passkey prompts must come from.",
+            "example": "https://console.example.com",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why passkeys are unavailable, when `configured` is false.",
+            "example": "This instance has no external URL configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rp_id": {
+            "description": "Hostname passkeys are bound to. The console has to be open on this\nhost (or a subdomain of it) for the browser to offer them.",
+            "example": "console.example.com",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path where the missing configuration is set, when\n`configured` is false.",
+            "example": "/settings",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured"
+        ],
+        "type": "object"
+      },
+      "PasskeyListResponse": {
+        "description": "A user's passkeys, newest first. Never more than `max_passkeys`, so the\nlist is returned whole.",
+        "properties": {
+          "max_passkeys": {
+            "description": "Most passkeys one account can hold.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "passkeys": {
+            "items": {
+              "$ref": "#/components/schemas/PasskeyResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "passkeys",
+          "max_passkeys"
+        ],
+        "type": "object"
+      },
+      "PasskeyRegistrationOptionsRequest": {
+        "properties": {
+          "current_password": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "Required when this passkey would be the account's first second factor\nand the account has a password. Ignored otherwise."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PasskeyRegistrationOptionsResponse": {
+        "properties": {
+          "options": {
+            "description": "WebAuthn credential creation options (`{ \"publicKey\": { ... } }`) in\nthe specification's JSON form, for `navigator.credentials.create()`.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "options"
+        ],
+        "type": "object"
+      },
+      "PasskeyResponse": {
+        "properties": {
+          "created_at": {
+            "example": "2026-01-15T09:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_used_at": {
+            "description": "Last time this passkey completed a sign-in or a verification.",
+            "example": "2026-02-01T18:05:00Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Label chosen when the passkey was added.",
+            "example": "MacBook Touch ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at"
+        ],
         "type": "object"
       },
       "PasswordProtectionConfig": {
@@ -79291,6 +79474,45 @@
         ],
         "type": "object"
       },
+      "RegisterPasskeyRequest": {
+        "properties": {
+          "credential": {
+            "description": "The credential `navigator.credentials.create()` returned, in the\nspecification's JSON form.",
+            "type": "object"
+          },
+          "name": {
+            "description": "Label to recognise this passkey by later.",
+            "example": "MacBook Touch ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "credential"
+        ],
+        "type": "object"
+      },
+      "RegisterPasskeyResponse": {
+        "properties": {
+          "passkey": {
+            "$ref": "#/components/schemas/PasskeyResponse"
+          },
+          "recovery_codes": {
+            "description": "Recovery codes, present only when this passkey turned two-factor\nauthentication on. They are shown exactly once and cannot be read\nback.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "passkey"
+        ],
+        "type": "object"
+      },
       "RegisterRequest": {
         "properties": {
           "email": {
@@ -80146,6 +80368,18 @@
         },
         "required": [
           "title"
+        ],
+        "type": "object"
+      },
+      "RenamePasskeyRequest": {
+        "properties": {
+          "name": {
+            "example": "Work laptop",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -87204,6 +87438,54 @@
           "weekly"
         ],
         "type": "string"
+      },
+      "SecondFactorStatusResponse": {
+        "description": "The signed-in user's second factors.",
+        "properties": {
+          "has_password": {
+            "description": "The account has a local password, which adding a first second factor\nasks for again.",
+            "type": "boolean"
+          },
+          "max_passkeys": {
+            "description": "Most passkeys one account can hold.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mfa_enabled": {
+            "description": "At least one second factor is enabled.",
+            "type": "boolean"
+          },
+          "passkey_count": {
+            "description": "Passkeys registered as a second factor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "passkeys": {
+            "$ref": "#/components/schemas/PasskeyCapabilityResponse",
+            "description": "Whether this instance can offer passkeys."
+          },
+          "recovery_codes_remaining": {
+            "description": "Unused recovery codes left. Zero while no factor is enabled.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "totp_enabled": {
+            "description": "A confirmed authenticator app is one of them.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "mfa_enabled",
+          "totp_enabled",
+          "passkey_count",
+          "max_passkeys",
+          "recovery_codes_remaining",
+          "has_password",
+          "passkeys"
+        ],
+        "type": "object"
       },
       "SecretDetectionView": {
         "properties": {
@@ -133096,6 +133378,99 @@
         ]
       }
     },
+    "/auth/step-up/passkey": {
+      "post": {
+        "operationId": "verify_step_up_passkey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyAssertionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StepUpResponse"
+                }
+              }
+            },
+            "description": "Session elevated for sensitive actions"
+          },
+          "401": {
+            "description": "The passkey was not accepted, or the session expired"
+          },
+          "403": {
+            "description": "Browser session required"
+          },
+          "409": {
+            "description": "The passkey prompt expired or was already used (PASSKEY_CHALLENGE_EXPIRED)"
+          },
+          "428": {
+            "description": "MFA setup required"
+          },
+          "429": {
+            "description": "Too many verification attempts"
+          },
+          "500": {
+            "description": "Verification infrastructure failed"
+          }
+        },
+        "security": [
+          {
+            "session_token": []
+          }
+        ],
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/auth/step-up/passkey/options": {
+      "post": {
+        "operationId": "start_step_up_passkey",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyAuthenticationOptionsResponse"
+                }
+              }
+            },
+            "description": "Challenge to pass to navigator.credentials.get()"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Browser session required"
+          },
+          "409": {
+            "description": "The account has no passkey, or passkeys are not available on this instance"
+          },
+          "429": {
+            "description": "Second factor locked after repeated failures"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "session_token": []
+          }
+        ],
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
     "/auth/verify-email": {
       "get": {
         "operationId": "verify_email",
@@ -133161,6 +133536,99 @@
           },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/auth/verify-mfa/methods": {
+      "get": {
+        "operationId": "mfa_challenge_methods",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfaChallengeMethodsResponse"
+                }
+              }
+            },
+            "description": "Ways the pending sign-in can be completed"
+          },
+          "401": {
+            "description": "No pending sign-in, or it expired (MFA_CHALLENGE_ENDED)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/auth/verify-mfa/passkey": {
+      "post": {
+        "operationId": "verify_mfa_challenge_passkey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyAssertionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Sign-in completed; the session cookie is set"
+          },
+          "401": {
+            "description": "The passkey was not accepted (MFA_PASSKEY_INVALID), or the sign-in ended (MFA_CHALLENGE_ENDED)"
+          },
+          "409": {
+            "description": "The passkey prompt expired or was already used (PASSKEY_CHALLENGE_EXPIRED)"
+          },
+          "429": {
+            "description": "Second factor locked after repeated failures"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/auth/verify-mfa/passkey/options": {
+      "post": {
+        "operationId": "start_mfa_challenge_passkey",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyAuthenticationOptionsResponse"
+                }
+              }
+            },
+            "description": "Challenge to pass to navigator.credentials.get()"
+          },
+          "401": {
+            "description": "No pending sign-in, or it expired (MFA_CHALLENGE_ENDED)"
+          },
+          "409": {
+            "description": "The account has no passkey, or passkeys are not available on this instance"
+          },
+          "429": {
+            "description": "Second factor locked after repeated failures"
           },
           "500": {
             "description": "Internal server error"
@@ -232128,7 +232596,7 @@
         },
         "responses": {
           "204": {
-            "description": "MFA disabled"
+            "description": "Two-factor authentication turned off: the authenticator app, every passkey and the recovery codes are removed"
           },
           "400": {
             "description": "Invalid verification code"
@@ -232142,8 +232610,289 @@
           "409": {
             "description": "The caller is an administrator who could not sign in again without a second factor"
           },
+          "428": {
+            "description": "No code was sent and the session was not verified recently (STEP_UP_REQUIRED)"
+          },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      },
+      "get": {
+        "operationId": "get_mfa_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecondFactorStatusResponse"
+                }
+              }
+            },
+            "description": "The caller's second factors and whether this instance can offer passkeys"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/mfa/passkeys": {
+      "get": {
+        "operationId": "list_passkeys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyListResponse"
+                }
+              }
+            },
+            "description": "The caller's passkeys, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      },
+      "post": {
+        "operationId": "register_passkey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterPasskeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterPasskeyResponse"
+                }
+              }
+            },
+            "description": "Passkey registered. Recovery codes are included once, when it turned two-factor authentication on"
+          },
+          "400": {
+            "description": "Invalid name, or the browser's answer was not accepted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "409": {
+            "description": "The challenge expired or was already used, the passkey is already registered, or the account holds the maximum"
+          },
+          "428": {
+            "description": "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/mfa/passkeys/options": {
+      "post": {
+        "operationId": "start_passkey_registration",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRegistrationOptionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyRegistrationOptionsResponse"
+                }
+              }
+            },
+            "description": "Challenge to pass to navigator.credentials.create()"
+          },
+          "400": {
+            "description": "Current password is required but was not provided"
+          },
+          "401": {
+            "description": "Unauthorized or current password is incorrect"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "409": {
+            "description": "Passkeys are not available on this instance, or the account already holds the maximum"
+          },
+          "428": {
+            "description": "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/mfa/passkeys/{passkey_id}": {
+      "delete": {
+        "operationId": "remove_passkey",
+        "parameters": [
+          {
+            "description": "Passkey to remove",
+            "in": "path",
+            "name": "passkey_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Passkey removed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "404": {
+            "description": "The caller has no such passkey"
+          },
+          "409": {
+            "description": "It is the account's only second factor (LAST_SECOND_FACTOR)"
+          },
+          "428": {
+            "description": "Verify a second factor first (STEP_UP_REQUIRED)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      },
+      "patch": {
+        "operationId": "rename_passkey",
+        "parameters": [
+          {
+            "description": "Passkey to rename",
+            "in": "path",
+            "name": "passkey_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenamePasskeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyResponse"
+                }
+              }
+            },
+            "description": "Passkey renamed"
+          },
+          "400": {
+            "description": "Invalid name"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "404": {
+            "description": "The caller has no such passkey"
           },
           "500": {
             "description": "Internal server error"
@@ -232193,7 +232942,46 @@
             "description": "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"
           },
           "409": {
-            "description": "MFA is already enabled; verify and disable it before re-enrollment"
+            "description": "An authenticator app is already set up; remove it before enrolling another"
+          },
+          "428": {
+            "description": "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/mfa/totp": {
+      "delete": {
+        "operationId": "remove_authenticator_app",
+        "responses": {
+          "204": {
+            "description": "Authenticator app removed; passkeys and recovery codes are kept"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "404": {
+            "description": "The account has no authenticator app"
+          },
+          "409": {
+            "description": "It is the account's only second factor (LAST_SECOND_FACTOR)"
+          },
+          "428": {
+            "description": "Verify a second factor first (STEP_UP_REQUIRED)"
           },
           "500": {
             "description": "Internal server error"
@@ -232270,13 +233058,16 @@
             "description": "Password updated"
           },
           "400": {
-            "description": "Validation error (weak password, same as current, MFA missing)"
+            "description": "Validation error (weak password, same as current)"
           },
           "401": {
             "description": "Current password incorrect or MFA code invalid"
           },
           "403": {
             "description": "Account has no password set (SSO only)"
+          },
+          "428": {
+            "description": "The account has a second factor: verify it first (STEP_UP_REQUIRED), or send mfa_code"
           },
           "429": {
             "description": "Second factor locked after repeated wrong codes"

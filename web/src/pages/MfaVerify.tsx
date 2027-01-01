@@ -3,12 +3,18 @@
 
 'use client'
 
-import type { ProblemDetails } from '@/api/client'
 import {
+  startMfaChallengePasskey,
+  verifyMfaChallengePasskey,
+  type ProblemDetails,
+} from '@/api/client'
+import {
+  mfaChallengeMethodsOptions,
   startSsoMfaEnrollmentMutation,
   verifyMfaChallengeMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { MfaSetupMaterial } from '@/components/auth/MfaSetupMaterial'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -19,7 +25,9 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertCircle, Fingerprint, Loader2 } from 'lucide-react'
+import { useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { useNavigate, useSearchParams } from 'react-router'
 import { toast } from 'sonner'
@@ -32,7 +40,34 @@ import {
   goToReturnTo,
   rememberReturnTo,
 } from '@/lib/return-to'
+import {
+  PasskeyError,
+  getPasskeyAssertion,
+  isPasskeySupported,
+} from '@/lib/webauthn'
 import * as z from 'zod'
+
+/** What to ask for, given the factors the account signing in has. */
+function signInPrompt(
+  hasAuthenticatorApp: boolean,
+  passkeyOffered: boolean,
+  codeAccepted: boolean
+): string {
+  if (hasAuthenticatorApp) {
+    return passkeyOffered
+      ? 'Use a passkey, or enter the 6-digit code from your authenticator app or one of your recovery codes'
+      : 'Enter the 6-digit code from your authenticator app, or one of your recovery codes'
+  }
+  if (codeAccepted) {
+    return passkeyOffered
+      ? 'Use a passkey, or enter one of your recovery codes'
+      : 'Enter one of your recovery codes'
+  }
+  // Passkeys only, and every recovery code is spent.
+  return passkeyOffered
+    ? 'Use your passkey to finish signing in'
+    : 'This account signs in with a passkey, and this browser cannot use one on this page. Open the console at its configured address in a browser that supports passkeys, or ask an administrator to reset your two-factor authentication.'
+}
 
 const formSchema = z.object({
   // A 6-digit authenticator code, or a recovery code (current codes are
@@ -86,6 +121,71 @@ export const MfaVerify = () => {
     },
   })
 
+  // Which factors the pending sign-in can be completed with. Until this
+  // loads only the code field is shown. A sign-in that is setting up its
+  // first factor has none to choose from.
+  const methods = useQuery({
+    ...mfaChallengeMethodsOptions(),
+    enabled: !enrolling,
+    retry: false,
+    staleTime: 0,
+    // The answer belongs to one pending sign-in. Kept after the page is
+    // left, it would describe the previous account when the next look-up
+    // fails.
+    gcTime: 0,
+  })
+  // When the latest look-up failed, what an earlier one answered is not
+  // used: it may be about another sign-in.
+  const known = methods.isError ? undefined : methods.data
+  const passkeyOffered =
+    !enrolling && known?.passkey === true && isPasskeySupported()
+  const hasAuthenticatorApp = enrolling || (known?.totp ?? true)
+  // Whether a code can complete this sign-in: not when the account's factors
+  // are passkeys and its recovery codes are all spent.
+  const codeAccepted = hasAuthenticatorApp || (known?.recovery_code ?? true)
+  // The answer is not known, so a passkey the account may have is not
+  // offered: say so and let them ask again, instead of showing a code field
+  // as if that were all there is.
+  const methodsError = enrolling ? null : methods.error
+  const methodsUnknown = methodsError !== null
+  // The sign-in attempt ended before anything was entered.
+  useEffect(() => {
+    if (!isMfaChallengeEnded(methodsError)) return
+    rememberReturnTo(queryReturnTo)
+    navigate('/', { replace: true })
+  }, [methodsError, navigate, queryReturnTo])
+
+  const completeSignIn = async () => {
+    toast.success('MFA verified successfully')
+    // Invalidate and refetch user data
+    await queryClient.invalidateQueries({ queryKey: ['getCurrentUser'] })
+    await refetch()
+    // Navigate using React Router, honoring the pre-login return path if any.
+    // Server-supplied query param (set by the OIDC callback) wins over
+    // the sessionStorage fallback because it survives tab switches.
+    // Same allow-list as `validate_return_to` on the server: must
+    // start with `/`, must not be scheme-relative (`//`), and must
+    // not contain `\` (Chrome/Edge normalise `/\evil.com` to
+    // `//evil.com` and treat it as scheme-relative → open redirect).
+    const isSafeRelativePath = (p: string | null): p is string =>
+      !!p && p.startsWith('/') && !p.startsWith('//') && !p.includes('\\')
+    const target = isSafeRelativePath(queryReturnTo)
+      ? queryReturnTo
+      : consumeReturnTo('/dashboard')
+    goToReturnTo(navigate, target)
+  }
+
+  // The sign-in attempt is over (too many failures, or it expired): nothing
+  // can complete it any more, so return to the password step.
+  const restartIfChallengeEnded = (error: unknown) => {
+    if (!isMfaChallengeEnded(error)) return
+    // An SSO sign-in may carry its only destination in `?return_to=`;
+    // keep it for the next sign-in instead of dropping it here.
+    rememberReturnTo(queryReturnTo)
+    form.reset()
+    navigate('/', { replace: true })
+  }
+
   const verifyMfaChallenge = useMutation({
     ...verifyMfaChallengeMutation(),
     meta: {
@@ -96,36 +196,38 @@ export const MfaVerify = () => {
       // the failure here: a wrong code, a lockout and an ended sign-in all
       // need the server's reason on screen.
       announceMutationFailure(error as unknown as ProblemDetails, context)
-      // The sign-in attempt is over (too many wrong codes, or it expired):
-      // no further code can succeed, so return to the password step.
-      if (isMfaChallengeEnded(error)) {
-        // An SSO sign-in may carry its only destination in `?return_to=`;
-        // keep it for the next sign-in instead of dropping it here.
-        rememberReturnTo(queryReturnTo)
-        form.reset()
-        navigate('/', { replace: true })
-      }
+      restartIfChallengeEnded(error)
     },
-    onSuccess: async () => {
-      toast.success('MFA verified successfully')
-      // Invalidate and refetch user data
-      await queryClient.invalidateQueries({ queryKey: ['getCurrentUser'] })
-      await refetch()
-      // Navigate using React Router, honoring the pre-login return path if any.
-      // Server-supplied query param (set by the OIDC callback) wins over
-      // the sessionStorage fallback because it survives tab switches.
-      // Same allow-list as `validate_return_to` on the server: must
-      // start with `/`, must not be scheme-relative (`//`), and must
-      // not contain `\` (Chrome/Edge normalise `/\evil.com` to
-      // `//evil.com` and treat it as scheme-relative → open redirect).
-      const isSafeRelativePath = (p: string | null): p is string =>
-        !!p && p.startsWith('/') && !p.startsWith('//') && !p.includes('\\')
-      const target = isSafeRelativePath(queryReturnTo)
-        ? queryReturnTo
-        : consumeReturnTo('/dashboard')
-      goToReturnTo(navigate, target)
-    },
+    onSuccess: completeSignIn,
   })
+
+  const verifyWithPasskey = useMutation({
+    mutationFn: async () => {
+      const started = await startMfaChallengePasskey({ throwOnError: true })
+      const credential = await getPasskeyAssertion(started.data.options)
+      await verifyMfaChallengePasskey({
+        body: { credential },
+        throwOnError: true,
+      })
+    },
+    meta: {
+      errorTitle: 'Passkey verification failed',
+    },
+    onError: (error, _variables, _onMutateResult, context) => {
+      if (error instanceof PasskeyError) {
+        // The browser prompt did not produce an answer; nothing was sent, so
+        // the sign-in is still open for another try or a code.
+        toast.error('Passkey not used', { description: error.message })
+        return
+      }
+      announceMutationFailure(error as unknown as ProblemDetails, context)
+      restartIfChallengeEnded(error)
+    },
+    onSuccess: completeSignIn,
+  })
+  const isVerifying =
+    verifyMfaChallenge.isPending || verifyWithPasskey.isPending
+
   const onSubmit = async (data: FormValues) => {
     verifyMfaChallenge.mutate({
       body: {
@@ -146,9 +248,60 @@ export const MfaVerify = () => {
           <p className="text-sm text-muted-foreground">
             {enrolling
               ? 'Your account needs a second factor on this server. Scan the code with an authenticator app, then enter the 6-digit code it shows.'
-              : 'Enter the 6-digit code from your authenticator app, or one of your recovery codes'}
+              : signInPrompt(hasAuthenticatorApp, passkeyOffered, codeAccepted)}
           </p>
         </div>
+
+        {methodsUnknown ? (
+          <Alert variant="warning">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription className="space-y-2">
+              <p>
+                Temps could not check which second factors this sign-in accepts,
+                so a passkey is not offered yet. A code still works.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => methods.refetch()}
+                disabled={methods.isFetching}
+              >
+                Try again
+              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        {passkeyOffered ? (
+          <div className="space-y-3">
+            <Button
+              type="button"
+              className="w-full"
+              onClick={() => verifyWithPasskey.mutate()}
+              disabled={isVerifying}
+            >
+              {verifyWithPasskey.isPending ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : (
+                <Fingerprint className="mr-2 h-4 w-4" />
+              )}
+              Use a passkey
+            </Button>
+            {codeAccepted ? (
+              <p className="text-center text-xs text-muted-foreground">
+                or enter a code instead
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {known?.passkey_unavailable_reason ? (
+          <p className="text-center text-xs text-muted-foreground">
+            Your passkeys cannot be used right now:{' '}
+            {known.passkey_unavailable_reason}
+            {codeAccepted ? ' Use a code instead.' : null}
+          </p>
+        ) : null}
 
         {enrolling && !startEnrollment.data ? (
           <Button
@@ -167,7 +320,11 @@ export const MfaVerify = () => {
         ) : null}
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <form
+            onSubmit={form.handleSubmit(onSubmit)}
+            className="space-y-4"
+            hidden={!codeAccepted}
+          >
             <FormField
               control={form.control}
               name="code"
@@ -176,7 +333,9 @@ export const MfaVerify = () => {
                   <FormControl>
                     <Input
                       {...field}
-                      placeholder="000000"
+                      placeholder={
+                        hasAuthenticatorApp ? '000000' : 'Recovery code'
+                      }
                       type="text"
                       maxLength={32}
                       autoCapitalize="characters"
@@ -192,10 +351,8 @@ export const MfaVerify = () => {
             <Button
               type="submit"
               className="w-full"
-              disabled={
-                verifyMfaChallenge.isPending ||
-                (enrolling && !startEnrollment.data)
-              }
+              variant={passkeyOffered ? 'outline' : 'default'}
+              disabled={isVerifying || (enrolling && !startEnrollment.data)}
             >
               {verifyMfaChallenge.isPending ? 'Verifying...' : 'Verify'}
             </Button>
@@ -203,7 +360,7 @@ export const MfaVerify = () => {
         </Form>
 
         <p className="px-8 text-center text-sm text-muted-foreground">
-          Didn&apos;t receive a code?{' '}
+          Can&apos;t verify right now?{' '}
           <button
             onClick={() => {
               navigate('/')

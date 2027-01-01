@@ -83,6 +83,17 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'MFA_VERIFIED', label: 'MFA verified' },
       { value: 'MFA_VERIFICATION_FAILED', label: 'MFA verification failed' },
       { value: 'ADMIN_MFA_RESET', label: 'MFA reset by admin' },
+      {
+        value: 'MFA_AUTHENTICATOR_APP_REMOVED',
+        label: 'Authenticator app removed',
+      },
+      {
+        value: 'PASSKEY_REGISTRATION_STARTED',
+        label: 'Passkey registration started',
+      },
+      { value: 'PASSKEY_REGISTERED', label: 'Passkey added' },
+      { value: 'PASSKEY_RENAMED', label: 'Passkey renamed' },
+      { value: 'PASSKEY_REMOVED', label: 'Passkey removed' },
     ],
   },
   {

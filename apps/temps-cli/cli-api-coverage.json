@@ -121,16 +121,21 @@
       ]
     },
     {
-      "reason": "Console login-page steps that complete a browser cookie session (sign-in options and email status for the login page, MFA challenge, forced password change, password reset, step-up re-authentication); the CLI authenticates with an API key or the device flow and holds no session cookie.",
+      "reason": "Console login-page steps that complete a browser cookie session (sign-in options and email status for the login page, MFA challenge by code or passkey, forced password change, password reset, step-up re-authentication by code or passkey); the CLI authenticates with an API key or the device flow and holds no session cookie.",
       "entries": [
         "GET /auth/email-status",
         "GET /auth/oidc/providers",
+        "GET /auth/verify-mfa/methods",
         "POST /auth/mfa-enrollment",
         "POST /auth/password-change-required",
         "POST /auth/password-reset/request",
         "POST /auth/password-reset/verify",
         "POST /auth/step-up",
-        "POST /auth/verify-mfa"
+        "POST /auth/step-up/passkey",
+        "POST /auth/step-up/passkey/options",
+        "POST /auth/verify-mfa",
+        "POST /auth/verify-mfa/passkey",
+        "POST /auth/verify-mfa/passkey/options"
       ]
     },
     {
@@ -224,6 +229,18 @@
         "GET /users/me/sso-link",
         "POST /users/me/sessions/revoke-others",
         "POST /users/me/sso-link/allow"
+      ]
+    },
+    {
+      "reason": "A signed-in person's own second factors (which ones the account has, registering, renaming and removing a passkey, removing the authenticator app): a passkey is created by the authenticator of the browser the person is signed in with, and each of these answers only to that browser session and refuses an API key, which is what the CLI holds. An administrator resets somebody's second factors with `temps users reset-mfa`.",
+      "entries": [
+        "DELETE /users/me/mfa/passkeys/{passkey_id}",
+        "DELETE /users/me/mfa/totp",
+        "GET /users/me/mfa",
+        "GET /users/me/mfa/passkeys",
+        "PATCH /users/me/mfa/passkeys/{passkey_id}",
+        "POST /users/me/mfa/passkeys",
+        "POST /users/me/mfa/passkeys/options"
       ]
     },
     {

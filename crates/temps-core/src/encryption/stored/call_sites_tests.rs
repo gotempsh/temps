@@ -406,6 +406,7 @@ const KEY_PROVIDER: &str = "data keys sealed by the key service, kept as wraps a
 /// key.
 const OTHERS: &[(&str, &str)] = &[
     ("temps-auth/src/handlers.rs", COOKIE),
+    ("temps-auth/src/handlers/second_factor_challenge.rs", COOKIE),
     ("temps-auth/src/oidc_handler.rs", COOKIE),
     ("temps-auth/src/plugin_page.rs", COOKIE),
     ("temps-config/src/vault_key_provider.rs", KEY_PROVIDER),
