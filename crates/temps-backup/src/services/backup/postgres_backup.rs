@@ -1671,7 +1671,7 @@ mod tests {
         let insert = log
             .iter()
             .flat_map(|transaction| transaction.statements())
-            .find(|statement| statement.sql.starts_with("INSERT"))
+            .find(|statement| statement.sql.contains("INSERT INTO \"alarms\""))
             .expect("an alarm was inserted");
         let metadata = insert
             .values

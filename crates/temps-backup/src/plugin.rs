@@ -1284,7 +1284,8 @@ mod tests {
             notifications.clone(),
             Arc::new(NoQueue),
         ));
-        let every = std::time::Duration::from_secs(300);
+        // Five passes end well before a send is given up.
+        let every = std::time::Duration::from_secs(30);
         let task = super::spawn_backup_alarm_recovery(db, alarms, every);
 
         tokio::time::sleep(every * 5).await;

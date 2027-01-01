@@ -1192,7 +1192,7 @@ async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
             statements[0]
         );
         assert!(
-            statements[1].starts_with("UPDATE alarms") && statements[1].contains(part),
+            statements[1].contains("UPDATE alarms SET status") && statements[1].contains(part),
             "the close checks again: {part}: {}",
             statements[1]
         );

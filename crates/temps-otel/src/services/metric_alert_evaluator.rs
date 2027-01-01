@@ -31,7 +31,9 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 use utoipa::ToSchema;
 
-use temps_alarms::{AlarmService, AlarmSeverity, AlarmStatus, AlarmType, FireAlarmRequest};
+use temps_alarms::{
+    AlarmDigest, AlarmService, AlarmSeverity, AlarmStatus, AlarmType, FireAlarmRequest,
+};
 use temps_core::analytics_series::AnalyticsSeriesSource;
 use temps_core::log_series::{LogSeriesSample, LogSeriesSource};
 
@@ -2486,14 +2488,15 @@ impl MetricAlertEvaluator {
         });
 
         self.alarm_service_dynamic
-            .send_digest_notification(
-                rule.project_id,
-                rule.environment_id,
-                map_severity(&rule.severity),
+            .send_digest_notification(AlarmDigest {
+                project_id: rule.project_id,
+                environment_id: rule.environment_id,
+                severity: map_severity(&rule.severity),
                 title,
                 message,
-                Some(metadata),
-            )
+                metadata: Some(metadata),
+                alarm_ids: fired.iter().map(|(_, _, alarm_id)| *alarm_id).collect(),
+            })
             .await;
     }
 

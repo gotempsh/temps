@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement,
+    EntityTrait, FromQueryResult, Order, PaginatorTrait, QueryFilter, QueryOrder, QueryTrait, Set,
+    Statement,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,7 +30,10 @@ use temps_entities::alarms;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
+use outbox::{with_notification, Kind, Owes, Stored};
+
 mod auto_resolve;
+mod outbox;
 #[cfg(test)]
 mod recovery_audience_tests;
 mod summary;
@@ -40,6 +44,7 @@ pub use auto_resolve::{
     ClearedCondition, MonitorAlarmResolution, CONTAINER_LIFECYCLE_ALARM_TYPES,
     CONTAINER_RESOURCE_ALARM_TYPES, MAX_REMOVED_CONTAINER_ALARMS_PER_SWEEP,
 };
+pub use outbox::{AlarmDigest, AlarmNotificationState};
 pub use summary::{AlarmAgeBuckets, AlarmSummary};
 
 /// Alarm types that the system can fire
@@ -643,6 +648,24 @@ pub struct AlarmService {
     /// Who hears of a recovery whose resolver does not say
     /// ([`Self::set_recovery_audience_policy`]).
     recovery_audience_policy: OnceLock<Arc<dyn RecoveryAudiencePolicy>>,
+    /// Wakes the worker that delivers stored notifications
+    /// ([`Self::start_delivery`]).
+    wake: tokio::sync::Notify,
+}
+
+/// What a change made inside a caller's transaction still has to announce
+/// once it committed: [`AlarmService::announce_committed`].
+#[derive(Debug)]
+#[must_use = "announce it once the transaction committed"]
+pub struct CommittedChange {
+    alarm_id: i32,
+    job: Job,
+}
+
+impl CommittedChange {
+    pub fn alarm_id(&self) -> i32 {
+        self.alarm_id
+    }
 }
 
 impl AlarmService {
@@ -657,6 +680,7 @@ impl AlarmService {
             job_queue,
             cooldown: Duration::minutes(5),
             recovery_audience_policy: OnceLock::new(),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -734,6 +758,42 @@ impl AlarmService {
         self.fire_alarm_internal(request, Recipients::Nobody).await
     }
 
+    /// [`Self::fire_alarm`] inside the caller's transaction: the alarm and the
+    /// notification it owes are stored with the caller's own changes, and
+    /// nothing is sent while the transaction holds its locks. Pass the change
+    /// to [`Self::announce_committed`] once it committed.
+    pub async fn fire_alarm_in<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        request: &FireAlarmRequest,
+    ) -> Result<Option<CommittedChange>, AlarmError> {
+        let owes = Owes::page(&[]).later();
+        Ok(self
+            .store_alarm(db, request, Some(owes))
+            .await?
+            .map(|(alarm_id, _)| CommittedChange {
+                alarm_id,
+                job: fired_job(request, alarm_id),
+            }))
+    }
+
+    /// Emit the jobs of changes whose transaction committed, and have the
+    /// notifications they owe sent.
+    pub async fn announce_committed(&self, changes: Vec<CommittedChange>) {
+        self.wake.notify_one();
+        for change in changes {
+            self.emit(change.alarm_id, change.job).await;
+        }
+    }
+
+    /// Emit a job so that webhooks, the dashboard and others can react.
+    async fn emit(&self, alarm_id: i32, job: Job) {
+        let kind = job.to_string();
+        if let Err(error) = self.job_queue.send(job).await {
+            error!(alarm_id, %error, "Failed to emit {kind}");
+        }
+    }
+
     /// Shared fire path for [`Self::fire_alarm`] and its variants.
     /// `recipients` gates ONLY the human-facing individual notification; the
     /// cooldown check, alarm-row insert, and `Job::AlarmFired` emission happen
@@ -743,8 +803,32 @@ impl AlarmService {
         request: FireAlarmRequest,
         recipients: Recipients<'_>,
     ) -> Result<Option<i32>, AlarmError> {
+        let excluded = match recipients {
+            Recipients::RoutedExcept(excluded) => Some(excluded),
+            Recipients::Nobody | Recipients::AsItsRaiserSays => None,
+        };
+        let Some((alarm_id, stored)) = self
+            .store_alarm(self.db.as_ref(), &request, excluded.map(Owes::page))
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.send_page(&request, alarm_id, &stored, excluded.unwrap_or_default())
+            .await;
+        self.emit(alarm_id, fired_job(&request, alarm_id)).await;
+        Ok(Some(alarm_id))
+    }
+
+    /// Store the alarm of `request` and, with it, the notification it `owes`.
+    /// `None` when one like it fired recently.
+    async fn store_alarm<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        request: &FireAlarmRequest,
+        owes: Option<Owes<'_>>,
+    ) -> Result<Option<(i32, Stored)>, AlarmError> {
         // Check cooldown: is there a recent firing alarm of the same type for the same deployment+container?
-        if self.is_in_cooldown(&request).await? {
+        if self.is_in_cooldown(db, request).await? {
             info!(
                 "Alarm suppressed by cooldown: type={}, deployment={:?}, container={:?}",
                 request.alarm_type.as_str(),
@@ -769,22 +853,42 @@ impl AlarmService {
             message: Set(Some(request.message.clone())),
             metadata: Set(request.metadata.clone()),
             fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
             ..Default::default()
         };
+        let insert = DatabaseBackend::Postgres
+            .build(sea_orm::Insert::one(alarm).into_query().returning_all());
+        let statement = match owes {
+            Some(owes) => with_notification(
+                &insert.sql,
+                insert.values.map(|values| values.0).unwrap_or_default(),
+                &owes,
+                Some(self.linked_account()),
+            ),
+            None => insert,
+        };
 
-        let result = alarm
-            .insert(self.db.as_ref())
+        let insert_error = |reason: String| AlarmError::Database {
+            operation: format!(
+                "insert alarm type={} for deployment {:?}",
+                request.alarm_type.as_str(),
+                request.deployment_id
+            ),
+            reason,
+        };
+        let row = db
+            .query_one(statement)
             .await
-            .map_err(|e| AlarmError::Database {
-                operation: format!(
-                    "insert alarm type={} for deployment {:?}",
-                    request.alarm_type.as_str(),
-                    request.deployment_id
-                ),
-                reason: e.to_string(),
-            })?;
-
-        let alarm_id = result.id;
+            .map_err(|e| insert_error(e.to_string()))?
+            .ok_or_else(|| insert_error("the insert returned no row".to_string()))?;
+        let alarm_id: i32 = row
+            .try_get("", "id")
+            .map_err(|e| insert_error(e.to_string()))?;
+        let stored = match owes {
+            Some(_) => Stored::from_row(&row),
+            None => Stored::Nothing,
+        };
 
         info!(
             "Alarm fired: id={}, type={}, severity={}, project={:?}, env={:?}, deployment={:?}",
@@ -795,33 +899,7 @@ impl AlarmService {
             request.environment_id,
             request.deployment_id,
         );
-
-        // Send the individual notification via the existing notification system,
-        // unless the caller suppressed it (e.g. to send one combined digest).
-        if let Recipients::RoutedExcept(excluded_provider_kinds) = recipients {
-            self.send_alarm_notification(&request, alarm_id, excluded_provider_kinds)
-                .await;
-        }
-
-        // Emit job to queue so webhooks, dashboard, etc. can react
-        let job = Job::AlarmFired(AlarmFiredJob {
-            alarm_id,
-            project_id: request.project_id,
-            environment_id: request.environment_id,
-            deployment_id: request.deployment_id,
-            alarm_type: request.alarm_type.as_str().to_string(),
-            severity: request.severity.as_str().to_string(),
-            title: request.title,
-        });
-
-        if let Err(e) = self.job_queue.send(job).await {
-            error!(
-                "Failed to emit AlarmFired job for alarm {}: {}",
-                alarm_id, e
-            );
-        }
-
-        Ok(Some(alarm_id))
+        Ok(Some((alarm_id, stored)))
     }
 
     /// Validate the live assignment and coordinator in the insertion itself;
@@ -840,30 +918,17 @@ impl AlarmService {
         ) {
             return Ok(None);
         }
-        let row=self.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "INSERT INTO alarms(project_id,environment_id,deployment_id,container_id,alarm_type,severity,status,title,message,metadata,fired_at) SELECT r.project_id,r.environment_id,r.deployment_id,a.container_record_id,$1,$2,'firing',$3,$4,$5,clock_timestamp() FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN projects p ON p.id=r.project_id JOIN runtime_health_alarm_outbox o ON o.assignment_id=a.id AND o.id=$7 LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id=$6 AND a.retired_at IS NULL AND o.delivered_at IS NULL AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND c.deleted_at IS NULL AND c.node_id IS NOT DISTINCT FROM a.node_id AND NOT p.is_deleted AND NOT e.sleeping AND COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE) AND (($1='runtime_probe_failed' AND a.alarm_state='unhealthy' AND o.event_type='fire_probe') OR ($1='runtime_monitoring_lost' AND a.monitoring_lost AND o.event_type='fire_lost')) AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$8 AND term=$9 AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM alarms existing WHERE existing.alarm_type=$1 AND existing.status IN ('firing','acknowledged') AND existing.metadata->>'runtime_health_assignment'=$10) ON CONFLICT DO NOTHING RETURNING id",
-            vec![request.alarm_type.as_str().into(),request.severity.as_str().into(),request.title.clone().into(),request.message.clone().into(),request.metadata.clone().into(),assignment_id.into(),event_id.into(),coordinator.into(),term.into(),assignment_id.to_string().into()])).await?;
+        let row=self.db.query_one(with_notification(
+            "INSERT INTO alarms(project_id,environment_id,deployment_id,container_id,alarm_type,severity,status,title,message,metadata,fired_at) SELECT r.project_id,r.environment_id,r.deployment_id,a.container_record_id,$1,$2,'firing',$3,$4,$5,clock_timestamp() FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN projects p ON p.id=r.project_id JOIN runtime_health_alarm_outbox o ON o.assignment_id=a.id AND o.id=$7 LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id=$6 AND a.retired_at IS NULL AND o.delivered_at IS NULL AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND c.deleted_at IS NULL AND c.node_id IS NOT DISTINCT FROM a.node_id AND NOT p.is_deleted AND NOT e.sleeping AND COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE) AND (($1='runtime_probe_failed' AND a.alarm_state='unhealthy' AND o.event_type='fire_probe') OR ($1='runtime_monitoring_lost' AND a.monitoring_lost AND o.event_type='fire_lost')) AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$8 AND term=$9 AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM alarms existing WHERE existing.alarm_type=$1 AND existing.status IN ('firing','acknowledged') AND existing.metadata->>'runtime_health_assignment'=$10) ON CONFLICT DO NOTHING RETURNING *",
+            vec![request.alarm_type.as_str().into(),request.severity.as_str().into(),request.title.clone().into(),request.message.clone().into(),request.metadata.clone().into(),assignment_id.into(),event_id.into(),coordinator.into(),term.into(),assignment_id.to_string().into()],&Owes::page(&[]),Some(self.linked_account()))).await?;
         let Some(row) = row else {
             return Ok(None);
         };
         let alarm_id: i32 = row.try_get("", "id")?;
         info!(alarm_id,assignment_id=%assignment_id,alarm_type=request.alarm_type.as_str(),"Runtime health alarm fired");
-        self.send_alarm_notification(&request, alarm_id, &[]).await;
-        if let Err(error) = self
-            .job_queue
-            .send(Job::AlarmFired(AlarmFiredJob {
-                alarm_id,
-                project_id: request.project_id,
-                environment_id: request.environment_id,
-                deployment_id: request.deployment_id,
-                alarm_type: request.alarm_type.as_str().into(),
-                severity: request.severity.as_str().into(),
-                title: request.title,
-            }))
-            .await
-        {
-            error!(alarm_id,%error,"Failed to emit runtime AlarmFired event");
-        }
+        self.send_page(&request, alarm_id, &Stored::from_row(&row), &[])
+            .await;
+        self.emit(alarm_id, fired_job(&request, alarm_id)).await;
         Ok(Some(alarm_id))
     }
 
@@ -880,26 +945,14 @@ impl AlarmService {
         ) {
             return Ok(());
         }
-        use sea_orm::FromQueryResult;
-        let rows=alarms::Model::find_by_statement(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+        let rows=self.db.query_all(with_notification(
             "UPDATE alarms SET status='resolved',resolved_at=clock_timestamp() WHERE id IN (SELECT ar.id FROM alarms ar WHERE ar.alarm_type=$1 AND ar.status IN ('firing','acknowledged') AND ar.metadata->>'runtime_health_assignment'=$2 AND NOT EXISTS(SELECT 1 FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN environments e ON e.id=r.environment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id::text=$2 AND a.retired_at IS NULL AND e.current_deployment_id=r.deployment_id AND NOT e.sleeping AND COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE) AND (($1='runtime_probe_failed' AND a.alarm_state='unhealthy') OR ($1='runtime_monitoring_lost' AND a.monitoring_lost))) ORDER BY ar.id LIMIT 100) RETURNING *",
-            vec![alarm_type.as_str().into(),assignment_id.into()])).all(self.db.as_ref()).await?;
-        for alarm in rows {
-            if let Err(error) = self
-                .job_queue
-                .send(Job::AlarmResolved(AlarmResolvedJob {
-                    alarm_id: alarm.id,
-                    project_id: alarm.project_id,
-                    environment_id: alarm.environment_id,
-                    deployment_id: alarm.deployment_id,
-                    alarm_type: alarm.alarm_type.clone(),
-                    title: alarm.title.clone(),
-                }))
-                .await
-            {
-                error!(alarm_id=alarm.id,%error,"Failed to emit runtime AlarmResolved event");
-            }
-            self.send_resolved_notification(&alarm, None).await;
+            vec![alarm_type.as_str().into(),assignment_id.into()],&Owes::recovery(None),Some(self.linked_account()))).await?;
+        for row in rows {
+            let alarm = alarms::Model::from_query_result(&row, "")?;
+            self.emit(alarm.id, resolved_job(&alarm)).await;
+            self.send_resolved_notification(&alarm, &Stored::from_row(&row))
+                .await;
         }
         Ok(())
     }
@@ -911,11 +964,49 @@ impl AlarmService {
         alarm_id: i32,
         project_id: Option<i32>,
     ) -> Result<(), AlarmError> {
+        let owes = Owes::recovery(None);
+        if let Some((alarm, stored)) = self
+            .store_resolution(self.db.as_ref(), alarm_id, project_id, owes)
+            .await?
+        {
+            self.emit(alarm_id, resolved_job(&alarm)).await;
+            self.send_resolved_notification(&alarm, &stored).await;
+        }
+        Ok(())
+    }
+
+    /// [`Self::resolve_alarm`] inside the caller's transaction, as
+    /// [`Self::fire_alarm_in`] fires one. `None` when it was resolved already.
+    pub async fn resolve_alarm_in<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        alarm_id: i32,
+        project_id: Option<i32>,
+    ) -> Result<Option<CommittedChange>, AlarmError> {
+        let owes = Owes::recovery(None).later();
+        Ok(self
+            .store_resolution(db, alarm_id, project_id, owes)
+            .await?
+            .map(|(alarm, _)| CommittedChange {
+                alarm_id,
+                job: resolved_job(&alarm),
+            }))
+    }
+
+    /// Resolve the alarm and store the recovery it `owes`. Returns the alarm
+    /// as it was, `None` when it was resolved already.
+    async fn store_resolution<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        alarm_id: i32,
+        project_id: Option<i32>,
+        owes: Owes<'_>,
+    ) -> Result<Option<(alarms::Model, Stored)>, AlarmError> {
         use sea_orm::sea_query::Expr;
 
         let alarm = alarms::Entity::find_by_id(alarm_id)
             .filter(project_id_filter(project_id))
-            .one(self.db.as_ref())
+            .one(db)
             .await?
             .ok_or(AlarmError::NotFound {
                 alarm_id,
@@ -923,13 +1014,13 @@ impl AlarmService {
             })?;
 
         if alarm.status == AlarmStatus::Resolved.as_str() {
-            return Ok(());
+            return Ok(None);
         }
 
         // Decided by the write: a sweep or another operator may resolve it
         // after the read above, and only one of them announces it.
         let now = Utc::now();
-        let resolved = alarms::Entity::update_many()
+        let mut update = alarms::Entity::update_many()
             .col_expr(
                 alarms::Column::Status,
                 Expr::value(AlarmStatus::Resolved.as_str()),
@@ -938,46 +1029,33 @@ impl AlarmService {
             .col_expr(alarms::Column::UpdatedAt, Expr::value(now))
             .filter(alarms::Column::Id.eq(alarm_id))
             .filter(alarms::Column::Status.ne(AlarmStatus::Resolved.as_str()))
-            .exec_with_returning(self.db.as_ref())
+            .into_query();
+        let update = DatabaseBackend::Postgres.build(update.returning_all());
+        let resolved = db
+            .query_one(with_notification(
+                &update.sql,
+                update.values.map(|values| values.0).unwrap_or_default(),
+                &owes,
+                Some(self.linked_account()),
+            ))
             .await
             .map_err(|e| AlarmError::Database {
                 operation: format!("resolve alarm {}", alarm_id),
                 reason: e.to_string(),
             })?;
-        if resolved.is_empty() {
-            return Ok(());
-        }
+        let Some(row) = resolved else {
+            return Ok(None);
+        };
 
         info!("Alarm resolved: id={}, type={}", alarm_id, alarm.alarm_type);
-
-        // Emit resolved job
-        let job = Job::AlarmResolved(AlarmResolvedJob {
-            alarm_id,
-            project_id: alarm.project_id,
-            environment_id: alarm.environment_id,
-            deployment_id: alarm.deployment_id,
-            alarm_type: alarm.alarm_type.clone(),
-            title: alarm.title.clone(),
-        });
-
-        if let Err(e) = self.job_queue.send(job).await {
-            error!(
-                "Failed to emit AlarmResolved job for alarm {}: {}",
-                alarm_id, e
-            );
-        }
-
-        // Send recovery notification
-        self.send_resolved_notification(&alarm, None).await;
-
-        Ok(())
+        Ok(Some((alarm, Stored::from_row(&row))))
     }
 
     /// Resolve all firing alarms of a given type for a deployment.
     ///
-    /// Uses a single batch `UPDATE … WHERE id IN (…)` inside a transaction
-    /// instead of N individual `resolve_alarm` calls, which avoids both the
-    /// N+1 query problem and the partial-failure risk (some resolved, some not).
+    /// Uses a single batch `UPDATE … WHERE id IN (…)` instead of N individual
+    /// `resolve_alarm` calls, which avoids both the N+1 query problem and the
+    /// partial-failure risk (some resolved, some not).
     ///
     /// Post-update, a single `AlarmResolved` job and resolved notification are
     /// emitted for each alarm to maintain integration compatibility.
@@ -987,9 +1065,7 @@ impl AlarmService {
         deployment_id: i32,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
-        use sea_orm::TransactionTrait;
-
-        // Fetch the IDs and titles of all firing alarms for this type in one query.
+        // Fetch all firing alarms for this type in one query.
         let firing_alarms = alarms::Entity::find()
             .filter(alarms::Column::ProjectId.eq(project_id))
             .filter(alarms::Column::DeploymentId.eq(deployment_id))
@@ -997,91 +1073,7 @@ impl AlarmService {
             .filter(alarms::Column::Status.eq(AlarmStatus::Firing.as_str()))
             .all(self.db.as_ref())
             .await?;
-
-        if firing_alarms.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let ids: Vec<i32> = firing_alarms.iter().map(|a| a.id).collect();
-        let now = Utc::now();
-
-        // Batch-update all matching alarms to resolved in a single transaction.
-        let txn = self.db.begin().await.map_err(|e| AlarmError::Database {
-            operation: format!(
-                "begin transaction for resolve_alarms_by_type type={} deployment={}",
-                alarm_type.as_str(),
-                deployment_id
-            ),
-            reason: e.to_string(),
-        })?;
-
-        // Build IN clause from the IDs we already fetched — no string injection
-        // risk since all values are i32 (not user-controlled strings).
-        let id_list = ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let update_sql = format!(
-            "UPDATE alarms SET status = 'resolved', resolved_at = '{now}' \
-             WHERE id IN ({id_list}) AND status = 'firing'",
-            now = now.to_rfc3339(),
-            id_list = id_list,
-        );
-
-        txn.execute(Statement::from_string(
-            DatabaseBackend::Postgres,
-            update_sql,
-        ))
-        .await
-        .map_err(|e| AlarmError::Database {
-            operation: format!(
-                "batch resolve alarms type={} deployment={}",
-                alarm_type.as_str(),
-                deployment_id
-            ),
-            reason: e.to_string(),
-        })?;
-
-        txn.commit().await.map_err(|e| AlarmError::Database {
-            operation: format!(
-                "commit resolve_alarms_by_type type={} deployment={}",
-                alarm_type.as_str(),
-                deployment_id
-            ),
-            reason: e.to_string(),
-        })?;
-
-        info!(
-            "Resolved {} alarm(s) of type={} for deployment={}",
-            ids.len(),
-            alarm_type.as_str(),
-            deployment_id
-        );
-
-        // Emit resolved jobs and notifications for each alarm (non-fatal on failure).
-        for alarm in &firing_alarms {
-            let job = Job::AlarmResolved(AlarmResolvedJob {
-                alarm_id: alarm.id,
-                project_id: alarm.project_id,
-                environment_id: alarm.environment_id,
-                deployment_id: alarm.deployment_id,
-                alarm_type: alarm.alarm_type.clone(),
-                title: alarm.title.clone(),
-            });
-
-            if let Err(e) = self.job_queue.send(job).await {
-                error!(
-                    "Failed to emit AlarmResolved job for alarm {}: {}",
-                    alarm.id, e
-                );
-            }
-
-            self.send_resolved_notification(alarm, None).await;
-        }
-
-        Ok(ids)
+        self.resolve_firing_alarms(firing_alarms, alarm_type).await
     }
 
     /// Resolve all firing alarms of `alarm_type` matching the given scope.
@@ -1755,7 +1747,7 @@ impl AlarmService {
         let update_sql = format!(
             "UPDATE alarms SET status = 'resolved', resolved_at = '{now}' \
              WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged'){condition_sql} \
-             RETURNING id",
+             RETURNING *",
             now = now.to_rfc3339(),
             id_list = id_list,
         );
@@ -1767,23 +1759,37 @@ impl AlarmService {
             ),
             reason: e.to_string(),
         };
-        let closed = self
-            .db
-            .query_all(Statement::from_sql_and_values(
+        let owes = match recipients {
+            Recipients::RoutedExcept(excluded) => Some(Owes::recovery(Some(excluded))),
+            Recipients::AsItsRaiserSays => Some(Owes::recovery(None)),
+            Recipients::Nobody => None,
+        };
+        let statement = match &owes {
+            Some(owes) => with_notification(
+                &update_sql,
+                condition_values,
+                owes,
+                Some(self.linked_account()),
+            ),
+            None => Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 update_sql,
                 condition_values,
-            ))
+            ),
+        };
+        let closed = self
+            .db
+            .query_all(statement)
             .await
             .map_err(database_error)?
             .iter()
-            .map(|row| row.try_get::<i32>("", "id"))
-            .collect::<Result<std::collections::HashSet<i32>, _>>()
+            .map(|row| Ok((row.try_get::<i32>("", "id")?, Stored::from_row(row))))
+            .collect::<Result<HashMap<i32, Stored>, _>>()
             .map_err(database_error)?;
 
         let resolved: Vec<&alarms::Model> = firing_alarms
             .iter()
-            .filter(|alarm| closed.contains(&alarm.id))
+            .filter(|alarm| closed.contains_key(&alarm.id))
             .collect();
 
         info!(
@@ -1801,43 +1807,18 @@ impl AlarmService {
             Recipients::RoutedExcept(_) | Recipients::Nobody => Vec::new(),
         };
         for (index, alarm) in resolved.iter().enumerate() {
-            let job = Job::AlarmResolved(AlarmResolvedJob {
-                alarm_id: alarm.id,
-                project_id: alarm.project_id,
-                environment_id: alarm.environment_id,
-                deployment_id: alarm.deployment_id,
-                alarm_type: alarm.alarm_type.clone(),
-                title: alarm.title.clone(),
-            });
+            self.emit(alarm.id, resolved_job(alarm)).await;
 
-            if let Err(e) = self.job_queue.send(job).await {
-                error!(
-                    "Failed to emit AlarmResolved job for alarm {}: {}",
-                    alarm.id, e
-                );
-            }
-
-            match recipients {
-                Recipients::RoutedExcept(excluded_provider_kinds) => {
-                    self.send_recovery_notification(
-                        alarm,
-                        None,
-                        &mut scope_names,
-                        excluded_provider_kinds,
-                    )
-                    .await;
-                }
-                Recipients::Nobody => {}
+            let stored = closed.get(&alarm.id).unwrap_or(&Stored::Nothing);
+            let audience = match recipients {
+                Recipients::RoutedExcept(excluded) => RecoveryTo::Except(excluded),
+                Recipients::Nobody => RecoveryTo::Nobody,
                 Recipients::AsItsRaiserSays => {
-                    self.send_recovery_as_decided(
-                        alarm,
-                        None,
-                        &mut scope_names,
-                        decided.get(index).and_then(Option::as_ref),
-                    )
-                    .await;
+                    RecoveryTo::decided(decided.get(index).and_then(Option::as_ref))
                 }
-            }
+            };
+            self.send_recovery(alarm, stored, &mut scope_names, audience)
+                .await;
         }
 
         Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
@@ -2238,7 +2219,11 @@ impl AlarmService {
     /// breach must raise a new alarm even though `silenced_until` is still in
     /// the future. The cooldown window is unaffected: a just-resolved alarm
     /// still absorbs a flapping re-fire for `cooldown`.
-    async fn is_in_cooldown(&self, request: &FireAlarmRequest) -> Result<bool, AlarmError> {
+    async fn is_in_cooldown<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        request: &FireAlarmRequest,
+    ) -> Result<bool, AlarmError> {
         let now = Utc::now();
         let cutoff = now - self.cooldown;
 
@@ -2356,7 +2341,7 @@ impl AlarmService {
             }
         }
 
-        let count = query.count(self.db.as_ref()).await?;
+        let count = query.count(db).await?;
         Ok(count > 0)
     }
 
@@ -2416,150 +2401,102 @@ impl AlarmService {
         metadata
     }
 
-    /// Send notification for a fired alarm (failure is logged, not propagated),
-    /// leaving out the providers of the kinds in `excluded_provider_kinds`.
-    async fn send_alarm_notification(
+    /// Send the page of the alarm `request` fired, `stored` with it, leaving
+    /// out the providers of the kinds in `excluded_provider_kinds`. A failure
+    /// is recorded and tried again, not propagated.
+    async fn send_page(
         &self,
         request: &FireAlarmRequest,
         alarm_id: i32,
+        stored: &Stored,
         excluded_provider_kinds: &[&str],
     ) {
+        if matches!(stored, Stored::Nothing) {
+            return;
+        }
+        let now = Utc::now();
+        let alarm = alarms::Model {
+            id: alarm_id,
+            project_id: request.project_id,
+            environment_id: request.environment_id,
+            deployment_id: request.deployment_id,
+            container_id: request.container_id,
+            service_id: request.service_id,
+            alarm_type: request.alarm_type.as_str().to_string(),
+            severity: request.severity.as_str().to_string(),
+            status: AlarmStatus::Firing.as_str().to_string(),
+            title: request.title.clone(),
+            message: Some(request.message.clone()),
+            metadata: request.metadata.clone(),
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let notification = self.page_notification(&alarm, None).await;
+        self.send_stored(
+            stored,
+            Kind::Fired,
+            &alarm.severity,
+            notification,
+            excluded_provider_kinds,
+        )
+        .await;
+    }
+
+    /// What tells people that `alarm` fired, or, with `detail`, what changed
+    /// about it while it was open.
+    async fn page_notification(
+        &self,
+        alarm: &alarms::Model,
+        detail: Option<&str>,
+    ) -> NotificationData {
         let mut metadata = self
-            .build_notification_metadata(
-                request.project_id,
-                request.service_id,
-                request.environment_id,
-            )
+            .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
             .await;
         // Merge caller-supplied detail (e.g. the OTel metric-alert's metric/value
         // fields and the reserved `_chart_svg` chart) so the channels can render
         // it — the email surfaces the chart, Slack/webhook skip `_`-prefixed keys.
-        if let Some(serde_json::Value::Object(extra)) = &request.metadata {
-            for (k, v) in extra {
-                let s = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                metadata.insert(k.clone(), s);
-            }
-        }
+        merge_metadata(&mut metadata, alarm.metadata.as_ref());
+        let severity = AlarmSeverity::of_rule(&alarm.severity);
+        let message = alarm.message.clone().unwrap_or_default();
 
-        let notification = NotificationData {
+        NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
-            title: request.title.clone(),
-            message: request.message.clone(),
-            notification_type: request.severity.to_notification_type(),
-            priority: request.severity.to_notification_priority(),
-            severity: Some(request.severity.as_str().to_string()),
-            timestamp: Utc::now(),
-            metadata,
-            bypass_throttling: request.severity == AlarmSeverity::Critical,
-            project_id: request.project_id,
-            environment_id: request.environment_id,
-            source: Some(request.alarm_type.notification_source()),
-            extra_sources: Vec::new(),
-        };
-
-        if let Err(e) = self.send_to(notification, excluded_provider_kinds).await {
-            error!(
-                "Failed to send alarm notification for alarm {}: {}",
-                alarm_id, e
-            );
-        }
-    }
-
-    /// Send `notification` to the providers its routes select, without the
-    /// kinds in `excluded_provider_kinds`.
-    async fn send_to(
-        &self,
-        notification: NotificationData,
-        excluded_provider_kinds: &[&str],
-    ) -> Result<(), temps_core::notifications::NotificationError> {
-        if excluded_provider_kinds.is_empty() {
-            return self
-                .notification_service
-                .send_notification(notification)
-                .await;
-        }
-        self.notification_service
-            .send_notification_excluding(notification, excluded_provider_kinds)
-            .await
-    }
-
-    /// Send one ad-hoc digest notification not tied to a single alarm row.
-    ///
-    /// Used to collapse a burst of alarms (e.g. a per-series cardinality spike
-    /// where every series still gets its own alarm via [`Self::fire_alarm_silent`])
-    /// into ONE combined notification. Builds the same project-context metadata as
-    /// [`Self::send_alarm_notification`] (via [`Self::build_notification_metadata`],
-    /// no service/environment scope) and merges caller-supplied `metadata` on top,
-    /// applies the same `Critical`-bypasses-throttling rule, and best-effort sends:
-    /// a failure is logged, never propagated, so it cannot fail the caller.
-    /// Its only sender is the metric alert evaluator, so it is a metric alert.
-    pub async fn send_digest_notification(
-        &self,
-        project_id: i32,
-        environment_id: Option<i32>,
-        severity: AlarmSeverity,
-        title: String,
-        message: String,
-        metadata: Option<serde_json::Value>,
-    ) {
-        let mut notification_metadata = self
-            .build_notification_metadata(Some(project_id), None, None)
-            .await;
-        // Merge caller-supplied detail (e.g. the digest's fired-series list) so the
-        // channels can render it — same mapping as `send_alarm_notification`.
-        if let Some(serde_json::Value::Object(extra)) = &metadata {
-            for (k, v) in extra {
-                let s = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                notification_metadata.insert(k.clone(), s);
-            }
-        }
-
-        let notification = NotificationData {
-            id: uuid::Uuid::new_v4().to_string(),
-            title,
-            message,
+            title: alarm.title.clone(),
+            message: match detail {
+                Some(detail) => format!("{detail}\n{message}"),
+                None => message,
+            },
             notification_type: severity.to_notification_type(),
             priority: severity.to_notification_priority(),
             severity: Some(severity.as_str().to_string()),
-            timestamp: Utc::now(),
-            metadata: notification_metadata,
+            timestamp: alarm.fired_at,
+            metadata,
             bypass_throttling: severity == AlarmSeverity::Critical,
-            project_id: Some(project_id),
-            environment_id,
-            source: Some(NotificationSource::MetricAlert),
+            project_id: alarm.project_id,
+            environment_id: alarm.environment_id,
+            source: AlarmType::parse_alarm_type(&alarm.alarm_type)
+                .map(|alarm_type| alarm_type.notification_source()),
             extra_sources: Vec::new(),
-        };
-
-        if let Err(e) = self
-            .notification_service
-            .send_notification(notification)
-            .await
-        {
-            error!(
-                "Failed to send digest notification for project {}: {}",
-                project_id, e
-            );
         }
     }
 
-    /// Send recovery notification when an alarm resolves (failure is logged, not propagated),
+    /// Send the recovery notification of a resolved alarm, `stored` with its
+    /// resolution (a failure is recorded and tried again, not propagated),
     /// routed at the alarm's own severity, to whoever the alarm's raiser
     /// says ([`RecoveryAudiencePolicy`]): the caller, an operator or a
     /// sweep, does not know the settings the alarm was raised under.
-    /// `detail`, when given, says why it resolved (an automatic recovery).
-    async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
+    async fn send_resolved_notification(&self, alarm: &alarms::Model, stored: &Stored) {
         let decided = self.policy_audiences(&[alarm]).await;
-        self.send_recovery_as_decided(
+        self.send_recovery(
             alarm,
-            detail,
+            stored,
             &mut ScopeNames::default(),
-            decided.first().and_then(Option::as_ref),
+            RecoveryTo::decided(decided.first().and_then(Option::as_ref)),
         )
         .await;
     }
@@ -2574,60 +2511,51 @@ impl AlarmService {
         }
     }
 
-    /// Send `alarm`'s recovery notification to the `audience` its raiser
-    /// decided on, or to every provider the routes select when nobody has a
-    /// say over it (`None`).
-    async fn send_recovery_as_decided(
+    /// Send `alarm`'s recovery notification, `stored` with its resolution, to
+    /// `audience`. `scope_names` keeps the names already looked up for a batch
+    /// of alarms. An alarm stored without telling anybody
+    /// ([`stored_silently`]) resolves as quietly whichever way it is resolved.
+    async fn send_recovery(
         &self,
         alarm: &alarms::Model,
-        detail: Option<&str>,
+        stored: &Stored,
         scope_names: &mut ScopeNames,
-        audience: Option<&RecoveryAudience>,
+        audience: RecoveryTo<'_>,
     ) {
-        match audience {
-            None => {
-                self.send_recovery_notification(alarm, detail, scope_names, &[])
-                    .await;
-            }
-            Some(RecoveryAudience::RoutedExcept(excluded_provider_kinds)) => {
-                self.send_recovery_notification(
-                    alarm,
-                    detail,
-                    scope_names,
-                    excluded_provider_kinds,
-                )
-                .await;
-            }
-            Some(RecoveryAudience::Nobody) => {
-                debug!(
-                    alarm_id = alarm.id,
-                    "The settings the alarm was raised under keep its resolution off the \
-                     notification channels"
-                );
-            }
-        }
-    }
-
-    /// [`Self::send_resolved_notification`] for one alarm of a batch:
-    /// `scope_names` keeps the names already looked up for the batch, and
-    /// the providers of the kinds in `excluded_provider_kinds` are left out.
-    /// Every recovery notification is sent here, so that an alarm stored
-    /// without telling anybody ([`stored_silently`]) resolves as quietly
-    /// whichever way it is resolved.
-    async fn send_recovery_notification(
-        &self,
-        alarm: &alarms::Model,
-        detail: Option<&str>,
-        scope_names: &mut ScopeNames,
-        excluded_provider_kinds: &[&str],
-    ) {
-        if stored_silently(alarm) {
+        if matches!(stored, Stored::Nothing) || stored_silently(alarm) {
             debug!(
                 alarm_id = alarm.id,
-                "Alarm was stored without a notification; its resolution sends none either"
+                "Nobody was told that the alarm fired; its resolution is not announced either"
             );
             return;
         }
+        let RecoveryTo::Except(excluded_provider_kinds) = audience else {
+            debug!(
+                alarm_id = alarm.id,
+                "The settings the alarm was raised under keep its resolution off the \
+                 notification channels"
+            );
+            self.drop_stored(stored, outbox::RECOVERY_KEPT_OFF).await;
+            return;
+        };
+        let notification = self.recovery_notification(alarm, scope_names).await;
+        self.send_stored(
+            stored,
+            Kind::Resolved,
+            &alarm.severity,
+            notification,
+            excluded_provider_kinds,
+        )
+        .await;
+    }
+
+    /// What tells people that `alarm` was resolved, and why when it says so
+    /// (an automatic recovery).
+    async fn recovery_notification(
+        &self,
+        alarm: &alarms::Model,
+        scope_names: &mut ScopeNames,
+    ) -> NotificationData {
         let scope = (alarm.project_id, alarm.service_id, alarm.environment_id);
         let mut metadata = match scope_names.0.get(&scope) {
             Some(names) => names.clone(),
@@ -2650,10 +2578,10 @@ impl AlarmService {
             metadata.insert(CRON_MONITOR_ID_KEY.to_string(), monitor.to_string());
         }
 
-        let reason = detail
+        let reason = auto_resolve::resolution_detail(alarm)
             .map(|detail| format!("{detail}\n"))
             .unwrap_or_default();
-        let notification = NotificationData {
+        NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
             title: format!("Resolved: {}", alarm.title),
             message: format!(
@@ -2663,7 +2591,7 @@ impl AlarmService {
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
             severity: recovery_severity(alarm),
-            timestamp: Utc::now(),
+            timestamp: alarm.resolved_at.unwrap_or_else(Utc::now),
             metadata,
             bypass_throttling: false,
             project_id: alarm.project_id,
@@ -2671,13 +2599,42 @@ impl AlarmService {
             source: AlarmType::parse_alarm_type(&alarm.alarm_type)
                 .map(|alarm_type| alarm_type.notification_source()),
             extra_sources: Vec::new(),
-        };
+        }
+    }
+}
 
-        if let Err(e) = self.send_to(notification, excluded_provider_kinds).await {
-            error!(
-                "Failed to send resolved notification for alarm {}: {}",
-                alarm.id, e
-            );
+fn fired_job(request: &FireAlarmRequest, alarm_id: i32) -> Job {
+    Job::AlarmFired(AlarmFiredJob {
+        alarm_id,
+        project_id: request.project_id,
+        environment_id: request.environment_id,
+        deployment_id: request.deployment_id,
+        alarm_type: request.alarm_type.as_str().to_string(),
+        severity: request.severity.as_str().to_string(),
+        title: request.title.clone(),
+    })
+}
+
+fn resolved_job(alarm: &alarms::Model) -> Job {
+    Job::AlarmResolved(AlarmResolvedJob {
+        alarm_id: alarm.id,
+        project_id: alarm.project_id,
+        environment_id: alarm.environment_id,
+        deployment_id: alarm.deployment_id,
+        alarm_type: alarm.alarm_type.clone(),
+        title: alarm.title.clone(),
+    })
+}
+
+/// Add the fields of `extra`, a JSON object, to a notification's `metadata`.
+fn merge_metadata(metadata: &mut HashMap<String, String>, extra: Option<&serde_json::Value>) {
+    if let Some(serde_json::Value::Object(extra)) = extra {
+        for (k, v) in extra {
+            let s = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            metadata.insert(k.clone(), s);
         }
     }
 }
@@ -2711,6 +2668,27 @@ enum Recipients<'a> {
     /// [`RecoveryAudiencePolicy`] names for the alarm, and the providers the
     /// routes select for an alarm nobody has a say over.
     AsItsRaiserSays,
+}
+
+/// Who one recovery notification goes to.
+#[derive(Debug, Clone, Copy)]
+enum RecoveryTo<'a> {
+    /// Whoever received the alarm's page, or the routes select, without the
+    /// provider kinds named.
+    Except(&'a [&'a str]),
+    Nobody,
+}
+
+impl<'a> RecoveryTo<'a> {
+    /// The `audience` the alarm's raiser decided on, or every provider the
+    /// routes select when nobody has a say over it (`None`).
+    fn decided(audience: Option<&'a RecoveryAudience>) -> Self {
+        match audience {
+            None => Self::Except(&[]),
+            Some(RecoveryAudience::RoutedExcept(excluded)) => Self::Except(excluded),
+            Some(RecoveryAudience::Nobody) => Self::Nobody,
+        }
+    }
 }
 
 /// Who is told that an alarm resolved.
@@ -3509,17 +3487,18 @@ mod tests {
         );
 
         service
-            .send_digest_notification(
-                4,
-                Some(40),
-                AlarmSeverity::Warning,
-                "12 series of http.latency breached".to_string(),
-                "endpoint=/checkout (500)\nand 2 more".to_string(),
-                Some(serde_json::json!({
+            .send_digest_notification(AlarmDigest {
+                project_id: 4,
+                environment_id: Some(40),
+                severity: AlarmSeverity::Warning,
+                title: "12 series of http.latency breached".to_string(),
+                message: "endpoint=/checkout (500)\nand 2 more".to_string(),
+                metadata: Some(serde_json::json!({
                     "rule_id": 9,
                     "source": "otel_metric_alert_digest",
                 })),
-            )
+                alarm_ids: Vec::new(),
+            })
             .await;
 
         // Exactly one notification; no AlarmFired job (a digest isn't one alarm).
@@ -3942,14 +3921,12 @@ mod tests {
 
         // Mock:
         // 1. SELECT to find firing alarms of type outage
-        // 2. batch UPDATE exec (inside transaction begin/commit)
+        // 2. batch UPDATE returning the ones it closed
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![alarm1.clone(), alarm2.clone()]])
-            // batch UPDATE inside transaction
-            .append_exec_results(vec![MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 2,
-            }])
+            .append_query_results([
+                vec![alarm1.clone(), alarm2.clone()],
+                vec![alarm1.clone(), alarm2.clone()],
+            ])
             .into_connection();
 
         let notification_service = Arc::new(TrackingNotificationService::new());
@@ -5592,7 +5569,7 @@ mod tests {
             Arc::new(TrackingJobQueue::new()),
         );
         assert!(!service
-            .is_in_cooldown(&node_offline_request(7))
+            .is_in_cooldown(service.db.as_ref(), &node_offline_request(7))
             .await
             .unwrap());
         drop(service);
@@ -5627,7 +5604,10 @@ mod tests {
         request.environment_id = Some(9);
         request.deployment_id = Some(61);
         request.metadata = Some(serde_json::json!({"failed_node_id": 8}));
-        assert!(!service.is_in_cooldown(&request).await.unwrap());
+        assert!(!service
+            .is_in_cooldown(service.db.as_ref(), &request)
+            .await
+            .unwrap());
         drop(service);
 
         let log = Arc::try_unwrap(db)
@@ -5670,7 +5650,10 @@ mod tests {
         );
         let mut request = node_offline_request(4);
         request.alarm_type = AlarmType::DnsResolverDown;
-        assert!(!service.is_in_cooldown(&request).await.unwrap());
+        assert!(!service
+            .is_in_cooldown(service.db.as_ref(), &request)
+            .await
+            .unwrap());
         drop(service);
 
         let log = Arc::try_unwrap(db)
@@ -6081,9 +6064,16 @@ mod tests {
         (statements, notifications.send_count(), jobs.send_count())
     }
 
-    /// The condition of the one statement that starts with `verb`.
+    /// The condition of the one statement that starts with `verb`, or whose
+    /// change to the alarm does when it stores a notification with it.
     fn condition_of(statements: &[sea_orm::Statement], verb: &str) -> String {
-        let mut found = statements.iter().filter(|s| s.sql.starts_with(verb));
+        let change = |s: &&sea_orm::Statement| {
+            let sql = s.sql.as_str();
+            sql.strip_prefix("WITH changed AS (")
+                .unwrap_or(sql)
+                .starts_with(verb)
+        };
+        let mut found = statements.iter().filter(change);
         let statement = found.next().expect("a statement").to_string();
         assert!(found.next().is_none(), "one {verb}: {statements:?}");
         let condition = statement.find(" WHERE ").expect("a condition");
@@ -6278,7 +6268,10 @@ mod tests {
             message: "m".to_string(),
             metadata: Some(serde_json::json!({"rule_id": 42, "source": "otel_metric_alert"})),
         };
-        assert!(!service.is_in_cooldown(&request).await.unwrap());
+        assert!(!service
+            .is_in_cooldown(service.db.as_ref(), &request)
+            .await
+            .unwrap());
         drop(service);
 
         let log = Arc::try_unwrap(db)

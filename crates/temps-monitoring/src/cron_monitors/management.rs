@@ -303,9 +303,10 @@ impl CronMonitorService {
         if enabled && config.is_none() {
             return Err(CronMonitorError::Invalid { reason: "configure a schedule before resuming".into() });
         }
-        // Severity applies from the next failure, so changing it alone keeps
-        // the monitor's health: resetting a failing monitor would resolve its
-        // open alarm while the job still fails.
+        // Changing the severity alone keeps the monitor's health: resetting a
+        // failing monitor would resolve its open alarm while the job still
+        // fails. A higher one raises that alarm, a lower one applies from the
+        // next failure.
         let encode = |config: Option<&MonitorConfig>| {
             config.map_or(Ok(serde_json::Value::Null), MonitorConfig::stored_json)
         };
@@ -321,6 +322,11 @@ impl CronMonitorService {
             monitor.next_expected_at
         };
         tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,alarm_severity=$7,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,pending_alarm_severity=CASE WHEN $6 THEN NULL ELSE pending_alarm_severity END,alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into(),config.as_ref().map(|config| config.severity.as_str()).into()])).await?;
+        if let (false, true, Some(alarm), Some(config)) = (reset, enabled, monitor.alarm_id, &config) {
+            if config.severity > monitor.configured_severity() {
+                Self::raise_open_alarm(&tx, project, alarm, config.severity).await?;
+            }
+        }
         if reset {
             if let Some(config) = &config {
                 tx.execute(sql("UPDATE cron_monitor_runs SET deadline_at=CASE WHEN $3 THEN $4 ELSE started_at END + $2::int * INTERVAL '1 minute' WHERE monitor_id=$1 AND status='in_progress'",vec![id.into(),(config.max_runtime as i32).into(),(!old_enabled && enabled).into(),now.into()])).await?;
@@ -344,8 +350,9 @@ impl CronMonitorService {
         async {
             let tx = self.management_lock(project).await?;
             let monitor = Self::locked_monitor(&tx, project, id).await?;
+            let mut change = None;
             if let Some(alarm) = monitor.alarm_id {
-                alarms.resolve_alarm(alarm, Some(project)).await?;
+                change = alarms.resolve_alarm_in(&tx, alarm, Some(project)).await?;
             }
             tx.execute(sql(
                 "DELETE FROM cron_monitors WHERE id=$1",
@@ -353,6 +360,9 @@ impl CronMonitorService {
             ))
             .await?;
             tx.commit().await?;
+            alarms
+                .announce_committed(change.into_iter().collect())
+                .await;
             Ok(())
         }
         .await
@@ -427,7 +437,7 @@ mod tests {
     /// Changing only the severity of a failing monitor keeps its health, so
     /// its open alarm is not resolved while the job still fails, and queues
     /// no sweep. Any other change resets it. (On a real database:
-    /// `a_managed_severity_change_leaves_the_open_alarm_alone`.)
+    /// `a_severity_raised_by_an_edit_pages_the_open_alarm_again`.)
     #[tokio::test]
     async fn an_edit_resets_a_monitor_unless_only_its_severity_changed() {
         for (edit, reset) in [

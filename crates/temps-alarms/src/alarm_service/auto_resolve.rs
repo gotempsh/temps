@@ -21,16 +21,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
-use sea_orm::{DatabaseBackend, FromQueryResult, Statement, Value};
-use temps_core::jobs::AlarmResolvedJob;
+use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, FromQueryResult, Statement, Value};
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationSource, NotificationType,
 };
-use temps_core::Job;
 use temps_entities::alarms;
-use tracing::{error, info};
+use tracing::info;
 
-use super::{AlarmError, AlarmService, AlarmType};
+use super::outbox::{with_notification, Kind, Owes, Stored};
+use super::{resolved_job, AlarmError, AlarmService, AlarmType, ScopeNames};
 
 /// Alarms about a container's lifecycle: they clear once it has run without
 /// restarting or exiting for the monitor's stability window.
@@ -175,14 +174,7 @@ impl AlarmService {
         let mut values: Vec<Value> = vec![CONDITION_CLEARED.into(), container_id.into()];
         values.extend(condition_values);
 
-        let mut resolved = alarms::Model::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            sql,
-            values,
-        ))
-        .all(self.db.as_ref())
-        .await
-        .map_err(|e| AlarmError::Database {
+        let database_error = |e: DbErr| AlarmError::Database {
             operation: format!(
                 "resolve cleared alarms {:?} of container {container_id}",
                 cleared
@@ -192,11 +184,33 @@ impl AlarmService {
                     .collect::<Vec<_>>()
             ),
             reason: e.to_string(),
-        })?;
-        if resolved.is_empty() {
+        };
+        let owes = Owes::recovery(Some(&[])).together();
+        let mut recovered = self
+            .db
+            .query_all(with_notification(
+                &sql,
+                values,
+                &owes,
+                Some(self.linked_account()),
+            ))
+            .await
+            .map_err(database_error)?
+            .iter()
+            .map(|row| {
+                Ok((
+                    alarms::Model::from_query_result(row, "")?,
+                    Stored::from_row(row),
+                ))
+            })
+            .collect::<Result<Vec<_>, DbErr>>()
+            .map_err(database_error)?;
+        if recovered.is_empty() {
             return Ok(Vec::new());
         }
-        resolved.sort_by_key(|alarm| alarm.id);
+        recovered.sort_by_key(|(alarm, _)| alarm.id);
+        let resolved: Vec<alarms::Model> =
+            recovered.iter().map(|(alarm, _)| alarm.clone()).collect();
 
         info!(
             container_id,
@@ -204,8 +218,7 @@ impl AlarmService {
             "Resolved container alarms whose condition cleared"
         );
         self.emit_resolved_jobs(&resolved).await;
-        self.send_container_recovery_notification(container_id, &resolved)
-            .await;
+        self.send_container_recovery_notification(&recovered).await;
         Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
     }
 
@@ -340,20 +353,7 @@ impl AlarmService {
     /// fails the caller, whose write has already committed.
     async fn emit_resolved_jobs(&self, resolved: &[alarms::Model]) {
         for alarm in resolved {
-            let job = Job::AlarmResolved(AlarmResolvedJob {
-                alarm_id: alarm.id,
-                project_id: alarm.project_id,
-                environment_id: alarm.environment_id,
-                deployment_id: alarm.deployment_id,
-                alarm_type: alarm.alarm_type.clone(),
-                title: alarm.title.clone(),
-            });
-            if let Err(e) = self.job_queue.send(job).await {
-                error!(
-                    alarm_id = alarm.id,
-                    "Failed to emit AlarmResolved job for auto-resolved alarm: {e}"
-                );
-            }
+            self.emit(alarm.id, resolved_job(alarm)).await;
         }
     }
 
@@ -362,18 +362,31 @@ impl AlarmService {
     /// carries the notification source of every alarm it reports, so a
     /// destination that forwards any of them receives it, and one that
     /// forwards several receives it once.
-    async fn send_container_recovery_notification(
-        &self,
-        container_id: i32,
-        resolved: &[alarms::Model],
-    ) {
-        let mut by_severity: BTreeMap<&str, Vec<&alarms::Model>> = BTreeMap::new();
-        for alarm in resolved {
-            by_severity.entry(&alarm.severity).or_default().push(alarm);
+    async fn send_container_recovery_notification(&self, recovered: &[(alarms::Model, Stored)]) {
+        let mut by_severity: BTreeMap<&str, Vec<&(alarms::Model, Stored)>> = BTreeMap::new();
+        for alarm in recovered {
+            // One whose page reached nobody is not announced.
+            if !matches!(alarm.1, Stored::Nothing) {
+                by_severity
+                    .entry(&alarm.0.severity)
+                    .or_default()
+                    .push(alarm);
+            }
         }
         let mixed = by_severity.len() > 1;
-        for alarms in by_severity.values() {
-            self.send_recovery_of_one_severity(container_id, alarms, mixed)
+        for recovered in by_severity.values() {
+            let [(first, stored), others @ ..] = recovered.as_slice() else {
+                continue;
+            };
+            let notification = if others.is_empty() {
+                self.recovery_notification(first, &mut ScopeNames::default())
+                    .await
+            } else {
+                let alarms: Vec<&alarms::Model> =
+                    recovered.iter().map(|(alarm, _)| alarm).collect();
+                self.recovery_of_several(first, &alarms, mixed).await
+            };
+            self.send_stored(stored, Kind::Resolved, &first.severity, notification, &[])
                 .await;
         }
     }
@@ -383,25 +396,17 @@ impl AlarmService {
     /// recover on their own, the title says the severity, so the messages
     /// can be told apart. Each is throttled separately, since the throttle
     /// key includes the severity a notification is routed at.
-    async fn send_recovery_of_one_severity(
+    pub(super) async fn recovery_of_several(
         &self,
-        container_id: i32,
+        first: &alarms::Model,
         resolved: &[&alarms::Model],
         mixed: bool,
-    ) {
-        let [first, ..] = resolved else {
-            return;
-        };
+    ) -> NotificationData {
         let mut details: Vec<&str> = Vec::new();
         for detail in resolved.iter().copied().filter_map(resolution_detail) {
             if !details.contains(&detail) {
                 details.push(detail);
             }
-        }
-        if resolved.len() == 1 {
-            self.send_resolved_notification(first, details.first().copied())
-                .await;
-            return;
         }
         let container_name = first
             .metadata
@@ -409,7 +414,10 @@ impl AlarmService {
             .and_then(|metadata| metadata.get("container_name"))
             .and_then(|name| name.as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("container {container_id}"));
+            .unwrap_or_else(|| match first.container_id {
+                Some(container_id) => format!("container {container_id}"),
+                None => "a removed container".to_string(),
+            });
         let mut by_type: HashMap<&str, usize> = HashMap::new();
         for alarm in resolved {
             *by_type.entry(alarm.alarm_type.as_str()).or_default() += 1;
@@ -427,7 +435,7 @@ impl AlarmService {
         metadata.insert("container".to_string(), container_name.clone());
         let sources = recovery_sources(resolved);
 
-        let notification = NotificationData {
+        NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
             title: format!(
                 "Resolved: {}{} alarms for container '{container_name}'",
@@ -442,23 +450,13 @@ impl AlarmService {
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
             severity: super::recovery_severity(first),
-            timestamp: Utc::now(),
+            timestamp: first.resolved_at.unwrap_or_else(Utc::now),
             metadata,
             bypass_throttling: false,
             project_id: first.project_id,
             environment_id: first.environment_id,
             source: sources.first().copied(),
             extra_sources: sources.iter().skip(1).copied().collect(),
-        };
-        if let Err(e) = self
-            .notification_service
-            .send_notification(notification)
-            .await
-        {
-            error!(
-                container_id,
-                "Failed to send recovery notification for container alarms: {e}"
-            );
         }
     }
 }
@@ -477,7 +475,7 @@ fn recovery_sources(resolved: &[&alarms::Model]) -> Vec<NotificationSource> {
 }
 
 /// The `metadata.resolution_detail` an automatic resolve recorded.
-fn resolution_detail(alarm: &alarms::Model) -> Option<&str> {
+pub(super) fn resolution_detail(alarm: &alarms::Model) -> Option<&str> {
     alarm.metadata.as_ref()?.get("resolution_detail")?.as_str()
 }
 
@@ -660,9 +658,12 @@ mod tests {
                 notifications.clone(),
                 std::sync::Arc::new(RecordingJobs::default()),
             );
-            let resolved: Vec<_> = (0..).zip(severities).map(|(id, s)| alarm(id, s)).collect();
+            let recovered: Vec<_> = (0..)
+                .zip(severities)
+                .map(|(id, severity)| (alarm(id, severity), Stored::Unknown))
+                .collect();
             service
-                .send_container_recovery_notification(7, &resolved)
+                .send_container_recovery_notification(&recovered)
                 .await;
             let sent = notifications.sent();
             let sent: Vec<_> = sent

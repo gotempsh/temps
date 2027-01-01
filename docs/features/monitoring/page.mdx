@@ -203,7 +203,7 @@ Creating a monitor in Temps starts schedule evaluation even before its first che
 
 Open a monitor to see health, next expected start, runtime limit, monitoring policy and paginated run history. Runs report `ok`, `error`, `missed` or `timeout`. Pause monitoring to suspend schedule evaluation and alarms while continuing to retain incoming check-ins. Resume to establish fresh deadlines. Delete removes the monitor and its retained runs; its linked native alarm is resolved.
 
-The deadline worker checks every 15 seconds while the Temps server is running. It marks overdue starts as missed and overdue active runs as timed out. Consecutive failure/recovery thresholds control health and the linked Temps alarm. After downtime, overdue starts are coalesced rather than creating one row per missed schedule occurrence. A completed terminal run is immutable: a late success does not rewrite a timeout or missed result.
+The deadline worker checks every 15 seconds while the Temps server is running. It marks overdue starts as missed and overdue active runs as timed out. Consecutive failure/recovery thresholds control health and the linked Temps alarm. After downtime, overdue starts are coalesced rather than creating one row per missed schedule occurrence. A completed terminal run is immutable: a late success does not rewrite a timeout or missed result. Raising a monitor's alarm severity also raises the alarm it has open and notifies about it again; a lower severity applies from the next failure.
 
 Limits are 100 monitors per project and up to 10,000 runs per monitor, retained for 30 days. Monitoring observes your existing scheduler; it does not launch jobs. Notification delivery requires a configured provider. The monitor page shows the missing configuration and links to delivery settings; **View native alarms** remains available without external delivery.
 
@@ -411,6 +411,19 @@ To confirm delivery:
 - On the routes list or a route's edit page, use **Test route**. It sends a sample notification at the route's lowest severity to each provider on the route and reports, for each one, whether it was sent, failed, or skipped because the provider is disabled.
 
 Monitoring → **Delivery preferences** holds instance-wide preferences (minimum severity, batching, the weekly digest). It does not configure destinations. Slack messages are sent by a Slack provider, so there is no webhook URL to enter there.
+
+### When a notification cannot be delivered
+
+Temps saves the notification of an alarm together with the alarm, before sending it, so a restart does not lose it. If no destination accepts it, Temps sends it again after 30 seconds, then waits longer each time, up to 6 hours. It stops as soon as one destination accepts it, after 10 attempts, or after 24 hours.
+
+The alarm shows what happened under its status in **Monitoring & Alerts → Alarms**, and `temps alarms list` prints the same:
+
+- **Retrying**: no destination accepted it yet. Hover it for the reason and the time of the next attempt.
+- **Notification not delivered**: every attempt failed, so nobody was told. Check the provider, then use **Test route**.
+- **No destination to notify**: no enabled route sends this alarm to an enabled provider.
+- **Not repeated**: a similar notification was sent a short time before.
+
+An alarm that is resolved or silenced before its notification was delivered is not announced any more. One notification about several alarms names only those still open when it is sent again. A recovery is announced to the destinations that were told about the alarm and still receive notifications of its project, and not at all when the same alarm is open again. An alarm is sent only to the Temps Cloud account that was linked when it fired. If a destination accepts a notification but its answer never arrives, for example because the connection times out, Temps cannot know that it was accepted, and sends it again.
 
 ### Security notifications {{ anchor: true, id: 'security-notifications' }}
 

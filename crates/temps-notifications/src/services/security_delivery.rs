@@ -146,6 +146,7 @@ impl NotificationService {
             .filter(|cloud| cloud.notifications_enabled())
             .map(|cloud| TempsCloudProvider {
                 cloud: cloud.clone(),
+                only_account: None,
             })
     }
 

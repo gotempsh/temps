@@ -1655,6 +1655,28 @@ impl CloudLink {
         client.send_notification_once(&token, request).await
     }
 
+    /// [`Self::send_notification`] while the instance is linked to `tenant`.
+    /// Linked to another account since, it is [`CloudError::LinkReplaced`].
+    /// The account and the credential are read together, so the request
+    /// cannot go out with the credential of a link made in between.
+    pub async fn send_notification_to(
+        &self,
+        tenant: Uuid,
+        request: &ManagedNotificationRequest,
+    ) -> Result<ManagedNotificationAccepted, CloudError> {
+        let (client, token) = self.notification_client()?;
+        let linked = {
+            let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+            state.as_ref().is_some_and(|state| {
+                state.tenant_id == Some(tenant) && state.token.as_deref() == Some(token.as_str())
+            })
+        };
+        if !linked {
+            return Err(CloudError::LinkReplaced);
+        }
+        client.send_notification(&token, request).await
+    }
+
     /// The client and credential notifications are sent with, while they are
     /// switched on and the instance is linked.
     fn notification_client(&self) -> Result<(CloudClient, String), CloudError> {
@@ -3397,5 +3419,17 @@ mod first_link_enrollment_tests {
             .await
             .expect("one prepared for the new link is sent");
         assert_eq!(stub.notified.load(Ordering::SeqCst), 2);
+
+        // Prepared now, about something of the first account's.
+        let refused = link
+            .send_notification_to(tenant_for("FIRST-ACCOUNT"), &prepare(&link))
+            .await
+            .expect_err("the second account is linked");
+        assert!(matches!(refused, CloudError::LinkReplaced), "{refused}");
+        assert_eq!(stub.notified.load(Ordering::SeqCst), 2);
+        link.send_notification_to(tenant_for("SECOND-ACCOUNT"), &prepare(&link))
+            .await
+            .expect("the linked account takes its own");
+        assert_eq!(stub.notified.load(Ordering::SeqCst), 3);
     }
 }
