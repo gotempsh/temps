@@ -157,6 +157,25 @@ pub trait ProjectAccessChecker: Send + Sync {
         Ok(None)
     }
 
+    /// [`Self::effective_project_permissions`] as the permissions are stored
+    /// now, never an answer remembered from an earlier call.
+    ///
+    /// A cached answer can outlive a change made by another process. That is
+    /// fine for requests, which are many and repeat, but not for a one-off
+    /// decision on behalf of somebody who is not the caller, such as running a
+    /// change they asked for earlier: asking for it is what filled the cache.
+    ///
+    /// Implementations that cache must override this. The default is for
+    /// those that do not.
+    async fn current_project_permissions(
+        &self,
+        user_id: i32,
+        project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        self.effective_project_permissions(user_id, project_id)
+            .await
+    }
+
     /// Batch form of [`Self::effective_project_permissions`] for callers
     /// authorizing one action across many projects.
     ///

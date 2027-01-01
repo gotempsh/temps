@@ -27,7 +27,20 @@ use crate::handlers::deployments::tests::{
 pub(super) const CONTAINER_ID: &str = "replica-1";
 const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worker-1"}"#;
 
-struct Membership(Arc<std::sync::atomic::AtomicBool>);
+/// A caller's place in the project, as the team checker answers it.
+struct Membership {
+    member: Arc<std::sync::atomic::AtomicBool>,
+    role: ProjectRole,
+    remembered: RememberedRole,
+}
+
+/// The role this server still answers from its cache, when another server
+/// changed what is stored since.
+pub(super) type RememberedRole = Arc<std::sync::Mutex<Option<temps_entities::TeamRole>>>;
+
+/// What a member may do. `None` is a project nobody shared with a team: no role
+/// narrows what they do. `Some(Err(()))` is a lookup that fails.
+pub(super) type ProjectRole = Arc<std::sync::Mutex<Option<Result<temps_entities::TeamRole, ()>>>>;
 
 #[async_trait::async_trait]
 impl temps_core::ProjectAccessChecker for Membership {
@@ -36,8 +49,44 @@ impl temps_core::ProjectAccessChecker for Membership {
         _user_id: i32,
         _project_id: i32,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        let remembered = self.remembered.lock().expect("remembered").is_some();
+        Ok(remembered || self.member.load(std::sync::atomic::Ordering::SeqCst))
     }
+
+    async fn effective_project_permissions(
+        &self,
+        user_id: i32,
+        project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        let remembered = *self.remembered.lock().expect("remembered");
+        match remembered {
+            Some(role) => Ok(Some(permissions_of(role))),
+            None => self.current_project_permissions(user_id, project_id).await,
+        }
+    }
+
+    async fn current_project_permissions(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        // Outside the project they have a role without permissions, not none.
+        if !self.member.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Some(Vec::new()));
+        }
+        match *self.role.lock().expect("role") {
+            None => Ok(None),
+            Some(Err(())) => Err("the role could not be read".into()),
+            Some(Ok(role)) => Ok(Some(permissions_of(role))),
+        }
+    }
+}
+
+fn permissions_of(role: temps_entities::TeamRole) -> Vec<String> {
+    temps_teams::fixed_role_permissions(role)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// A control plane with one container placed on a worker whose agent is at
@@ -55,6 +104,9 @@ pub(super) struct ControlPlane {
     pub(super) caller: Arc<std::sync::Mutex<temps_auth::AuthContext>>,
     /// Whether everyone but instance admins may enter the project.
     pub(super) member: Arc<std::sync::atomic::AtomicBool>,
+    /// The role everyone but instance admins has on the project.
+    pub(super) role: ProjectRole,
+    pub(super) remembered: RememberedRole,
     _database: temps_test_utils::TestDatabase,
 }
 
@@ -197,7 +249,13 @@ impl ControlPlane {
         )
         .expect("nothing else holds the state yet");
         let member = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        state.project_access_checker = Some(Arc::new(Membership(member.clone())));
+        let role = ProjectRole::default();
+        let remembered = RememberedRole::default();
+        state.project_access_checker = Some(Arc::new(Membership {
+            member: member.clone(),
+            role: role.clone(),
+            remembered: remembered.clone(),
+        }));
         let state = Arc::new(state);
         let caller = Arc::new(std::sync::Mutex::new(create_test_auth_context()));
         let next_caller = caller.clone();
@@ -246,8 +304,14 @@ impl ControlPlane {
             node_id: node.id,
             caller,
             member,
+            role,
+            remembered,
             _database: database,
         })
+    }
+
+    pub(super) fn set_role(&self, role: Option<Result<temps_entities::TeamRole, ()>>) {
+        *self.role.lock().expect("role") = role;
     }
 
     /// Run a command through the exec route and read the answer.
@@ -535,6 +599,45 @@ async fn nothing_reaches_the_worker_before_this_server_s_own_checks_pass() {
             0,
             "the worker was contacted: {body}"
         );
+    }
+}
+
+/// A viewer or deployer whose key may open terminals is refused on both routes
+/// before the worker matters; an admin or owner gets as far as the worker.
+#[tokio::test]
+async fn commands_and_terminals_follow_the_project_role() {
+    use temps_entities::TeamRole;
+
+    let (worker, taken) = refusing_worker("403 Forbidden", Some(WORKER_DENIES_EXEC)).await;
+    let Some(control_plane) =
+        ControlPlane::start(worker, LocalHostPolicy::unrestricted(), true).await
+    else {
+        return;
+    };
+    *control_plane.caller.lock().expect("caller") =
+        super::availability_tests::key_with(vec![temps_auth::Permission::ContainersExec]);
+
+    for (role, enters) in [
+        (TeamRole::Viewer, false),
+        (TeamRole::Deployer, false),
+        (TeamRole::Admin, true),
+        (TeamRole::Owner, true),
+    ] {
+        control_plane.set_role(Some(Ok(role)));
+        for route in ["exec", "terminal"] {
+            let (status, body) = match route {
+                "exec" => control_plane.exec().await,
+                _ => control_plane.refused_terminal().await,
+            };
+            let reached = taken.swap(0, std::sync::atomic::Ordering::SeqCst) > 0;
+            let refused_for_role = status == 403 && body["title"] == "Project Permission Denied";
+            assert_eq!(refused_for_role, !enters, "{role:?} {route}: {body}");
+            // A command is not sent to this worker, whose address is plain
+            // http, but the answer then is about the worker.
+            let about_the_worker = body.to_string().contains("worker");
+            assert_eq!(about_the_worker, enters, "{role:?} {route}: {body}");
+            assert_eq!(reached, enters && route == "terminal", "{role:?} {route}");
+        }
     }
 }
 
