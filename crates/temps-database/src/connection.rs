@@ -14,6 +14,10 @@ use temps_core::{ServiceError, ServiceResult};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+mod liveness;
+
+use liveness::LinkWatch;
+
 pub type DbConnection = DatabaseConnection;
 
 /// Statements slower than this are reported at WARN (`sqlx::query` target).
@@ -422,25 +426,70 @@ fn pooled_connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::
 
 /// The server pool's options.
 ///
-/// A connection's I/O buffers grow to the largest statement it has sent and
-/// the largest result it has read, and sqlx keeps them that size for as long
-/// as the connection lives. Batch writers send megabytes at a time and the
-/// pool hands its connections out in turn, so every one of them ended up
-/// holding buffers for the largest batch. Giving the excess back on release
+/// **Liveness.** sqlx's ping on every hand-out is replaced by
+/// [`liveness::check_before_acquire`]: a connection is handed out unchecked
+/// only when it was used within [`liveness::IDLE_CHECK_THRESHOLD`] and `watch`
+/// shows that the link has not dropped, no statement has failed since and the
+/// database is still answering; any other is pinged first, and one that does
+/// not answer is closed and replaced within the same acquire.
+///
+/// **Buffers.** A connection's I/O buffers grow to the largest statement it
+/// has sent and the largest result it has read, and sqlx keeps them that size
+/// for as long as the connection lives. Batch writers send megabytes at a time
+/// and the pool hands its connections out in turn, so every one of them ended
+/// up holding buffers for the largest batch. Giving the excess back on release
 /// leaves an idle connection with 8 KiB each way.
-fn pool_options(settings: &PoolSettings) -> PgPoolOptions {
+fn pool_options(settings: &PoolSettings, watch: Arc<LinkWatch>) -> PgPoolOptions {
+    pool_options_checking_idle_after(settings, watch, liveness::IDLE_CHECK_THRESHOLD)
+}
+
+/// [`pool_options`] with the idle threshold as a parameter: tests use a long
+/// one to show a warm connection is not checked, and a short one to reach the
+/// checked path without waiting.
+fn pool_options_checking_idle_after(
+    settings: &PoolSettings,
+    watch: Arc<LinkWatch>,
+    idle_check_threshold: Duration,
+) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(settings.max_connections)
         .min_connections(settings.min_connections)
         .acquire_timeout(Duration::from_secs(settings.acquire_timeout_secs))
         .idle_timeout(Duration::from_secs(settings.idle_timeout_secs))
         .max_lifetime(MAX_CONNECTION_LIFETIME)
+        // The hook below decides which hand-outs are pinged.
+        .test_before_acquire(false)
+        .before_acquire(move |connection, metadata| {
+            liveness::check_before_acquire(
+                watch.clone(),
+                idle_check_threshold,
+                connection,
+                metadata,
+            )
+        })
         .after_release(|connection, _metadata| {
             Box::pin(async move {
                 connection.shrink_buffers();
                 Ok(true)
             })
         })
+}
+
+/// The pool as the connection services use, reporting to `watch` how each
+/// statement the ORM runs ended. One that fails is the first sign that pooled
+/// connections are dying, which can come before the sentinel's own connection
+/// goes; one that returns shows the link answered a moment ago. What the ORM
+/// does not report, or reports loosely, is listed in [`liveness`].
+fn watched_connection(pool: sqlx::PgPool, watch: Arc<LinkWatch>) -> DbConnection {
+    let mut connection = SqlxPostgresConnector::from_sqlx_postgres_pool(pool);
+    connection.set_metric_callback(move |statement| {
+        if statement.failed {
+            watch.statement_failed();
+        } else {
+            watch.database_answered();
+        }
+    });
+    connection
 }
 
 /// Open the server's connection pool, sized by `TEMPS_DB_*`, without touching
@@ -466,13 +515,18 @@ pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
     })?;
 
     // Connect with timeout
+    let watch = LinkWatch::for_pool(settings.max_connections);
     match timeout(
         CONNECTION_TIMEOUT,
-        pool_options(&settings).connect_with(pg_options),
+        pool_options(&settings, watch.clone()).connect_with(pg_options.clone()),
     )
     .await
     {
-        Ok(Ok(pool)) => Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool)),
+        Ok(Ok(pool)) => {
+            // Until the sentinel has its connection, every hand-out is pinged.
+            liveness::spawn_sentinel(watch.clone(), pg_options, pool.close_event());
+            Ok(watched_connection(pool, watch))
+        }
         Ok(Err(e)) => Err(ServiceError::Database(format!(
             "Failed to connect to database: {}",
             e
@@ -685,6 +739,9 @@ pub async fn cancel_migration_backend(database_url: &str, pid: i32) -> ServiceRe
 }
 
 #[cfg(test)]
+mod pool_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -894,7 +951,7 @@ mod tests {
 
     #[test]
     fn pooled_connections_are_recycled_after_a_few_minutes() {
-        let options = pool_options(&settings(&[]));
+        let options = pool_options(&settings(&[]), LinkWatch::new());
         assert_eq!(options.get_max_lifetime(), Some(MAX_CONNECTION_LIFETIME));
         assert!(MAX_CONNECTION_LIFETIME <= Duration::from_secs(10 * 60));
         assert_eq!(options.get_min_connections(), 2);
