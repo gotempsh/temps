@@ -21,6 +21,26 @@ use x509_parser::x509::SubjectPublicKeyInfo;
 /// 2027-03-15T00:00:00Z, in seconds since the epoch.
 const P256_AUTHORITIES_DISTRUSTED_AT: i64 = 1_805_068_800;
 
+/// How many signatures one chain may cost. A real one needs a handful, but a
+/// server can present many copies of an authority that all name each other.
+const SIGNATURE_CHECKS: usize = 50;
+
+/// Checks signatures until [`SIGNATURE_CHECKS`] are spent.
+struct SignatureChecks {
+    left: usize,
+}
+
+impl SignatureChecks {
+    /// Whether `key` signed `certificate`. No once the checks are spent.
+    fn signed(&mut self, certificate: &X509Certificate<'_>, key: &SubjectPublicKeyInfo) -> bool {
+        let Some(left) = self.left.checked_sub(1) else {
+            return false;
+        };
+        self.left = left;
+        certificate.verify_signature(Some(key)).is_ok()
+    }
+}
+
 /// Why and when browsers stop accepting a certificate that has not expired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlyDistrust {
@@ -40,7 +60,8 @@ impl EarlyDistrust {
 /// When browsers stop accepting the certificate `chain` (DER, leaf first, as
 /// a server presents it) before it expires. `None` when they accept it until
 /// then: no public P-256 authority is in the chain, or the certificate
-/// expires first and its replacement comes from another authority.
+/// expires first and its replacement comes from another authority. Also `None`
+/// for a chain that takes more than [`SIGNATURE_CHECKS`] to follow.
 pub fn early_distrust<C: AsRef<[u8]>>(chain: &[C]) -> Option<EarlyDistrust> {
     let (_, leaf) = X509Certificate::from_der(chain.first()?.as_ref()).ok()?;
     let at = DateTime::UNIX_EPOCH + TimeDelta::seconds(P256_AUTHORITIES_DISTRUSTED_AT);
@@ -65,27 +86,39 @@ pub fn pem_early_distrust(pem: &str) -> Option<EarlyDistrust> {
 /// Whether a root browsers ship signed `certificate`, and if so whether that
 /// root's key is on P-256. The signature decides: a private authority can have
 /// any name.
-fn signed_by_public_root(certificate: &X509Certificate<'_>) -> Option<bool> {
+fn signed_by_public_root(
+    certificate: &X509Certificate<'_>,
+    checks: &mut SignatureChecks,
+) -> Option<bool> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(root) = testing::trusted_root() {
-        return key_that_signed(certificate, &root.subject, &root.key);
+        return key_that_signed(certificate, &root.subject, &root.key, checks);
     }
-    webpki_roots::TLS_SERVER_ROOTS
-        .iter()
-        .find_map(|root| key_that_signed(certificate, &root.subject, &root.subject_public_key_info))
+    webpki_roots::TLS_SERVER_ROOTS.iter().find_map(|root| {
+        key_that_signed(
+            certificate,
+            &root.subject,
+            &root.subject_public_key_info,
+            checks,
+        )
+    })
 }
 
 /// Whether the key of a root is on P-256, when it is the one that signed
 /// `certificate`. `subject` and `key` are the contents of the root's `Name`
 /// and `SubjectPublicKeyInfo`, without their headers, as an anchor has them.
-fn key_that_signed(certificate: &X509Certificate<'_>, subject: &[u8], key: &[u8]) -> Option<bool> {
+fn key_that_signed(
+    certificate: &X509Certificate<'_>,
+    subject: &[u8],
+    key: &[u8],
+    checks: &mut SignatureChecks,
+) -> Option<bool> {
     if certificate.issuer().as_raw() != der_sequence(subject) {
         return None;
     }
     let key = der_sequence(key);
     let (_, key) = SubjectPublicKeyInfo::from_der(&key).ok()?;
-    certificate.verify_signature(Some(&key)).ok()?;
-    Some(is_p256(&key))
+    checks.signed(certificate, &key).then(|| is_p256(&key))
 }
 
 /// `contents` as a DER `SEQUENCE`.
@@ -118,18 +151,25 @@ fn public_p256_authority<C: AsRef<[u8]>>(chain: &[C]) -> Option<String> {
         .collect();
     // Whoever presents the chain decides what is in it, and signatures are slow
     // to check: only those of certificates above the leaf are.
+    let mut checks = SignatureChecks {
+        left: SIGNATURE_CHECKS,
+    };
     let mut issuers = vec![Vec::new(); certificates.len()];
     let mut root_is_p256 = vec![None; certificates.len()];
     let mut above_leaf = vec![0];
     let mut next = 0;
     while let Some(&index) = above_leaf.get(next) {
         let certificate = certificates.get(index)?;
-        root_is_p256[index] = signed_by_public_root(certificate);
-        issuers[index] = issuers_of(certificate, &certificates);
+        root_is_p256[index] = signed_by_public_root(certificate, &mut checks);
+        issuers[index] = issuers_of(certificate, &certificates, &mut checks);
         for issuer in &issuers[index] {
             if !above_leaf.contains(issuer) {
                 above_leaf.push(*issuer);
             }
+        }
+        if checks.left == 0 {
+            // What was not followed could be another way to a public root.
+            return None;
         }
         next += 1;
     }
@@ -165,14 +205,13 @@ fn public_p256_authority<C: AsRef<[u8]>>(chain: &[C]) -> Option<String> {
 fn issuers_of(
     certificate: &X509Certificate<'_>,
     certificates: &[X509Certificate<'_>],
+    checks: &mut SignatureChecks,
 ) -> Vec<usize> {
     (1..certificates.len())
         .filter(|index| {
             let authority = &certificates[*index];
             authority.subject().as_raw() == certificate.issuer().as_raw()
-                && certificate
-                    .verify_signature(Some(authority.public_key()))
-                    .is_ok()
+                && checks.signed(certificate, authority.public_key())
         })
         .collect()
 }
@@ -552,6 +591,28 @@ mod tests {
         }
         // Without the other way it expires, but no P-256 authority is to blame.
         assert_eq!(early_distrust(&[&leaf, &direct, &shared]), None);
+    }
+
+    /// Copies of an authority all sign each other. A few are followed; a chain
+    /// made of many is given up on instead of checking each against every other.
+    #[test]
+    fn many_copies_of_an_authority_do_not_cost_a_check_for_each_pair() {
+        let key = KeyPair::generate_for(P256).unwrap();
+        let copies = |count: usize| -> Vec<Vec<u8>> {
+            (0..count)
+                .map(|_| authority(named("EX1")).self_signed(&key).unwrap())
+                .map(|copy| copy.der().to_vec())
+                .collect()
+        };
+        let public = copies(1).remove(0);
+        let own_key = KeyPair::try_from(key.serialize_der()).unwrap();
+        let leaf = site(&Issuer::new(authority(named("EX1")), own_key));
+        let _root = testing::trust(&public);
+
+        let chain = |count| [vec![leaf.clone()], copies(count)].concat();
+        let distrust = early_distrust(&chain(3)).expect("refused before it expires");
+        assert_eq!(distrust.authority, "EX1");
+        assert_eq!(early_distrust(&chain(100)), None);
     }
 
     /// Certificates that signed each other lead nowhere, and end the search.
