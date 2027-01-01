@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 /// Extract exposed ports from a Docker image
 ///
 /// This function inspects a Docker image and returns a list of ports that are exposed
-/// via EXPOSE directives in the Dockerfile.
+/// via EXPOSE directives in the Dockerfile. UDP ports are left out.
 ///
 /// # Arguments
 /// * `docker` - Bollard Docker client
@@ -50,6 +50,10 @@ pub async fn get_exposed_ports(docker: &Docker, image_name: &str) -> anyhow::Res
             // exposed_ports_map is a Vec<String>
             // Items are in format like "80/tcp", "443/tcp", "8080/udp"
             for port_spec in exposed_ports_map {
+                // A UDP port is never the app's HTTP port.
+                if port_spec.to_ascii_lowercase().ends_with("/udp") {
+                    continue;
+                }
                 // Parse port from format "80/tcp" or "443/tcp"
                 if let Some(port_str) = port_spec.split('/').next() {
                     if let Ok(port) = port_str.parse::<u16>() {

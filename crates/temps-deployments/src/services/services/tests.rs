@@ -166,7 +166,7 @@ mock! {
 }
 
 mock! {
-    ContainerDeployer {}
+    pub(crate) ContainerDeployer {}
     #[async_trait::async_trait]
     impl temps_deployer::ContainerDeployer for ContainerDeployer {
         async fn exec_in_container(&self, container_id: &str, command: Vec<String>, timeout: std::time::Duration) -> Result<temps_deployer::ExecResult, temps_deployer::DeployerError>;
@@ -957,6 +957,7 @@ pub(super) fn create_deployment_service_for_test_with(
         audit_logger: std::sync::OnceLock::new(),
         node_scheduler: std::sync::OnceLock::new(),
         egress_recorder: std::sync::OnceLock::new(),
+        public_ports: std::sync::OnceLock::new(),
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
@@ -1014,6 +1015,17 @@ pub(crate) fn create_cleanup_service_for_test(
     db: Arc<temps_database::DbConnection>,
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
 ) -> DeploymentService {
+    let (queue, _receiver) =
+        temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(8);
+    create_cleanup_service_with_queue(db, deployer, queue)
+}
+
+/// The same service on a queue the test listens to.
+pub(crate) fn create_cleanup_service_with_queue(
+    db: Arc<temps_database::DbConnection>,
+    deployer: Arc<dyn temps_deployer::ContainerDeployer>,
+    queue_service: Arc<dyn temps_core::JobQueue>,
+) -> DeploymentService {
     let server_config = Arc::new(
         temps_config::ServerConfig::new(
             "127.0.0.1:8080".to_string(),
@@ -1024,8 +1036,6 @@ pub(crate) fn create_cleanup_service_for_test(
         .expect("create test server config"),
     );
     let config_service = Arc::new(temps_config::ConfigService::new(server_config, db.clone()));
-    let (queue_service, _receiver) =
-        temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(8);
     let docker = Arc::new(
         bollard::Docker::connect_with_local_defaults().expect("create Docker client config"),
     );
@@ -1052,6 +1062,7 @@ pub(crate) fn create_cleanup_service_for_test(
         audit_logger: std::sync::OnceLock::new(),
         node_scheduler: std::sync::OnceLock::new(),
         egress_recorder: std::sync::OnceLock::new(),
+        public_ports: std::sync::OnceLock::new(),
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
@@ -5384,6 +5395,7 @@ fn create_deployment_service_for_rebuild(
         audit_logger: std::sync::OnceLock::new(),
         node_scheduler: std::sync::OnceLock::new(),
         egress_recorder: std::sync::OnceLock::new(),
+        public_ports: std::sync::OnceLock::new(),
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),

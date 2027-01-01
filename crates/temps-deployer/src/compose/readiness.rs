@@ -13,6 +13,7 @@ use super::database_server::ServiceProcess;
 use super::diagnostics::{
     looks_like_capability_denial, quote_service_list, sanitize_compose_diagnostic,
 };
+use super::public_ports::ClaimedPorts;
 use super::restart_default::{completion_dependencies, services_of, RestartDefaults};
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposePortBinding,
@@ -581,7 +582,7 @@ impl ComposeExecutor {
         request: &ComposeDeployRequest,
         error: ComposeError,
     ) -> ComposeDeployFailure {
-        let containers = match self.discover_containers(project_name).await {
+        let mut containers = match self.discover_containers(project_name).await {
             Ok(containers) => containers,
             Err(discovery_error) => {
                 warn!(
@@ -599,6 +600,9 @@ impl ComposeExecutor {
             }
         };
 
+        for container in &mut containers {
+            request.public_ports.strip_from(&mut container.ports);
+        }
         for container in &containers {
             if let Err(retention_error) = self
                 .verify_labels(
@@ -630,7 +634,11 @@ impl ComposeExecutor {
         // an unsafe first container cannot short-circuit sibling verification.
         for container in &containers {
             if let Err(retention_error) = self
-                .verify_retention_port_bindings(&container.container_id, &container.service_name)
+                .verify_retention_port_bindings(
+                    &container.container_id,
+                    &container.service_name,
+                    &request.public_ports,
+                )
                 .await
             {
                 warn!(
@@ -729,6 +737,7 @@ impl ComposeExecutor {
         &self,
         container_id: &str,
         service_name: &str,
+        claimed: &ClaimedPorts,
     ) -> Result<(), ComposeError> {
         let docker = self.require_docker()?;
         let inspect = docker
@@ -748,6 +757,14 @@ impl ComposeExecutor {
 
         for (container_port, bindings) in port_bindings {
             for binding in bindings.into_iter().flatten() {
+                if claimed.allows(
+                    service_name,
+                    &container_port,
+                    binding.host_ip.as_deref(),
+                    binding.host_port.as_deref(),
+                ) {
+                    continue;
+                }
                 let host_ip = binding.host_ip.unwrap_or_default();
                 let private = host_ip.parse::<std::net::IpAddr>().is_ok_and(|address| {
                     address.is_loopback() || address == self.published_host_ip

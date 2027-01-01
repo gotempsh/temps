@@ -1479,6 +1479,9 @@ impl EnvironmentService {
 
         // Update deployment config with new resource settings
         let mut deployment_config = environment.deployment_config.clone().unwrap_or_default();
+        let changes_where_it_runs = settings.replicas.is_some()
+            || settings.on_demand.is_some()
+            || settings.target_nodes.is_some();
 
         // Update only the fields that are provided. These four use double-Option
         // semantics: `Some(inner)` means "apply" (inner `None` clears the column →
@@ -1594,6 +1597,22 @@ impl EnvironmentService {
         }
         if let Some(stop_timeout_seconds) = settings.stop_timeout_seconds {
             deployment_config.stop_timeout_seconds = stop_timeout_seconds;
+        }
+        // ADR-142: a public port holds the environment to one replica on one
+        // server. Read under the lock a claim also takes, so neither misses
+        // the other.
+        let claimed = if changes_where_it_runs {
+            temps_entities::workload_public_ports::environment_claim_node(&txn, env_id).await?
+        } else {
+            None
+        };
+        if let Some(reason) = claimed.and_then(|node| {
+            temps_entities::workload_public_ports::refuses_deployment_config(
+                &deployment_config,
+                node,
+            )
+        }) {
+            return Err(EnvironmentError::InvalidInput(reason));
         }
         // Validate the deployment config
         deployment_config.validate().map_err(|e| {
@@ -2257,6 +2276,13 @@ impl EnvironmentService {
         // source locks this row too, so none is written behind this delete.
         Self::forget_image_source(txn, project_id, env_id).await?;
 
+        // Its public ports are free again (ADR-142). Deleted by the
+        // environment's key; the row itself stays, so nothing cascades.
+        temps_entities::workload_public_ports::Entity::delete_many()
+            .filter(temps_entities::workload_public_ports::Column::EnvironmentId.eq(Some(env_id)))
+            .exec(txn)
+            .await?;
+
         // Soft-delete: set deleted_at and clear current_deployment_id
         let environment_name = environment.name.clone();
         let mut active_env: environments::ActiveModel = environment.into();
@@ -2746,6 +2772,123 @@ pub(crate) mod tests {
         );
     }
 
+    /// ADR-142: a public port reaches one awake replica on one server. The
+    /// settings that would break that are refused until the port is given up,
+    /// and deleting the environment frees only its own ports.
+    #[tokio::test]
+    async fn a_public_port_holds_the_environment_where_it_is() {
+        use temps_entities::workload_public_ports::{self, PublicPortTransport};
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable, skipping public port settings test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("public port settings database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Game".to_string()),
+            slug: Set("game".to_string()),
+            repo_name: Set("game".to_string()),
+            repo_owner: Set("example".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::Dockerfile),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let mut environments = Vec::new();
+        for (name, port) in [("arena", 7777), ("staging", 7778)] {
+            let environment = environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set(name.to_string()),
+                slug: Set(name.to_string()),
+                subdomain: Set(format!("game-{name}")),
+                host: Set(String::new()),
+                upstreams: Set(Default::default()),
+                deployment_config: Set(Some(temps_entities::deployment_config::DeploymentConfig {
+                    target_nodes: Some(vec![0]),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            workload_public_ports::ActiveModel {
+                workload_kind: Set("deployment".to_string()),
+                workload_id: Set(environment.id.into()),
+                project_id: Set(project.id),
+                environment_id: Set(Some(environment.id)),
+                node_id: Set(None),
+                transport: Set(PublicPortTransport::Udp),
+                public_port: Set(port),
+                container_port: Set(7777),
+                name: Set("game".to_string()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            environments.push(environment.id);
+        }
+        let (arena, staging) = (environments[0], environments[1]);
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let service = EnvironmentService::new(
+            db.clone(),
+            Arc::new(temps_config::ConfigService::new(
+                Arc::new(server_config),
+                db.clone(),
+            )),
+        );
+        let save = |settings: serde_json::Value| {
+            service.update_environment_settings(
+                project.id,
+                arena,
+                serde_json::from_value(settings).unwrap(),
+                temps_config::CeilingEnforcement::Bypass,
+            )
+        };
+
+        for (settings, says) in [
+            (serde_json::json!({ "replicas": 2 }), "2 replicas"),
+            (serde_json::json!({ "on_demand": true }), "scale to zero"),
+            (serde_json::json!({ "target_nodes": [] }), "another server"),
+        ] {
+            match save(settings).await {
+                Err(EnvironmentError::InvalidInput(reason)) => {
+                    assert!(reason.contains(says), "{reason}")
+                }
+                other => panic!("expected a refusal that says {says}, got {other:?}"),
+            }
+        }
+        // What does not change where it runs is still saved.
+        save(serde_json::json!({ "stop_timeout_seconds": 90 }))
+            .await
+            .unwrap();
+
+        service.delete_environment(project.id, arena).await.unwrap();
+        let left: Vec<_> = workload_public_ports::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|claim| (claim.environment_id, claim.public_port))
+            .collect();
+        assert_eq!(left, [(Some(staging), 7778)]);
+    }
+
     #[tokio::test]
     async fn delete_environment_persists_idempotent_deployment_fence() {
         let environment = environments::Model {
@@ -2785,8 +2928,13 @@ pub(crate) mod tests {
             .append_query_results(vec![
                 Vec::<temps_entities::domain_delivery_bindings::Model>::new(),
             ])
-            // Scoped API keys deactivated, then the image source removed.
+            // Scoped API keys deactivated, then the image source removed, then
+            // the public ports given up.
             .append_exec_results([
+                MockExecResult {
+                    rows_affected: 0,
+                    last_insert_id: 0,
+                },
                 MockExecResult {
                     rows_affected: 0,
                     last_insert_id: 0,
@@ -3999,10 +4147,15 @@ pub(crate) mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![env]])
             .append_query_results([Vec::<temps_entities::domain_delivery_bindings::Model>::new()])
-            // Two scoped API keys deactivated, then one image source removed.
+            // Two scoped API keys deactivated, then one image source removed,
+            // then one public port given up.
             .append_exec_results([
                 MockExecResult {
                     rows_affected: 2,
+                    last_insert_id: 0,
+                },
+                MockExecResult {
+                    rows_affected: 1,
                     last_insert_id: 0,
                 },
                 MockExecResult {

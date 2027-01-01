@@ -666,6 +666,20 @@ impl ComposePlacementService {
             .one(&txn)
             .await
             .map_err(|source| database("locking the Compose stack placement", source))?;
+        // ADR-142: clients dial the port on the server it was claimed on.
+        let claimed =
+            temps_entities::workload_public_ports::environment_claim_node(&txn, environment_id)
+                .await
+                .map_err(|source| database("reading the Compose stack's public ports", source))?;
+        if let Some(node) = claimed.filter(|node| *node != target) {
+            return Err(ComposePlacementError::InvalidMove {
+                environment_id,
+                reason: format!(
+                    "it has a public port on server {}. Remove its public ports first",
+                    node.unwrap_or(CONTROL_PLANE_NODE_ID)
+                ),
+            });
+        }
         let refuse_blocked_target = |reason: &str| ComposePlacementError::InvalidMove {
             environment_id,
             reason: reason.to_string(),
@@ -1284,6 +1298,58 @@ mod tests {
             service.get(environment.id).await?.and_then(|p| p.node_id),
             Some(node.id)
         );
+        Ok(())
+    }
+
+    /// ADR-142: clients dial a public port on the server it was claimed on,
+    /// so the stack does not move away from under it.
+    #[tokio::test]
+    async fn a_stack_with_a_public_port_stays_on_its_server(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::{ActiveModelTrait, ModelTrait};
+        use temps_entities::workload_public_ports::{self, PublicPortTransport};
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Test database not available, skipping");
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, node) = seed(&db).await?;
+        let service = ComposePlacementService::new(db.clone());
+        service.pin(environment.id, None).await?;
+        let claim = workload_public_ports::ActiveModel {
+            workload_kind: Set("deployment".to_string()),
+            workload_id: Set(environment.id.into()),
+            project_id: Set(project.id),
+            environment_id: Set(Some(environment.id)),
+            node_id: Set(None),
+            transport: Set(PublicPortTransport::Udp),
+            public_port: Set(7777),
+            container_port: Set(7777),
+            service_name: Set(Some("game".to_string())),
+            name: Set("game".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+
+        let error = service
+            .move_stack(project.id, environment.id, node.id, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ComposePlacementError::InvalidMove { reason, .. }
+                if reason.contains("public port on server 0")),
+            "{error}"
+        );
+        assert_eq!(
+            service.get(environment.id).await?.and_then(|p| p.node_id),
+            None
+        );
+
+        claim.delete(db.as_ref()).await?;
+        service
+            .move_stack(project.id, environment.id, node.id, true)
+            .await?;
         Ok(())
     }
 

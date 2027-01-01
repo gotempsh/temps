@@ -140,6 +140,29 @@ fn ensure_replaceable(
     ))
 }
 
+/// Refuses a request for public ports on a host that publishes none
+/// (ADR-142).
+fn ensure_public_ports_allowed(
+    host: &temps_core::public_ports::PublicPortsHost,
+    request: &DeployRequest,
+) -> Result<(), DeployerError> {
+    let public: Vec<String> = request
+        .port_mappings
+        .iter()
+        .filter(|mapping| mapping.is_public())
+        .map(|mapping| mapping.host_port.to_string())
+        .collect();
+    if public.is_empty() {
+        return Ok(());
+    }
+    host.allow_publishing()
+        .map_err(|source| DeployerError::PublicPortsRefused {
+            container_name: request.container_name.clone(),
+            ports: public.join(", "),
+            source,
+        })
+}
+
 fn parse_inspected_port_mappings(
     ports: HashMap<String, Option<Vec<bollard::models::PortBinding>>>,
 ) -> Vec<PortMapping> {
@@ -637,6 +660,10 @@ impl ContainerDeployer for DockerRuntime {
             request.container_name, request.image_name
         );
 
+        // Before anything is touched: this host answers for itself whether it
+        // publishes ports to the internet, whatever the control plane decided.
+        ensure_public_ports_allowed(&self.public_ports, &request)?;
+
         // Before anything is touched: a container whose variables name
         // internal hosts is useless without the cluster resolver, and its DNS
         // settings cannot change after creation.
@@ -938,10 +965,12 @@ impl ContainerDeployer for DockerRuntime {
         // injection uses `nsenter -t <pid> -n ip route ...`.
         self.install_overlay_peer_routes(&container.id).await;
 
-        // Get the first port mapping for the result
+        // The app's own port for the result, which the proxy routes to. A
+        // public port beside it is not routed (ADR-142).
         let (container_port, requested_host_port) = request
             .port_mappings
-            .first()
+            .iter()
+            .find(|mapping| !mapping.is_public())
             .map(|pm| (pm.container_port, pm.host_port))
             .unwrap_or((0, 0));
 
@@ -965,13 +994,22 @@ impl ContainerDeployer for DockerRuntime {
             };
 
             let port_key = format!("{}/tcp", container_port);
+            let public: Vec<String> = request
+                .port_mappings
+                .iter()
+                .filter(|mapping| mapping.is_public())
+                .map(|mapping| mapping.host_port.to_string())
+                .collect();
             match inspect
                 .network_settings
                 .and_then(|ns| ns.ports)
                 .and_then(|ports| ports.get(&port_key).cloned())
                 .flatten()
-                .and_then(|bindings| bindings.first().cloned())
-                .and_then(|binding| binding.host_port)
+                .into_iter()
+                .flatten()
+                .filter_map(|binding| binding.host_port)
+                // The same container port can also be published publicly.
+                .find(|port| !public.contains(port))
                 .and_then(|p| p.parse::<u16>().ok())
                 .ok_or_else(|| {
                     DeployerError::DeploymentFailed(format!(

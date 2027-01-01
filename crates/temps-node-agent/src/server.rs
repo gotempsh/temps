@@ -874,6 +874,8 @@ fn spawn_heartbeat_loop(
             // plane's views. Information only: this agent enforces its own
             // file whatever the control plane believes about it.
             host_policy_advertisement.write_to(&mut capacity);
+            // ADR-142: whether this worker publishes claimed ports, and where.
+            temps_core::public_ports::process_host().write_to(&mut capacity);
             // ADR-119 D3: an edge's cache counters ride in `capacity`, like
             // every other agent-derived figure the console shows.
             if let Some(stats) = crate::public_ingress::edge_cache_stats() {

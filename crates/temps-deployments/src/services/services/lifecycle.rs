@@ -142,9 +142,13 @@ impl DeploymentService {
         }
 
         // Update deployment state to "stopped"
+        let environment_id = deployment.environment_id;
         let mut active_deployment: deployments::ActiveModel = deployment.into();
         active_deployment.state = Set("stopped".to_string());
         active_deployment.update(self.db.as_ref()).await?;
+        if let Some(rollout) = self.public_ports.get() {
+            rollout.torn_down(environment_id).await;
+        }
 
         Ok(())
     }
@@ -510,6 +514,9 @@ impl DeploymentService {
             let mut active_deployment: deployments::ActiveModel = deployment.into();
             active_deployment.state = Set("stopped".to_string());
             active_deployment.update(self.db.as_ref()).await?;
+        }
+        if let Some(rollout) = self.public_ports.get() {
+            rollout.torn_down(env_id).await;
         }
 
         Ok(())

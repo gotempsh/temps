@@ -3001,6 +3001,7 @@ volumes:
                 return;
             }
             let request = ComposeDeployRequest {
+                public_ports: Default::default(),
                 project_name: PROJECT.to_string(),
                 compose_content: checked.content.clone(),
                 env_content: repository_env,

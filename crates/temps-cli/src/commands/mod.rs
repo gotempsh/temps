@@ -66,13 +66,7 @@ pub mod upgrade;
 /// rejected at startup instead. An empty value counts as `false`, which is
 /// what `VAR=` and compose's `${VAR:-}` produce for "not set".
 pub(crate) fn parse_bool_setting(raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" | "n" | "f" => Ok(false),
-        "1" | "true" | "yes" | "on" | "y" | "t" => Ok(true),
-        _ => Err(format!(
-            "'{raw}' is not a boolean; use true or false (also accepted: 1, 0, yes, no, on, off)"
-        )),
-    }
+    temps_core::public_ports::parse_bool_setting(raw)
 }
 
 pub use admin_gate::AdminGateCommand;

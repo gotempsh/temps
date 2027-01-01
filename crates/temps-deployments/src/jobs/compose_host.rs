@@ -345,6 +345,7 @@ mod tests {
             std::env::temp_dir(),
         );
         let request = ComposeDeployRequest {
+            public_ports: Default::default(),
             project_name: "temps-1-2".into(),
             compose_content: "services: {}\n".into(),
             env_content: None,

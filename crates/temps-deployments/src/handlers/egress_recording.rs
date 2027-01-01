@@ -251,7 +251,7 @@ pub fn routes() -> Router<Arc<EnvironmentEgressAppState>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::services::egress_recording::tests::{
         fixture, Fixture, ELSEWHERE, OTHER_PROJECT, PRODUCTION, PROJECT,
@@ -263,7 +263,7 @@ mod tests {
     use temps_entities::users;
     use tower::ServiceExt;
 
-    fn member() -> users::Model {
+    pub(crate) fn member() -> users::Model {
         let now = chrono::Utc::now();
         users::Model {
             id: 6101,

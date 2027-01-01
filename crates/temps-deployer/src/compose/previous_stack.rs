@@ -23,10 +23,8 @@ use tracing::{info, warn};
 
 use super::bind_sources::previous::{StackState, CONTAINER_LIST_TIMEOUT};
 use super::bind_sources::{storage_error, COMPOSE_FILES_DIR};
+use super::public_ports::{stop_timeout_of, STOP_TIMEOUT};
 use super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
-
-/// How long a container gets to stop, as `docker compose down` gives it.
-const STOP_TIMEOUT_SECONDS: i32 = 30;
 
 /// How long the containers others wait for get to become healthy again.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -88,6 +86,13 @@ struct StoppedContainer {
     ran: bool,
     /// The containers that have to be healthy before it starts.
     after: Vec<String>,
+    /// How long it gets to stop.
+    #[serde(default = "default_stop_timeout")]
+    stop_timeout: Duration,
+}
+
+fn default_stop_timeout() -> Duration {
+    STOP_TIMEOUT
 }
 
 /// A volume a deployment is about to change.
@@ -202,7 +207,7 @@ impl ComposeExecutor {
                 let docker = docker.clone();
                 async move {
                     let options = bollard::query_parameters::StopContainerOptions {
-                        t: Some(STOP_TIMEOUT_SECONDS),
+                        t: i32::try_from(container.stop_timeout.as_secs()).ok(),
                         signal: None,
                     };
                     docker
@@ -651,6 +656,7 @@ fn stop_order(
                 name,
                 ran: container.state == Some(State::RUNNING),
                 after,
+                stop_timeout: stop_timeout_of(container.labels.as_ref()),
             };
             Some((stopped, service, needs))
         })

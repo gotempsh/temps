@@ -29,6 +29,7 @@
 //! - `overrides`: generated env, network, security and label overrides
 //! - `database_server`: recognising services that run a database or a cache
 //! - `restart_default`: the restart policy of services that set none
+//! - `public_ports`: publishing the public ports an environment claimed
 //! - `readiness`: waiting for services and verifying the started containers
 //! - `diagnostics`: redacting values and classifying `compose config` failures
 
@@ -46,6 +47,7 @@ mod lifecycle;
 mod normalize;
 mod overrides;
 mod previous_stack;
+mod public_ports;
 mod readiness;
 mod resolve;
 mod restart_default;
@@ -65,6 +67,7 @@ pub use images::{StackImage, StackImagesError};
 pub use inputs::ComposeInputs;
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
+pub use public_ports::{ClaimedPort, ClaimedPorts};
 pub use readiness::ReadinessExpectations;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
 pub(crate) use restart_default::DEFAULT_RESTART_POLICY;
@@ -182,6 +185,9 @@ pub enum ComposeError {
         previous_stack: String,
     },
 
+    #[error("Cannot publish the public ports of project '{project}': {reason}")]
+    PublicPorts { project: String, reason: String },
+
     #[error("Failed to discover containers for project '{project}': {reason}")]
     DiscoveryFailed { project: String, reason: String },
 
@@ -281,7 +287,9 @@ impl ComposeError {
     /// The coarse class shared by deploy, preview and "Run compose check".
     pub fn class(&self) -> ComposeCheckErrorClass {
         match self {
-            Self::SecurityPolicyViolation { .. } => ComposeCheckErrorClass::PolicyViolation,
+            Self::SecurityPolicyViolation { .. } | Self::PublicPorts { .. } => {
+                ComposeCheckErrorClass::PolicyViolation
+            }
             Self::InvalidComposePath { .. } => ComposeCheckErrorClass::InvalidPath,
             Self::InvalidComposeYaml { .. } => ComposeCheckErrorClass::InvalidYaml,
             Self::InvalidOverride { .. } => ComposeCheckErrorClass::InvalidOverride,
@@ -496,6 +504,9 @@ pub struct ComposeDeployRequest {
     /// routed service that exits — even with status 0 — fails the deploy,
     /// while other services may exit 0 as completed one-shot tasks.
     pub routed_services: Vec<String>,
+    /// The public ports the environment claimed (ADR-142). Published on top of
+    /// what the Compose file asks for, which the security policy still judges.
+    pub public_ports: ClaimedPorts,
     /// Receives `docker compose build`, `pull`, and `up` output while each
     /// command runs, already redacted. Without it a failing build shows only
     /// the diagnostic tail attached to the error.
@@ -590,6 +601,8 @@ pub struct ComposeExecutor {
     /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
     /// primary endpoint), as single-container deployments get them.
     node_hosts: Option<temps_workload::HostsSource>,
+    /// Whether this machine publishes claimed public ports (ADR-142).
+    public_ports: temps_core::public_ports::PublicPortsHost,
 }
 
 impl ComposeExecutor {
@@ -849,6 +862,7 @@ impl ComposeExecutor {
             policy_authoritative: false,
             published_host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             node_hosts: None,
+            public_ports: temps_core::public_ports::process_host(),
         }
     }
 

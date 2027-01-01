@@ -265,9 +265,15 @@ fn published_tcp_host_port(
         })
         .min_by_key(|port| {
             let host_ip = port.host_ip.as_deref().unwrap_or("");
-            let interface_rank = match host_ip {
-                "" | "0.0.0.0" | "::" => 0,
-                _ => 1,
+            // The proxy dials an app on loopback or on its server's private
+            // address. Any other one is a public port the environment
+            // claimed (ADR-142), which a route must not go through.
+            let interface_rank = match host_ip.parse::<std::net::IpAddr>() {
+                Err(_) => 0,
+                Ok(ip) if ip.is_unspecified() => 0,
+                Ok(ip) if ip.is_loopback() => 1,
+                Ok(ip) if temps_core::node_address::is_private_publish_address(ip) => 2,
+                Ok(_) => 3,
             };
             (interface_rank, host_ip, port.host_port)
         })
@@ -2849,6 +2855,22 @@ mod tests {
             Some(32001),
             "Docker port ordering must not change the route target"
         );
+    }
+
+    #[test]
+    fn a_route_does_not_go_through_a_claimed_public_port() {
+        let binding = |host_ip: &str, host_port| temps_deployer::PortMapping {
+            host_port,
+            container_port: 27015,
+            protocol: temps_deployer::Protocol::Tcp,
+            host_ip: Some(host_ip.to_string()),
+        };
+        for own in ["127.0.0.1", "192.168.1.5", "10.0.0.5"] {
+            let mappings = [binding("100.1.2.3", 27015), binding(own, 41000)];
+            assert_eq!(published_tcp_host_port(27015, &mappings), Some(41000));
+        }
+        let lan = [binding("10.0.0.5", 27015), binding("127.0.0.1", 41000)];
+        assert_eq!(published_tcp_host_port(27015, &lan), Some(41000));
     }
 
     #[tokio::test]

@@ -957,6 +957,16 @@ impl DeploymentService {
         Ok(())
         }
         .await;
+        // Opened by the version that runs now, or given back to the one it
+        // stopped (ADR-142).
+        if let Some(rollout) = self.public_ports.get() {
+            rollout
+                .finish(
+                    rollback_deployment_id,
+                    execution_result.as_ref().err().map(ToString::to_string),
+                )
+                .await;
+        }
         if let Err(error) = execution_result {
             return Err(self
                 .end_failed_reuse(

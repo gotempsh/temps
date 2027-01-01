@@ -79,6 +79,7 @@ impl temps_deployer::ImageBuilder for ImageWithEnv {
             working_dir: None,
             config: self.0.clone().map(|env| temps_deployer::ImageConfig {
                 exposed_ports: Vec::new(),
+                exposed_udp_ports: Vec::new(),
                 user: None,
                 user_omitted: false,
                 env,

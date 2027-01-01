@@ -32,8 +32,11 @@ const COMPOSE_PREPARE_REQUEST_TIMEOUT: Duration = Duration::from_secs(
 /// Starting a stack waits for its services to become ready, bounded by the
 /// project's startup timeout; this outlasts any value the setting allows.
 const COMPOSE_DEPLOY_REQUEST_TIMEOUT: Duration = Duration::from_secs(61 * 60);
-/// `docker compose down`/`stop` give each container 30 seconds to exit.
 const COMPOSE_LIFECYCLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// `docker compose down`/`stop` give each container 30 seconds to exit, and
+/// one that holds a public port as long as its stop timeout says, which can be
+/// an hour.
+const COMPOSE_STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(75 * 60);
 
 /// What a terminal event resolved to for the operation that asked.
 enum Terminal {
@@ -293,7 +296,10 @@ impl RemoteNodeDeployer {
         self.client
             .post(&url)
             .bearer_auth(&self.token)
-            .timeout(COMPOSE_LIFECYCLE_REQUEST_TIMEOUT)
+            .timeout(match operation {
+                "teardown" | "stop" => COMPOSE_STOP_REQUEST_TIMEOUT,
+                _ => COMPOSE_LIFECYCLE_REQUEST_TIMEOUT,
+            })
             .json(body)
             .send()
             .await

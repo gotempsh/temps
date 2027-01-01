@@ -531,6 +531,7 @@ services:
       retries: 1
 "#;
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: project_name.clone(),
         compose_content: compose.to_string(),
@@ -658,6 +659,7 @@ services:
     command: ["sh", "-c", "echo quick-exit-diagnostic; exit 17"]
 "#;
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: project_name.clone(),
         compose_content: compose.to_string(),
@@ -768,6 +770,7 @@ services:
       retries: 1
 "#;
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: project_name.clone(),
         compose_content: compose.to_string(),

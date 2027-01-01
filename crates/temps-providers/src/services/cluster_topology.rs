@@ -193,11 +193,21 @@ pub(super) fn cluster_member_host_port(base: u16, ordinal: i32, is_monitor: bool
 /// ("TEMPSPRT"), so two concurrent creations cannot pick the same block.
 pub(super) const CLUSTER_PORT_LOCK_KEY: i64 = 0x5445_4D50_5350_5254;
 
-/// Host ports held by members of every cluster other than `service_id`.
+/// Host ports held by members of every cluster other than `service_id`, and
+/// the public TCP ports projects claimed (ADR-142), on whichever server: a
+/// member may move to it later.
 pub(super) async fn used_cluster_ports<C: sea_orm::ConnectionTrait>(
     conn: &C,
     service_id: i32,
 ) -> Result<BTreeSet<u16>, ExternalServiceError> {
+    use temps_entities::workload_public_ports::{self, PublicPortTransport};
+    let claimed: Vec<i32> = workload_public_ports::Entity::find()
+        .select_only()
+        .column(workload_public_ports::Column::PublicPort)
+        .filter(workload_public_ports::Column::Transport.eq(PublicPortTransport::Tcp))
+        .into_tuple()
+        .all(conn)
+        .await?;
     Ok(service_members::Entity::find()
         .select_only()
         .column(service_members::Column::Port)
@@ -208,6 +218,7 @@ pub(super) async fn used_cluster_ports<C: sea_orm::ConnectionTrait>(
         .await?
         .into_iter()
         .flatten()
+        .chain(claimed)
         .filter_map(|port| u16::try_from(port).ok())
         .collect())
 }
@@ -399,6 +410,39 @@ mod tests {
     use super::*;
     use crate::services::test_support::*;
     use std::collections::BTreeSet;
+
+    /// ADR-142: a cluster member is never given a port a project opened.
+    #[tokio::test]
+    async fn claimed_public_tcp_ports_are_not_given_to_cluster_members() {
+        use sea_orm::ConnectionTrait;
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable, skipping claimed port test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("claimed port test database setup failed: {error:#}"),
+        };
+        db.connection()
+            .execute_unprepared(
+                "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, \
+                   main_branch, preset, created_at, updated_at) \
+                 VALUES (9001, 'Game', 'game', 'repo', 'owner', '/', 'main', 'dockerfile', \
+                   NOW(), NOW()); \
+                 INSERT INTO workload_public_ports (workload_kind, workload_id, project_id, \
+                   transport, public_port, container_port, name) \
+                 VALUES ('deployment', 1, 9001, 'tcp', 6001, 25565, 'game'), \
+                        ('deployment', 1, 9001, 'udp', 6002, 7777, 'voice')",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            used_cluster_ports(db.connection(), 1).await.unwrap(),
+            BTreeSet::from([6001])
+        );
+    }
 
     #[test]
     fn cluster_member_dynamic_port_is_exposed_and_bound_to_loopback() {

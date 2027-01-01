@@ -20,6 +20,7 @@ pub mod external_images;
 pub mod failure_report;
 mod image_upload;
 pub(crate) mod lifecycle_task;
+pub mod public_ports;
 pub use temps_nodes::handlers::network;
 pub use temps_nodes::handlers::node_pairings;
 pub use temps_nodes::handlers::node_public_ingress;

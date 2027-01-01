@@ -115,6 +115,7 @@ temps-webhooks = { path = "../temps-webhooks" }
 temps-wireguard = { path = "../temps-wireguard" }
 temps-network-policy = { path = "../temps-network-policy" }
 temps-workload-egress = { path = "../temps-workload-egress" }
+temps-workload-ports = { path = "../temps-workload-ports" }
 tokio-util = { workspace = true }
 
 # CLI and runtime dependencies - reference from crates workspace

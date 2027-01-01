@@ -122,12 +122,14 @@ fn replica_labels(context: &WorkflowContext, service_name: &str) -> HashMap<Stri
 /// How many host ports a local replica tries before its deployment fails.
 const LOCAL_HOST_PORT_ATTEMPTS: u32 = 3;
 
-/// Whether this request names a host port, rather than letting Docker pick one.
+/// Whether this request names a host port, rather than letting Docker pick
+/// one. A public port does not count: it is the one that was claimed, and no
+/// other will do.
 fn has_a_picked_host_port(request: &DeployRequest) -> bool {
     request
         .port_mappings
         .iter()
-        .any(|mapping| mapping.host_port != 0)
+        .any(|mapping| mapping.host_port != 0 && !mapping.is_public())
 }
 
 /// Where the control plane reaches a replica: a remote node through its
@@ -274,6 +276,9 @@ impl DeployImageJob {
             .require_non_root_image(image_store, &request.image_name, &node_name, context)
             .await?;
 
+        // Last before the create: whatever can fail without touching the
+        // running version has passed.
+        self.stop_previous_version(context).await?;
         let replica = CreatedReplica {
             context,
             deployer,
@@ -340,12 +345,20 @@ impl DeployImageJob {
 
         let log_path = std::env::temp_dir().join(format!("deploy_{}.log", self.job_id));
         let health = self.resolve_replica_health(context)?;
+        let public_ports = self.claimed_public_ports(context, assignment).await?;
+        let claimed: Vec<u16> = public_ports
+            .iter()
+            .filter(|port| matches!(port.protocol, Protocol::Tcp))
+            .map(|port| port.container_port)
+            .collect();
         let container_port = self
-            .resolve_replica_container_port(image_tag, context, assignment)
+            .resolve_replica_container_port(image_tag, context, assignment, &claimed)
             .await?;
-        let port_mappings = self
+        let mut port_mappings = self
             .replica_port_mappings(context, assignment, container_port)
             .await?;
+        // After the app's own, which is the one the route uses.
+        port_mappings.extend(public_ports);
         let resource_limits = self.replica_resource_limits();
         let (node_name, node_id) = replica_node_identity(assignment);
         let mut environment_vars = self
@@ -526,12 +539,17 @@ impl DeployImageJob {
         image_tag: &str,
         context: &WorkflowContext,
         assignment: &NodeAssignment,
+        claimed: &[u16],
     ) -> Result<Option<u16>, WorkflowError> {
         if self.config.configured_port.is_some() || assignment.is_local() {
-            return Ok(self.resolve_container_port(image_tag, context).await);
+            return Ok(self
+                .resolve_container_port(image_tag, context, claimed)
+                .await);
         }
         let Some(node_id) = assignment.node_id() else {
-            return Ok(self.resolve_container_port(image_tag, context).await);
+            return Ok(self
+                .resolve_container_port(image_tag, context, claimed)
+                .await);
         };
         let remote = self.remote_deployer_for_node_id(node_id).await?;
         let image = remote.inspect_image(image_tag).await.map_err(|error| {
@@ -540,9 +558,129 @@ impl DeployImageJob {
             ))
         })?;
         Ok(match image.config {
-            Some(config) => config.exposed_ports.into_iter().min(),
+            Some(config) => config
+                .exposed_ports
+                .into_iter()
+                .filter(|port| !claimed.contains(port))
+                .min(),
             None => Some(self.config.port as u16), // Compatibility with older agents.
         })
+    }
+
+    /// The bindings of the public ports this environment holds (ADR-142).
+    async fn claimed_public_ports(
+        &self,
+        context: &WorkflowContext,
+        assignment: &NodeAssignment,
+    ) -> Result<Vec<PortMapping>, WorkflowError> {
+        let Some(rollout) = &self.public_ports else {
+            return Ok(Vec::new());
+        };
+        let claimed = rollout
+            .take_up(context.environment_id, context.deployment_id)
+            .await
+            .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?;
+        if !claimed.is_empty() && self.config.workload_mode == EnvironmentWorkloadMode::Enforce {
+            return Err(WorkflowError::JobExecutionFailed(
+                "This environment has public ports, which its workload_mode (enforce) cannot \
+                 publish yet. Set workload_mode to legacy or shadow, or remove the ports"
+                    .to_string(),
+            ));
+        }
+        let mut mappings = Vec::with_capacity(claimed.len());
+        for port in claimed {
+            // The environment is pinned to the server its ports are on, and
+            // the scheduler honours that. Publishing anywhere else would take
+            // a port nobody checked.
+            if port.node_id != assignment.node_id() {
+                let (node_name, node_id) = replica_node_identity(assignment);
+                return Err(WorkflowError::JobExecutionFailed(format!(
+                    "Public port {} is held on server {}, but this deployment was placed on \
+                     '{node_name}' (id={node_id}). Pin the environment to the server that holds \
+                     its ports, or remove them",
+                    port.public_port,
+                    port.node_id.unwrap_or(temps_core::CONTROL_PLANE_NODE_ID),
+                )));
+            }
+            self.log(
+                context,
+                format!(
+                    "🌐 Publishing {} port {} → container port {} ({})",
+                    port.transport.as_str().to_uppercase(),
+                    port.public_port,
+                    port.container_port,
+                    port.name
+                ),
+            )
+            .await?;
+            mappings.push(crate::services::public_ports::port_mapping(&port));
+        }
+        Ok(mappings)
+    }
+
+    /// Stops the version that runs when the environment holds a public port:
+    /// two containers cannot publish one port. It is started again when this
+    /// deployment fails.
+    async fn stop_previous_version(&self, context: &WorkflowContext) -> Result<(), WorkflowError> {
+        let Some(rollout) = &self.public_ports else {
+            return Ok(());
+        };
+        let failed = |error: crate::services::public_ports::RolloutError| {
+            WorkflowError::JobExecutionFailed(format!(
+                "Could not free the environment's public ports: {error}"
+            ))
+        };
+        if !rollout
+            .stops_first(context.environment_id)
+            .await
+            .map_err(failed)?
+        {
+            return Ok(());
+        }
+        let previous = rollout
+            .previous(context.environment_id, context.deployment_id)
+            .await
+            .map_err(failed)?;
+        if previous.is_empty() {
+            return Ok(());
+        }
+        let grace = rollout.stop_grace(context.environment_id).await;
+        let names: Vec<&str> = previous.iter().map(|container| container.name()).collect();
+        self.log(
+            context,
+            format!(
+                "⏸️  Stopping the running version first, because two containers cannot share a \
+                 public port: {}. It has {}s to save and exit",
+                names.join(", "),
+                grace.as_secs()
+            ),
+        )
+        .await?;
+        let killed = rollout
+            .stop_previous(
+                context.environment_id,
+                context.deployment_id,
+                &previous,
+                grace,
+            )
+            .await
+            .map_err(failed)?;
+        if killed.is_empty() {
+            return self
+                .log(context, "The running version stopped".to_string())
+                .await;
+        }
+        self.log_at(
+            context,
+            LogLevel::Warning,
+            format!(
+                "⚠️  {} did not exit within {}s and was killed: data it had not saved may be \
+                 lost. Raise the environment's stop timeout if it needs longer",
+                killed.join(", "),
+                grace.as_secs()
+            ),
+        )
+        .await
     }
 
     /// Publish the container port. For local deployments, allocate a port on
@@ -983,7 +1121,7 @@ impl DeployImageJob {
                          another port"
                     );
                     for mapping in &mut request.port_mappings {
-                        if mapping.host_port != 0 {
+                        if mapping.host_port != 0 && !mapping.is_public() {
                             mapping.host_port = host_port;
                         }
                     }

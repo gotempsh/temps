@@ -403,6 +403,14 @@ impl AgentCommand {
             // socket — it names the project, and this process answers.
             let docker_socket_grant = temps_deployer::docker_socket_grant::process_grant().clone();
             docker_socket_grant.log_startup("temps agent");
+            // ADR-142: likewise whether this worker publishes claimed public
+            // ports. Reported in its heartbeat and checked again where its
+            // containers are created.
+            temps_core::public_ports::init_process(
+                host_policy.denies(temps_host_policy::HostCapability::PublicPorts),
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .log_startup("temps agent");
 
             // One bind slot for the whole agent: app deploys (this runtime),
             // agent-API services and the network-sync loop share it, so when

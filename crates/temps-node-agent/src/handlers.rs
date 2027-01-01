@@ -421,7 +421,8 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         }
         // Only the control plane's client builds this, from a worker's
         // refusal; the agent's own refusals come from its host policy gate.
-        temps_deployer::DeployerError::HostPolicyDenied { .. } => StatusCode::FORBIDDEN,
+        temps_deployer::DeployerError::HostPolicyDenied { .. }
+        | temps_deployer::DeployerError::PublicPortsRefused { .. } => StatusCode::FORBIDDEN,
     }
 }
 

@@ -47,6 +47,8 @@ temps-otel = { path = "../temps-otel" }
 temps-workload = { path = "../temps-workload", features = ["openapi"] }
 temps-workload-docker = { path = "../temps-workload-docker" }
 temps-workload-egress = { path = "../temps-workload-egress" }
+temps-workload-ports = { path = "../temps-workload-ports" }
+temps-shield = { path = "../temps-shield" }
 temps-workload-netpol = { path = "../temps-workload-netpol" }
 temps-workload-env = { path = "../temps-workload-env" }
 temps-workload-plane = { path = "../temps-workload-plane" }

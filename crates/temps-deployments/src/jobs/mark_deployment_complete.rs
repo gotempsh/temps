@@ -46,7 +46,9 @@ pub(crate) use paused_sweep::{
     deployment_still_swept, environment_lifecycle_lock, MAX_CONCURRENT_REPLICA_STOPS,
 };
 use promotion::PromotionError;
-pub(crate) use stop_grace::{environment_stop_grace, stop_graces, teardown_budget};
+pub(crate) use stop_grace::{
+    configured_stop_timeout, environment_stop_grace, stop_graces, teardown_budget,
+};
 
 /// Deployment states the previous-deployment teardown sweeps pick up. "deployed"
 /// is what `resume_deployment` leaves behind, and a later deploy supersedes it

@@ -225,6 +225,7 @@ async fn test_write_compose_files_rewrites_stale_security_override_with_runtime_
     .await
     .unwrap();
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: "temps-test".to_string(),
         compose_content: "services:\n  webserver:\n    image: paperlessngx/paperless-ngx:latest\n"
@@ -299,6 +300,7 @@ async fn test_write_compose_files_rejects_env_file_targeting_generated_override(
     };
     let project_dir = tempfile::tempdir().unwrap();
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: "temps-test".to_string(),
         compose_content: "services:\n  app:\n    image: nginx\n    env_file: \
@@ -346,6 +348,7 @@ async fn test_write_compose_files_rejects_long_form_env_file_targeting_generated
     };
     let project_dir = tempfile::tempdir().unwrap();
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: "temps-test".to_string(),
         compose_content: "services:\n  app:\n    image: nginx\n    env_file:\n      \
@@ -382,6 +385,7 @@ async fn test_write_compose_files_rejects_compose_path_targeting_generated_file(
     };
     let project_dir = tempfile::tempdir().unwrap();
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: "temps-test".to_string(),
         compose_content: "services:\n  app:\n    image: nginx\n".to_string(),
@@ -417,6 +421,7 @@ async fn test_write_compose_files_still_materialises_normal_env_file() {
     };
     let project_dir = tempfile::tempdir().unwrap();
     let request = ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: "temps-test".to_string(),
         compose_content: "services:\n  app:\n    image: nginx\n    env_file: app.env\n".to_string(),

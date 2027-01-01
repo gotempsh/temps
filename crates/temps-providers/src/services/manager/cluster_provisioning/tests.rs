@@ -335,6 +335,8 @@ async fn test_a_restore_rebuild_replaces_the_previous_rows_in_the_same_transacti
             last_insert_id: 0,
             rows_affected: 1,
         }])
+        // No project claimed a port, and no other cluster holds one.
+        .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([
             vec![service_member_model(11, 0, "monitor")],
@@ -415,7 +417,8 @@ async fn test_precreated_cluster_topology_is_one_transaction() {
             last_insert_id: 0,
             rows_affected: 1,
         }])
-        // No other cluster holds a port.
+        // No project claimed a port, and no other cluster holds one.
+        .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([
             vec![service_member_model(1, 0, "monitor")],
@@ -596,6 +599,8 @@ async fn precreate_refuses_members_sharing_a_host_port() {
             last_insert_id: 0,
             rows_affected: 1,
         }])
+        // No project claimed a port, and no other cluster holds one.
+        .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([vec![service_member_model(1, 0, "replica")]])
         .into_connection();

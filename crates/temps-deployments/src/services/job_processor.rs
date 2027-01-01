@@ -816,6 +816,9 @@ impl JobProcessorService {
     pub async fn run(&mut self) -> Result<(), JobProcessorError> {
         debug!("Starting job processor service for deployments");
         Self::reconcile_interrupted_workflows(self.db.as_ref()).await?;
+        // Aside, so a worker that does not answer does not hold up new jobs.
+        let executor = self.workflow_executor.clone();
+        tokio::spawn(async move { executor.recover_public_ports(chrono::Utc::now()).await });
         debug!("Job processor initialized and ready to receive jobs");
 
         loop {

@@ -160,6 +160,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [139](./139-tamper-evident-audit-log.md) | A tamper-evident audit log: a sealed hash chain beside the rows, and an export that carries it | Accepted |  |
 | [140](./140-pull-based-image-deployments.md) | An environment can follow an image in a registry | Proposed |  |
 | [141](./141-key-providers-protect-the-data-keys.md) | Key providers protect the data keys | Accepted |  |
+| [142](./142-public-tcp-and-udp-ports.md) | Public TCP and UDP ports for deployments | Accepted |  |
 
 ## Supporting documents
 

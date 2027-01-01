@@ -32,6 +32,7 @@ pub use deployment_failure_alarms::{
 };
 pub mod egress_recording;
 pub mod failover_recovery_alarms;
+pub mod public_ports;
 pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
 pub mod identical_builds;
 mod image_attempt;

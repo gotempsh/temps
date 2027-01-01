@@ -218,18 +218,24 @@ pub fn container_create_body(
     attach: &Attachments,
     binds: Vec<String>,
 ) -> ContainerCreateBody {
-    let mut port_bindings = HashMap::new();
+    // One container port can be published more than once: the app's own
+    // binding, and a claimed public port (ADR-142).
+    let mut port_bindings: HashMap<String, Option<Vec<bollard::models::PortBinding>>> =
+        HashMap::new();
     let mut exposed_ports = Vec::with_capacity(spec.ports.len());
     for port in &spec.ports {
         let key = format!("{}/{}", port.container_port, protocol(port.protocol));
-        port_bindings.insert(
-            key.clone(),
-            Some(vec![bollard::models::PortBinding {
+        if !port_bindings.contains_key(&key) {
+            exposed_ports.push(key.clone());
+        }
+        port_bindings
+            .entry(key)
+            .or_default()
+            .get_or_insert_default()
+            .push(bollard::models::PortBinding {
                 host_ip: Some(port.host_ip.clone()),
                 host_port: port.host_port.map(|p| p.to_string()),
-            }]),
-        );
-        exposed_ports.push(key);
+            });
     }
 
     let binds = binds

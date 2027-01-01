@@ -1,0 +1,492 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A port passing from one deployment to the next, with a container runtime
+//! that only remembers what runs.
+
+use std::collections::BTreeMap;
+
+use temps_deployer::{ContainerDeployer, ContainerInfo, ContainerStatus, DeployerError};
+use temps_entities::workload_public_ports::PublicPortState;
+use temps_entities::{deployments, public_port_handovers as handovers};
+
+use super::*;
+use crate::services::public_ports::PublicPortRollout;
+use crate::services::services::tests::MockContainerDeployer;
+
+#[derive(Default)]
+struct Runtime {
+    /// Every container there is, and whether it runs.
+    containers: Mutex<BTreeMap<String, bool>>,
+    /// Starting a container fails while this holds its name.
+    broken: Mutex<Option<String>>,
+    graces: Mutex<Vec<u64>>,
+}
+
+impl Runtime {
+    fn run(&self, id: &str) {
+        self.containers.lock().unwrap().insert(id.into(), true);
+    }
+
+    fn running(&self) -> Vec<String> {
+        let containers = self.containers.lock().unwrap();
+        let running = containers.iter().filter(|(_, runs)| **runs);
+        running.map(|(id, _)| id.clone()).collect()
+    }
+
+    fn set(&self, id: &str, runs: bool) -> Result<(), DeployerError> {
+        match self.containers.lock().unwrap().get_mut(id) {
+            Some(state) => {
+                *state = runs;
+                Ok(())
+            }
+            None => Err(DeployerError::ContainerNotFound(id.into())),
+        }
+    }
+
+    fn deployer(self: &Arc<Self>) -> Arc<dyn ContainerDeployer> {
+        let mut deployer = MockContainerDeployer::new();
+        let of = self.clone();
+        deployer.expect_get_container_info().returning(move |id| {
+            let containers = of.containers.lock().unwrap();
+            let runs = *containers
+                .get(id)
+                .ok_or_else(|| DeployerError::ContainerNotFound(id.into()))?;
+            let port = |host_port, container_port, host_ip: &str| temps_deployer::PortMapping {
+                host_port,
+                container_port,
+                protocol: temps_deployer::Protocol::Tcp,
+                host_ip: Some(host_ip.into()),
+            };
+            Ok(ContainerInfo {
+                container_id: id.into(),
+                status: if runs {
+                    ContainerStatus::Running
+                } else {
+                    ContainerStatus::Exited
+                },
+                // The public one first, as Docker may list it.
+                ports: vec![
+                    port(20007, 3000, "203.0.113.7"),
+                    port(41999, 3000, "127.0.0.1"),
+                ],
+                exit_code: (!runs).then_some(137),
+                ..Default::default()
+            })
+        });
+        let of = self.clone();
+        deployer
+            .expect_stop_container_with_grace()
+            .returning(move |id, grace| {
+                of.graces.lock().unwrap().push(grace.as_secs());
+                of.set(id, false)
+            });
+        let of = self.clone();
+        deployer
+            .expect_stop_container()
+            .returning(move |id| of.set(id, false));
+        let of = self.clone();
+        deployer.expect_start_container().returning(move |id| {
+            if of.broken.lock().unwrap().as_deref() == Some(id) {
+                return Err(DeployerError::Other("port is already allocated".into()));
+            }
+            of.set(id, true)
+        });
+        Arc::new(deployer)
+    }
+}
+
+struct Rig {
+    f: Fixture,
+    runtime: Arc<Runtime>,
+    rollout: PublicPortRollout,
+}
+
+impl Rig {
+    /// STAGING with an open port, served by the returned deployment.
+    async fn serving() -> Option<(Self, i32)> {
+        let f = fixture().await?;
+        let db = f.db();
+        let runtime = Arc::new(Runtime::default());
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:8080".to_string(),
+            "postgresql://test:test@localhost:5432/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let (queue, _receiver) =
+            temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(8);
+        let rollout = PublicPortRollout::new(
+            db.clone(),
+            f.ports.clone(),
+            runtime.deployer(),
+            Arc::new(temps_config::ConfigService::new(
+                Arc::new(server_config),
+                db,
+            )),
+            Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap()),
+            queue,
+        );
+        let rig = Self {
+            f,
+            runtime,
+            rollout,
+        };
+        rig.claim(20007).await;
+        let first = rig.deploy("first").await;
+        rig.go_live(first).await;
+        assert_eq!(
+            rig.ports().await,
+            [(20007, PublicPortState::Active, Some(first))]
+        );
+        Some((rig, first))
+    }
+
+    async fn claim(&self, port: u16) {
+        let request = NewClaim {
+            name: format!("port-{port}"),
+            service_name: None,
+            transports: vec![PublicPortTransport::Udp],
+            container_port: 7777,
+            public_port: Some(port),
+            node: None,
+            acknowledge_unprotected: false,
+        };
+        self.f
+            .ports
+            .claim(workload(STAGING), request)
+            .await
+            .unwrap();
+    }
+
+    /// What a deployment does up to its container running: the ports, the
+    /// stop, the create.
+    async fn deploy(&self, container: &str) -> i32 {
+        let id = self.begin().await;
+        self.take_over(id).await;
+        self.create(id, container).await;
+        id
+    }
+
+    async fn begin(&self) -> i32 {
+        let now = chrono::Utc::now();
+        deployments::ActiveModel {
+            project_id: Set(PROJECT),
+            environment_id: Set(STAGING),
+            slug: Set(format!("rollout-{}", uuid::Uuid::new_v4().simple())),
+            state: Set("running".to_string()),
+            metadata: Set(Some(Default::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(self.f.db().as_ref())
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn take_over(&self, id: i32) {
+        self.rollout.take_up(STAGING, id).await.unwrap();
+        let previous = self.rollout.previous(STAGING, id).await.unwrap();
+        let grace = self.rollout.stop_grace(STAGING).await;
+        self.rollout
+            .stop_previous(STAGING, id, &previous, grace)
+            .await
+            .unwrap();
+    }
+
+    async fn create(&self, id: i32, container: &str) {
+        assert_eq!(
+            self.runtime.running(),
+            Vec::<String>::new(),
+            "nothing may hold the port when its next holder starts"
+        );
+        self.runtime.run(container);
+        let now = chrono::Utc::now();
+        deployment_containers::ActiveModel {
+            deployment_id: Set(id),
+            container_id: Set(container.to_string()),
+            container_name: Set(container.to_string()),
+            container_port: Set(Some(3000)),
+            host_port: Set(Some(41000)),
+            status: Set(Some("running".to_string())),
+            created_at: Set(now),
+            deployed_at: Set(now),
+            ..Default::default()
+        }
+        .insert(self.f.db().as_ref())
+        .await
+        .unwrap();
+    }
+
+    async fn go_live(&self, id: i32) {
+        environments::ActiveModel {
+            id: Set(STAGING),
+            current_deployment_id: Set(Some(id)),
+            ..Default::default()
+        }
+        .update(self.f.db().as_ref())
+        .await
+        .unwrap();
+        self.state(id, "deployed").await;
+        self.rollout.finish(id, None).await;
+    }
+
+    async fn state(&self, id: i32, state: &str) {
+        deployments::ActiveModel {
+            id: Set(id),
+            state: Set(state.to_string()),
+            finished_at: Set(Some(chrono::Utc::now())),
+            ..Default::default()
+        }
+        .update(self.f.db().as_ref())
+        .await
+        .unwrap();
+    }
+
+    async fn fail(&self, id: i32, container: &str) {
+        self.runtime.set(container, false).unwrap();
+        self.state(id, "failed").await;
+        self.rollout.finish(id, Some("no health".into())).await;
+    }
+
+    async fn claims(&self) -> Vec<workload_public_ports::Model> {
+        workload_public_ports::Entity::find()
+            .filter(workload_public_ports::Column::WorkloadId.eq(i64::from(STAGING)))
+            .order_by_asc(workload_public_ports::Column::PublicPort)
+            .all(self.f.db().as_ref())
+            .await
+            .unwrap()
+    }
+
+    async fn ports(&self) -> Vec<(i32, PublicPortState, Option<i32>)> {
+        let claims = self.claims().await.into_iter();
+        claims
+            .map(|claim| (claim.public_port, claim.state, claim.deployment_id))
+            .collect()
+    }
+
+    async fn container(&self, id: &str) -> deployment_containers::Model {
+        deployment_containers::Entity::find()
+            .filter(deployment_containers::Column::ContainerId.eq(id))
+            .one(self.f.db().as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn handover(&self) -> Option<handovers::Model> {
+        handovers::Entity::find_by_id(STAGING)
+            .one(self.f.db().as_ref())
+            .await
+            .unwrap()
+    }
+
+    async fn interrupted(&self) -> Vec<i32> {
+        let found = self
+            .rollout
+            .interrupted(chrono::Utc::now() + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+        found.iter().map(|one| one.deployment_id).collect()
+    }
+}
+
+#[tokio::test]
+async fn the_old_version_stops_first_and_the_new_one_keeps_the_port() {
+    let Some((rig, _)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.deploy("second").await;
+    assert_eq!(*rig.runtime.graces.lock().unwrap(), [60], "time to save");
+    let stopped = rig.container("first").await;
+    assert_eq!(stopped.status.as_deref(), Some("stopped"));
+    assert_eq!(rig.handover().await.unwrap().deployment_id, second);
+    rig.go_live(second).await;
+    assert_eq!(rig.runtime.running(), ["second"]);
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(second))]
+    );
+    assert!(rig.handover().await.is_none());
+    assert!(rig.interrupted().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_deployment_gives_the_port_back_to_what_ran() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    rig.claim(20008).await;
+    let second = rig.deploy("second").await;
+    rig.fail(second, "second").await;
+    assert_eq!(rig.runtime.running(), ["first"]);
+    assert_eq!(
+        rig.ports().await,
+        [
+            (20007, PublicPortState::Active, Some(first)),
+            (20008, PublicPortState::Failed, None),
+        ],
+        "the new port failed, the open one is open"
+    );
+    let reason = rig.claims().await[1].state_reason.clone().unwrap();
+    assert!(reason.contains("no health"), "{reason}");
+    let again = rig.container("first").await;
+    assert_eq!(again.status.as_deref(), Some("running"));
+    assert_eq!(
+        again.host_port,
+        Some(41999),
+        "the route follows the port Docker chose now, never the public one"
+    );
+    assert!(rig.handover().await.is_none());
+    assert!(rig.interrupted().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failure_before_the_stop_leaves_the_running_version_alone() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.begin().await;
+    rig.rollout.take_up(STAGING, second).await.unwrap();
+    rig.state(second, "failed").await;
+    rig.rollout
+        .finish(second, Some("image refused".into()))
+        .await;
+    assert_eq!(rig.runtime.running(), ["first"]);
+    assert!(rig.runtime.graces.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+}
+
+#[tokio::test]
+async fn a_version_that_does_not_start_again_is_tried_until_it_does() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.deploy("second").await;
+    *rig.runtime.broken.lock().unwrap() = Some("first".into());
+    rig.fail(second, "second").await;
+    assert!(rig.runtime.running().is_empty());
+    let reason = rig.claims().await[0].state_reason.clone().unwrap();
+    assert!(
+        reason.contains("no health") && reason.contains("already allocated"),
+        "{reason}"
+    );
+    assert!(rig.handover().await.is_some(), "kept for the next pass");
+    assert_eq!(rig.interrupted().await, [second]);
+
+    *rig.runtime.broken.lock().unwrap() = None;
+    rig.rollout.finish(second, None).await;
+    assert_eq!(rig.runtime.running(), ["first"]);
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+    assert_eq!(rig.claims().await[0].state_reason, None);
+    assert!(rig.interrupted().await.is_empty());
+}
+
+/// The process died between the stop and the new container going live, which
+/// it had already started.
+#[tokio::test]
+async fn a_handover_cut_off_by_a_restart_is_found_and_finished() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.deploy("second").await;
+    assert!(
+        rig.interrupted().await.is_empty(),
+        "a deployment that still runs is left to it"
+    );
+    rig.state(second, "failed").await;
+    assert_eq!(
+        rig.rollout
+            .interrupted(chrono::Utc::now() - chrono::Duration::minutes(2))
+            .await
+            .unwrap(),
+        [],
+        "one that just ended may still be cleaning up"
+    );
+    assert_eq!(rig.interrupted().await, [second]);
+    rig.rollout.finish(second, Some("interrupted".into())).await;
+    assert_eq!(rig.runtime.running(), ["first"], "never both");
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+}
+
+#[tokio::test]
+async fn a_deployment_overtaken_by_a_later_one_changes_nothing() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let second = rig.begin().await;
+    rig.take_over(second).await;
+    let third = rig.begin().await;
+    rig.take_over(third).await;
+    // The cancelled one ends while the later one is about to start.
+    rig.state(second, "cancelled").await;
+    rig.rollout.finish(second, Some("cancelled".into())).await;
+    assert!(rig.runtime.running().is_empty());
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(third))]
+    );
+    // And what the first of them stopped is still known.
+    rig.create(third, "third").await;
+    rig.fail(third, "third").await;
+    assert_eq!(rig.runtime.running(), ["first"]);
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))]
+    );
+}
+
+#[tokio::test]
+async fn a_port_given_up_while_open_is_free_once_nothing_publishes_it() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    // The owner took the port out while `first` publishes it.
+    workload_public_ports::Entity::update_many()
+        .col_expr(
+            workload_public_ports::Column::State,
+            sea_orm::sea_query::Expr::value(PublicPortState::Releasing.as_str()),
+        )
+        .filter(workload_public_ports::Column::DeploymentId.eq(first))
+        .exec(rig.f.db().as_ref())
+        .await
+        .unwrap();
+    assert!(
+        rig.rollout.stops_first(STAGING).await.unwrap(),
+        "the container still publishes it"
+    );
+    let second = rig.deploy("second").await;
+    assert_eq!(rig.ports().await.len(), 1, "held until the new one is live");
+    rig.go_live(second).await;
+    assert!(rig.ports().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_torn_down_environment_keeps_its_ports_closed() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    rig.rollout.torn_down(STAGING).await;
+    assert_eq!(
+        rig.ports().await,
+        [(20007, PublicPortState::Active, Some(first))],
+        "its container is still there"
+    );
+    let mut row: deployment_containers::ActiveModel = rig.container("first").await.into();
+    row.deleted_at = Set(Some(chrono::Utc::now()));
+    row.update(rig.f.db().as_ref()).await.unwrap();
+    rig.rollout.torn_down(STAGING).await;
+    assert_eq!(rig.ports().await, [(20007, PublicPortState::Pending, None)]);
+}

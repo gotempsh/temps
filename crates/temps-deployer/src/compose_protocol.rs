@@ -35,7 +35,7 @@ use temps_entities::compose_security::ComposeSecurityPolicy;
 use temps_presets::compose_check::ComposeCheckErrorClass;
 
 use crate::compose::{
-    ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeOutputSink,
+    ClaimedPorts, ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeOutputSink,
     ComposeServiceResult, PreviousStack,
 };
 
@@ -100,6 +100,10 @@ pub struct ComposePrepareSpec {
     pub unsandboxed_services: Vec<String>,
     pub ready_timeout_secs: Option<u64>,
     pub routed_services: Vec<String>,
+    /// The environment's public ports (ADR-142). An agent from before them
+    /// does not say it publishes any, so it is never asked to.
+    #[serde(default)]
+    pub public_ports: ClaimedPorts,
     /// The administrator's Compose security policy for this project. The
     /// worker enforces it with the same checks the control plane would.
     pub policy: ComposeSecurityPolicy,
@@ -131,6 +135,7 @@ impl ComposePrepareSpec {
             unsandboxed_services: request.unsandboxed_services.clone(),
             ready_timeout_secs: request.ready_timeout.map(|timeout| timeout.as_secs()),
             routed_services: request.routed_services.clone(),
+            public_ports: request.public_ports.clone(),
             policy,
             has_stack: request.repo_dir.is_some(),
         }
@@ -160,6 +165,7 @@ impl ComposePrepareSpec {
             unsandboxed_services: self.unsandboxed_services.clone(),
             ready_timeout: self.ready_timeout_secs.map(std::time::Duration::from_secs),
             routed_services: self.routed_services.clone(),
+            public_ports: self.public_ports.clone(),
             output_sink,
         }
     }
@@ -705,6 +711,7 @@ mod tests {
     #[test]
     fn prepare_spec_round_trips_the_request_and_checks_its_version() {
         let request = ComposeDeployRequest {
+            public_ports: Default::default(),
             project_name: "temps-1-2".into(),
             compose_content: "services: {}\n".into(),
             env_content: Some("A=1".into()),

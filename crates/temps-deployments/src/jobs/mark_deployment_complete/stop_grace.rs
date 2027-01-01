@@ -10,7 +10,8 @@ use sea_orm::EntityTrait;
 
 /// The grace period an environment's containers get between SIGTERM and
 /// SIGKILL whenever Temps stops one that served traffic: the environment's
-/// stop timeout, else the project's, else the platform default (10 s). A
+/// stop timeout, else the project's, else 60 s when it has a public port
+/// (ADR-142) and the platform default (10 s) when it does not. A
 /// failed lookup falls back to the default, with a warning: the stop must
 /// still happen.
 pub(crate) async fn environment_stop_grace(
@@ -18,25 +19,15 @@ pub(crate) async fn environment_stop_grace(
     environment_id: i32,
 ) -> std::time::Duration {
     let configured = async {
-        let environment = temps_entities::environments::Entity::find_by_id(environment_id)
-            .one(db)
-            .await?;
-        let Some(environment) = environment else {
-            return Ok::<_, sea_orm::DbErr>(None);
-        };
-        if let Some(seconds) = environment
-            .deployment_config
-            .as_ref()
-            .and_then(|config| config.stop_timeout_seconds)
-        {
-            return Ok(Some(seconds));
+        let configured = configured_stop_timeout(db, environment_id).await?;
+        if configured.seconds.is_some() || !configured.may_hold_a_port {
+            return Ok::<_, sea_orm::DbErr>(configured.seconds);
         }
-        let project = temps_entities::projects::Entity::find_by_id(environment.project_id)
-            .one(db)
-            .await?;
-        Ok(project
-            .and_then(|project| project.deployment_config)
-            .and_then(|config| config.stop_timeout_seconds))
+        Ok(
+            temps_entities::workload_public_ports::environment_claim_node(db, environment_id)
+                .await?
+                .map(|_| temps_core::public_ports::STOP_TIMEOUT_WITH_PORT_SECONDS),
+        )
     }
     .await
     .unwrap_or_else(|error| {
@@ -52,8 +43,57 @@ pub(crate) async fn environment_stop_grace(
     )
 }
 
+/// What an environment's settings, and its project's, say about stopping it.
+pub(crate) struct ConfiguredStopTimeout {
+    pub(crate) seconds: Option<i32>,
+    may_hold_a_port: bool,
+}
+
+pub(crate) async fn configured_stop_timeout(
+    db: &sea_orm::DatabaseConnection,
+    environment_id: i32,
+) -> Result<ConfiguredStopTimeout, sea_orm::DbErr> {
+    let Some(environment) = temps_entities::environments::Entity::find_by_id(environment_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(ConfiguredStopTimeout {
+            seconds: None,
+            may_hold_a_port: false,
+        });
+    };
+    let may_hold_a_port = pinned_to_one_node(&environment);
+    let own = environment
+        .deployment_config
+        .as_ref()
+        .and_then(|config| config.stop_timeout_seconds);
+    let seconds = match own {
+        Some(seconds) => Some(seconds),
+        None => temps_entities::projects::Entity::find_by_id(environment.project_id)
+            .one(db)
+            .await?
+            .and_then(|project| project.deployment_config)
+            .and_then(|config| config.stop_timeout_seconds),
+    };
+    Ok(ConfiguredStopTimeout {
+        seconds,
+        may_hold_a_port,
+    })
+}
+
+/// Whether `environment` could have a public port: claiming one pins it to
+/// its server. Asked first, so others cost no extra query.
+fn pinned_to_one_node(environment: &temps_entities::environments::Model) -> bool {
+    environment
+        .deployment_config
+        .as_ref()
+        .and_then(|config| config.target_nodes.as_ref())
+        .is_some_and(|nodes| nodes.len() == 1)
+}
+
 /// [`environment_stop_grace`] for several environments in two queries, one for
-/// the environments and one for their projects. An environment missing from
+/// the environments and one for their projects, and a third for the public
+/// ports of those pinned to one server. An environment missing from
 /// the answer, or a failed read, gets the platform default, with a warning.
 pub(crate) async fn stop_graces(
     db: &sea_orm::DatabaseConnection,
@@ -82,13 +122,29 @@ pub(crate) async fn stop_graces(
                     (project.id, seconds)
                 })
                 .collect();
+        let pinned: Vec<i32> = environments
+            .iter()
+            .filter(|environment| pinned_to_one_node(environment))
+            .map(|environment| environment.id)
+            .collect();
+        let with_ports = if pinned.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            temps_entities::workload_public_ports::environments_with_claims(db, &pinned).await?
+        };
         let environments: Vec<(i32, i32, Option<i32>)> = environments
             .into_iter()
             .map(|environment| {
                 let own = environment
                     .deployment_config
                     .as_ref()
-                    .and_then(|config| config.stop_timeout_seconds);
+                    .and_then(|config| config.stop_timeout_seconds)
+                    .or_else(|| {
+                        let inherited = projects.get(&environment.project_id).copied().flatten();
+                        inherited.or(with_ports
+                            .contains(&environment.id)
+                            .then_some(temps_core::public_ports::STOP_TIMEOUT_WITH_PORT_SECONDS))
+                    });
                 (environment.id, environment.project_id, own)
             })
             .collect();

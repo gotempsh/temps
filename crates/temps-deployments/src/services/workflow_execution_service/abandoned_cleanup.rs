@@ -239,6 +239,14 @@ async fn bounded<T>(
 }
 
 impl WorkflowExecutionService {
+    /// Set how environments' public ports are published and handed over.
+    pub(crate) fn set_public_ports(
+        &self,
+        rollout: Arc<crate::services::public_ports::PublicPortRollout>,
+    ) {
+        let _ = self.public_ports.set(rollout);
+    }
+
     /// One pass (see the [module docs](self)). Failures are logged, never
     /// returned: the next pass retries them.
     pub async fn remove_abandoned_containers(
@@ -257,7 +265,61 @@ impl WorkflowExecutionService {
                  next pass: {error}"
             ),
         }
+        self.recover_public_ports(cutoff).await;
         pass
+    }
+
+    /// Finishes the public port handovers (ADR-142) of deployments that ended
+    /// before `ended_by` without doing it, because the process running them
+    /// died: removes what they left running, then starts the version they had
+    /// stopped. Failures are logged, and the next pass tries again.
+    pub(crate) async fn recover_public_ports(&self, ended_by: DateTime<Utc>) {
+        let Some(rollout) = self.public_ports.get() else {
+            return;
+        };
+        let interrupted = match rollout.interrupted(ended_by).await {
+            Ok(interrupted) if interrupted.is_empty() => return,
+            Ok(interrupted) => interrupted,
+            Err(error) => {
+                warn!(%error, "Could not look for unfinished public port handovers");
+                return;
+            }
+        };
+        let owner = temps_docker_housekeeping::services::image_ownership::load_image_owner_id(
+            self.db.as_ref(),
+            &self.config_service.data_dir(),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "Could not read this install's owner ID");
+            None
+        });
+        let mut swept = HashSet::new();
+        for handover in interrupted {
+            info!(
+                deployment_id = handover.deployment_id,
+                node_id = ?handover.node_id,
+                "Finishing an interrupted public port handover"
+            );
+            // The container it left behind holds the port the old one needs.
+            if let Some(owner) = owner.as_deref().filter(|_| swept.insert(handover.node_id)) {
+                if let Err(error) = self
+                    .sweep_runtime(handover.node_id, owner, ended_by, &HashSet::new())
+                    .await
+                {
+                    warn!(
+                        node_id = ?handover.node_id,
+                        "Could not remove what an interrupted deployment left running: {error}"
+                    );
+                }
+            }
+            rollout
+                .finish(
+                    handover.deployment_id,
+                    Some("The deployment was interrupted before it went live".to_string()),
+                )
+                .await;
+        }
     }
 
     async fn sweep_runtimes(
