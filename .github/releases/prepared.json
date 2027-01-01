@@ -1,23 +1,23 @@
 {
-  "v0.1.0-beta.70": {
-    "analytics-core": "0.1.0-beta.70",
-    "temps-plugin-protocol": "0.1.0-beta.70",
-    "analytics-browser": "0.1.0-beta.70",
-    "api": "0.1.0-beta.70",
-    "blob": "0.1.0-beta.70",
-    "cli": "0.2.0-beta.7",
-    "go-workflows": "0.1.0-beta.70",
-    "kv": "0.1.0-beta.70",
-    "node-sdk": "0.1.0-beta.70",
-    "plugin": "0.1.0-beta.70",
-    "python-plugin": "0.1.0b70",
-    "python-workflows": "0.1.0b70",
-    "react-analytics": "0.1.0-beta.70",
-    "sandbox": "0.1.0-beta.70",
-    "svelte-analytics": "0.1.0-beta.70",
-    "temps-plugin-sdk": "0.1.0-beta.70",
-    "temps-workflows-sdk": "0.1.0-beta.70",
-    "vue-analytics": "0.1.0-beta.70",
-    "workflows": "0.1.0-beta.70"
+  "v0.1.0-beta.71": {
+    "analytics-core": "0.1.0-beta.71",
+    "temps-plugin-protocol": "0.1.0-beta.71",
+    "analytics-browser": "0.1.0-beta.71",
+    "api": "0.1.0-beta.71",
+    "blob": "0.1.0-beta.71",
+    "cli": "0.2.0-beta.8",
+    "go-workflows": "0.1.0-beta.71",
+    "kv": "0.1.0-beta.71",
+    "node-sdk": "0.1.0-beta.71",
+    "plugin": "0.1.0-beta.71",
+    "python-plugin": "0.1.0b71",
+    "python-workflows": "0.1.0b71",
+    "react-analytics": "0.1.0-beta.71",
+    "sandbox": "0.1.0-beta.71",
+    "svelte-analytics": "0.1.0-beta.71",
+    "temps-plugin-sdk": "0.1.0-beta.71",
+    "temps-workflows-sdk": "0.1.0-beta.71",
+    "vue-analytics": "0.1.0-beta.71",
+    "workflows": "0.1.0-beta.71"
   }
 }
