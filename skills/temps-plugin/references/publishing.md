@@ -201,8 +201,11 @@ bunx --bun @temps-sdk/cli plugin grants set route-checker --grant events_read
 
 The SDK reads what the plugin service receives (`PORT`, `TEMPS_PLUGIN_SECRET`,
 `TEMPS_API_URL`); the plugin needs no configuration to be reachable. It keeps its files
-in `TEMPS_PLUGIN_DATA_DIR` (`/data` by default): mount the service's volume there, or link
-a database to the service. A manifest that asks for the control-plane database or the
+in `TEMPS_PLUGIN_DATA_DIR` (`/data` by default). `plugin add` attaches a volume there
+before the image first runs (`--no-data-volume` leaves it out); for a plugin added with
+`plugin add-service`, attach one from its card in Settings, Plugins, or with
+`environments volumes`. Without a volume, every update starts the plugin with an empty
+directory. A database linked to the service is kept either way. A manifest that asks for the control-plane database or the
 instance data directory is refused.
 
 A newly added plugin has no permissions. Grant only permissions declared and used by the

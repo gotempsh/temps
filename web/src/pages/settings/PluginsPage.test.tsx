@@ -9,6 +9,9 @@ import type {
   PluginServicesResponse,
   ServicePluginResponse,
 } from '@/api/client/types.gen'
+import { pluginDataQueryKey, type PluginDataState } from '@/lib/plugin-data'
+import { fakeVolume } from '@/test/fake-volumes'
+import { SignedIn } from '@/test/signed-in'
 import type { PluginManifest } from '@/types/plugins'
 
 // `mock.module` lasts for the whole `bun test` process, so every module
@@ -131,10 +134,15 @@ const servicePlugin = (
   ...overrides,
 })
 
-function renderPage(path = '/settings/plugins') {
+function renderPage(
+  path = '/settings/plugins',
+  /** What is known of the files of the plugin in environment 9. */
+  files?: PluginDataState
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  if (files) client.setQueryData(pluginDataQueryKey(9), files)
   client.setQueryData(['repository-plugin-catalog'], {
     available: true,
     source:
@@ -144,7 +152,9 @@ function renderPage(path = '/settings/plugins') {
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
-        <PluginsPage />
+        <SignedIn role={role}>
+          <PluginsPage />
+        </SignedIn>
       </MemoryRouter>
     </QueryClientProvider>
   )
@@ -262,6 +272,28 @@ describe('PluginsPage', () => {
     expect(markup).toContain('it can use all the memory of this server')
     expect(markup).not.toContain('Enable</button>')
     expect(markup).not.toContain('Disabled by')
+  })
+
+  test('a plugin says on its card whether an update keeps its files', () => {
+    role = 'admin'
+    added = [reports]
+    services = {
+      ...PAGE,
+      configured: true,
+      plugins: [servicePlugin({})],
+      retired: [],
+    }
+
+    const lost = renderPage('/settings/plugins?tab=running', { state: 'lost' })
+    expect(lost).toContain('Files in /data are lost on every update')
+    expect(lost).toContain('Keep files</button>')
+
+    const kept = renderPage('/settings/plugins?tab=running', {
+      state: 'kept',
+      volume: fakeVolume(4, 'data', '/data', { node_id: 0 }),
+    })
+    expect(kept).toContain('Files in /data are kept on the volume data')
+    expect(kept).not.toContain('Keep files')
   })
 
   test('the list of added plugins says how to add the first one', () => {

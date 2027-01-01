@@ -21,6 +21,12 @@ import {
   uploadLocalImage,
 } from "../deploy/deploy-local-image.js";
 import { succeedSpinner } from "../../ui/spinner.js";
+import {
+  PLUGIN_DATA_DIR,
+  keepPluginData,
+  readPluginData,
+  sentence,
+} from "./data-volume.js";
 import { PluginCommandError } from "./grants.js";
 import type { PluginServicesResponse, ServicePlugin } from "./services.js";
 import { updateLines } from "./updates.js";
@@ -61,6 +67,8 @@ interface PluginImageOptions {
   port?: string;
   healthCheckPath?: string;
   timeout?: string;
+  /** `false` with --no-data-volume. */
+  dataVolume?: boolean;
 }
 
 /** The image reference as given, refusing what cannot be one. */
@@ -376,6 +384,60 @@ async function reserve(found: Service) {
 }
 
 /**
+ * Before the image is deployed: give the plugin a volume at its data
+ * directory, so the files it stores there outlive its container, which every
+ * update replaces. A volume attached later is mounted by the deployment
+ * after it, so this cannot wait until the plugin is added.
+ *
+ * What is done is printed, and so is what this deployment still discards: a
+ * plugin that had no volume loses what it stored so far, whatever is
+ * attached now. Without the volume (--no-data-volume) that loss is said for
+ * every update to come.
+ */
+async function dataVolumeFor(
+  environmentId: number,
+  existing: ServicePlugin | undefined,
+  keep: boolean,
+) {
+  if (!keep) {
+    if (!existing) {
+      console.log(
+        `No volume at ${PLUGIN_DATA_DIR} (--no-data-volume): every update of this plugin starts it with an empty data directory.`,
+      );
+      return;
+    }
+    // Only read: whoever may not read volumes is told nothing about them.
+    const state = await readPluginData(environmentId).catch(() => undefined);
+    if (state === "lost")
+      console.log(
+        `Plugin ${existing.name} has no volume at ${PLUGIN_DATA_DIR}: this update discards the files it stored there. Leave --no-data-volume out to give it one.`,
+      );
+    return;
+  }
+  let kept: Awaited<ReturnType<typeof keepPluginData>>;
+  try {
+    kept = await keepPluginData(environmentId);
+  } catch (error) {
+    throw new PluginCommandError(
+      `The volume for the plugin's files could not be set up, so nothing was deployed: ${sentence(getErrorMessage(error))} Fix that, or pass --no-data-volume to ${existing ? "deploy the update" : "add the plugin"} without one.`,
+    );
+  }
+  if (kept.changed === "attached") {
+    console.log(
+      `Attached the volume ${kept.volume.name} at ${PLUGIN_DATA_DIR}: the files the plugin stores there outlive its updates.`,
+    );
+    if (existing)
+      console.log(
+        `Plugin ${existing.name} had no volume until now, so this update still discards the files it stored so far.`,
+      );
+  } else if (kept.changed === "mountable") {
+    console.log(
+      `The volume ${kept.volume.name} was attached at ${PLUGIN_DATA_DIR} but not mounted: the environment's deployments mount volumes now.`,
+    );
+  }
+}
+
+/**
  * Deploy an image as a service and make that service a plugin; for a service
  * that already is one, deploy the image as its update, which waits.
  */
@@ -424,6 +486,7 @@ async function addFromImage(options: PluginImageOptions) {
       await reserve(found);
       setAside = found;
     }
+    await dataVolumeFor(environment.id, existing, options.dataVolume !== false);
     const deployment =
       source.kind === "registry"
         ? await pulled(found, environment.id, image, health)
@@ -504,7 +567,7 @@ export function registerPluginImageCommands(plugin: Command) {
   plugin
     .command("add")
     .description(
-      "Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)",
+      "Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build). The plugin is given a volume at /data before its image runs, so the files it stores there outlive its updates (--no-data-volume leaves it out)",
     )
     .option(
       "--image <image>",
@@ -549,6 +612,10 @@ export function registerPluginImageCommands(plugin: Command) {
       "--timeout <seconds>",
       "Seconds to wait for the deployment to be live",
       "300",
+    )
+    .option(
+      "--no-data-volume",
+      "Do not give the plugin a volume at /data; without one, every update starts the plugin with an empty data directory",
     )
     .action(addFromImage);
 }

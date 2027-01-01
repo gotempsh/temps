@@ -67,6 +67,7 @@ import {
   PluginEnableButton,
   PluginResourceLimits,
 } from '@/components/plugins/PluginControls'
+import { PluginDataVolume } from '@/components/plugins/PluginDataVolume'
 import {
   PluginPinnedBuild,
   PluginUpdateNotice,
@@ -481,6 +482,7 @@ function PluginServiceOrigin({
       <PluginPinnedBuild plugin={service} />
       <PluginResourceLimits plugin={service} />
       <PluginOwnStorage plugin={service} />
+      <PluginDataVolume plugin={service} />
     </>
   )
 }

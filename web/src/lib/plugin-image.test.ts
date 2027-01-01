@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
+import { fakeVolumes, type FakeVolumesOptions } from '@/test/fake-volumes'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import {
   PluginImageError,
@@ -9,6 +10,7 @@ import {
   imagePinnedByDigest,
   imageWithContent,
   pluginImageCommand,
+  pluginImageSteps,
   pluginServiceName,
   shortImageId,
   type PluginImageProgress,
@@ -20,7 +22,9 @@ afterEach(restoreAllMockApis)
 
 const IMAGE = 'registry.example.com/acme/reports:1.2.0'
 const DIGEST = `registry.example.com/acme/reports@sha256:${'a'.repeat(64)}`
-const VALUES = { image: IMAGE, name: 'reports', port: 8080 }
+// Without a volume, so most tests read as the steps every run has.
+const VALUES = { image: IMAGE, name: 'reports', port: 8080, keepData: false }
+const KEPT = { ...VALUES, keepData: true }
 
 test('an image names its service, and only a digest names exact content', () => {
   expect(pluginServiceName(IMAGE)).toBe('reports')
@@ -71,6 +75,23 @@ test('the terminal command carries a name or port it would not choose itself', (
   )
 })
 
+test('the terminal command says when the plugin is given no volume', () => {
+  // The command gives the plugin a volume on its own, as the form does.
+  expect(pluginImageCommand(IMAGE, { keepData: true })).toBe(
+    `temps plugin add --image ${IMAGE}`
+  )
+  expect(pluginImageCommand(IMAGE, { port: 3000, keepData: false })).toBe(
+    `temps plugin add --image ${IMAGE} --port 3000 --no-data-volume`
+  )
+})
+
+test('the volume is a step only of a run that makes one', () => {
+  const steps = (keepData: boolean) =>
+    pluginImageSteps(keepData).map(({ step }) => step)
+  expect(steps(true)).toEqual(['service', 'data', 'deploy', 'live', 'add'])
+  expect(steps(false)).toEqual(['service', 'deploy', 'live', 'add'])
+})
+
 test('an image is shown with the content it resolved to', () => {
   const id = `sha256:${'0123456789abcdef'.repeat(4)}`
   expect(shortImageId(id)).toBe('0123456789ab')
@@ -101,6 +122,8 @@ interface Fake {
   refuseAdd?: Response[]
   /** Refusals to set the service aside, one per attempt. */
   refuseReserve?: Response[]
+  /** The volumes and settings of the service's environment. */
+  volumes?: FakeVolumesOptions
 }
 
 function temps(fake: Fake) {
@@ -109,7 +132,9 @@ function temps(fake: Fake) {
   let deployment = 41
   const refusals = [...(fake.refuseAdd ?? [])]
   const reserveRefusals = [...(fake.refuseReserve ?? [])]
+  const environment = fakeVolumes(9, fake.volumes)
   const api = mockApi({
+    ...environment.routes,
     'GET /projects/by-slug/reports': () =>
       fake.taken
         ? jsonResponse({ id: 3, name: 'reports', slug: 'reports' })
@@ -168,7 +193,11 @@ function temps(fake: Fake) {
   }
   const posts = () =>
     api.calls.filter(({ method }) => method === 'POST').map(({ path }) => path)
-  return { api, bodies, posts }
+  const writes = () =>
+    api.calls
+      .filter(({ method }) => method !== 'GET')
+      .map(({ method, path }) => `${method} ${path}`)
+  return { api, bodies, posts, writes, environment }
 }
 
 function run(progress: PluginImageProgress, values = VALUES, waiting = wait()) {
@@ -408,4 +437,100 @@ test('another image is deployed to the service that was made; another name start
   // its new name first.
   expect(server.api.called('GET', '/projects/by-slug/audit')).toBe(true)
   expect(renamed.name).toBe('audit')
+})
+
+test('a plugin is given a volume for its files before its image first runs', async () => {
+  const server = temps({})
+  const { steps, result } = run({}, KEPT)
+  await result
+
+  expect(steps).toEqual(['service', 'data', 'deploy', 'live', 'add'])
+  // The volume is attached before the first deployment, which mounts it: a
+  // plugin never writes a file that its first update then discards.
+  expect(server.writes()).toEqual([
+    'POST /projects',
+    'POST /x/plugins/services/reserve',
+    'POST /internal/environments/9/volumes',
+    'PUT /internal/environments/9/workload-mode',
+    'PUT /internal/environments/9/volumes/1/attachment',
+    'POST /projects/7/environments/9/deploy/image',
+    'POST /x/plugins/services',
+  ])
+  expect(server.environment.volumes).toMatchObject([
+    {
+      name: 'data',
+      retain_on_delete: true,
+      attachment: { mount_path: '/data', read_only: false },
+    },
+  ])
+  expect(server.environment.mode()).toBe('enforce')
+})
+
+test('without the volume nothing about volumes is asked or changed', async () => {
+  const server = temps({})
+  await run({}).result
+  expect(
+    server.api.calls.filter(({ path }) => path.startsWith('/internal/'))
+  ).toEqual([])
+})
+
+test('a volume that cannot be set up deploys nothing, and the plugin can be added without one', async () => {
+  const server = temps({ volumes: { replicas: 2 } })
+  const progress: PluginImageProgress = {}
+  const first = run(progress, KEPT)
+  const failure = await first.result.catch((error: unknown) => error)
+
+  expect(failure).toBeInstanceOf(PluginImageError)
+  expect((failure as PluginImageError).title).toBe(
+    'The volume for its files was not set up'
+  )
+  expect((failure as PluginImageError).detail).toContain('runs 2 replicas')
+  expect((failure as PluginImageError).detail).toContain(
+    'untick "Keep its files"'
+  )
+  expect(first.steps).toEqual(['service', 'data'])
+  expect(server.posts()).not.toContain(
+    '/projects/7/environments/9/deploy/image'
+  )
+  // Nothing is left attached that the deployment that follows cannot mount.
+  expect(server.environment.volumes).toEqual([])
+  expect(server.environment.mode()).toBe('legacy')
+
+  const second = run(progress, VALUES)
+  const { added } = await second.result
+  expect(added.name).toBe('reports')
+  expect(second.steps).toEqual(['service', 'deploy', 'live', 'add'])
+  expect(server.environment.volumes).toEqual([])
+})
+
+test('trying again after a failed deployment does not set the volume up twice', async () => {
+  const server = temps({ statuses: ['failed'] })
+  const progress: PluginImageProgress = {}
+  await run(progress, KEPT).result.catch(() => {})
+  const before = server.api.calls.length
+  const again = run(progress, KEPT)
+  await again.result.catch(() => {})
+
+  expect(again.steps).toEqual(['service', 'deploy', 'live'])
+  expect(
+    server.api.calls
+      .slice(before)
+      .filter(({ path }) => path.startsWith('/internal/'))
+  ).toEqual([])
+  expect(server.environment.volumes).toHaveLength(1)
+})
+
+test('a volume asked for after the image was deployed has the image deployed again', async () => {
+  // Still starting when the wait runs out: the deployment is kept.
+  const server = temps({ statuses: ['running'] })
+  const progress: PluginImageProgress = {}
+  await run(progress, VALUES, wait(-1)).result.catch(() => {})
+  expect(progress.deploymentId).toBe(42)
+
+  const again = run(progress, KEPT, wait(-1))
+  await again.result.catch(() => {})
+  // The deployment that runs without the volume would never mount it.
+  expect(again.steps).toEqual(['service', 'data', 'deploy', 'live'])
+  expect(progress.deploymentId).toBe(43)
+  expect(server.environment.volumes).toHaveLength(1)
 })

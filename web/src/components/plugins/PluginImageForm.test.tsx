@@ -10,6 +10,7 @@ import { toast } from 'sonner'
 import { useAddPluginFromImage } from '@/hooks/usePlugins'
 import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import { installBrowserWindow } from '@/test/dom'
+import { fakeVolumes, type FakeVolumesOptions } from '@/test/fake-volumes'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import {
   PluginImageFailure,
@@ -30,12 +31,21 @@ const markup = (node: React.ReactNode) =>
 
 test('nothing is shown about steps before the first run', () => {
   expect(
-    markup(<PluginImageSteps at={null} running={false} failed={false} />)
+    markup(
+      <PluginImageSteps
+        at={null}
+        keepData={false}
+        running={false}
+        failed={false}
+      />
+    )
   ).toBe('')
 })
 
 test('each step says whether it is done, running, failed or still to come', () => {
-  const running = markup(<PluginImageSteps at="live" running failed={false} />)
+  const running = markup(
+    <PluginImageSteps at="live" keepData={false} running failed={false} />
+  )
   expect(running).toContain(
     'Create the service</span><span class="sr-only">: Done'
   )
@@ -49,7 +59,9 @@ test('each step says whether it is done, running, failed or still to come', () =
     'Add it as a plugin</span><span class="sr-only">: Not started'
   )
 
-  const failed = markup(<PluginImageSteps at="live" running={false} failed />)
+  const failed = markup(
+    <PluginImageSteps at="live" keepData={false} running={false} failed />
+  )
   expect(failed).toContain(
     'Wait until it is live</span><span class="sr-only">: Failed'
   )
@@ -59,9 +71,34 @@ test('each step says whether it is done, running, failed or still to come', () =
 
   // Neither running nor failed: the last step finished as well.
   const finished = markup(
-    <PluginImageSteps at="add" running={false} failed={false} />
+    <PluginImageSteps
+      at="add"
+      keepData={false}
+      running={false}
+      failed={false}
+    />
   )
   expect(finished.match(/: Done/g)).toHaveLength(4)
+})
+
+test('the volume is a step of its own when the plugin is given one', () => {
+  const html = markup(
+    <PluginImageSteps at="data" keepData running failed={false} />
+  )
+  expect(html).toContain(
+    'Create the service</span><span class="sr-only">: Done'
+  )
+  expect(html).toContain(
+    'Create a volume for its files</span><span class="sr-only">: In progress'
+  )
+  expect(html).toContain(
+    'Deploy the image</span><span class="sr-only">: Not started'
+  )
+  expect(
+    markup(
+      <PluginImageSteps at="deploy" keepData={false} running failed={false} />
+    )
+  ).not.toContain('volume')
 })
 
 test('a failure gives the reason and links the service that was kept', () => {
@@ -120,9 +157,15 @@ function renderForm(props: React.ComponentProps<typeof Harness>) {
   )
 }
 
-function temps({ status = 'completed', refuseAdd = false } = {}) {
+function temps({
+  status = 'completed',
+  refuseAdd = false,
+  volumes = {} as FakeVolumesOptions,
+} = {}) {
   const sent: Record<string, unknown> = {}
+  const environment = fakeVolumes(9, volumes)
   const api = mockApi({
+    ...environment.routes,
     'GET /projects/by-slug/reports': () =>
       jsonResponse({ title: 'Not found' }, 404),
     'GET /projects/by-slug/audit': () =>
@@ -156,7 +199,7 @@ function temps({ status = 'completed', refuseAdd = false } = {}) {
             201
           ),
   })
-  return { api, sent }
+  return { api, sent, environment }
 }
 
 test('one click creates the service, deploys the image and adds the plugin', async () => {
@@ -334,4 +377,77 @@ test('the terminal command has its own row, with only a copy button beside it', 
       view.getByRole('button', { name: 'Copy command' })
     )
   ).toBe(true)
+})
+
+test('the plugin is given a volume for its files unless that is unticked', async () => {
+  spyOn(toast, 'success').mockImplementation(() => 'id')
+  const { api, environment } = temps()
+  const added: string[] = []
+  const view = renderForm({
+    onAdded: (name) => added.push(name),
+    onCancel: () => {},
+  })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+
+  const keep = view.getByRole('checkbox', { name: 'Keep its files' })
+  expect(keep.getAttribute('aria-checked')).toBe('true')
+  expect(view.getByText(/outlives its updates/)).toBeTruthy()
+
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await waitFor(() => expect(added).toEqual(['reports']))
+  expect(environment.volumes).toMatchObject([
+    { name: 'data', attachment: { mount_path: '/data', read_only: false } },
+  ])
+  expect(view.getByRole('status', { name: 'Progress' }).textContent).toContain(
+    'Create a volume for its files: Done'
+  )
+  api.restore()
+})
+
+test('unticked, the form says what is lost, and neither it nor the command makes a volume', async () => {
+  spyOn(toast, 'success').mockImplementation(() => 'id')
+  const { api, environment } = temps()
+  const added: string[] = []
+  const view = renderForm({
+    onAdded: (name) => added.push(name),
+    onCancel: () => {},
+  })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('checkbox', { name: 'Keep its files' }))
+
+  expect(
+    view.getByText(/every update starts the plugin with an empty \/data/)
+  ).toBeTruthy()
+  expect(
+    view.getByText(`temps plugin add --image ${IMAGE} --no-data-volume`)
+  ).toBeTruthy()
+
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await waitFor(() => expect(added).toEqual(['reports']))
+  expect(environment.volumes).toEqual([])
+  expect(api.calls.some(({ path }) => path.startsWith('/internal/'))).toBe(
+    false
+  )
+  expect(
+    view.getByRole('status', { name: 'Progress' }).textContent
+  ).not.toContain('volume')
+  api.restore()
+})
+
+test('a volume that cannot be set up stops before the image is deployed, with the reason', async () => {
+  const { api } = temps({ volumes: { replicas: 2 } })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+
+  await view.findByText(/runs 2 replicas.*untick "Keep its files"/)
+  const progress = view.getByRole('status', { name: 'Progress' })
+  expect(progress.textContent).toContain(
+    'Create a volume for its files: Failed'
+  )
+  expect(progress.textContent).toContain('Deploy the image: Not started')
+  expect(api.called('POST', '/projects/7/environments/9/deploy/image')).toBe(
+    false
+  )
+  api.restore()
 })

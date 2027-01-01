@@ -13,6 +13,7 @@ import {
 } from '@/api/client/sdk.gen'
 import type { AddedServicePluginResponse } from '@/api/client/types.gen'
 import { firstDeployPhase } from './first-deploy'
+import { keepPluginData, pluginDataFailure } from './plugin-data'
 
 /** The most characters a service's name can have. */
 export const PLUGIN_SERVICE_NAME_MAX = 63
@@ -24,11 +25,12 @@ export const PLUGIN_DEFAULT_PORT = 8080
  * The command that adds a plugin from this image, for a terminal. A service
  * name or a port that the command would not choose on its own is passed to
  * it, so it adds the plugin a form with these choices would. A choice that
- * is not a valid one yet is left out.
+ * is not a valid one yet is left out. The command gives the plugin a volume
+ * for its files unless it is told not to.
  */
 export function pluginImageCommand(
   image?: string,
-  choices: { name?: string; port?: number } = {}
+  choices: { name?: string; port?: number; keepData?: boolean } = {}
 ): string {
   const named = image?.trim()
   const command = [`temps plugin add --image ${named ? named : '<image>'}`]
@@ -48,6 +50,7 @@ export function pluginImageCommand(
     port !== PLUGIN_DEFAULT_PORT
   )
     command.push(`--port ${port}`)
+  if (choices.keepData === false) command.push('--no-data-volume')
   return command.join(' ')
 }
 
@@ -94,15 +97,23 @@ export function imageWithContent(
   return content ? `the image ${image} (${content})` : `the image ${image}`
 }
 
-export type PluginImageStep = 'service' | 'deploy' | 'live' | 'add'
+export type PluginImageStep = 'service' | 'data' | 'deploy' | 'live' | 'add'
 
 /** What adding a plugin from an image does, in the order it does it. */
 export const PLUGIN_IMAGE_STEPS: { step: PluginImageStep; label: string }[] = [
   { step: 'service', label: 'Create the service' },
+  { step: 'data', label: 'Create a volume for its files' },
   { step: 'deploy', label: 'Deploy the image' },
   { step: 'live', label: 'Wait until it is live' },
   { step: 'add', label: 'Add it as a plugin' },
 ]
+
+/** The steps of a run: without the volume when the plugin is given none. */
+export function pluginImageSteps(keepData: boolean) {
+  return keepData
+    ? PLUGIN_IMAGE_STEPS
+    : PLUGIN_IMAGE_STEPS.filter(({ step }) => step !== 'data')
+}
 
 export interface PluginImageValues {
   image: string
@@ -110,6 +121,12 @@ export interface PluginImageValues {
   name: string
   /** The port the plugin listens on. */
   port: number
+  /**
+   * Give the plugin a volume at its data directory before its image first
+   * runs, so the files it writes there outlive its container. Without one,
+   * every update of the plugin starts it with an empty directory.
+   */
+  keepData: boolean
 }
 
 /**
@@ -124,6 +141,10 @@ export interface PluginImageProgress {
   /** The port the service was last told to route to. */
   port?: number
   environmentId?: number
+  /** Whether the run that got this far gives the plugin a volume. */
+  keepData?: boolean
+  /** The volume attached at the plugin's data directory. */
+  dataVolumeId?: number
   image?: string
   deploymentId?: number
   live?: boolean
@@ -166,8 +187,9 @@ export interface AddedPluginFromImage {
 }
 
 /**
- * Create a service for a plugin's image, deploy the image, wait until it is
- * live and add the service as a plugin. `progress` is filled as it goes and
+ * Create a service for a plugin's image, give it a volume for its files when
+ * asked to, deploy the image, wait until it is live and add the service as a
+ * plugin. `progress` is filled as it goes and
  * read first, so calling this again after a failure continues where it
  * stopped.
  */
@@ -183,6 +205,13 @@ export async function addPluginFromImage(
     for (const key of Object.keys(progress) as (keyof PluginImageProgress)[])
       delete progress[key]
     progress.name = values.name
+  }
+  progress.keepData = values.keepData
+  // A volume is mounted by the deployment that follows it: one asked for
+  // after the image was deployed needs the image deployed again.
+  if (values.keepData && progress.dataVolumeId === undefined) {
+    progress.deploymentId = undefined
+    progress.live = undefined
   }
   // Another image is deployed to the service that was made.
   if (progress.image !== values.image) {
@@ -269,6 +298,19 @@ export async function addPluginFromImage(
       body: { project_id: projectId },
       throwOnError: true,
     })
+    // Before the image first runs: a volume attached later is mounted by
+    // the deployment after it, and what the plugin wrote until then is lost.
+    if (values.keepData && progress.dataVolumeId === undefined) {
+      report('data')
+      try {
+        progress.dataVolumeId = (await keepPluginData(environmentId)).id
+      } catch (error) {
+        throw new PluginImageError(
+          'The volume for its files was not set up',
+          `${pluginDataFailure(error)} The image was not deployed. Try again, or untick "Keep its files" to add the plugin without a volume.`
+        )
+      }
+    }
     report('deploy')
     const started = (
       await deployFromImage({

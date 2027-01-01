@@ -50,6 +50,7 @@ test("adding from an image is the first plugin command and says what it does", (
   expect(help).toContain("--local-image <image>");
   expect(help).toContain("--build");
   expect(help).toContain("--project <project>");
+  expect(help).toContain("--no-data-volume");
   expect(command.commands[0]?.description()).toContain(
     "an update that waits for approval",
   );
@@ -103,6 +104,26 @@ interface Fake {
   failBuild?: boolean;
   /** The server does not set the service aside for a plugin. */
   refuseReserve?: boolean;
+  /**
+   * What the environment has at the plugin's data directory: a volume a
+   * deployment has mounted (`kept`, unless said otherwise, so a test about
+   * something else sees no volume being made), nothing, nothing in an
+   * environment whose two replicas cannot mount one, or an answer only for
+   * those who may read volumes.
+   */
+  data?: "kept" | "none" | "unmountable" | "denied";
+}
+
+interface FakeVolume {
+  id: number;
+  name: string;
+  environment_id: number;
+  backing: string;
+  retain_on_delete: boolean;
+  node_id: number | null;
+  attachment: { mount_path: string; read_only: boolean } | null;
+  created_at: string;
+  updated_at: string;
 }
 
 /** A Temps that knows one service at most, and records every request. */
@@ -164,6 +185,95 @@ function server(fake: Fake) {
   );
   let listed = 0;
   const project = { id: 7, name: "reports", slug: "reports" };
+  const data = fake.data ?? "kept";
+  const volume = (id: number, name: string): FakeVolume => ({
+    id,
+    name,
+    environment_id: 9,
+    backing: "named",
+    retain_on_delete: true,
+    node_id: null,
+    attachment: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  });
+  const volumes: FakeVolume[] =
+    data === "kept"
+      ? [
+          {
+            ...volume(4, "data"),
+            node_id: 0,
+            attachment: { mount_path: "/data", read_only: false },
+          },
+        ]
+      : [];
+  let mode = data === "kept" ? "enforce" : "legacy";
+  const replicas = data === "unmountable" ? 2 : 1;
+  /** The volume routes of environment 9, answering as the server does. */
+  const volumeRoute = (
+    method: string,
+    path: string,
+    body: unknown,
+  ): Response | undefined => {
+    const base = "/internal/environments/9";
+    if (!path.startsWith(base)) return undefined;
+    if (data === "denied") return problem(403, "Insufficient permissions");
+    const route = `${method} ${path.slice(base.length)}`;
+    if (route === "GET /volumes")
+      return Response.json({
+        volumes,
+        total: volumes.length,
+        page: 1,
+        page_size: 100,
+      });
+    if (route === "GET /volumes/status") {
+      const attached = volumes.filter((entry) => entry.attachment).length;
+      const reason =
+        mode !== "enforce"
+          ? `Environment 9 has workload_mode '${mode}'; volumes are mounted only through the workload plane. Set workload_mode to enforce, or detach the volumes`
+          : replicas !== 1
+            ? `Environment 9 runs ${replicas} replicas; a node-local volume can be mounted by one replica only. Set replicas to 1, or detach the volumes`
+            : null;
+      return Response.json({
+        environment_id: 9,
+        workload_mode: mode,
+        replicas,
+        attached,
+        active: attached > 0 && reason === null,
+        reason,
+      });
+    }
+    if (route === "POST /volumes") {
+      const request = body as { name: string; retain_on_delete: boolean };
+      const created = {
+        ...volume(volumes.length + 1, request.name),
+        retain_on_delete: request.retain_on_delete,
+      };
+      volumes.push(created);
+      return Response.json(created, { status: 201 });
+    }
+    if (route === "PUT /workload-mode") {
+      mode = (body as { workload_mode: string }).workload_mode;
+      return Response.json({ environment_id: 9, workload_mode: mode });
+    }
+    const [, id, attachment] =
+      /^(?:PUT|DELETE) \/volumes\/(\d+)(\/attachment)?$/.exec(route) ?? [];
+    const held = volumes.find((entry) => entry.id === Number(id));
+    if (!held) return problem(404, `Unexpected ${route}`);
+    if (method === "PUT" && attachment) {
+      held.attachment = body as FakeVolume["attachment"];
+      return Response.json(held);
+    }
+    if (method === "DELETE" && attachment) {
+      held.attachment = null;
+      return Response.json(held);
+    }
+    if (method === "DELETE") {
+      volumes.splice(volumes.indexOf(held), 1);
+      return Response.json({ volume: held, backing_removed: false });
+    }
+    return problem(404, `Unexpected ${route}`);
+  };
   const problem = (status: number, detail: string) =>
     new Response(JSON.stringify({ title: "Problem", detail }), {
       status,
@@ -176,8 +286,13 @@ function server(fake: Fake) {
     const request = new Request(input, init);
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api/, "");
-    const body = request.method === "POST" ? await request.json() : null;
+    const body =
+      request.method === "POST" || request.method === "PUT"
+        ? await request.json()
+        : null;
     requests.push({ method: request.method, path, query: url.search, body });
+    const answered = volumeRoute(request.method, path, body);
+    if (answered) return answered;
     if (request.method === "GET" && path === "/x/plugins/services") {
       const lists = fake.lists ?? [[]];
       const all = lists[Math.min(listed, lists.length - 1)] ?? [];
@@ -244,6 +359,13 @@ function server(fake: Fake) {
       requests
         .filter(({ method }) => method === "POST")
         .map(({ path }) => path),
+    /** Every change asked of the server, in order. */
+    writes: () =>
+      requests
+        .filter(({ method }) => method !== "GET")
+        .map(({ method, path }) => `${method} ${path}`),
+    volumes,
+    mode: () => mode,
     printed: () => log.mock.calls.map((call) => String(call[0])).join("\n"),
     restore() {
       log.mockRestore();
@@ -463,7 +585,9 @@ test("a deployment whose status is refused adds nothing and ends with exit code 
     }
     expect(codes).toEqual([3, 1]);
     const printed = String(stderr.mock.calls[0]?.[0]);
-    expect(printed).toContain("was started, but its status could not be read: HTTP 403");
+    expect(printed).toContain(
+      "was started, but its status could not be read: HTTP 403",
+    );
     expect(printed).toContain("stays set aside for a plugin");
   } finally {
     stderr.mockRestore();
@@ -693,5 +817,165 @@ test("an uploaded image deployed to a service that is a plugin is an update that
     expect(api.printed()).toContain("waits for approval");
   } finally {
     api.restore();
+  }
+});
+
+test("a new plugin is given a volume for its files before its image first runs", async () => {
+  const api = server({ data: "none" });
+  try {
+    await run(["--image", IMAGE]);
+    // Attached before the first deployment, which mounts it: the plugin
+    // never writes a file that its first update then discards.
+    expect(api.writes()).toEqual([
+      "POST /projects",
+      "POST /x/plugins/services/reserve",
+      "POST /internal/environments/9/volumes",
+      "PUT /internal/environments/9/workload-mode",
+      "PUT /internal/environments/9/volumes/1/attachment",
+      "POST /projects/7/environments/9/deploy/image",
+      "POST /x/plugins/services",
+    ]);
+    expect(api.volumes).toMatchObject([
+      {
+        name: "data",
+        // Removing the volume record later never removes the plugin's files.
+        retain_on_delete: true,
+        attachment: { mount_path: "/data", read_only: false },
+      },
+    ]);
+    expect(api.mode()).toBe("enforce");
+    const printed = api.printed();
+    expect(printed).toContain(
+      "Attached the volume data at /data: the files the plugin stores there outlive its updates.",
+    );
+    // Nothing was stored before: there is no loss to announce.
+    expect(printed).not.toContain("discards");
+  } finally {
+    api.restore();
+  }
+});
+
+test("an update of a plugin without a volume gets one first and says what the update still discards", async () => {
+  const api = server({
+    existing: true,
+    data: "none",
+    lists: [[plugin({})], [waiting]],
+  });
+  try {
+    await run(["--image", IMAGE, "--project", "reports"]);
+    expect(api.writes()).toEqual([
+      "POST /internal/environments/9/volumes",
+      "PUT /internal/environments/9/workload-mode",
+      "PUT /internal/environments/9/volumes/1/attachment",
+      "POST /projects/7/environments/9/deploy/image",
+    ]);
+    const printed = api.printed();
+    expect(printed).toContain("Attached the volume data at /data");
+    expect(printed).toContain(
+      "Plugin reports had no volume until now, so this update still discards the files it stored so far.",
+    );
+  } finally {
+    api.restore();
+  }
+});
+
+test("a plugin whose files are kept is updated without a word about volumes", async () => {
+  const api = server({ existing: true, lists: [[plugin({})], [waiting]] });
+  try {
+    await run(["--image", IMAGE, "--project", "reports"]);
+    expect(api.writes()).toEqual([
+      "POST /projects/7/environments/9/deploy/image",
+    ]);
+    expect(api.printed()).not.toMatch(/volume/i);
+  } finally {
+    api.restore();
+  }
+});
+
+test("--no-data-volume makes no volume and says what that costs", async () => {
+  const fresh = server({ data: "none" });
+  try {
+    await run(["--image", IMAGE, "--no-data-volume"]);
+    expect(
+      fresh.requests.filter(({ path }) => path.startsWith("/internal/")),
+    ).toEqual([]);
+    expect(fresh.printed()).toContain(
+      "No volume at /data (--no-data-volume): every update of this plugin starts it with an empty data directory.",
+    );
+  } finally {
+    fresh.restore();
+  }
+
+  // An update is the moment the files go: it is said before the deployment.
+  const update = server({
+    existing: true,
+    data: "none",
+    lists: [[plugin({})], [waiting]],
+  });
+  try {
+    await run(["--image", IMAGE, "--project", "reports", "--no-data-volume"]);
+    expect(update.writes()).toEqual([
+      "POST /projects/7/environments/9/deploy/image",
+    ]);
+    expect(update.printed()).toContain(
+      "Plugin reports has no volume at /data: this update discards the files it stored there. Leave --no-data-volume out to give it one.",
+    );
+  } finally {
+    update.restore();
+  }
+
+  // Nothing is lost when a volume is there, and whoever may not read
+  // volumes is told nothing instead of being refused an update.
+  for (const data of ["kept", "denied"] as const) {
+    const quiet = server({
+      existing: true,
+      data,
+      lists: [[plugin({})], [waiting]],
+    });
+    try {
+      await run(["--image", IMAGE, "--project", "reports", "--no-data-volume"]);
+      expect(quiet.printed()).not.toMatch(/volume/i);
+      expect(quiet.posts()).toEqual([
+        "/projects/7/environments/9/deploy/image",
+      ]);
+    } finally {
+      quiet.restore();
+    }
+  }
+});
+
+test("a volume that cannot be set up deploys nothing, changes nothing and names the way around", async () => {
+  const api = server({ data: "unmountable" });
+  try {
+    await expect(run(["--image", IMAGE])).rejects.toThrow(
+      /could not be set up, so nothing was deployed: The environment runs 2 replicas, and a volume is mounted by one replica only\. Set its replicas to 1\. Fix that, or pass --no-data-volume to add the plugin without one[\s\S]*stays set aside for a plugin/,
+    );
+    expect(api.posts()).not.toContain(
+      "/projects/7/environments/9/deploy/image",
+    );
+    // Refused before anything was changed: a volume left attached that
+    // deployments cannot mount would fail the next one.
+    expect(api.writes()).toEqual([
+      "POST /projects",
+      "POST /x/plugins/services/reserve",
+    ]);
+  } finally {
+    api.restore();
+  }
+
+  const denied = server({
+    existing: true,
+    data: "denied",
+    lists: [[plugin({})], [waiting]],
+  });
+  try {
+    await expect(
+      run(["--image", IMAGE, "--project", "reports"]),
+    ).rejects.toThrow(
+      /Insufficient permissions\. Fix that, or pass --no-data-volume to deploy the update without one/,
+    );
+    expect(denied.posts()).toEqual([]);
+  } finally {
+    denied.restore();
   }
 });

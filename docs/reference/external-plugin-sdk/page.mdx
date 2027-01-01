@@ -60,7 +60,11 @@ What contains the plugin is the deployment it runs as: a hardened container
 with its own storage and limits, like any other service. A plugin is never
 given the control-plane database or the instance data directory. Its own files
 go in the service's volume (`TEMPS_PLUGIN_DATA_DIR`, `/data` by default) or a
-database linked to the service. Everything else goes through the platform API
+database linked to the service. `temps plugin add` and the console's Add plugin
+attach a volume at `/data` before the image first runs, unless told not to
+(`--no-data-volume`); a plugin added from an existing service gets one from its
+card in Settings, Plugins. Without a volume, every update starts the plugin with
+an empty directory, because an update replaces its container. Everything else goes through the platform API
 with the permissions an administrator granted; a newly added plugin has none.
 
 The deployment token every service receives in `TEMPS_API_TOKEN` is not a way
