@@ -4,6 +4,7 @@
 pub(crate) mod admin_gate;
 mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
+mod cloud_app_domain;
 pub mod console;
 mod env_var_encryption;
 mod exit_signal;
@@ -1048,6 +1049,22 @@ impl ServeCommand {
                     ),
                 }
             });
+        }
+
+        // ADR-045 Amendment 4: before the route table and the proxy, which
+        // read the preview domain and the certificate zone once. A successor
+        // writes nothing until it is released (ADR-130), so its console does
+        // this, before it consumes the file.
+        if !handoff_gates.is_successor() {
+            let config_service = temps_config::ConfigService::new(serve_config.clone(), db.clone());
+            let bootstrap_file = serve_config
+                .data_dir
+                .join(temps_cloud::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+            rt.block_on(cloud_app_domain::apply(
+                &config_service,
+                &crate::commands::recovery::audit_logger(db.clone()),
+                &bootstrap_file,
+            ));
         }
 
         // ADR-017 Phase 3: record the console's binary version so a sibling

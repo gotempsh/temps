@@ -116,7 +116,7 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     rejectUnknownSectionFields(fromFile)
     rejectOwnCommandChanges(current, fromFile)
   }
-  const base = fromFile ? deepMerge(current, fromFile) : current
+  const base = fromFile ? deepMerge(current, withoutReplacedCloudValues(current, fromFile)) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
     // The server keeps its own value and reports success, so refuse it here.
@@ -130,6 +130,7 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     }
     // A whole section assigned at once is checked like a settings file.
     if (section !== undefined && rest.length === 0 && isJsonObject(a.value)) {
+      rejectServerSetChanges(current, section, a.value)
       rejectOwnCommandChanges(current, { [section]: a.value }, `"${section}"`)
     }
     // An unset (null) or absent section has no fields to check a name against: use the schema's.
@@ -170,7 +171,62 @@ export const SERVER_RECORDED_SETTINGS: ReadonlySet<string> = new Set(['console_v
  * file may carry them, but a write never changes them.
  */
 export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
-  cloud: ['supplied_external_url', 'telemetry_consent_bootstrapped'],
+  cloud: ['supplied_external_url', 'supplied_preview_domain', 'telemetry_consent_bootstrapped'],
+}
+
+/** Settings Temps Cloud may supply, with the `cloud` field that records what it supplied. */
+const CLOUD_SUPPLIED_SETTINGS: Readonly<Record<string, string>> = {
+  external_url: 'supplied_external_url',
+  preview_domain: 'supplied_preview_domain',
+}
+
+/**
+ * Whether `value` is one nobody chose: empty, or the domain every installation
+ * starts with, in any spelling the server takes for it.
+ */
+function isUnset(value: unknown): boolean {
+  if (typeof value !== 'string') return value === null
+  const domain = value.trim().replace(/^(\*\.)+/, '').replace(/\.+$/, '').toLowerCase()
+  return domain === '' || domain === 'localho.st'
+}
+
+/**
+ * `fromFile` without what Temps Cloud has replaced since it was saved: a
+ * value that was unset or Cloud's earlier one, and the certificate contact
+ * that was missing then. The file's own record of what Cloud supplied goes
+ * too, so that the server takes what remains, and what is assigned beside the
+ * file, as a choice made knowing the current values.
+ */
+function withoutReplacedCloudValues(current: JsonObject, fromFile: JsonObject): JsonObject {
+  const supplied = isJsonObject(current.cloud) ? current.cloud : {}
+  const kept: JsonObject = { ...fromFile }
+  for (const [setting, field] of Object.entries(CLOUD_SUPPLIED_SETTINGS)) {
+    if (typeof supplied[field] !== 'string') continue
+    const read = isJsonObject(fromFile.cloud) ? fromFile.cloud[field] : undefined
+    if (isJsonObject(kept.cloud)) kept.cloud = without(kept.cloud, field)
+    // Without that record, only a file with the setting itself can be older.
+    if (read === undefined ? !(setting in fromFile) : read === supplied[field]) continue
+    if (isUnset(fromFile[setting]) || fromFile[setting] === read) delete kept[setting]
+    if (setting === 'preview_domain' && isJsonObject(kept.letsencrypt) && isUnset(kept.letsencrypt.email)) {
+      kept.letsencrypt = without(kept.letsencrypt, 'email')
+    }
+  }
+  return kept
+}
+
+function without(object: JsonObject, field: string): JsonObject {
+  return Object.fromEntries(Object.entries(object).filter(([name]) => name !== field))
+}
+
+/** Refuse a whole section assigned at once that changes what the server records in it. */
+function rejectServerSetChanges(current: JsonObject, section: string, wanted: JsonObject): void {
+  const stored = current[section]
+  for (const field of SERVER_SET_SETTINGS[section] ?? []) {
+    const now = isJsonObject(stored) ? stored[field] : undefined
+    if (field in wanted && JSON.stringify(wanted[field]) !== JSON.stringify(now)) {
+      throw new ValidationError(`"${section}.${field}" is recorded by Temps itself and cannot be set`)
+    }
+  }
 }
 
 /**

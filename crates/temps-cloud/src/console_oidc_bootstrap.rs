@@ -21,6 +21,7 @@ use temps_auth::oidc_service::ManagedCloudOidcConfig;
 use temps_cloud_client::CloudFeatureSwitches;
 
 use crate::bootstrap_external_url::{supplied_external_url, SuppliedExternalUrl};
+use crate::bootstrap_file::read_bootstrap_file;
 use crate::service::CloudServiceError;
 
 /// Filename Temps Cloud writes under the instance's `TEMPS_DATA_DIR`.
@@ -279,7 +280,7 @@ where
     Apply: FnOnce(ManagedCloudOidcConfig) -> ApplyFut,
     ApplyFut: std::future::Future<Output = Result<ConsoleAccessConsent, ConsoleOidcApplyFailure>>,
 {
-    let bytes = match tokio::fs::read(path).await {
+    let bytes = match read_bootstrap_file(path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!(

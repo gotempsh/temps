@@ -333,7 +333,7 @@ impl AppSettings {
 }
 
 /// Lowercased host of `raw`, tolerating a bare host as well as a full URL.
-fn url_host(raw: &str) -> Option<String> {
+pub(crate) fn url_host(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;

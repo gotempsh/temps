@@ -1019,6 +1019,7 @@ async fn bootstrap_console_oidc_from_file(
         return;
     };
     let path = data_dir.join(CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+    super::cloud_app_domain::apply_before_the_file_is_consumed(service_context, &path).await;
     let route_table =
         service_context.require_service::<dyn temps_core::route_table::RouteTableRefresher>();
     match cloud_service
