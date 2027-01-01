@@ -1656,43 +1656,61 @@ fn detect_package_json_preset(content: &str) -> Option<(PresetType, &'static str
     ))
 }
 
-/// Whether `path` is a native Go route compiled by `next build`.
-fn is_next_go_route_file(path: &str) -> bool {
-    let name = file_name(path);
-    if name != "route.go" && name != "proxy.go" {
-        return false;
-    }
-    let relative = if path == name {
-        ""
-    } else if let Some(rest) = path
-        .strip_prefix("app/")
-        .or_else(|| path.strip_prefix("src/"))
-    {
-        rest
-    } else {
-        return false;
-    };
-    !relative.split('/').any(|segment| {
-        segment.starts_with('.') || matches!(segment, "node_modules" | "target" | "vendor")
-    })
+/// Whether Next.js never looks for routes in a folder of this name: hidden and
+/// private (`_name`) folders and installed packages.
+pub(crate) fn is_unrouted_next_folder(name: &str) -> bool {
+    name.starts_with(['.', '_']) || name == "node_modules"
 }
 
-/// Whether the Next.js app rooted at `dir` has native Go routes: a `go.mod`
-/// in the app root and a `route.go` / `proxy.go` in the app tree.
-fn next_app_has_go_routes(dir: &str, files: &[String]) -> bool {
-    let prefix = if dir.is_empty() {
-        String::new()
-    } else {
-        format!("{dir}/")
-    };
-    let go_mod = format!("{prefix}go.mod");
-    if !files.iter().any(|path| path == &go_mod) {
-        return false;
+/// Whether `path`, relative to a Next.js app, is a native Go handler that
+/// `next build` compiles.
+fn is_next_go_handler(path: &str) -> bool {
+    if path == "proxy.go" || path == "src/proxy.go" {
+        return true;
     }
-    files
-        .iter()
-        .filter_map(|path| path.strip_prefix(&prefix))
-        .any(is_next_go_route_file)
+    path.strip_prefix("src/")
+        .unwrap_or(path)
+        .strip_prefix("app/")
+        .and_then(|route| route.strip_suffix("route.go"))
+        .is_some_and(|folders| {
+            (folders.is_empty() || folders.ends_with('/'))
+                && !folders.split('/').any(is_unrouted_next_folder)
+        })
+}
+
+/// Whether the `go.mod` in `dir` belongs to the Go handlers of a Next.js app:
+/// the app in `dir` itself, or one whose app directory contains `dir`.
+fn is_next_go_module_dir(
+    dir: &str,
+    directory_files: &std::collections::HashMap<String, Vec<String>>,
+) -> bool {
+    let inside = |path: &str, parent: &str| {
+        parent.is_empty()
+            || path
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    directory_files.iter().any(|(app, app_files)| {
+        let prefix = if app.is_empty() {
+            String::new()
+        } else {
+            format!("{app}/")
+        };
+        let in_app_dir = dir.strip_prefix(&prefix).is_some_and(|rest| {
+            let rest = rest.strip_prefix("src/").unwrap_or(rest);
+            rest == "app" || rest.starts_with("app/")
+        });
+        (app == dir || in_app_dir)
+            && detect_all_presets_from_files(app_files)
+                .iter()
+                .any(|preset| preset.slug() == "nextjs")
+            && directory_files
+                .values()
+                .flatten()
+                .filter(|path| inside(path, dir))
+                .filter_map(|path| path.strip_prefix(&prefix))
+                .any(is_next_go_handler)
+    })
 }
 
 /// Detect all presets in a file tree
@@ -1775,9 +1793,8 @@ pub fn detect_presets_from_file_tree(files: &[String]) -> Vec<DetectedPreset> {
         let mut detected = detect_all_presets_from_files(dir_files);
         // A Next.js app's `go.mod` is build tooling for its Go routes, not a
         // separate Go service to offer.
-        if detected.iter().any(|preset| preset.slug() == "nextjs")
-            && detected.iter().any(|preset| preset.slug() == "go")
-            && next_app_has_go_routes(dir, files)
+        if detected.iter().any(|preset| preset.slug() == "go")
+            && is_next_go_module_dir(dir, &directory_files)
         {
             detected.retain(|preset| preset.slug() != "go");
         }
@@ -2474,11 +2491,12 @@ mod file_tree_detection_tests {
     #[test]
     fn next_app_with_go_routes_is_only_a_next_app() {
         for route in [
-            "route.go",
+            "proxy.go",
+            "src/proxy.go",
             "app/route.go",
             "app/api/hello/route.go",
-            "src/route.go",
-            "src/routes/health/proxy.go",
+            "src/app/(shop)/vendor/[id]/route.go",
+            "app/api/target/route.go",
         ] {
             assert_eq!(
                 detect(&[
@@ -2502,16 +2520,29 @@ mod file_tree_detection_tests {
             ]),
             vec![pair("web", "nextjs")]
         );
+
+        // The module may sit inside the app directory.
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/app/api/go.mod",
+                "web/app/api/hello/route.go",
+            ]),
+            vec![pair("web", "nextjs")]
+        );
     }
 
-    /// A vendored route file is not a Next native Go route: it must neither
+    /// A file Next.js does not route is not a native Go handler: it must neither
     /// suppress a real Go service nor make the Next app look like it uses Go.
     #[test]
-    fn vendored_go_routes_do_not_suppress_the_go_preset() {
+    fn unrouted_go_files_do_not_suppress_the_go_preset() {
         for route in [
             "src/vendor/example/route.go",
             "app/node_modules/example/route.go",
-            "app/target/example/route.go",
+            "app/_lib/example/route.go",
+            "app/api/my-route.go",
+            "route.go",
         ] {
             let detected = detect(&[
                 "package.json",

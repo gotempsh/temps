@@ -5,7 +5,8 @@ use super::build_system::{BuildSystem, MonorepoTool};
 use super::workspace_manifests::{self, InstallManifests};
 use super::{DockerfileWithArgs, PackageManager, Preset, ProjectType};
 use async_trait::async_trait;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use tracing::debug;
 
 /// Security hardening for Node.js Alpine runner
@@ -32,17 +33,6 @@ USER nodejs"#;
 
 /// Minimum Go version Next.js needs to compile native Go routes.
 const MIN_NEXT_GO_VERSION: &str = "1.24";
-
-/// Shell prefix for the build command that fills the Go module cache.
-///
-/// `next build` maps `nextjs.org/go` to the SDK inside the installed `next`
-/// package, and corrects that entry when an upgrade has moved the folder. Until
-/// then the outdated path stops `go mod download` before it fetches anything,
-/// so the download reads a copy of `go.mod` without that entry.
-const GO_MODULE_DOWNLOAD: &str = "(cp go.sum /tmp/next-go.sum 2>/dev/null; \
-    go mod edit -print -droprequire=nextjs.org/go -dropreplace=nextjs.org/go > /tmp/next-go.mod && \
-    go mod download -modfile=/tmp/next-go.mod || \
-    echo 'warning: go mod download failed; next build reports any missing module' >&2); ";
 
 const MAX_GO_ROUTE_SEARCH_DEPTH: usize = 24;
 
@@ -170,8 +160,16 @@ impl Preset for NextJs {
 
         // Only the build stage needs Go: compiled routes ship in the Next
         // output, so the runtime image stays Node-only.
-        let go_version = next_app_uses_go_routes(config.local_path)
-            .then(|| next_go_version(config.local_path));
+        let go_handlers = next_go_handler_dirs(config.local_path);
+        // A workspace is copied whole, so its root may own the Go module;
+        // otherwise nothing above the app reaches the image.
+        let image_root = if matches!(build_system.monorepo_tool, MonorepoTool::None) {
+            config.local_path
+        } else {
+            config.root_local_path
+        };
+        let go_modules = go_module_dirs(&go_handlers, image_root);
+        let go_version = (!go_handlers.is_empty()).then(|| next_go_version(&go_modules));
         let go_libc = if base_image.ends_with("-alpine") {
             "alpine"
         } else {
@@ -182,23 +180,17 @@ impl Preset for NextJs {
             None => String::new(),
         };
         let go_build_setup = if go_version.is_some() {
-            let cache_env = if config.use_buildkit {
-                "ENV GOMODCACHE=/cache/go-mod\nENV GOCACHE=/cache/go-build\n"
-            } else {
-                ""
-            };
-            format!(
-                "COPY --from=go-tooling /usr/local/go /usr/local/go\n\
-                 ENV PATH=\"/usr/local/go/bin:${{PATH}}\"\n\
-                 ENV GOFLAGS=-buildvcs=false\n{cache_env}\n"
-            )
+            "COPY --from=go-tooling /usr/local/go /usr/local/go\n\
+             ENV PATH=\"/usr/local/go/bin:${PATH}\"\n\n"
         } else {
-            String::new()
+            ""
         };
+        // The caches sit where Go looks by default. Task runners such as
+        // Turborepo hide GOMODCACHE and GOCACHE from the build they start.
         let go_build_mounts = if go_version.is_some() && config.use_buildkit {
             format!(
-                "--mount=type=cache,target=/cache/go-mod,id=go_mod_{project_slug},sharing=locked \\\n    \
-                 --mount=type=cache,target=/cache/go-build,id=go_build_{project_slug},sharing=locked \\\n    "
+                "--mount=type=cache,target=/root/go/pkg/mod,id=go_mod_{project_slug},sharing=locked \\\n    \
+                 --mount=type=cache,target=/root/.cache/go-build,id=go_build_{project_slug},sharing=locked \\\n    "
             )
         } else {
             String::new()
@@ -207,13 +199,13 @@ impl Preset for NextJs {
         // downloaded first. Both run in one step: a failed download leaves the
         // verdict to the build, and is never cached as a finished step that
         // later builds would reuse without the modules.
-        let go_mod_download = if go_version.is_some()
-            && is_regular_file(&config.local_path.join("go.mod"))
-        {
-            GO_MODULE_DOWNLOAD
-        } else {
-            ""
-        };
+        let go_mod_download: String = go_modules
+            .iter()
+            .filter_map(|module| module.strip_prefix(image_root).ok()?.to_str())
+            .map(|module| {
+                go_module_download(format!("/{project_slug}/{module}").trim_end_matches('/'))
+            })
+            .collect();
 
         // Determine cache path based on whether it's a monorepo subproject
         let cache_path = if !relative_path.is_empty() {
@@ -583,62 +575,102 @@ fn read_planning_file(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+fn is_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
 fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Whether the Next.js app at `root` has native Go routes for `next build` to
-/// compile. Only the route files decide: `next.config.*` is code that can
-/// enable `experimental.goRoutes` in any way, and an app that has the files but
-/// leaves the experiment off only gets a Go toolchain its build does not use.
-fn next_app_uses_go_routes(root: &Path) -> bool {
-    let is_go_route = |name: &str| name == "route.go" || name == "proxy.go";
-    ["route.go", "proxy.go"]
-        .iter()
-        .any(|name| is_regular_file(&root.join(name)))
-        || ["app", "src"]
-            .iter()
-            .any(|dir| directory_contains(&root.join(dir), 0, &is_go_route))
+/// Directories of the Next.js app at `root` whose native Go handler `next build`
+/// compiles, found the way Next.js finds them: `proxy.go` beside the app
+/// directory or in `src/`, and `route.go` anywhere in the app directory.
+///
+/// Only these files decide whether the build needs Go: `next.config.*` is code
+/// that can enable `experimental.goRoutes` in any way, and an app that has the
+/// files but leaves the experiment off only gets a toolchain it does not use.
+fn next_go_handler_dirs(root: &Path) -> Vec<PathBuf> {
+    let src = root.join("src");
+    let mut handlers: Vec<PathBuf> = [root, src.as_path()]
+        .into_iter()
+        .filter(|dir| is_directory(dir) && is_regular_file(&dir.join("proxy.go")))
+        .map(Path::to_path_buf)
+        .collect();
+    let app = root.join("app");
+    if std::fs::symlink_metadata(&app).is_ok() {
+        collect_go_route_dirs(&app, 0, &mut handlers);
+    } else if is_directory(&src) {
+        collect_go_route_dirs(&src.join("app"), 0, &mut handlers);
+    }
+    handlers
 }
 
-/// Whether any file under `dir` satisfies `predicate`, skipping symlinks and
-/// dependency/build directories.
-fn directory_contains<F>(dir: &Path, depth: usize, predicate: &F) -> bool
-where
-    F: Fn(&str) -> bool,
-{
-    if depth > MAX_GO_ROUTE_SEARCH_DEPTH {
-        return false;
-    }
-    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if !metadata.is_dir() {
-        return false;
+/// Add every directory under `dir` that has a `route.go`. Symlinks are not
+/// followed, and neither are the folders Next.js never routes: hidden ones,
+/// private ones (`_name`) and `node_modules`. Any other name is a URL segment.
+fn collect_go_route_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+    if depth > MAX_GO_ROUTE_SEARCH_DEPTH || !is_directory(dir) {
+        return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+        return;
     };
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            if name.starts_with('.') || matches!(name, "node_modules" | "target" | "vendor") {
-                continue;
-            }
-            if directory_contains(&entry.path(), depth + 1, predicate) {
-                return true;
-            }
-        } else if file_type.is_file() && predicate(name) {
-            return true;
+        if file_type.is_file() && name == "route.go" {
+            found.push(dir.to_path_buf());
+        } else if file_type.is_dir()
+            && name
+                .to_str()
+                .is_some_and(|name| !super::is_unrouted_next_folder(name))
+        {
+            collect_go_route_dirs(&entry.path(), depth + 1, found);
         }
     }
-    false
+}
+
+/// The Go modules the handlers belong to: for each one the nearest `go.mod`
+/// from its directory up to `image_root`. A directory whose name holds a
+/// control character is left out, because it cannot be written in a Dockerfile
+/// command and Next.js refuses to build it.
+fn go_module_dirs(handlers: &[PathBuf], image_root: &Path) -> Vec<PathBuf> {
+    let modules: BTreeSet<&Path> = handlers
+        .iter()
+        .filter_map(|handler| {
+            handler
+                .ancestors()
+                .take_while(|dir| dir.starts_with(image_root))
+                .find(|dir| is_regular_file(&dir.join("go.mod")))
+        })
+        .filter(|dir| {
+            dir.to_str()
+                .is_some_and(|dir| !dir.chars().any(char::is_control))
+        })
+        .collect();
+    modules.into_iter().map(Path::to_path_buf).collect()
+}
+
+/// Shell prefix for the build command that downloads the dependencies of the Go
+/// module at `module_dir`, a path in the image.
+///
+/// `next build` maps `nextjs.org/go` to the SDK inside the installed `next`
+/// package, and corrects that entry when an upgrade has moved the folder. Until
+/// then the outdated path stops `go mod download` before it fetches anything,
+/// so the download reads a copy of `go.mod` without that entry. Workspace mode
+/// is off because Go refuses such a copy in it, and Next.js turns it off too.
+fn go_module_download(module_dir: &str) -> String {
+    let module_dir = module_dir.replace('\'', r"'\''");
+    format!(
+        "(cd '{module_dir}' && export GOWORK=off && \
+         {{ cat go.sum 2>/dev/null > /tmp/next-go.sum; \
+         go mod edit -print -droprequire=nextjs.org/go -dropreplace=nextjs.org/go > /tmp/next-go.mod && \
+         go mod download -modfile=/tmp/next-go.mod; }} || \
+         echo 'warning: go mod download failed; next build reports any missing module' >&2); "
+    )
 }
 
 /// The `go` directive and optional `toolchain` version declared in `go.mod`.
@@ -668,13 +700,16 @@ fn go_mod_versions(contents: &str) -> (Option<String>, Option<String>) {
     (go, toolchain)
 }
 
-/// Highest of the `go.mod` version and its `toolchain` when it satisfies
+/// Highest `go` or `toolchain` version the Go modules declare that satisfies
 /// Next's minimum, otherwise the minimum.
-fn next_go_version(root: &Path) -> String {
-    let contents = read_planning_file(&root.join("go.mod")).unwrap_or_default();
-    let (go, toolchain) = go_mod_versions(&contents);
-    [go, toolchain]
-        .into_iter()
+fn next_go_version(modules: &[PathBuf]) -> String {
+    modules
+        .iter()
+        .filter_map(|module| read_planning_file(&module.join("go.mod")))
+        .flat_map(|contents| {
+            let (go, toolchain) = go_mod_versions(&contents);
+            [go, toolchain]
+        })
         .flatten()
         .filter(|version| go_version_at_least(version, 1, 24) && is_safe_go_image_version(version))
         .max_by_key(|version| go_version_parts(version))
@@ -1307,14 +1342,15 @@ mod tests {
             dockerfile.contains("ENV PATH=\"/usr/local/go/bin:${PATH}\""),
             "{dockerfile}"
         );
-        assert!(dockerfile.contains("ENV GOFLAGS=-buildvcs=false"));
-        assert!(dockerfile.contains("ENV GOMODCACHE=/cache/go-mod"));
-        assert!(dockerfile.contains("ENV GOCACHE=/cache/go-build"));
+        // Where Go looks by default, and not named in the environment: a task
+        // runner such as Turborepo hides GOMODCACHE from the build it starts.
+        assert!(!dockerfile.contains("GOMODCACHE"), "{dockerfile}");
+        assert!(!dockerfile.contains("GOCACHE"), "{dockerfile}");
         assert!(dockerfile.contains(
-            "--mount=type=cache,target=/cache/go-mod,id=go_mod_test_project,sharing=locked"
+            "--mount=type=cache,target=/root/go/pkg/mod,id=go_mod_test_project,sharing=locked"
         ));
         assert!(dockerfile.contains(
-            "--mount=type=cache,target=/cache/go-build,id=go_build_test_project,sharing=locked"
+            "--mount=type=cache,target=/root/.cache/go-build,id=go_build_test_project,sharing=locked"
         ));
         let copy = dockerfile.find("COPY . .").expect("sources copied");
         let build = dockerfile
@@ -1328,9 +1364,7 @@ mod tests {
             .expect("runtime stage");
         assert!(!runtime.contains("go-tooling"), "{runtime}");
         assert!(!runtime.contains("/usr/local/go"), "{runtime}");
-        assert!(!runtime.contains("GOFLAGS"), "{runtime}");
-        assert!(!runtime.contains("GOMODCACHE"), "{runtime}");
-        assert!(!runtime.contains("GOCACHE"), "{runtime}");
+        assert!(!runtime.contains("/root/go"), "{runtime}");
     }
 
     #[tokio::test]
@@ -1344,14 +1378,8 @@ mod tests {
 
         assert!(dockerfile.contains("FROM golang:1.24-bookworm AS go-tooling"));
         assert!(dockerfile.contains("COPY --from=go-tooling /usr/local/go /usr/local/go"));
-        assert!(dockerfile.contains("ENV GOFLAGS=-buildvcs=false"));
-        assert!(
-            dockerfile.contains(&format!("RUN {GO_MODULE_DOWNLOAD}npm run build")),
-            "{dockerfile}"
-        );
+        assert!(dockerfile.contains("RUN (cd '/test_project' && "), "{dockerfile}");
         assert!(!dockerfile.contains("--mount=type=cache"));
-        assert!(!dockerfile.contains("GOMODCACHE"));
-        assert!(!dockerfile.contains("GOCACHE"));
     }
 
     #[tokio::test]
@@ -1457,11 +1485,113 @@ mod tests {
             );
             assert_eq!(build, "npm run build", "{build_step}");
             assert_eq!(
-                download.contains("target=/cache/go-mod"),
+                download.contains("target=/root/go/pkg/mod"),
                 use_buildkit,
                 "{build_step}"
             );
         }
+    }
+
+    /// The Go module can sit beside the routes, in the app or, in a workspace,
+    /// at the repository root. Next.js uses the nearest one.
+    #[tokio::test]
+    async fn next_go_routes_use_the_module_that_owns_them() {
+        let app = tempfile::tempdir().unwrap();
+        write(app.path(), "package.json", "{}");
+        write(
+            app.path(),
+            "app/(it's)/go.mod",
+            "module example.com/api\n\ngo 1.26.2\n",
+        );
+        write(
+            app.path(),
+            "app/(it's)/hello/[id]/route.go",
+            "package route\n",
+        );
+        // Another module in the repository is not the routes' business.
+        write(
+            app.path(),
+            "tools/go.mod",
+            "module example.com/tools\n\ngo 1.27.4\n",
+        );
+        let dockerfile = generate(app.path(), true).await;
+        assert!(
+            dockerfile.contains("FROM golang:1.26.2-bookworm AS go-tooling"),
+            "{dockerfile}"
+        );
+        assert!(
+            dockerfile.contains(r"(cd '/test_project/app/(it'\''s)' && "),
+            "{dockerfile}"
+        );
+        assert_eq!(dockerfile.matches("go mod download -modfile").count(), 1);
+
+        let repo = turbo_workspace();
+        let web = repo.path().join("apps/web");
+        write(&web, "app/route.go", "package route\n");
+        let for_web = || async {
+            NextJs
+                .dockerfile(DockerfileConfig::new(repo.path(), &web, "test-project"))
+                .await
+                .content
+        };
+        write(
+            repo.path(),
+            "go.mod",
+            "module example.com/repo\n\ngo 1.25.1\n",
+        );
+        let dockerfile = for_web().await;
+        assert!(dockerfile.contains("FROM golang:1.25.1-"), "{dockerfile}");
+        assert!(
+            dockerfile.contains("(cd '/test_project' && "),
+            "{dockerfile}"
+        );
+
+        write(&web, "go.mod", "module example.com/web\n\ngo 1.26.0\n");
+        let dockerfile = for_web().await;
+        assert!(dockerfile.contains("FROM golang:1.26.0-"), "{dockerfile}");
+        assert!(
+            dockerfile.contains("(cd '/test_project/apps/web' && "),
+            "{dockerfile}"
+        );
+        assert_eq!(dockerfile.matches("go mod download -modfile").count(), 1);
+    }
+
+    /// A `go.work` above the module makes Go refuse the `-modfile` copy.
+    #[test]
+    fn go_modules_are_downloaded_outside_workspace_mode() {
+        let command = go_module_download("/app");
+        let off = command.find("export GOWORK=off").expect("workspace off");
+        assert!(off < command.find("go mod").expect("go command"), "{command}");
+    }
+
+    /// Any folder name Next.js routes is a URL segment, `target` and `vendor`
+    /// included; hidden, private and package folders are not.
+    #[test]
+    fn next_go_handlers_are_found_where_next_looks() {
+        for (path, found) in [
+            ("proxy.go", true),
+            ("src/proxy.go", true),
+            ("app/route.go", true),
+            ("app/api/target/route.go", true),
+            ("src/app/vendor/[id]/route.go", true),
+            ("route.go", false),
+            ("src/route.go", false),
+            ("app/proxy.go", false),
+            ("src/vendor/example/route.go", false),
+            ("app/_lib/route.go", false),
+            ("app/.cache/route.go", false),
+            ("app/node_modules/example/route.go", false),
+        ] {
+            let app = tempfile::tempdir().unwrap();
+            write(app.path(), path, "package route\n");
+            assert_eq!(!next_go_handler_dirs(app.path()).is_empty(), found, "{path}");
+        }
+
+        // `src/app` is ignored when the app has an `app` directory.
+        let app = tempfile::tempdir().unwrap();
+        write(app.path(), "app/page.tsx", "");
+        write(app.path(), "src/app/route.go", "package route\n");
+        assert!(next_go_handler_dirs(app.path()).is_empty());
     }
 
     /// The route files decide, whatever `next.config.*` looks like.
@@ -1537,7 +1667,7 @@ mod tests {
         write(app.path(), "package.json", "{}");
         write(app.path(), "yarn.lock", "");
         write(app.path(), "go.mod", "module example.com/site\n\ngo 1.24\n");
-        write(app.path(), "src/route.go", "package route\n");
+        write(app.path(), "src/app/route.go", "package route\n");
 
         let dockerfile = generate(app.path(), true).await;
 
@@ -1565,7 +1695,7 @@ mod tests {
             "module example.com/site\n\ngo 1.27.4/RUN touch /pwned\n",
         );
         write(app.path(), "app/route.go", "package route\n");
-        assert_eq!(next_go_version(app.path()), MIN_NEXT_GO_VERSION);
+        assert_eq!(next_go_version(&[app.path().to_path_buf()]), MIN_NEXT_GO_VERSION);
     }
 
     #[tokio::test]
@@ -1621,7 +1751,7 @@ mod tests {
         std::fs::write(outside.path().join("route.go"), "package route\n").unwrap();
         std::os::unix::fs::symlink(outside.path(), app.path().join("app")).unwrap();
 
-        assert!(!next_app_uses_go_routes(app.path()));
+        assert!(next_go_handler_dirs(app.path()).is_empty());
     }
 
     #[tokio::test]
