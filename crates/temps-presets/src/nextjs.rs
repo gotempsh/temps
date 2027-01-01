@@ -672,10 +672,7 @@ fn go_modules_download(module_dirs: &[String]) -> String {
     if module_dirs.is_empty() {
         return String::new();
     }
-    let dirs: Vec<String> = module_dirs
-        .iter()
-        .map(|dir| format!("'{}'", dir.replace('\'', r"'\''")))
-        .collect();
+    let dirs: Vec<String> = module_dirs.iter().map(|dir| shell_quoted(dir)).collect();
     format!(
         "(for dir in {}; do (cd \"$dir\" && export GOWORK=off && \
          {{ cat go.sum 2>/dev/null > /tmp/next-go.sum; \
@@ -685,6 +682,11 @@ fn go_modules_download(module_dirs: &[String]) -> String {
          echo \"warning: go mod download failed in $dir; next build reports any missing module\" >&2); done); ",
         dirs.join(" ")
     )
+}
+
+/// `text` as one word of a shell command.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// The `go` directive and optional `toolchain` version declared in `go.mod`.
@@ -1623,7 +1625,10 @@ mod tests {
     fn a_failed_go_module_does_not_stop_the_others_or_the_build() {
         use std::os::unix::fs::PermissionsExt;
 
-        let image = tempfile::tempdir().unwrap();
+        let image = tempfile::Builder::new()
+            .prefix("it's an ")
+            .tempdir()
+            .unwrap();
         write(
             image.path(),
             "bin/go",
@@ -1643,7 +1648,7 @@ mod tests {
             .map(|dir| image.path().join(dir).to_str().unwrap().to_string())
             .collect();
         // The image's `/tmp` is private to the build; this machine's is shared.
-        let scratch = format!("{}/next-go", image.path().display());
+        let scratch = shell_quoted(&format!("{}/next-go", image.path().display()));
         let download = go_modules_download(&dirs).replace("/tmp/next-go", &scratch);
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")

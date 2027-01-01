@@ -1728,19 +1728,21 @@ fn next_go_module_dirs(
         }
     }
     // The modules the Go preset can build: those with a `main.go` at their root
-    // or in a `cmd/<name>`.
+    // or anywhere below their `cmd`, as its builder looks for one.
     let mut programs: HashSet<&str> = HashSet::new();
     for dir in files.iter().filter_map(|file| match *file {
         "main.go" => Some(""),
         file => file.strip_suffix("/main.go"),
     }) {
         programs.insert(dir);
-        let parent = dir.rsplit_once('/').map(|(parent, _)| parent);
-        if parent == Some("cmd") {
-            programs.insert("");
-        } else if let Some(module) = parent.and_then(|parent| parent.strip_suffix("/cmd")) {
-            programs.insert(module);
-        }
+        programs.extend(
+            dir_and_ancestors(dir)
+                .skip(1)
+                .filter_map(|above| match above {
+                    "cmd" => Some(""),
+                    above => above.strip_suffix("/cmd"),
+                }),
+        );
     }
     // For each directory asked about, `None` when it is no Next.js app, else
     // whether it has an `app` directory. A symlink counts as one, as it does
@@ -1905,7 +1907,10 @@ pub fn detect_presets_from_file_tree(files: &[String]) -> Vec<DetectedPreset> {
         // monorepo convention, that service's own root; directory contents
         // alone cannot distinguish it from the `docker/` case, so the
         // directory name is the deciding signal.
+        //
+        // A `go.mod` whose Go preset was dropped above is a manifest all the same.
         let has_only_dockerfile = !dir.is_empty()
+            && !next_go_modules.contains(dir.as_str())
             && detected.len() == 1
             && detected[0].slug() == "dockerfile"
             && DOCKERFILE_ONLY_DIR_NAMES.contains(&dir_basename(dir));
@@ -2651,6 +2656,13 @@ mod file_tree_detection_tests {
                 "app/api/go.mod",
                 "app/api/hello/route.go",
             ][..],
+            // The Go builder finds a command at any depth below `cmd`.
+            &[
+                "go.mod",
+                "cmd/services/worker/main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ][..],
             &["go.mod", "main.go", "app/page.tsx", "src/app/route.go"][..],
             // A symlinked `app` is a file in the tree.
             &["go.mod", "main.go", "app", "src/app/route.go"][..],
@@ -2702,6 +2714,34 @@ mod file_tree_detection_tests {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             let dir = if app.is_empty() { "./" } else { "apps/web" };
             assert_eq!(detect(&files), vec![pair(dir, "nextjs")]);
+        }
+    }
+
+    /// A `go.mod` that is no service of its own is still the manifest its
+    /// Dockerfile copies, so that Dockerfile keeps its folder as the context.
+    #[test]
+    fn a_dockerfile_beside_a_next_go_module_keeps_its_folder() {
+        for files in [
+            &["deploy/go.mod", "deploy/api/go.mod", "deploy/api/route.go"][..],
+            &["deploy/go.mod", "deploy/api/route.go"][..],
+        ] {
+            let mut tree = vec![
+                "next.config.ts".to_string(),
+                "app/deploy/Dockerfile".to_string(),
+            ];
+            tree.extend(files.iter().map(|file| format!("app/{file}")));
+            let detected: Vec<_> = detect_presets_from_file_tree(&tree)
+                .into_iter()
+                .map(|preset| (preset.path, preset.slug, preset.dockerfile_path))
+                .collect();
+            assert_eq!(
+                detected,
+                vec![
+                    ("./".to_string(), "nextjs".to_string(), None),
+                    ("app/deploy".to_string(), "dockerfile".to_string(), None),
+                ],
+                "{files:?}"
+            );
         }
     }
 
