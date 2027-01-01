@@ -9,6 +9,7 @@ mod backup_credential_rotation;
 mod backup_mirror;
 mod bootstrap_app_domain;
 mod bootstrap_external_url;
+mod bootstrap_file;
 /// ADR-045 §4: the `ConsoleOidcSink` adapter provisioning the managed
 /// console-access OIDC provider. See the module doc for the wiring point
 /// once `temps-cloud-client`'s console-proxy worker exists.

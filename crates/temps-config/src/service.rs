@@ -27,7 +27,9 @@ pub use new_installation::{
 };
 pub use second_factor_rule::another_administrator_has_mfa;
 
-pub use cloud_app_domain::{is_unset_preview_domain, rebase_on_cloud_app_domain, CloudAppDomain};
+pub use cloud_app_domain::{
+    is_unset_preview_domain, keep_certificate_contact, rebase_on_cloud_app_domain, CloudAppDomain,
+};
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
 
 // Well-known paths relative to data_dir

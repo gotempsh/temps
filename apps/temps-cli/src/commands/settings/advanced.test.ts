@@ -98,9 +98,31 @@ describe('settings apply helpers', () => {
         )
       }
     }
+    // Nor inside a whole section, unless it is the value already there.
+    const stored = { ...current, cloud: { supplied_preview_domain: 'k3x9mw.apps.example.com' } }
+    const whole = (domain: string) => settingsAssignments([`cloud={"supplied_preview_domain":"${domain}"}`], undefined)
+    expect(() => mergeSettings(stored, undefined, whole('x'))).toThrow(
+      '"cloud.supplied_preview_domain" is recorded by Temps itself and cannot be set',
+    )
+    expect(mergeSettings(stored, undefined, whole('k3x9mw.apps.example.com'))).toEqual(stored)
     // A saved settings file carries it, and stays usable.
     const file = { cloud: { supplied_external_url: 'https://plane.console.example.com' } }
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
+  })
+
+  test('a settings file saved before Temps Cloud supplied a value says so', () => {
+    const cloud = { supplied_external_url: 'https://plane.example.com', supplied_preview_domain: 'k3x9mw.apps.example.com' }
+    const stored = { ...current, preview_domain: 'k3x9mw.apps.example.com', cloud }
+    // The server tells an old value from a choice by what the document was read with.
+    expect(mergeSettings(stored, { preview_domain: 'localho.st' }, []).cloud).toEqual({ ...cloud, supplied_preview_domain: null })
+    expect(mergeSettings(stored, { external_url: null, cloud: {} }, []).cloud).toEqual({ ...cloud, supplied_external_url: null })
+    // Saved since, or about something else: merged as it is.
+    expect(mergeSettings(stored, { preview_domain: 'localho.st', cloud }, []).cloud).toEqual(cloud)
+    expect(mergeSettings(stored, { shield: null }, []).cloud).toEqual(cloud)
+    // Typed now, it is a choice.
+    expect(mergeSettings(stored, undefined, settingsAssignments(['preview_domain=localho.st'], undefined)).cloud).toEqual(cloud)
+    // An instance Cloud supplies nothing to is sent nothing about it.
+    expect(mergeSettings(current, { preview_domain: 'localho.st' }, [])).toEqual({ ...current, preview_domain: 'localho.st' })
   })
 
   test('a whole setting the server records cannot be set, from a file or by assignment', () => {

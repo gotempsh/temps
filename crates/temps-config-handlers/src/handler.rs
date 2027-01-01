@@ -3292,6 +3292,7 @@ fn preserve_cloud_settings_not_sent_by_every_client(
         && temps_config::is_unset_preview_domain(&incoming.preview_domain)
     {
         incoming.preview_domain = current.preview_domain.clone();
+        temps_config::keep_certificate_contact(incoming, current);
     }
 
     if !sent.backend_url {
@@ -7159,6 +7160,41 @@ pub(crate) mod tests {
             let merged = merge_settings_body(body.clone(), &current);
             assert_eq!(merged.preview_domain, saved, "{body}");
             assert_eq!(merged.cloud.supplied_preview_domain.as_deref(), Some(cloud));
+        }
+
+        // The certificate contact supplied with it goes the same way.
+        let contact = "certificates@example.com";
+        current.letsencrypt.email = Some(contact.to_string());
+        for (body, saved) in [
+            (
+                serde_json::json!({
+                    "preview_domain": "localho.st",
+                    "letsencrypt": { "email": null },
+                }),
+                Some(contact),
+            ),
+            (
+                serde_json::json!({
+                    "preview_domain": "localho.st",
+                    "letsencrypt": { "email": null },
+                    "cloud": { "supplied_preview_domain": null },
+                }),
+                Some(contact),
+            ),
+            (
+                serde_json::json!({ "letsencrypt": { "email": null } }),
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "preview_domain": "localho.st",
+                    "letsencrypt": { "email": "ops@example.org" },
+                }),
+                Some("ops@example.org"),
+            ),
+        ] {
+            let merged = merge_settings_body(body.clone(), &current);
+            assert_eq!(merged.letsencrypt.email.as_deref(), saved, "{body}");
         }
 
         // On an instance Cloud never supplied one to, nothing is special.

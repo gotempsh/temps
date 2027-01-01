@@ -884,9 +884,10 @@ setting before seeing it run.
 3. `certificate_contact` fills `letsencrypt.email` only when that is unset, and
    only together with the domain. No certificate is ordered without a contact,
    so the links would otherwise still open with a warning. Clearing it later
-   is the operator's choice and is not undone.
+   is the operator's choice and is not undone; a save made from settings read
+   before Cloud's write is not such a choice, and keeps the contact.
 4. Only a public DNS name is stored: no IP literal, no wildcard, no name that
-   resolves to the machine itself. A domain that would put the public ingress
+   resolves to the machine itself or only on a private network. A domain that would put the public ingress
    hostname inside the namespace of generated names is refused.
 5. It is applied **before** the route table and the proxy are built, because
    both read the domain once. So apps that were already deployed answer under

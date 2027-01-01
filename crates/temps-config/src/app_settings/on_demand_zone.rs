@@ -155,9 +155,12 @@ fn sslip_zone_from_external_url(external_url: Option<&str>) -> Option<String> {
 }
 
 /// Whether `domain` is a public DNS name, spelled the way it is stored: one
-/// certificates can be issued under.
+/// certificates can be issued under. Stricter than what an operator's own
+/// preview domain needs to become a zone.
 pub fn is_public_app_domain(domain: &str) -> bool {
     public_preview_domain(Some(domain)).as_deref() == Some(domain)
+        && crate::onboarding::domain_problem(domain).is_none()
+        && crate::public_ingress::unroutable_host_reason(domain).is_none()
 }
 
 /// The preview domain as a zone, or `None` when it cannot be a public one.
@@ -234,6 +237,31 @@ mod tests {
         // operator must opt in. The caller disables the feature in this case.
         let zone = derive_zone(None, Some("https://paas.example.com"), None);
         assert_eq!(zone, None);
+    }
+
+    #[test]
+    fn a_public_app_domain_is_a_complete_dns_name_anyone_can_resolve() {
+        let longest = format!("{}.example.com", "a".repeat(63));
+        for domain in ["k3x9mw.apps.example.com", "example.com", &longest] {
+            assert!(is_public_app_domain(domain), "{domain}");
+        }
+        let too_long = format!("{}.example.com", "a".repeat(64));
+        for domain in [
+            "apps.internal",
+            "apps.local",
+            "-apps.example.com",
+            "apps-.example.com",
+            "Apps.example.com",
+            "*.apps.example.com",
+            "apps.example.com.",
+            "203.0.113.5",
+            "localho.st",
+            "example",
+            "",
+            &too_long,
+        ] {
+            assert!(!is_public_app_domain(domain), "{domain}");
+        }
     }
 
     #[test]

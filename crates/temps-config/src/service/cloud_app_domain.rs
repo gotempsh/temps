@@ -22,7 +22,8 @@ pub fn is_unset_preview_domain(domain: &str) -> bool {
 /// The preview domain's counterpart of
 /// [`super::rebase_on_cloud_external_url`]: the marker in `settings` is never
 /// written and only tells what the caller read. A save whose snapshot predates
-/// Cloud's write carries the domain Cloud replaced, which it must not put back.
+/// Cloud's write carries the domain Cloud replaced, which it must not put back,
+/// nor the missing certificate contact Cloud may have filled in.
 pub fn rebase_on_cloud_app_domain(settings: &mut AppSettings, locked: &AppSettings) {
     let read = std::mem::replace(
         &mut settings.cloud.supplied_preview_domain,
@@ -35,6 +36,16 @@ pub fn rebase_on_cloud_app_domain(settings: &mut AppSettings, locked: &AppSettin
         || Some(settings.preview_domain.as_str()) == read.as_deref()
     {
         settings.preview_domain = locked.preview_domain.clone();
+    }
+    keep_certificate_contact(settings, locked);
+}
+
+/// Keep the certificate contact where a save made from a document older than
+/// Cloud's write would drop it: no certificate is ordered without one.
+pub fn keep_certificate_contact(settings: &mut AppSettings, locked: &AppSettings) {
+    let email = &mut settings.letsencrypt.email;
+    if email.as_deref().is_none_or(|email| email.trim().is_empty()) {
+        email.clone_from(&locked.letsencrypt.email);
     }
 }
 
@@ -338,6 +349,26 @@ mod tests {
             assert_eq!(
                 settings.cloud.supplied_preview_domain.as_deref(),
                 Some(DOMAIN)
+            );
+        }
+
+        let own_contact = "ops@example.org";
+        for (email, read, kept) in [
+            (None, None, Some(CONTACT)),
+            (Some(" "), Some(OLD), Some(CONTACT)),
+            (Some(own_contact), None, Some(own_contact)),
+            // Read after Cloud's write: cleared by the caller.
+            (None, Some(DOMAIN), None),
+        ] {
+            let mut locked = state(DOMAIN, Some(DOMAIN));
+            locked.letsencrypt.email = Some(CONTACT.to_string());
+            let mut settings = state("localho.st", read);
+            settings.letsencrypt.email = email.map(str::to_string);
+            rebase_on_cloud_app_domain(&mut settings, &locked);
+            assert_eq!(
+                settings.letsencrypt.email.as_deref(),
+                kept,
+                "{email:?} {read:?}"
             );
         }
     }

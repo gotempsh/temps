@@ -116,7 +116,7 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     rejectUnknownSectionFields(fromFile)
     rejectOwnCommandChanges(current, fromFile)
   }
-  const base = fromFile ? deepMerge(current, fromFile) : current
+  const base = fromFile ? deepMerge(current, withWhatTheFileRead(current, fromFile)) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
     // The server keeps its own value and reports success, so refuse it here.
@@ -130,6 +130,7 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     }
     // A whole section assigned at once is checked like a settings file.
     if (section !== undefined && rest.length === 0 && isJsonObject(a.value)) {
+      rejectServerSetChanges(current, section, a.value)
       rejectOwnCommandChanges(current, { [section]: a.value }, `"${section}"`)
     }
     // An unset (null) or absent section has no fields to check a name against: use the schema's.
@@ -171,6 +172,39 @@ export const SERVER_RECORDED_SETTINGS: ReadonlySet<string> = new Set(['console_v
  */
 export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
   cloud: ['supplied_external_url', 'supplied_preview_domain', 'telemetry_consent_bootstrapped'],
+}
+
+/** Settings Temps Cloud may supply, with the `cloud` field that records what it supplied. */
+const CLOUD_SUPPLIED_SETTINGS: Readonly<Record<string, string>> = {
+  external_url: 'supplied_external_url',
+  preview_domain: 'supplied_preview_domain',
+}
+
+/**
+ * `fromFile`, saying which value from Temps Cloud it was saved with. One
+ * saved before Cloud supplied any does not say so, and merged as it is would
+ * take the current one: to the server, the file's old value would then be a
+ * choice made knowing Cloud's, and clear it.
+ */
+function withWhatTheFileRead(current: JsonObject, fromFile: JsonObject): JsonObject {
+  const supplied = isJsonObject(current.cloud) ? current.cloud : {}
+  const read = fromFile.cloud ?? {}
+  if (!isJsonObject(read)) return fromFile
+  const unread = Object.entries(CLOUD_SUPPLIED_SETTINGS)
+    .filter(([setting, field]) => setting in fromFile && typeof supplied[field] === 'string' && !(field in read))
+    .map(([, field]) => [field, null])
+  return unread.length > 0 ? { ...fromFile, cloud: { ...read, ...Object.fromEntries(unread) } } : fromFile
+}
+
+/** Refuse a whole section assigned at once that changes what the server records in it. */
+function rejectServerSetChanges(current: JsonObject, section: string, wanted: JsonObject): void {
+  const stored = current[section]
+  for (const field of SERVER_SET_SETTINGS[section] ?? []) {
+    const now = isJsonObject(stored) ? stored[field] : undefined
+    if (field in wanted && JSON.stringify(wanted[field]) !== JSON.stringify(now)) {
+      throw new ValidationError(`"${section}.${field}" is recorded by Temps itself and cannot be set`)
+    }
+  }
 }
 
 /**

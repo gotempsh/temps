@@ -13,6 +13,8 @@ use std::path::Path;
 use serde::Deserialize;
 use temps_config::{CloudAppDomain, ConfigService};
 
+use crate::bootstrap_file::read_bootstrap_file;
+
 /// What the bootstrap file's `app_domain` did. A file without the field -- and
 /// every self-hosted instance, which never gets a file -- changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +78,7 @@ fn named_app_domain(bytes: &[u8]) -> Result<Option<AppDomain>, String> {
 /// [`crate::CloudService::apply_console_oidc_bootstrap_file`] to consume. Never
 /// fails the start: the outcome says what to log.
 pub async fn apply_supplied_app_domain(config: &ConfigService, path: &Path) -> SuppliedAppDomain {
-    let bytes = match tokio::fs::read(path).await {
+    let bytes = match read_bootstrap_file(path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return SuppliedAppDomain::NotSupplied
@@ -198,6 +200,8 @@ mod tests {
             r#"{"domain":"https://apps.example.com"}"#,
             r#"{"domain":"192-168-1-20.sslip.io"}"#,
             r#"{"domain":"203.0.113.5"}"#,
+            r#"{"domain":"apps.internal"}"#,
+            r#"{"domain":"-apps.example.com"}"#,
             r#"{"domain":""}"#,
         ] {
             let file = format!(r#"{{"app_domain":{domain}}}"#);
@@ -209,6 +213,11 @@ mod tests {
                 "{file}"
             );
         }
+        // Reported, not read whole nor taken for a file without a domain.
+        assert!(matches!(
+            apply(&" ".repeat(1024 * 1024), no_queries()).await,
+            SuppliedAppDomain::Failed { .. }
+        ));
         let missing = std::path::Path::new("/nonexistent/cloud-oidc.json");
         assert_eq!(
             apply_supplied_app_domain(&config(no_queries()), missing).await,
