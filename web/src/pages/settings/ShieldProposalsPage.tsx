@@ -400,7 +400,7 @@ export function ShieldProposalsPage() {
               size="sm"
               variant={proposal.state === 'review' ? 'default' : 'outline'}
               disabled={busy(proposal)}
-              title={`${proposal.verdict === 'block' ? 'Block' : 'Challenge'} it until ${fmtDateTime(proposal.expires_at)}`}
+              title={`${currentVerdict(proposal) === 'block' ? 'Block' : 'Challenge'} it until ${fmtDateTime(proposal.expires_at)}`}
               aria-label={`${bannedByRule(proposal) ? 'Keep banned' : 'Approve'} ${proposal.subject}`}
               onClick={() =>
                 approve.mutate({ path: { proposal_id: proposal.id } })
@@ -540,7 +540,11 @@ export function ShieldProposalsPage() {
                 type="button"
                 size="sm"
                 disabled={decide.isPending}
-                title="Ban every selected row until it expires"
+                title={
+                  allActive
+                    ? 'Keep blocking or challenging every selected row, as it is now, until it expires'
+                    : 'Block or challenge every selected row, as it shows, until it expires'
+                }
                 onClick={() => decideSelected('approved')}
               >
                 {allActive ? 'Keep banned' : 'Approve selected'}

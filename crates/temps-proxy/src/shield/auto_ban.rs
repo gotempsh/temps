@@ -15,12 +15,14 @@
 //! | How long | `first_ban_minutes`, times `backoff_multiplier` per ban in a row, up to `max_ban_minutes` |
 //! | Starting over | `forget_after_days` after the last ban ended, or when an admin lifts one |
 //! | Never banned | addresses on a private network, of a CDN or trusted proxy, with an operator allow entry, or that somebody signed in to the console from lately ([`Protected`]) |
-//! | Challenged instead of blocked | addresses many people share, and clients that look like a browser |
+//! | Challenged instead of blocked | addresses many people share, and clients that look like a browser, an app's web view or a search engine's crawler |
 //!
 //! The last row is what keeps the rule from being turned on visitors: any
-//! page can make its own visitors' browsers request `/.env` here, and behind
-//! a VPN exit one scanner shares its address with everybody else. A person
-//! passes the challenge; a scanner does not.
+//! page can make its own visitors' browsers request `/.env` here or link a
+//! crawler to it, and behind a VPN exit one scanner shares its address with
+//! everybody else. A person passes the challenge and a crawler whose address
+//! verifies is let through it; a scanner does neither, whatever it says it
+//! is. Only a client that claims to be none of them is blocked.
 //!
 //! A ban is kept beside the admin's decision on the `shield_observed` row,
 //! never over it: approving, rejecting or allowing an address always wins.
@@ -34,7 +36,7 @@ use serde::Serialize;
 use temps_config::ShieldAutoBanSettings;
 use temps_core::known_proxies::is_shared_egress;
 use temps_core::ways_in::cidr_is_private;
-use temps_shield::{browsers, signatures, ListVerdict};
+use temps_shield::{browsers, crawlers, signatures, ListVerdict};
 use tracing::warn;
 
 use crate::bunny_ips::BUNNY_TRUST;
@@ -108,12 +110,13 @@ pub(super) fn decide(
     if offence.exploits == 0 && offence.probes < u64::from(settings.probe_threshold) {
         return None;
     }
-    let shared = is_shared_egress(candidate.ip)
-        || offence
-            .clients
-            .iter()
-            .any(|(user_agent, ja4)| looks_like_a_browser(user_agent, ja4));
-    let verdict = if shared {
+    // A block is lifted for nobody, so it is kept for an address where
+    // nothing could be a person or a search engine.
+    let challenged = is_shared_egress(candidate.ip)
+        || offence.clients.iter().any(|(user_agent, ja4)| {
+            looks_like_a_browser(user_agent, ja4) || crawlers::claimed(user_agent).is_some()
+        });
+    let verdict = if challenged {
         ListVerdict::Challenge
     } else {
         ListVerdict::Block
@@ -129,10 +132,12 @@ pub(super) fn decide(
 }
 
 /// Whether a client may be somebody's browser: its fingerprint is one, or
-/// its User-Agent claims one and the fingerprint does not say otherwise.
+/// its User-Agent claims one, or the web view of an app, and the fingerprint
+/// does not say otherwise.
 fn looks_like_a_browser(user_agent: &str, ja4: &str) -> bool {
     browsers::is_known_browser(ja4)
-        || (browsers::claimed_browser(user_agent).is_some()
+        || ((browsers::claimed_browser(user_agent).is_some()
+            || browsers::claimed_web_view(user_agent))
             && (ja4.is_empty() || browsers::tool_behind(ja4).is_none()))
 }
 
@@ -337,6 +342,8 @@ mod tests {
 
     const CHROME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+    const IOS_WEB_VIEW: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) \
+                                AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
     const CHROME_JA4: &str = "t13d1516h2_8daaf6152771_02713d6af862";
     const CURL_JA4: &str = "t13d3012h2_1d37bd780c83_882d495ac381";
     const UNKNOWN_JA4: &str = "t13d1311h2_f57a46bbacb6_ab7e3b40a677";
@@ -423,6 +430,43 @@ mod tests {
         assert_eq!(verdict(ip, &by(&[(CHROME, CURL_JA4)])), "block");
         assert_eq!(verdict(ip, &by(&[("curl/8.5.0", "")])), "block");
         assert_eq!(verdict(ip, &by(&[("", UNKNOWN_JA4)])), "block");
+    }
+
+    /// A page opened inside an app is somebody reading it, though its
+    /// User-Agent names no browser.
+    #[test]
+    fn an_apps_web_view_is_challenged_not_blocked() {
+        let ip = "45.33.40.7";
+        assert_eq!(verdict(ip, &by(&[(IOS_WEB_VIEW, "")])), "challenge");
+        assert_eq!(
+            verdict(ip, &by(&[(IOS_WEB_VIEW, UNKNOWN_JA4)])),
+            "challenge"
+        );
+        // A tool's fingerprint under it says otherwise.
+        assert_eq!(verdict(ip, &by(&[(IOS_WEB_VIEW, CURL_JA4)])), "block");
+    }
+
+    /// Anybody can link a search engine to an exploit path. A challenge is
+    /// lifted for a crawler whose address verifies and a block never is, so
+    /// what claims one is challenged: the real one keeps indexing and one
+    /// that only says so stays out.
+    #[test]
+    fn what_claims_a_search_crawler_is_challenged_not_blocked() {
+        let ip = "45.33.40.7";
+        for crawler in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0; \
+             +http://www.bing.com/bingbot.htm) Chrome/141.0.0.0 Safari/537.36",
+        ] {
+            assert_eq!(verdict(ip, &by(&[(crawler, "")])), "challenge");
+            assert_eq!(verdict(ip, &by(&[(crawler, UNKNOWN_JA4)])), "challenge");
+            assert_eq!(verdict(ip, &by(&[(crawler, CURL_JA4)])), "challenge");
+        }
+        // A bot nobody verifies is a tool like any other.
+        assert_eq!(
+            verdict(ip, &by(&[("Mozilla/5.0 (compatible; examplebot/1.0)", "")])),
+            "block"
+        );
     }
 
     #[test]

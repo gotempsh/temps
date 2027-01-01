@@ -319,7 +319,7 @@ test('an automatic ban says what it does and how long, and can be kept', async (
   const api = mockPage({
     [LIST]: () => page([BANNED]),
     'POST /settings/shield/proposals/41/approve': () =>
-      jsonResponse({ ...BANNED, status: 'approved' }),
+      jsonResponse({ ...BANNED, status: 'approved', verdict: 'challenge' }),
   })
   const { view } = renderPage('/settings/shield-proposals?state=active')
 
@@ -331,7 +331,10 @@ test('an automatic ban says what it does and how long, and can be kept', async (
     0
   )
   view.getByRole('button', { name: 'Unban 203.0.113.7' })
-  fireEvent.click(view.getByRole('button', { name: 'Keep banned 203.0.113.7' }))
+  // Keeping it keeps the challenge, and the hint says so.
+  const keep = view.getByRole('button', { name: 'Keep banned 203.0.113.7' })
+  expect(keep.getAttribute('title')).toMatch(/^Challenge it until /)
+  fireEvent.click(keep)
   await waitFor(() =>
     expect(api.called('POST', '/settings/shield/proposals/41/approve')).toBe(
       true

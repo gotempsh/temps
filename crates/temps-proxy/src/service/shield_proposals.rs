@@ -581,6 +581,9 @@ impl ShieldConsoleService {
 
 /// Records the decision on the unexpired ones of `proposal_ids`. Rejecting
 /// ends a running automatic ban and starts the count of them over.
+/// Approving one keeps what the ban does: a ban that only challenges, for an
+/// address people may share, stays a challenge and never becomes the block
+/// that was proposed.
 async fn decide_rows<C: ConnectionTrait>(
     conn: &C,
     proposal_ids: &[i64],
@@ -593,6 +596,8 @@ async fn decide_rows<C: ConnectionTrait>(
             DatabaseBackend::Postgres,
             "UPDATE shield_observed \
              SET status = $2, decided_at = now(), decided_by = $3, \
+                 verdict = CASE WHEN $2 = 'approved' AND banned_until > now() \
+                     THEN ban_verdict ELSE verdict END, \
                  offences = CASE WHEN $2 = 'rejected' THEN 0 ELSE offences END, \
                  banned_until = CASE WHEN $2 = 'rejected' AND banned_until > now() \
                      THEN now() ELSE banned_until END \
@@ -924,6 +929,71 @@ mod tests {
                     .await,
                 Err(ShieldConsoleError::Validation { .. })
             ));
+        }
+    }
+
+    /// The rule only challenges an address people may share. Keeping that
+    /// ban keeps the challenge; the block that was proposed is what approving
+    /// means only where no ban is running.
+    #[tokio::test]
+    async fn keeping_a_ban_keeps_what_it_does() {
+        let Some(test_db) = database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        exec(
+            &db,
+            "INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
+             last_seen, hits, expires_at, status, banned_at, banned_until, ban_verdict, offences) \
+             SELECT v.id, 'ip', '203.0.113.' || v.id - 9300, 'block', 'probe secrets-probe', \
+                 now() - interval '1 day', now() - interval '1 hour', 5, \
+                 now() + interval '6 days', 'pending', now() - interval '1 day', \
+                 now() + v.until, v.ban_verdict, 1 \
+             FROM (VALUES \
+                 (9301, interval '2 hours', 'challenge'), \
+                 (9302, interval '2 hours', 'block'), \
+                 (9303, interval '-2 hours', 'challenge') \
+             ) AS v(id, until, ban_verdict)",
+            vec![],
+        )
+        .await;
+        let service = service(&test_db);
+        let outcome = service
+            .decide_proposals(&[9301, 9302, 9303], ShieldProposalStatus::Approved, None)
+            .await
+            .unwrap();
+        let verdict = |id: i64| {
+            let proposal = outcome.decided.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(proposal.status, ShieldProposalStatus::Approved, "{id}");
+            assert_eq!(proposal.state, ShieldProposalState::Active, "{id}");
+            proposal.verdict
+        };
+        assert_eq!(verdict(9301), ShieldEntryVerdict::Challenge);
+        assert_eq!(verdict(9302), ShieldEntryVerdict::Block);
+        // Its ban had ended, so the page showed the block it proposes.
+        assert_eq!(verdict(9303), ShieldEntryVerdict::Block);
+
+        // What the proxy is given is the same.
+        let enforced = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT id, verdict FROM shield_observed WHERE id BETWEEN 9301 AND 9303 \
+                 ORDER BY id",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("", "verdict").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(enforced, ["challenge", "block", "block"]);
+
+        // Withdrawing and approving again does not bring the block back.
+        for status in [
+            ShieldProposalStatus::Rejected,
+            ShieldProposalStatus::Approved,
+        ] {
+            let again = service.decide_proposal(9301, status, None).await.unwrap();
+            assert_eq!(again.verdict, ShieldEntryVerdict::Challenge, "{status:?}");
         }
     }
 

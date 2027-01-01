@@ -386,7 +386,7 @@ function AutoBanPreview({
     >
       {data.enforcing_environments === 0
         ? 'No environment is in selective or attack mode, so a ban is only recorded and stops nobody. Change a service’s Shield mode in its Security settings.'
-        : `Bans apply in ${data.enforcing_environments.toLocaleString()} of ${data.total_environments.toLocaleString()} environments: those in selective or attack mode. Clients that look like browsers and addresses many people share are challenged, not blocked.`}
+        : `Bans apply in ${data.enforcing_environments.toLocaleString()} of ${data.total_environments.toLocaleString()} environments: those in selective or attack mode. Clients that look like browsers or search crawlers, and addresses many people share, are challenged, not blocked.`}
     </Callout>
   )
 }
