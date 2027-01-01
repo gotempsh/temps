@@ -1,0 +1,186 @@
+{
+ "one": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 4,
+    "errored": 3,
+    "abnormal": 2,
+    "crashed": 1
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "with_user": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "did": "u1",
+    "exited": 1
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "several": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 1
+   },
+   {
+    "started": "2026-12-29T12:00:00Z",
+    "crashed": 2
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "unhandled": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 4,
+    "unhandled": 2
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "unhandled_only": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "unhandled": 2
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "unhandled_bad": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 1,
+    "unhandled": "x"
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "empty": {
+  "aggregates": [],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "missing": {
+  "attrs": {
+   "release": "a"
+  }
+ },
+ "null": {
+  "aggregates": null,
+  "attrs": {
+   "release": "a"
+  }
+ },
+ "count_negative": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": -1
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "count_null": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": null
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "count_float": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 1.0
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "count_too_big": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 4294967296
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "one_bad": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 1
+   },
+   {
+    "exited": 1
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "no_attrs": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z"
+   }
+  ]
+ },
+ "unknown": {
+  "aggregates": [
+   {
+    "started": "2026-12-29T13:30:00Z",
+    "exited": 1,
+    "future": 5
+   }
+  ],
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "future": 1
+ }
+}

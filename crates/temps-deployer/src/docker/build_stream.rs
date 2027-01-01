@@ -25,6 +25,7 @@ use super::build_dns::BuildDnsWatch;
 use super::build_failure::build_stream_error_text;
 use super::build_history::SecretHistoryCleanup;
 use super::build_output::{BuildOutput, StreamKey};
+use super::podman_build::PodmanBuild;
 use super::secret_mounts::emit_buildkit_status;
 use super::DockerRuntime;
 use crate::build_timings::BuildStepTimer;
@@ -197,18 +198,21 @@ impl DockerRuntime {
     /// `log_callback`, running the build once more when the connection to Docker
     /// breaks before the result is known (see the module documentation).
     ///
-    /// `use_buildkit` is whether the engine builds in BuildKit, whichever
-    /// request it takes. `start_time` is the build's, for its step timings.
+    /// `podman` is what the build needs on Podman, and `None` on any other
+    /// engine. `start_time` is the build's, for its step timings.
     pub(super) async fn run_docker_build(
         &self,
         options: BuildImageOptions,
-        use_buildkit: bool,
+        podman: Option<PodmanBuild>,
         request: &BuildRequest,
         output_secrets: &BuildOutputSecrets,
         log_callback: Option<LogCallback>,
         start_time: Instant,
     ) -> Result<(), BuilderError> {
-        let docker = &self.require_docker_for_build()?;
+        // Kiri builds in BuildKit too, whichever request it takes.
+        let use_buildkit = self.use_buildkit && podman.is_none();
+        let podman = podman.unwrap_or_default();
+        let docker = &podman.client(self.require_docker_for_build()?.as_ref());
         // One snapshot for every run, so the second one finds the first one's
         // layers in the cache, taken before the build's log is opened: the log
         // may be inside the context.
@@ -216,6 +220,7 @@ impl DockerRuntime {
             self.write_tar_context_file(
                 request.context_path.clone(),
                 request.dockerfile_path.clone(),
+                podman.files,
             )
             .await?,
         );
@@ -459,6 +464,8 @@ mod tests {
         contexts: Vec<Vec<u8>>,
         /// What `/version` lists as the engine's components.
         components: Vec<&'static str>,
+        /// The version of each.
+        version: &'static str,
     }
 
     /// Start a daemon that answers each build with the next of `answers`.
@@ -471,6 +478,7 @@ mod tests {
             builds: Vec::new(),
             contexts: Vec::new(),
             components: vec!["Engine"],
+            version: "1.0.0",
         }));
         let shared = state.clone();
         tokio::spawn(async move {
@@ -575,10 +583,13 @@ mod tests {
             });
             ("200 OK", serde_json::json!([network]))
         } else if path.ends_with("/version") {
-            let components = state.lock().unwrap().components.clone();
+            let (components, version) = {
+                let state = state.lock().unwrap();
+                (state.components.clone(), state.version)
+            };
             let components: Vec<_> = components
                 .iter()
-                .map(|name| serde_json::json!({ "Name": name, "Version": "1.0.0" }))
+                .map(|name| serde_json::json!({ "Name": name, "Version": version }))
                 .collect();
             ("200 OK", serde_json::json!({ "Components": components }))
         } else {
@@ -734,25 +745,61 @@ mod tests {
         assert!(query.contains("networkmode=temps-test-network"), "{query}");
     }
 
-    #[tokio::test]
-    async fn podman_refuses_secret_mounts_and_says_why() {
-        let daemon = daemon(None, Vec::new()).await;
-        daemon.state.lock().unwrap().components = vec!["Podman Engine", "Conmon"];
+    /// Build `dockerfile` with a secret, as a worker node does, on `version`
+    /// of Podman.
+    async fn podman_secret_build(version: &'static str) -> Outcome {
+        let daemon = daemon(None, vec![finished(BUILT)]).await;
+        {
+            let mut state = daemon.state.lock().unwrap();
+            state.components = vec!["Podman Engine", "Conmon"];
+            state.version = version;
+        }
         let context = tempfile::tempdir().unwrap();
         let mut request = request(context.path());
+        let log_path = request.log_path.clone();
         request.build_secrets =
-            crate::BuildSecrets::new([("TOKEN".to_string(), "value".to_string())].into());
-        let error = runtime(&daemon.docker, true)
+            crate::BuildSecrets::new([("TOKEN".to_string(), "s3cr3t".to_string())].into());
+        let result = runtime(&daemon.docker, true)
             .build_image_with_callback(BuildRequestWithCallback {
                 request,
                 log_callback: None,
                 output_secrets: Default::default(),
             })
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("needs BuildKit"), "{error}");
-        assert!(error.contains("Podman"), "{error}");
+            .await;
+        let state = daemon.state.lock().unwrap();
+        Outcome {
+            result,
+            builds: state.builds.clone(),
+            contexts: state.contexts.clone(),
+            log: std::fs::read_to_string(log_path).unwrap_or_default(),
+        }
+    }
+
+    /// Podman takes the secret out of the context by the name in `secrets`.
+    #[tokio::test]
+    async fn podman_is_sent_a_secret_as_a_file_that_its_request_names() {
+        let outcome = podman_secret_build("6.0.0").await;
+        assert_eq!(outcome.image(), BUILT);
+        let query = urlencoding::decode(&outcome.builds[0]).unwrap();
+        let (_, file) = query
+            .split_once(r#"secrets=["id=TOKEN,src="#)
+            .expect(&query);
+        let file = file.strip_suffix(r#""]"#).expect(&query);
+        assert!(file.starts_with(".temps-build-secret-"), "{query}");
+        assert!(!query.contains("s3cr3t"), "{query}");
+        let context = String::from_utf8_lossy(&outcome.contexts[0]);
+        assert!(context.contains(file), "the context has no {file}");
+        assert!(context.contains("s3cr3t"), "the file is empty");
+    }
+
+    /// An older one would ignore the parameter or the mount, so the secret
+    /// never leaves this process.
+    #[tokio::test]
+    async fn an_older_podman_is_sent_no_secret() {
+        let outcome = podman_secret_build("5.8.0").await;
+        let error = outcome.error();
+        assert!(error.contains("Podman 6.0 or later"), "{error}");
+        assert!(outcome.builds.is_empty(), "{:?}", outcome.builds);
     }
 
     /// Podman answers a plain `extrahosts` value with a 400.

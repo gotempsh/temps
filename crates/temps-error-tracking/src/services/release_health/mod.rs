@@ -22,12 +22,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use futures::TryStreamExt;
-use relay_event_schema::protocol::{SessionAggregates, SessionUpdate};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, StreamTrait, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use temps_core::{ProjectMetricKind, ProjectMetricSample, ProjectMetricsSink};
+use temps_sentry_protocol::session::{SessionAggregates, SessionUpdate};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 use utoipa::ToSchema;

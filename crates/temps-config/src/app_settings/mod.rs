@@ -35,7 +35,7 @@ pub use env_migration::{
 };
 pub use error_ingest::ErrorIngestSettings;
 pub use ip_names::respelled_in_zone;
-pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
+pub use on_demand_zone::{is_public_app_domain, zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,
@@ -547,6 +547,13 @@ pub struct CloudSettings {
     #[serde(default)]
     pub supplied_external_url: Option<String>,
 
+    /// The `preview_domain` Temps Cloud last supplied to a server it hosts
+    /// (ADR-045), under the same rule as `supplied_external_url`. Written only
+    /// by `ConfigService::apply_cloud_app_domain`. `None` on a self-hosted
+    /// instance.
+    #[serde(default)]
+    pub supplied_preview_domain: Option<String>,
+
     /// ADR-041 §3d: hard ceiling, in bytes, on the durable span outbox that
     /// backs Cloud-primary telemetry writes.
     ///
@@ -715,6 +722,7 @@ impl Default for CloudSettings {
             console_access_enabled: false,
             telemetry_consent_bootstrapped: false,
             supplied_external_url: None,
+            supplied_preview_domain: None,
             telemetry_outbox_max_bytes: DEFAULT_CLOUD_TELEMETRY_OUTBOX_MAX_BYTES,
             // ADR-042 §3: unthrottled by default. "Activate now" is what the
             // customer paid for, and a throttle nobody asked for makes a long

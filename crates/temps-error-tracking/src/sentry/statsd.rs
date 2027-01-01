@@ -17,7 +17,9 @@ pub struct StatsdBatch {
     pub retained_bytes: usize,
 }
 fn invalid() -> EnvelopeError {
-    EnvelopeError::InvalidPayload("invalid or oversized legacy StatsD batch".into())
+    EnvelopeError::InvalidPayload {
+        reason: "invalid or oversized legacy StatsD batch".into(),
+    }
 }
 fn number(text: &str) -> Result<f64, EnvelopeError> {
     if text.is_empty() || text.len() > 128 {

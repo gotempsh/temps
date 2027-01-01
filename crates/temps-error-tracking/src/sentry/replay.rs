@@ -49,7 +49,9 @@ struct RecordingHeader {
 }
 
 fn invalid() -> EnvelopeError {
-    EnvelopeError::InvalidPayload("invalid or unsupported browser replay segment".into())
+    EnvelopeError::InvalidPayload {
+        reason: "invalid or unsupported browser replay segment".into(),
+    }
 }
 
 pub fn decode(

@@ -164,7 +164,7 @@
       "functions_over_300_lines": 1
     },
     "temps-error-tracking": {
-      "lazy_error_variants": 19,
+      "lazy_error_variants": 17,
       "ignore_with_reason": 6,
       "functions_over_300_lines": 2
     },

@@ -118,7 +118,9 @@ struct Attribute<'a> {
 }
 
 fn invalid(reason: &str) -> EnvelopeError {
-    EnvelopeError::InvalidPayload(format!("log batch: {reason}"))
+    EnvelopeError::InvalidPayload {
+        reason: format!("log batch: {reason}"),
+    }
 }
 
 fn json_error(e: serde_json::Error) -> EnvelopeError {

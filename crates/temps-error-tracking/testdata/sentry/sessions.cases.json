@@ -1,0 +1,757 @@
+{
+ "ok": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_exited": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "exited",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_crashed": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "crashed",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_abnormal": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "abnormal",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_errored": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "errored",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_unhandled": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "unhandled",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_future": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "future",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": null,
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": 5,
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "status_uppercase": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "Crashed",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "exited_with_errors": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "exited",
+  "errors": 3,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "errors_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": null,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "errors_negative": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": -1,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "errors_float": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 1.0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "errors_string": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": "1",
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "errors_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "init_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "init_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": null,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "init_string": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": "true",
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "did_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": null,
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "did_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": 5,
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "did_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "sid_bad": {
+  "sid": "x",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "sid_simple": {
+  "sid": "00112233445546778899aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "sid_number": {
+  "sid": 5,
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "sid_null": {
+  "sid": null,
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "started_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "started_offset": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T14:30:00+01:00",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "started_naive": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "started_space": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29 13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "started_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": 1798551000,
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "started_float": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": 1798551000.5,
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "timestamp_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "timestamp_bad": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "x",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "timestamp_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": null,
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  }
+ },
+ "seq_zero": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "seq": 0
+ },
+ "seq_negative": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "seq": -1
+ },
+ "seq_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "seq": null
+ },
+ "duration_int": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "duration": 5
+ },
+ "duration_string": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "duration": "5"
+ },
+ "duration_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "duration": null
+ },
+ "attrs_missing": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1"
+ },
+ "attrs_empty": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {}
+ },
+ "release_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": null
+  }
+ },
+ "release_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": 5
+  }
+ },
+ "environment_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "a",
+   "environment": null
+  }
+ },
+ "environment_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "a",
+   "environment": 5
+  }
+ },
+ "ip_auto": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "a",
+   "ip_address": "{{auto}}"
+  }
+ },
+ "ip_bad": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "a",
+   "ip_address": "nope"
+  }
+ },
+ "ip_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "a",
+   "ip_address": null
+  }
+ },
+ "ua_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "a",
+   "user_agent": 5
+  }
+ },
+ "mechanism_anr": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "abnormal",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "abnormal_mechanism": "anr_foreground"
+ },
+ "mechanism_future": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "abnormal",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "abnormal_mechanism": "future"
+ },
+ "mechanism_null": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "abnormal_mechanism": null
+ },
+ "mechanism_number": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "abnormal_mechanism": 5
+ },
+ "unknown_field": {
+  "sid": "00112233-4455-4677-8899-aabbccddeeff",
+  "init": true,
+  "started": "2026-12-29T13:30:00Z",
+  "timestamp": "2026-12-29T13:30:00Z",
+  "status": "ok",
+  "errors": 0,
+  "did": "u1",
+  "attrs": {
+   "release": "app@1",
+   "environment": "prod"
+  },
+  "future": {
+   "a": 1
+  }
+ },
+ "array": [],
+ "null": null,
+ "string": "x"
+}

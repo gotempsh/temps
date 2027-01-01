@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
-use relay_event_schema::protocol::{
-    SessionAggregates, SessionAttributes, SessionErrored, SessionLike, SessionUpdate,
-};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, Value};
+use temps_sentry_protocol::session::{
+    SessionAggregates, SessionAttributes, SessionStatus, SessionUpdate,
+};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
@@ -41,7 +41,7 @@ pub const FLUSH_CHUNK: usize = 200;
 const MAX_FLUSH_ATTEMPTS: u8 = 3;
 /// Longest SDK environment name kept (Sentry's own limit).
 pub const MAX_ENVIRONMENT_CHARS: usize = 64;
-/// Sessions that started longer ago than this are refused, as Relay does.
+/// Sessions that started longer ago than this are refused, as Sentry does.
 pub const MAX_SESSION_AGE: TimeDelta = TimeDelta::days(5);
 /// Clock skew tolerated for a session that starts in the future.
 pub const MAX_SESSION_SKEW: TimeDelta = TimeDelta::hours(1);
@@ -108,7 +108,7 @@ fn bucket(started: DateTime<Utc>, now: DateTime<Utc>) -> Result<DateTime<Utc>, S
         .map_err(|_| SessionRejection::Timestamp)
 }
 
-/// A distinct id Relay would count: the nil UUID some SDKs send for "no
+/// A distinct id that counts as a user: the nil UUID some SDKs send for "no
 /// user" is not a user.
 fn user_id(distinct_id: Option<&String>) -> Option<&str> {
     let id = distinct_id?.trim();
@@ -118,35 +118,10 @@ fn user_id(distinct_id: Option<&String>) -> Option<&str> {
     Some(id)
 }
 
-/// The delta of one session, following Relay's session metrics: `init`
+/// The delta of a single session update, counted as Sentry counts: `init`
 /// starts a session, an update with errors or an error status marks it
 /// errored (once per session id), crashed and abnormal are terminal
 /// statuses counted as they arrive, and every update counts its user.
-fn delta_of<S: SessionLike>(
-    key: SessionKey,
-    session: &S,
-    errored_session: Option<u64>,
-) -> SessionDelta {
-    let user = user_id(session.distinct_id()).map(hash_id);
-    let (errored_session, errored_exact) = match session.all_errors() {
-        Some(SessionErrored::Individual(_)) => (errored_session, 0),
-        Some(SessionErrored::Aggregated(count)) => (None, count),
-        None => (None, 0),
-    };
-    let crashed = session.crashed_count();
-    SessionDelta {
-        key,
-        started: session.total_count(),
-        crashed,
-        abnormal: session.abnormal_count(),
-        errored_exact,
-        errored_session,
-        crashed_user: if crashed > 0 { user } else { None },
-        user,
-    }
-}
-
-/// The delta of a single session update.
 pub fn delta_from_update(
     project_id: i32,
     update: &SessionUpdate,
@@ -158,8 +133,20 @@ pub fn delta_from_update(
         environment: clean_environment(&update.attributes)?,
         bucket_start: bucket(update.started, now)?,
     };
-    let session_hash = hash_id(&update.session_id.to_string());
-    Ok(delta_of(key, update, Some(session_hash)))
+    let crashed = update.status == SessionStatus::Crashed;
+    let user = user_id(update.distinct_id.as_ref()).map(hash_id);
+    Ok(SessionDelta {
+        key,
+        started: u32::from(update.init),
+        crashed: u32::from(crashed),
+        abnormal: u32::from(update.status == SessionStatus::Abnormal),
+        errored_exact: 0,
+        errored_session: update
+            .is_errored()
+            .then(|| hash_id(&update.session_id.to_string())),
+        user,
+        crashed_user: user.filter(|_| crashed),
+    })
 }
 
 /// The deltas of a sessions item (server-mode SDKs send counts per minute
@@ -181,7 +168,17 @@ pub fn deltas_from_aggregates(
                 environment: environment.clone()?,
                 bucket_start: bucket(item.started, now)?,
             };
-            Ok(delta_of(key, item, None))
+            let user = user_id(item.distinct_id.as_ref()).map(hash_id);
+            Ok(SessionDelta {
+                key,
+                started: item.total(),
+                crashed: item.crashed,
+                abnormal: item.abnormal,
+                errored_exact: item.all_errored(),
+                errored_session: None,
+                user,
+                crashed_user: user.filter(|_| item.crashed > 0),
+            })
         })
         .collect()
 }

@@ -189,7 +189,7 @@ pub fn mounted_secret_ids(content: &str) -> Vec<String> {
 /// `line` split into shell words the way BuildKit splits it before it looks
 /// for heredocs: on unquoted whitespace, with quotes and escapes kept in the
 /// word. So `node -e 'a <<b'` has the word `'a <<b'`, which opens nothing.
-fn shell_words(line: &str) -> Vec<&str> {
+pub(super) fn shell_words(line: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let mut start = None;
     let mut quote = None;
@@ -228,7 +228,7 @@ fn shell_words(line: &str) -> Vec<&str> {
 
 /// The terminator of a word that opens a heredoc (`<<EOF`, `<<-"EOF"`), and
 /// whether its body's leading tabs are stripped.
-fn heredoc_terminator(word: &str) -> Option<(String, bool)> {
+pub(super) fn heredoc_terminator(word: &str) -> Option<(String, bool)> {
     let rest = word
         .trim_start_matches(|character: char| character.is_ascii_digit())
         .strip_prefix("<<")?;

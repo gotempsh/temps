@@ -154,6 +154,15 @@ fn sslip_zone_from_external_url(external_url: Option<&str>) -> Option<String> {
     host_lc.ends_with("sslip.io").then_some(host_lc)
 }
 
+/// Whether `domain` is a public DNS name, spelled the way it is stored: one
+/// certificates can be issued under. Stricter than what an operator's own
+/// preview domain needs to become a zone.
+pub fn is_public_app_domain(domain: &str) -> bool {
+    public_preview_domain(Some(domain)).as_deref() == Some(domain)
+        && crate::onboarding::domain_problem(domain).is_none()
+        && crate::public_ingress::unroutable_host_reason(domain).is_none()
+}
+
 /// The preview domain as a zone, or `None` when it cannot be a public one.
 fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
     let domain = preview_domain?
@@ -171,7 +180,12 @@ fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
         && !domain.is_empty()
         && domain.split('.').all(|label| {
             !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
+        })
+        // No top-level domain is a number: this is an IP address.
+        && !domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.chars().all(|c| c.is_ascii_digit()));
     (is_bare_dns_name && !is_loopback && !names_inside_address(&domain)).then_some(domain)
 }
 
@@ -226,6 +240,31 @@ mod tests {
     }
 
     #[test]
+    fn a_public_app_domain_is_a_complete_dns_name_anyone_can_resolve() {
+        let longest = format!("{}.example.com", "a".repeat(63));
+        for domain in ["k3x9mw.apps.example.com", "example.com", &longest] {
+            assert!(is_public_app_domain(domain), "{domain}");
+        }
+        let too_long = format!("{}.example.com", "a".repeat(64));
+        for domain in [
+            "apps.internal",
+            "apps.local",
+            "-apps.example.com",
+            "apps-.example.com",
+            "Apps.example.com",
+            "*.apps.example.com",
+            "apps.example.com.",
+            "203.0.113.5",
+            "localho.st",
+            "example",
+            "",
+            &too_long,
+        ] {
+            assert!(!is_public_app_domain(domain), "{domain}");
+        }
+    }
+
+    #[test]
     fn zone_falls_back_to_a_public_preview_domain() {
         let zone = derive_zone(
             None,
@@ -259,6 +298,7 @@ mod tests {
             "10.0.0.4.sslip.io",
             "",
             "no-dot",
+            "203.0.113.5",
             "bad host.example.com",
             "https://apps.example.com",
         ] {

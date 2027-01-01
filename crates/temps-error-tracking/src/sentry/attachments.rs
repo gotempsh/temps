@@ -16,6 +16,14 @@ use crate::services::attachments::{
     STORED_ATTACHMENT_TYPE,
 };
 
+/// Newer attachment items (Sentry's attachments specification 1.5 and 1.6)
+/// that are not a file of the event: one belongs to a trace, and the other is
+/// a note that the file was uploaded elsewhere.
+const NOT_A_FILE_OF_THE_EVENT: [&str; 2] = [
+    "application/vnd.sentry.trace-attachment",
+    "application/vnd.sentry.attachment-ref+json",
+];
+
 /// The attachments kept from one envelope, and the SDK event id (32
 /// lowercase hex digits) of the event or feedback they belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +56,9 @@ impl AttachmentCollector {
             },
         };
         if attachment_type != STORED_ATTACHMENT_TYPE
+            || header.content_type.as_deref().is_some_and(|ty| {
+                NOT_A_FILE_OF_THE_EVENT.contains(&clean_content_type(Some(ty)).as_str())
+            })
             || payload.len() > MAX_ATTACHMENT_BYTES
             || self.items.len() >= MAX_ATTACHMENTS_PER_EVENT
             || self.bytes + payload.len() > MAX_EVENT_ATTACHMENT_BYTES
@@ -143,6 +154,20 @@ mod tests {
         let mut collector = AttachmentCollector::default();
         for kind in ["event.minidump", "event.applecrashreport", "unreal.context"] {
             assert!(!collector.push(&header(&[("attachment_type", kind)], None), b"MDMP"));
+        }
+        assert_eq!(collector.finish(Some(EVENT), &[], &[]), Ok(None));
+    }
+
+    #[test]
+    fn trace_attachments_and_upload_placeholders_are_not_files_of_the_event() {
+        let mut collector = AttachmentCollector::default();
+        for content_type in [
+            "application/vnd.sentry.trace-attachment",
+            "application/vnd.sentry.attachment-ref+json",
+            "Application/vnd.sentry.Attachment-Ref+JSON; charset=utf-8",
+        ] {
+            let named = header(&[("filename", "big.log")], Some(content_type));
+            assert!(!collector.push(&named, b"{}"), "{content_type}");
         }
         assert_eq!(collector.finish(Some(EVENT), &[], &[]), Ok(None));
     }
