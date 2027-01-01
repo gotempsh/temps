@@ -279,6 +279,48 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         hypertable: false,
         unique: false,
     },
+    // Not a reference either: the audit log page shows the newest events
+    // first (`ORDER BY audit_date DESC, id DESC LIMIT 20`), and without an
+    // index in that order every page reads and sorts the whole history. The
+    // page walks this index backward and stops after the rows it shows; a
+    // time window (the console's default is the last 24 hours) becomes a
+    // range of it.
+    //
+    // The key is ascending on purpose. Audit rows arrive in time order, so
+    // an ascending index only ever grows at its right edge, where PostgreSQL
+    // leaves full pages behind. A descending one takes every new row at its
+    // left edge, splits those pages in half, and ends up close to twice the
+    // size for the same rows. Every event has a date, so the index covers
+    // all rows.
+    ReferenceIndex {
+        name: "idx_audit_logs_audit_date_id",
+        table: "audit_logs",
+        column: "audit_date",
+        key: Some("audit_date, id"),
+        partial: false,
+        predicate: None,
+        hypertable: false,
+        unique: false,
+    },
+    // The same page for one user: the audit log's user filter, and the user
+    // page's recent activity, last login and failed logins. Read backward
+    // from the end of that user's events, it costs the rows it returns.
+    //
+    // It is also what keeps the index above safe. For a user with fewer
+    // events than a page, or none recently, PostgreSQL would otherwise walk
+    // that whole index looking for a page that is not there, which on a
+    // server with parallel workers is several times slower than the scan it
+    // replaced. Events no user caused are left out.
+    ReferenceIndex {
+        name: "idx_audit_logs_user_audit_date_id",
+        table: "audit_logs",
+        column: "user_id",
+        key: Some("user_id, audit_date, id"),
+        partial: true,
+        predicate: None,
+        hypertable: false,
+        unique: false,
+    },
 ];
 
 impl ReferenceIndex {
@@ -1779,6 +1821,42 @@ mod tests {
     }
 
     #[test]
+    fn the_audit_log_page_is_indexed_newest_first_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_audit_logs_audit_date_id")
+            .expect("the audit log page index is built after boot");
+        // Ascending: the page reads it backward, and time-ordered inserts
+        // only ever touch its right edge.
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_logs_audit_date_id ON \
+             audit_logs (audit_date, id)"
+        );
+        assert_eq!(
+            index.drop_invalid_sql(),
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_audit_logs_audit_date_id"
+        );
+    }
+
+    #[test]
+    fn one_users_audit_events_are_indexed_newest_first_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_audit_logs_user_audit_date_id")
+            .expect("the per-user audit index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_logs_user_audit_date_id ON \
+             audit_logs (user_id, audit_date, id) WHERE user_id IS NOT NULL"
+        );
+        assert_eq!(
+            index.drop_invalid_sql(),
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_audit_logs_user_audit_date_id"
+        );
+    }
+
+    #[test]
     fn unfinished_log_merges_are_indexed_after_boot() {
         let index = REFERENCE_INDEXES
             .iter()
@@ -1921,7 +1999,9 @@ mod tests {
     }
 
     #[test]
-    fn reference_indexes_are_partial_except_last_seen_and_names_are_unique() {
+    fn reference_indexes_are_partial_unless_every_row_has_the_column_and_names_are_unique() {
+        // Columns set on every row: a condition on them would leave nothing out.
+        const ALWAYS_SET: &[&str] = &["last_seen", "audit_date"];
         for index in REFERENCE_INDEXES {
             let sql = index.create_sql();
             let condition = match index.predicate {
@@ -1933,7 +2013,7 @@ mod tests {
             // number repeat among the rows it leaves out.
             assert_eq!(
                 partial,
-                index.column != "last_seen" && !index.unique,
+                !ALWAYS_SET.contains(&index.column) && !index.unique,
                 "{sql}"
             );
             assert!(sql.contains("IF NOT EXISTS"), "{sql}");
