@@ -66,7 +66,7 @@ const ROLE_HINTS: Record<TeamRole, string> = {
 }
 
 /** Printed alongside interactive role pickers. */
-const ROLE_ENFORCEMENT_NOTE =
+export const ROLE_ENFORCEMENT_NOTE =
   'Roles restrict deployments, changes to environments, their variables and ' +
   'secrets, project settings, domains, container terminals and commands, ' +
   'and project deletion. Other actions ' +
@@ -337,11 +337,16 @@ export function parseRole(value: string): TeamRole {
   return role
 }
 
+/** What the interactive role pickers offer, with what each role restricts. */
+export function roleChoices(): { name: string; value: TeamRole }[] {
+  return TEAM_ROLES.map((r) => ({ name: `${r} — ${ROLE_HINTS[r]}`, value: r }))
+}
+
 async function promptRole(message: string): Promise<TeamRole> {
   info(ROLE_ENFORCEMENT_NOTE)
   return (await promptSelect({
     message,
-    choices: TEAM_ROLES.map((r) => ({ name: `${r} — ${ROLE_HINTS[r]}`, value: r }))
+    choices: roleChoices()
   })) as TeamRole
 }
 

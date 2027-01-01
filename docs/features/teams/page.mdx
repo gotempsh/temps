@@ -111,7 +111,7 @@ Opening a terminal in a container, running a command in one, and changing an env
 
 Team roles never include user, settings, API key or audit log permissions. Those are for instance Admins only.
 
-Instance Admins are not limited by team roles when they are signed in, or use an API key with the **Admin** role. An API key limited to chosen permissions is, even if an instance Admin owns it: on a project shared with a team, its owner needs a role on that project that allows the action.
+Instance Admins are not limited by team roles when they are signed in, or use an API key with the **Admin** role. An API key limited to chosen permissions is, even if an instance Admin owns it. To change environments, environment variables, project secrets or domains on a project shared with a team, its owner also needs a role there that allows it. Some other changes, such as a project's [auto-resolve setting for errors](/docs/features/error-tracking), only need the key's permission and its owner's access to the project. Give a key only the permissions it needs.
 
 ---
 
