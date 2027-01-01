@@ -21,6 +21,7 @@
     )
 )]
 pub mod attachments;
+mod custom_headers;
 pub mod dns;
 pub mod errors;
 pub mod handlers;

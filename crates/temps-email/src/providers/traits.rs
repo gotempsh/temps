@@ -203,6 +203,27 @@ pub struct SendEmailRequest {
 }
 
 impl SendEmailRequest {
+    /// Every header this email adds, for a provider that takes them as a
+    /// list: the reply headers, then the caller's `X-Temps-*` ones. Refused
+    /// for `provider` when a custom header is not allowed.
+    pub(crate) fn header_list(&self, provider: &str) -> Result<Vec<(String, String)>, EmailError> {
+        let custom = crate::custom_headers::for_api(self.headers.as_ref()).ok_or_else(|| {
+            EmailError::SendFailed {
+                provider: provider.to_string(),
+                retryable: false,
+                message: "A custom header is not allowed; only single-line X-Temps-* metadata \
+                          headers are accepted"
+                    .to_string(),
+            }
+        })?;
+        Ok(self
+            .reply_headers()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .chain(custom)
+            .collect())
+    }
+
     /// The `In-Reply-To` and `References` headers this email carries.
     pub(crate) fn reply_headers(&self) -> Vec<(&'static str, String)> {
         let references = self
