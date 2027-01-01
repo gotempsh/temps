@@ -1657,6 +1657,127 @@ fn detect_package_json_preset(content: &str) -> Option<(PresetType, &'static str
     ))
 }
 
+/// Whether Next.js never looks for routes in a folder of this name: hidden and
+/// private (`_name`) folders and installed packages.
+pub(crate) fn is_unrouted_next_folder(name: &str) -> bool {
+    name.starts_with(['.', '_']) || name == "node_modules"
+}
+
+/// Whether `path`, relative to a Next.js app, is a native Go handler that
+/// `next build` compiles. Next.js ignores `src/app` when the app has an `app`
+/// directory.
+fn is_next_go_handler(path: &str, has_app_dir: bool) -> bool {
+    if path == "proxy.go" || path == "src/proxy.go" {
+        return true;
+    }
+    let routes = if has_app_dir { "app/" } else { "src/app/" };
+    path.strip_prefix(routes)
+        .and_then(|route| route.strip_suffix("route.go"))
+        .is_some_and(|folders| {
+            (folders.is_empty() || folders.ends_with('/'))
+                && !folders.split('/').any(is_unrouted_next_folder)
+        })
+}
+
+/// A directory of a file tree and every one above it, up to the root (`""`).
+fn dir_and_ancestors(dir: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(dir), |dir| {
+        (!dir.is_empty()).then(|| dir.rfind('/').map_or("", |at| &dir[..at]))
+    })
+}
+
+/// The directories whose `go.mod` a Next.js app builds its native Go handlers
+/// with: for each handler the nearest one, from its own directory up to the app.
+/// A module around that one, or above the app, is theirs only when it has no
+/// program to build: then it is code they share, else it is a Go service.
+fn next_go_module_dirs(
+    directory_files: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<&str> {
+    use std::collections::{HashMap, HashSet};
+
+    let join = |dir: &str, name: &str| {
+        if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    let handlers: Vec<(&str, &str)> = directory_files
+        .iter()
+        .flat_map(|(dir, files)| files.iter().map(move |file| (dir.as_str(), file.as_str())))
+        .filter(|(dir, file)| {
+            let name = file[dir.len()..].trim_start_matches('/');
+            name == "route.go" || name == "proxy.go"
+        })
+        .collect();
+    if handlers.is_empty() {
+        return HashSet::new();
+    }
+    let files: HashSet<&str> = directory_files
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let holds = |dir: &str, name: &str| files.contains(join(dir, name).as_str());
+    let mut dirs: HashSet<&str> = HashSet::new();
+    for dir in directory_files.keys() {
+        // What is above a directory already seen was added with it.
+        for dir in dir_and_ancestors(dir) {
+            if !dirs.insert(dir) {
+                break;
+            }
+        }
+    }
+    // The modules the Go preset can build: those with a `main.go` at their root
+    // or anywhere below their `cmd`, as its builder looks for one.
+    let mut programs: HashSet<&str> = HashSet::new();
+    for dir in files.iter().filter_map(|file| match *file {
+        "main.go" => Some(""),
+        file => file.strip_suffix("/main.go"),
+    }) {
+        programs.insert(dir);
+        programs.extend(
+            dir_and_ancestors(dir)
+                .skip(1)
+                .filter_map(|above| match above {
+                    "cmd" => Some(""),
+                    above => above.strip_suffix("/cmd"),
+                }),
+        );
+    }
+    // For each directory asked about, `None` when it is no Next.js app, else
+    // whether it has an `app` directory. A symlink counts as one, as it does
+    // for the Dockerfile, and a file tree lists it as a file.
+    let mut apps: HashMap<&str, Option<bool>> = HashMap::new();
+    let mut modules = HashSet::new();
+    for (handler_dir, file) in handlers {
+        for app in dir_and_ancestors(handler_dir) {
+            let has_app_dir = *apps.entry(app).or_insert_with(|| {
+                let files = directory_files.get(app)?;
+                detect_all_presets_from_files(files)
+                    .iter()
+                    .any(|preset| preset.slug() == "nextjs")
+                    .then(|| dirs.contains(join(app, "app").as_str()) || holds(app, "app"))
+            });
+            let in_app = file[app.len()..].trim_start_matches('/');
+            if !has_app_dir.is_some_and(|has| is_next_go_handler(in_app, has)) {
+                continue;
+            }
+            modules.extend(
+                dir_and_ancestors(handler_dir)
+                    .filter(|dir| holds(dir, "go.mod"))
+                    .enumerate()
+                    .filter(|(around, dir)| {
+                        let owns_handler = *around == 0 && dir.len() >= app.len();
+                        owns_handler || !programs.contains(dir)
+                    })
+                    .map(|(_, dir)| dir),
+            );
+        }
+    }
+    modules
+}
+
 /// Detect all presets in a file tree
 ///
 /// This function analyzes a complete file tree and identifies presets in different directories.
@@ -1707,6 +1828,7 @@ pub fn detect_presets_from_file_tree(files: &[String]) -> Vec<DetectedPreset> {
 
     let php_source_dirs = directories_with_php_source(files.iter().map(String::as_str), "");
     let js_tree = JsTree::new(&directory_files);
+    let next_go_modules = next_go_module_dirs(&directory_files);
 
     let mut presets = Vec::new();
 
@@ -1735,6 +1857,11 @@ pub fn detect_presets_from_file_tree(files: &[String]) -> Vec<DetectedPreset> {
         }
 
         let mut detected = detect_all_presets_from_files(dir_files);
+        // A Next.js app's `go.mod` is build tooling for its Go routes, not a
+        // separate Go service to offer.
+        if next_go_modules.contains(dir.as_str()) {
+            detected.retain(|preset| preset.slug() != "go");
+        }
         // A static deployment of this directory would publish the PHP source
         // in its tree as text; build it with PHP instead.
         if php_source_dirs.contains(dir.as_str())
@@ -1783,7 +1910,10 @@ pub fn detect_presets_from_file_tree(files: &[String]) -> Vec<DetectedPreset> {
         // monorepo convention, that service's own root; directory contents
         // alone cannot distinguish it from the `docker/` case, so the
         // directory name is the deciding signal.
+        //
+        // A `go.mod` whose Go preset was dropped above is a manifest all the same.
         let has_only_dockerfile = !dir.is_empty()
+            && !next_go_modules.contains(dir.as_str())
             && detected.len() == 1
             && detected[0].slug() == "dockerfile"
             && DOCKERFILE_ONLY_DIR_NAMES.contains(&dir_basename(dir));
@@ -2421,6 +2551,260 @@ mod file_tree_detection_tests {
             ]),
             vec![pair("server", "go")]
         );
+    }
+
+    /// A Next.js app with native Go routes is one Next app, not a Next app
+    /// plus a Go service.
+    #[test]
+    fn next_app_with_go_routes_is_only_a_next_app() {
+        for route in [
+            "proxy.go",
+            "src/proxy.go",
+            "app/route.go",
+            "app/api/hello/route.go",
+            "src/app/(shop)/vendor/[id]/route.go",
+            "app/api/target/route.go",
+        ] {
+            assert_eq!(
+                detect(&[
+                    "package.json",
+                    "next.config.ts",
+                    "go.mod",
+                    "go.sum",
+                    route,
+                ]),
+                vec![pair("./", "nextjs")],
+                "{route}"
+            );
+        }
+
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/go.mod",
+                "web/app/api/route.go",
+            ]),
+            vec![pair("web", "nextjs")]
+        );
+
+        // The module may sit inside the app directory.
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/app/api/go.mod",
+                "web/app/api/hello/route.go",
+            ]),
+            vec![pair("web", "nextjs")]
+        );
+    }
+
+    /// A file Next.js does not route is not a native Go handler: it must neither
+    /// suppress a real Go service nor make the Next app look like it uses Go.
+    #[test]
+    fn unrouted_go_files_do_not_suppress_the_go_preset() {
+        for route in [
+            "src/vendor/example/route.go",
+            "app/node_modules/example/route.go",
+            "app/_lib/example/route.go",
+            "app/api/my-route.go",
+            "route.go",
+        ] {
+            let detected = detect(&[
+                "package.json",
+                "next.config.ts",
+                "go.mod",
+                "main.go",
+                route,
+            ]);
+            assert!(detected.contains(&pair("./", "go")), "{route}: {detected:?}");
+            assert!(
+                detected.contains(&pair("./", "nextjs")),
+                "{route}: {detected:?}"
+            );
+        }
+    }
+
+    /// A separate Go service is still its own app beside a Next app with Go routes.
+    #[test]
+    fn separate_go_service_beside_next_go_routes_is_still_offered() {
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/go.mod",
+                "web/app/api/route.go",
+                "server/go.mod",
+                "server/main.go",
+            ]),
+            vec![pair("server", "go"), pair("web", "nextjs")]
+        );
+    }
+
+    /// Only the module that owns a handler is the Next app's. A program around
+    /// it, or beside a `src/app` that Next.js ignores, is a Go service.
+    #[test]
+    fn a_go_module_without_a_next_handler_of_its_own_is_still_offered() {
+        for service in [
+            &[
+                "go.mod",
+                "main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ][..],
+            &[
+                "go.mod",
+                "cmd/worker/main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ][..],
+            // The Go builder finds a command at any depth below `cmd`.
+            &[
+                "go.mod",
+                "cmd/services/worker/main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ][..],
+            &["go.mod", "main.go", "app/page.tsx", "src/app/route.go"][..],
+            // A symlinked `app` is a file in the tree.
+            &["go.mod", "main.go", "app", "src/app/route.go"][..],
+        ] {
+            let files = [&["package.json", "next.config.ts"][..], service].concat();
+            let detected = detect(&files);
+            assert!(
+                detected.contains(&pair("./", "go")),
+                "{service:?}: {detected:?}"
+            );
+            assert!(
+                detected.contains(&pair("./", "nextjs")),
+                "{service:?}: {detected:?}"
+            );
+            assert_eq!(detected.len(), 2, "{service:?}: {detected:?}");
+        }
+
+        // Two modules with handlers of their own are both the app's.
+        assert_eq!(
+            detect(&[
+                "web/package.json",
+                "web/next.config.ts",
+                "web/go.mod",
+                "web/proxy.go",
+                "web/app/api/go.mod",
+                "web/app/api/hello/route.go",
+            ]),
+            vec![pair("web", "nextjs")]
+        );
+    }
+
+    /// A module around the handler's with nothing to run is code they share. As
+    /// a Go service it could not be built, and it would be offered first.
+    #[test]
+    fn a_go_library_around_a_next_handler_module_is_no_service() {
+        for app in ["", "apps/web/"] {
+            let files: Vec<String> = [
+                "package.json",
+                "next.config.ts",
+                "go.mod",
+                "shared/auth.go",
+                "tools/gen/main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ]
+            .iter()
+            .map(|file| format!("{app}{file}"))
+            .collect();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let dir = if app.is_empty() { "./" } else { "apps/web" };
+            assert_eq!(detect(&files), vec![pair(dir, "nextjs")]);
+        }
+    }
+
+    /// A monorepo may keep one `go.mod` above the app. With nothing to run it is
+    /// only the handlers' module; with a program it is a Go service as well.
+    #[test]
+    fn a_go_module_above_a_next_app_is_offered_only_with_a_program() {
+        let workspace = [
+            "package.json",
+            "go.mod",
+            "shared/auth.go",
+            "apps/web/package.json",
+            "apps/web/next.config.ts",
+            "apps/web/app/route.go",
+        ];
+        for own_module in [&[][..], &["apps/web/go.mod"][..]] {
+            let detected = detect(&[&workspace[..], own_module].concat());
+            assert!(
+                detected.contains(&pair("apps/web", "nextjs")),
+                "{detected:?}"
+            );
+            assert!(
+                !detected.iter().any(|(_, slug)| slug == "go"),
+                "{detected:?}"
+            );
+
+            for program in ["main.go", "cmd/api/main.go"] {
+                let detected = detect(&[&workspace[..], own_module, &[program]].concat());
+                assert!(
+                    detected.contains(&pair("apps/web", "nextjs")),
+                    "{program}: {detected:?}"
+                );
+                assert!(
+                    detected.contains(&pair("./", "go")),
+                    "{program}: {detected:?}"
+                );
+            }
+        }
+    }
+
+    /// A `go.mod` that is no service of its own is still the manifest its
+    /// Dockerfile copies, so that Dockerfile keeps its folder as the context.
+    #[test]
+    fn a_dockerfile_beside_a_next_go_module_keeps_its_folder() {
+        for files in [
+            &["deploy/go.mod", "deploy/api/go.mod", "deploy/api/route.go"][..],
+            &["deploy/go.mod", "deploy/api/route.go"][..],
+        ] {
+            let mut tree = vec![
+                "next.config.ts".to_string(),
+                "app/deploy/Dockerfile".to_string(),
+            ];
+            tree.extend(files.iter().map(|file| format!("app/{file}")));
+            let detected: Vec<_> = detect_presets_from_file_tree(&tree)
+                .into_iter()
+                .map(|preset| (preset.path, preset.slug, preset.dockerfile_path))
+                .collect();
+            assert_eq!(
+                detected,
+                vec![
+                    ("./".to_string(), "nextjs".to_string(), None),
+                    ("app/deploy".to_string(), "dockerfile".to_string(), None),
+                ],
+                "{files:?}"
+            );
+        }
+    }
+
+    /// The handlers are looked up once for the whole tree, not once per Go
+    /// module, so a repository full of modules is read in linear time.
+    #[test]
+    fn many_go_modules_beside_next_go_routes_are_read_once() {
+        let mut files = vec!["web/next.config.ts".to_string(), "web/go.mod".to_string()];
+        for n in 0..5_000 {
+            files.push(format!("web/app/r{n}/go.mod"));
+            files.push(format!("web/app/r{n}/route.go"));
+            files.push(format!("services/s{n}/go.mod"));
+            files.push(format!("services/s{n}/main.go"));
+        }
+        let started = std::time::Instant::now();
+        let detected = detect_presets_from_file_tree(&files);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        // The services and the app, whose modules are all its own.
+        assert_eq!(detected.len(), 5_001);
     }
 
     /// PHP, Django and Hugo projects that use npm for assets get no Node
