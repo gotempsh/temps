@@ -57,7 +57,9 @@ fn ses_headers(email: &SendEmailRequest) -> Result<Vec<MessageHeader>, EmailErro
     // Encoding only makes a value longer, so a value already too long is
     // refused without encoding it.
     for (name, value) in email.headers.iter().flatten() {
-        check_ses_header_length(name, value)?;
+        if !value.is_empty() {
+            check_ses_header_length(name, value)?;
+        }
     }
     let headers: Vec<_> = email
         .header_list("ses")?
@@ -1140,6 +1142,18 @@ mod tests {
                 other => panic!("expected a refusal, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn an_empty_header_is_left_out_however_long_its_name() {
+        let email = SendEmailRequest {
+            headers: Some(std::collections::HashMap::from([(
+                format!("X-Temps-{}", "a".repeat(200)),
+                String::new(),
+            )])),
+            ..text_email()
+        };
+        assert!(ses_headers(&email).expect("accepted").is_empty());
     }
 
     #[test]
