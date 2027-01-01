@@ -268,6 +268,19 @@ this does not grant artifact listing or reading, or deployment to another
 environment. Workflow APIs and workflow credential
 issuance remain blocked for both project-scoped and environment-scoped keys.
 
+`temps drop` works with a project-scoped key that has `projects:read`,
+`environments:read`, `deployments:create` and `deployments:read`. Name the project
+by its numeric ID, because a scoped key cannot look projects up by name:
+
+```bash
+temps drop ./source.zip --project 7 --environment production
+```
+
+The key deploys the project as it is configured: when the archive needs another
+preset or directory, the command says so and starts nothing. Creating a project
+with `temps drop` needs an account-wide key, and environment-scoped keys cannot
+use `temps drop`.
+
 An environment-scoped key that also has `deployments:read` can follow a
 deployment of its own environment, on exactly these three URLs and only with
 `GET` or `HEAD`:

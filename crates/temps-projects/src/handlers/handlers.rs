@@ -702,10 +702,11 @@ pub struct DropArchiveUpload {
     security(("bearer_auth" = []))
 )]
 pub async fn inspect_drop_archive(
+    State(state): State<Arc<AppState>>,
     RequireAuth(auth): RequireAuth,
     mut multipart: Multipart,
 ) -> Result<Json<DropInspectionResponse>, Problem> {
-    permission_guard!(auth, ProjectsCreate);
+    super::drop_access::require_drop_inspection(&auth, &state.project_access_checker).await?;
     let inspection_permit = DropInspectionPermit::acquire()?;
 
     const MAX_ARCHIVE_BYTES: u64 = 500 * 1024 * 1024;

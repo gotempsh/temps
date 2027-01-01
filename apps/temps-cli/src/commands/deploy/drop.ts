@@ -19,12 +19,13 @@ import {
 } from '../../api/sdk.gen.js'
 import type { EnvironmentResponse, ProjectResponse, SourceType } from '../../api/types.gen.js'
 import { requireAuth, config, credentials } from '../../config/store.js'
-import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
+import { client, getErrorMessage, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
 import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
 import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
+import { refusal, scopeRefused } from './target.js'
 
 interface DropOptions {
   name?: string
@@ -186,6 +187,10 @@ export function normalizeDirectory(directory?: string | null): string {
   return (directory || '.').replace(/^\.\/+/, '') || '.'
 }
 
+/** What to pass instead of a project name the API key may not look up. */
+const PASS_PROJECT_ID =
+  "Pass the project's numeric ID with --project instead: an API key limited to one project may not look projects up by name."
+
 /**
  * Look up an existing project by slug or numeric ID.
  *
@@ -201,7 +206,20 @@ async function resolveExistingProject(reference: string): Promise<ProjectRespons
     ? await getProjectBySlug({ client, path: { slug: reference } })
     : await getProject({ client, path: { id: numericId } })
   if (result.error || !result.data) {
-    throw new Error(`Project "${reference}" not found`)
+    const status = result.response?.status
+    if (status === 403) {
+      const byName = numericId === null && scopeRefused(result.error)
+      throw new Error(
+        `Could not look up project "${reference}": ${refusal(result.error)}` +
+          (byName ? `\n${PASS_PROJECT_ID}` : '')
+      )
+    }
+    if (status === undefined || status === 404) {
+      throw new Error(
+        `Project "${reference}" not found. It does not exist, or you are not a member of it`
+      )
+    }
+    throw new Error(`Could not look up project "${reference}": ${getErrorMessage(result.error)}`)
   }
   return result.data as ProjectResponse
 }
@@ -283,6 +301,15 @@ async function syncBuildConfig(project: ProjectResponse, candidate: Candidate): 
         : {}),
     },
   })
+  if (updated.error && updated.response?.status === 403 && scopeRefused(updated.error)) {
+    // A key limited to the project deploys it as it is configured.
+    throw new Error(
+      `The archive does not match how project "${project.slug}" builds (${changes.join(', ')}), ` +
+        `and this API key may not change that: ${refusal(updated.error)}\n` +
+        `Choose what the project builds with --preset and --directory, or change its build ` +
+        `settings once with a login or key that is not limited to the project.`
+    )
+  }
   if (updated.error) throw new Error(JSON.stringify(updated.error))
   succeedSpinner(`Build config updated: ${changes.join(', ')}`)
 

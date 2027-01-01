@@ -53,7 +53,7 @@ const PASS_IDS =
   "Pass numeric IDs instead: the project's with --project and the environment's with --environment-id. An API key limited to one project or environment may not look them up by name."
 
 /** Whether a 403 is about what the API key is limited to, not its permissions. */
-function scopeRefused(error: unknown): boolean {
+export function scopeRefused(error: unknown): boolean {
   return !!error && typeof error === 'object' && 'title' in error && error.title === SCOPE_DENIED
 }
 
