@@ -185,6 +185,14 @@ describe('drop target selection', () => {
     expect(normalizeDirectory('')).toBe('.')
     expect(normalizeDirectory('./api')).toBe('api')
     expect(normalizeDirectory('.')).toBe('.')
+    // Spellings older projects still have stored.
+    for (const root of ['/', './', ' ', './/']) expect(normalizeDirectory(root)).toBe('.')
+    for (const web of ['apps/web/', '/apps/web', './apps/web', 'apps\\web']) {
+      expect(normalizeDirectory(web)).toBe('apps/web')
+    }
+    // A different directory stays different.
+    expect(normalizeDirectory('.config/web')).toBe('.config/web')
+    expect(normalizeDirectory('../web')).toBe('../web')
   })
 
   test('picks the first candidate when creating a project', () => {
@@ -194,16 +202,29 @@ describe('drop target selection', () => {
 
   test('prefers the existing project build directory over detection order', () => {
     const candidates = [candidate('web', 'nextjs'), candidate('api', 'docker-compose')]
-    expect(selectCandidate(candidates, {}, './api')?.directory).toBe('api')
+    expect(selectCandidate(candidates, {}, { directory: './api', preset: null })?.directory).toBe('api')
     // No candidate matches the stored directory — fall back rather than fail.
-    expect(selectCandidate(candidates, {}, 'gone')?.directory).toBe('web')
+    expect(selectCandidate(candidates, {}, { directory: 'gone', preset: 'docker-compose' })?.directory).toBe('web')
   })
 
   test('explicit --preset/--directory still win over the existing directory', () => {
     const candidates = [candidate('web', 'nextjs'), candidate('api', 'docker-compose')]
-    expect(selectCandidate(candidates, { preset: 'nextjs' }, 'api')?.directory).toBe('web')
-    expect(selectCandidate(candidates, { directory: 'web' }, 'api')?.directory).toBe('web')
-    expect(selectCandidate(candidates, { preset: 'astro' }, 'api')).toBeUndefined()
+    const current = { directory: 'api', preset: 'docker-compose' }
+    expect(selectCandidate(candidates, { preset: 'nextjs' }, current)?.directory).toBe('web')
+    expect(selectCandidate(candidates, { directory: 'web' }, current)?.directory).toBe('web')
+    expect(selectCandidate(candidates, { preset: 'astro' }, current)).toBeUndefined()
+  })
+
+  test('keeps the configured preset when its directory offers several', () => {
+    const candidates = [candidate('.', 'nixpacks-php'), candidate('.', 'vite'), candidate('api', 'vite')]
+    const current = { directory: '/', preset: 'vite' }
+    expect(selectCandidate(candidates, {}, current)).toBe(candidates[1])
+    // An option decides only what it names; the project decides the rest.
+    expect(selectCandidate(candidates, { directory: '.' }, current)).toBe(candidates[1])
+    expect(selectCandidate([...candidates].reverse(), { preset: 'vite' }, current)).toBe(candidates[1])
+    expect(selectCandidate(candidates, { preset: 'nixpacks-php' }, current)).toBe(candidates[0])
+    // The preset is not detected there any more: the directory still decides.
+    expect(selectCandidate(candidates, {}, { directory: '.', preset: 'astro' })).toBe(candidates[0])
   })
 
   test('accepts upload-backed projects and redirects the others', () => {
@@ -266,6 +287,9 @@ describe('drop target selection', () => {
     expect(buildConfigChanges(project, candidate('web', 'astro'))).toEqual([
       'preset nextjs → astro',
     ])
+    for (const [stored, detected] of [['/', '.'], ['./', '.'], ['apps/web/', 'apps/web']] as const) {
+      expect(buildConfigChanges({ directory: stored, preset: 'nextjs' }, candidate(detected, 'nextjs'))).toEqual([])
+    }
     expect(buildConfigChanges({ directory: '.', preset: null }, candidate('.', 'astro'))).toEqual([
       'preset none → astro',
     ])

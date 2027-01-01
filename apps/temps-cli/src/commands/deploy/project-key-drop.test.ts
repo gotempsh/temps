@@ -92,6 +92,48 @@ test('an archive the project is not configured to build says what differs and st
   expect(wrote(result)).toEqual(['POST /projects/7/settings'])
 })
 
+test('a build directory stored in an older spelling is the same one, and asks for no change', async () => {
+  const stored = { 'GET /projects/7': { ...project, directory: '/' } }
+  const result = await drop(['--project', '7', '--environment', 'staging'], confined(stored))
+  expect(result.error).toBeUndefined()
+  expect(wrote(result)).toEqual(['POST /projects/7/environments/10/deploy/source'])
+})
+
+test('the preset the project builds with is kept when the archive offers another one first', async () => {
+  const mixed = {
+    'POST /drop/inspect': {
+      suggestedName: 'web',
+      candidates: [{ ...candidate, preset: 'nixpacks-php', label: 'PHP' }, candidate],
+    },
+  }
+  const result = await drop(['--project', '7', '--environment', 'staging'], confined(mixed))
+  expect(result.error).toBeUndefined()
+  expect(wrote(result)).toEqual(['POST /projects/7/environments/10/deploy/source'])
+})
+
+test('a key that may not list environments is told so, not that the environment is missing', async () => {
+  const denied = {
+    'GET /projects/7/environments': problem(403, 'Insufficient Permissions', 'requires environments:read'),
+  }
+  for (const args of [[], ['--environment', 'production']]) {
+    const result = await drop(['--project', '7', ...args], confined(denied))
+    const message = String(result.error)
+    expect(message).toContain('Could not list the environments of project "web"')
+    expect(message).toContain('requires environments:read')
+    expect(message).not.toContain('has no environment')
+    expect(wrote(result)).toEqual([])
+  }
+})
+
+test('any other failure to list environments is reported as what it is', async () => {
+  const broken = {
+    'GET /projects/7/environments': problem(500, 'Internal Server Error', 'the database is away'),
+  }
+  const result = await drop(['--project', '7'], confined(broken))
+  expect(String(result.error)).toContain('the database is away')
+  expect(String(result.error)).not.toContain('has no environment')
+})
+
 test('a project that is not there, or not visible, says both', async () => {
   const missing = { 'GET /projects/by-slug/web': problem(404, 'Project Not Found', 'no project web') }
   const result = await drop(['--project', 'web'], confined(missing))

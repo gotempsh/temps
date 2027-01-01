@@ -182,9 +182,14 @@ const COMMAND_BY_SOURCE_TYPE: Partial<Record<SourceType, string>> = {
   manual: 'deploy:image',
 }
 
-/** A project's build directory as the API stores it: `.`-relative, no leading `./`. */
+/**
+ * A build directory in one spelling, to compare what a project stores with what
+ * the server detects: relative to the source root, which is `.`. Projects can
+ * still have `/`, `./` or `apps/web/` stored, which are the same directories.
+ */
 export function normalizeDirectory(directory?: string | null): string {
-  return (directory || '.').replace(/^\.\/+/, '') || '.'
+  const path = (directory ?? '').trim().replace(/\\/g, '/')
+  return path.replace(/^(?:\.?\/)+/, '').replace(/\/+$/, '') || '.'
 }
 
 /** What to pass instead of a project name the API key may not look up. */
@@ -253,29 +258,25 @@ export function assertUploadable(
 /**
  * Choose which detected project inside the archive to deploy.
  *
- * `--preset`/`--directory` filter, exactly as they always have. When neither
- * is given and we're targeting an existing project, prefer the candidate that
- * matches the project's current build directory so a re-drop of the same
- * folder stays on the same subproject instead of jumping to whichever
- * candidate the server happened to rank first. Mirrors the console's
- * `ProjectDrop` page.
+ * `--preset`/`--directory` filter. Among what they leave, an existing project
+ * keeps what it is configured to build: the candidate with its directory and
+ * its preset (one directory can offer several), then one with its directory.
+ * So a re-drop of the same folder stays on the same build instead of jumping
+ * to whichever candidate the server happened to rank first.
  */
 export function selectCandidate(
   candidates: Candidate[],
   options: Pick<DropOptions, 'preset' | 'directory'>,
-  currentDirectory?: string,
+  current?: Pick<ProjectResponse, 'directory' | 'preset'>,
 ): Candidate | undefined {
   const matches = candidates.filter((item) =>
     (!options.preset || item.preset === options.preset) &&
     (!options.directory || item.directory === options.directory)
   )
-  if (currentDirectory !== undefined && !options.preset && !options.directory) {
-    const sameDirectory = matches.find(
-      (item) => normalizeDirectory(item.directory) === normalizeDirectory(currentDirectory)
-    )
-    if (sameDirectory) return sameDirectory
-  }
-  return matches[0]
+  if (!current) return matches[0]
+  const directory = normalizeDirectory(current.directory)
+  const sameDirectory = matches.filter((item) => normalizeDirectory(item.directory) === directory)
+  return sameDirectory.find((item) => item.preset === current.preset) ?? sameDirectory[0] ?? matches[0]
 }
 
 /**
@@ -419,11 +420,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     const existing = options.project ? await resolveExistingProject(options.project) : null
     if (existing) assertUploadable(existing)
 
-    const candidate = selectCandidate(
-      inspection.candidates,
-      options,
-      existing ? existing.directory : undefined,
-    )
+    const candidate = selectCandidate(inspection.candidates, options, existing ?? undefined)
     if (!candidate) throw new Error('No detected project matches --preset/--directory')
     succeedSpinner(`${candidate.label} (${candidate.confidence}): ${candidate.reason}`)
 
@@ -434,6 +431,12 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
       target = existing
 
       const environments = await getEnvironments({ client, path: { project_id: existing.id } })
+      if (environments.error) {
+        const why = environments.response?.status === 403
+          ? refusal(environments.error)
+          : getErrorMessage(environments.error)
+        throw new Error(`Could not list the environments of project "${existing.slug}": ${why}`)
+      }
       const environmentList = Array.isArray(environments.data) ? environments.data : []
       environment = selectEnvironment(environmentList, options.environment, existing.slug)
       info(`Deploying into ${existing.slug} (${environment.name})`)
