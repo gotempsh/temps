@@ -659,7 +659,8 @@ fn go_module_dirs(handlers: &[PathBuf], image_root: &Path) -> Vec<PathBuf> {
 
 /// Shell prefix for the build command that downloads the dependencies of the Go
 /// modules at `module_dirs`, paths in the image. Each module adds only its path,
-/// so that hundreds of them still fit in one command.
+/// so that hundreds of them still fit in one command. The loop runs in a shell
+/// of its own, so its variable leaves a build variable called `dir` as it is.
 ///
 /// `next build` maps `nextjs.org/go` to the SDK inside the installed `next`
 /// package, and corrects that entry when an upgrade has moved the folder, as it
@@ -676,12 +677,12 @@ fn go_modules_download(module_dirs: &[String]) -> String {
         .map(|dir| format!("'{}'", dir.replace('\'', r"'\''")))
         .collect();
     format!(
-        "for dir in {}; do (cd \"$dir\" && export GOWORK=off && \
+        "(for dir in {}; do (cd \"$dir\" && export GOWORK=off && \
          {{ cat go.sum 2>/dev/null > /tmp/next-go.sum; \
          go mod edit -print -droprequire=nextjs.org/go -dropreplace=nextjs.org/go \
          -droprequire=next/go -dropreplace=next/go > /tmp/next-go.mod && \
          go mod download -modfile=/tmp/next-go.mod; }} || \
-         echo \"warning: go mod download failed in $dir; next build reports any missing module\" >&2); done; ",
+         echo \"warning: go mod download failed in $dir; next build reports any missing module\" >&2); done); ",
         dirs.join(" ")
     )
 }
@@ -1392,7 +1393,7 @@ mod tests {
         assert!(dockerfile.contains("FROM golang:1.24-bookworm AS go-tooling"));
         assert!(dockerfile.contains("COPY --from=go-tooling /usr/local/go /usr/local/go"));
         assert!(
-            dockerfile.contains("RUN for dir in '/test_project'; do (cd "),
+            dockerfile.contains("RUN (for dir in '/test_project'; do (cd "),
             "{dockerfile}"
         );
         assert!(!dockerfile.contains("--mount=type=cache"));
@@ -1492,7 +1493,7 @@ mod tests {
                 "{dockerfile}"
             );
             // The build runs, and decides the result, whatever the download did.
-            let (download, build) = build_step.split_once("; done; ").expect("two commands");
+            let (download, build) = build_step.split_once("; done); ").expect("two commands");
             assert!(download.contains("go mod download"), "{build_step}");
             // An outdated SDK folder in go.mod must not stop the download.
             for sdk in ["nextjs.org/go", "next/go"] {
@@ -1641,9 +1642,13 @@ mod tests {
             .iter()
             .map(|dir| image.path().join(dir).to_str().unwrap().to_string())
             .collect();
+        // The image's `/tmp` is private to the build; this machine's is shared.
+        let scratch = format!("{}/next-go", image.path().display());
+        let download = go_modules_download(&dirs).replace("/tmp/next-go", &scratch);
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(format!("{}echo built", go_modules_download(&dirs)))
+            .arg(format!("{download}echo built for $dir"))
+            .env("dir", "assets")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", image.path().join("bin").display()),
@@ -1653,7 +1658,7 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "downloaded it's $HOME (x)\nbuilt\n"
+            "downloaded it's $HOME (x)\nbuilt for assets\n"
         );
         let warnings = String::from_utf8_lossy(&output.stderr);
         assert_eq!(

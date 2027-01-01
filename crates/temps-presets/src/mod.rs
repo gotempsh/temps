@@ -1687,7 +1687,8 @@ fn dir_and_ancestors(dir: &str) -> impl Iterator<Item = &str> {
 
 /// The directories whose `go.mod` a Next.js app builds its native Go handlers
 /// with: for each handler the nearest one, from its own directory up to the app.
-/// A module that owns no handler is not among them, even around one that does.
+/// A module around that one owns no handler: with a program to build it is a Go
+/// service of its own and not among them, without one it is code they share.
 fn next_go_module_dirs(
     directory_files: &std::collections::HashMap<String, Vec<String>>,
 ) -> std::collections::HashSet<&str> {
@@ -1726,6 +1727,21 @@ fn next_go_module_dirs(
             }
         }
     }
+    // The modules the Go preset can build: those with a `main.go` at their root
+    // or in a `cmd/<name>`.
+    let mut programs: HashSet<&str> = HashSet::new();
+    for dir in files.iter().filter_map(|file| match *file {
+        "main.go" => Some(""),
+        file => file.strip_suffix("/main.go"),
+    }) {
+        programs.insert(dir);
+        let parent = dir.rsplit_once('/').map(|(parent, _)| parent);
+        if parent == Some("cmd") {
+            programs.insert("");
+        } else if let Some(module) = parent.and_then(|parent| parent.strip_suffix("/cmd")) {
+            programs.insert(module);
+        }
+    }
     // For each directory asked about, `None` when it is no Next.js app, else
     // whether it has an `app` directory. A symlink counts as one, as it does
     // for the Dockerfile, and a file tree lists it as a file.
@@ -1747,7 +1763,10 @@ fn next_go_module_dirs(
             modules.extend(
                 dir_and_ancestors(handler_dir)
                     .take_while(|dir| dir.len() >= app.len())
-                    .find(|dir| holds(dir, "go.mod")),
+                    .filter(|dir| holds(dir, "go.mod"))
+                    .enumerate()
+                    .filter(|(around, dir)| *around == 0 || !programs.contains(dir))
+                    .map(|(_, dir)| dir),
             );
         }
     }
@@ -2615,14 +2634,20 @@ mod file_tree_detection_tests {
         );
     }
 
-    /// Only the module that owns a handler is the Next app's. One around it, or
-    /// in the `src/app` that Next.js ignores beside `app`, is a Go service.
+    /// Only the module that owns a handler is the Next app's. A program around
+    /// it, or beside a `src/app` that Next.js ignores, is a Go service.
     #[test]
     fn a_go_module_without_a_next_handler_of_its_own_is_still_offered() {
         for service in [
             &[
                 "go.mod",
                 "main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ][..],
+            &[
+                "go.mod",
+                "cmd/worker/main.go",
                 "app/api/go.mod",
                 "app/api/hello/route.go",
             ][..],
@@ -2657,6 +2682,29 @@ mod file_tree_detection_tests {
         );
     }
 
+    /// A module around the handler's with nothing to run is code they share. As
+    /// a Go service it could not be built, and it would be offered first.
+    #[test]
+    fn a_go_library_around_a_next_handler_module_is_no_service() {
+        for app in ["", "apps/web/"] {
+            let files: Vec<String> = [
+                "package.json",
+                "next.config.ts",
+                "go.mod",
+                "shared/auth.go",
+                "tools/gen/main.go",
+                "app/api/go.mod",
+                "app/api/hello/route.go",
+            ]
+            .iter()
+            .map(|file| format!("{app}{file}"))
+            .collect();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let dir = if app.is_empty() { "./" } else { "apps/web" };
+            assert_eq!(detect(&files), vec![pair(dir, "nextjs")]);
+        }
+    }
+
     /// The handlers are looked up once for the whole tree, not once per Go
     /// module, so a repository full of modules is read in linear time.
     #[test]
@@ -2675,8 +2723,8 @@ mod file_tree_detection_tests {
             "{:?}",
             started.elapsed()
         );
-        // The services, the app, and the module at its root, which owns none.
-        assert_eq!(detected.len(), 5_002);
+        // The services and the app, whose modules are all its own.
+        assert_eq!(detected.len(), 5_001);
     }
 
     /// PHP, Django and Hugo projects that use npm for assets get no Node
