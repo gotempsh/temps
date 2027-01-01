@@ -281,42 +281,45 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
     },
     // Not a reference either: the audit log page shows the newest events
     // first (`ORDER BY audit_date DESC, id DESC LIMIT 20`), and without an
-    // index in that order every page reads and sorts the whole history. The
-    // page walks this index backward and stops after the rows it shows; a
-    // time window (the console's default is the last 24 hours) becomes a
-    // range of it.
+    // index in that order every page reads and sorts the whole history.
+    // Two indexes serve it, both with ascending keys on purpose. Audit rows
+    // arrive in time order, so an ascending index only ever grows at its
+    // right edge, where PostgreSQL leaves full pages behind. A descending
+    // one takes every new row at its left edge, splits those pages in half,
+    // and ends up close to twice the size for the same rows. The page reads
+    // them backward.
     //
-    // The key is ascending on purpose. Audit rows arrive in time order, so
-    // an ascending index only ever grows at its right edge, where PostgreSQL
-    // leaves full pages behind. A descending one takes every new row at its
-    // left edge, splits those pages in half, and ends up close to twice the
-    // size for the same rows. Every event has a date, so the index covers
-    // all rows.
-    ReferenceIndex {
-        name: "idx_audit_logs_audit_date_id",
-        table: "audit_logs",
-        column: "audit_date",
-        key: Some("audit_date, id"),
-        partial: false,
-        predicate: None,
-        hypertable: false,
-        unique: false,
-    },
-    // The same page for one user: the audit log's user filter, and the user
-    // page's recent activity, last login and failed logins. Read backward
-    // from the end of that user's events, it costs the rows it returns.
+    // First the page for one user: the audit log's user filter, and the
+    // user page's recent activity, last login and failed logins. Read
+    // backward from the end of that user's events, it costs the rows it
+    // returns. Events no user caused are left out.
     //
-    // It is also what keeps the index above safe. For a user with fewer
-    // events than a page, or none recently, PostgreSQL would otherwise walk
-    // that whole index looking for a page that is not there, which on a
-    // server with parallel workers is several times slower than the scan it
-    // replaced. Events no user caused are left out.
+    // It is listed, and so built, before the index below, and that order
+    // matters. With only the index below, a read for a user who has fewer
+    // events than a page, or none recently, walks that whole index looking
+    // for a page that is not there, which on a server with parallel workers
+    // is several times slower than the scan it replaced. Building this one
+    // first means no read ever sees that state.
     ReferenceIndex {
         name: "idx_audit_logs_user_audit_date_id",
         table: "audit_logs",
         column: "user_id",
         key: Some("user_id, audit_date, id"),
         partial: true,
+        predicate: None,
+        hypertable: false,
+        unique: false,
+    },
+    // Then the page for everyone: it walks this index backward and stops
+    // after the rows it shows, and a time window (the console's default is
+    // the last 24 hours) becomes a range of it. Every event has a date, so
+    // the index covers all rows.
+    ReferenceIndex {
+        name: "idx_audit_logs_audit_date_id",
+        table: "audit_logs",
+        column: "audit_date",
+        key: Some("audit_date, id"),
+        partial: false,
         predicate: None,
         hypertable: false,
         unique: false,
@@ -1836,6 +1839,23 @@ mod tests {
         assert_eq!(
             index.drop_invalid_sql(),
             "DROP INDEX CONCURRENTLY IF EXISTS idx_audit_logs_audit_date_id"
+        );
+    }
+
+    #[test]
+    fn the_per_user_audit_index_is_built_before_the_page_index() {
+        // Indexes are built in the order they are listed. With the page
+        // index alone, a read for a user with nothing recent walks all of
+        // it; the per-user index has to be valid first.
+        let position = |name: &str| {
+            REFERENCE_INDEXES
+                .iter()
+                .position(|index| index.name == name)
+                .expect("both audit indexes are built after boot")
+        };
+        assert!(
+            position("idx_audit_logs_user_audit_date_id")
+                < position("idx_audit_logs_audit_date_id")
         );
     }
 

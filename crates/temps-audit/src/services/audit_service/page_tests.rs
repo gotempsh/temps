@@ -229,7 +229,7 @@ fn expected(rows: &[audit_logs::Model], filter: &AuditLogFilter<'_>) -> Vec<i32>
                 && filter.to.is_none_or(|to| row.audit_date <= to)
         })
         .collect();
-    matching.sort_by(|a, b| (b.audit_date, b.id).cmp(&(a.audit_date, a.id)));
+    matching.sort_by_key(|row| std::cmp::Reverse((row.audit_date, row.id)));
     matching
         .into_iter()
         .skip(filter.offset as usize)
@@ -421,7 +421,7 @@ async fn every_audit_read_returns_the_same_rows_in_the_same_order_once_the_index
         .collect();
     assert_eq!(newest_ids.len(), TIE as usize);
     let mut newest_first = newest_ids.clone();
-    newest_first.sort_unstable_by(|a, b| b.cmp(a));
+    newest_first.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
     assert_eq!(&first[..TIE as usize], newest_first.as_slice());
 
     test.cleanup().await;
