@@ -110,22 +110,44 @@ describe('settings apply helpers', () => {
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
   })
 
-  test('a settings file saved before Temps Cloud supplied a value says so', () => {
-    const cloud = { supplied_external_url: 'https://plane.example.com', supplied_preview_domain: 'k3x9mw.apps.example.com' }
-    const stored = { ...current, preview_domain: 'k3x9mw.apps.example.com', cloud }
-    // The server tells an old value from a choice by what the document was read with.
-    expect(mergeSettings(stored, { preview_domain: 'localho.st' }, []).cloud).toEqual({ ...cloud, supplied_preview_domain: null })
-    expect(mergeSettings(stored, { external_url: null, cloud: {} }, []).cloud).toEqual({ ...cloud, supplied_external_url: null })
-    // Saved since, or about something else: merged as it is.
-    expect(mergeSettings(stored, { preview_domain: 'localho.st', cloud }, []).cloud).toEqual(cloud)
-    expect(mergeSettings(stored, { shield: null }, []).cloud).toEqual(cloud)
-    // Typed now, it is a choice, beside such a file too.
-    const typed = settingsAssignments(['preview_domain=localho.st'], undefined)
-    for (const file of [undefined, { preview_domain: 'apps.example.net' }]) {
-      expect(mergeSettings(stored, file, typed)).toEqual({ ...stored, preview_domain: 'localho.st' })
+  test('a settings file does not put back what Temps Cloud has replaced since', () => {
+    const domain = 'k3x9mw.apps.example.com'
+    const old = 'b7t2qd.apps.example.com'
+    const own = 'apps.example.net'
+    const cloud = { supplied_external_url: 'https://plane.example.com', supplied_preview_domain: domain }
+    const letsencrypt = { email: 'certificates@example.com', environment: 'production' }
+    const stored = { ...current, external_url: 'https://plane.example.com', preview_domain: domain, letsencrypt, cloud }
+    const unread = { supplied_external_url: null, supplied_preview_domain: null }
+    const noContact = { email: null, environment: 'production' }
+
+    for (const file of [
+      { preview_domain: 'localho.st', letsencrypt: noContact },
+      { preview_domain: 'localho.st', external_url: null, letsencrypt: noContact, cloud: unread },
+      { preview_domain: old, cloud: { supplied_preview_domain: old } },
+      { external_url: '', cloud: {} },
+    ]) {
+      expect(mergeSettings(stored, file, [])).toEqual(stored)
+      // Typed now, it is a choice, and the only change.
+      for (const typed of ['localho.st', own]) {
+        const assignments = settingsAssignments([`preview_domain=${typed}`], undefined)
+        expect(mergeSettings(stored, file, assignments)).toEqual({ ...stored, preview_domain: typed })
+      }
+      expect(mergeSettings(stored, file, settingsAssignments(['external_url=null'], undefined))).toEqual({ ...stored, external_url: null })
     }
-    // An instance Cloud supplies nothing to is sent nothing about it.
-    expect(mergeSettings(current, { preview_domain: 'localho.st' }, [])).toEqual({ ...current, preview_domain: 'localho.st' })
+    // The operator's own values in such a file stand.
+    const ownFile = { preview_domain: own, letsencrypt: { email: 'ops@example.org' }, cloud: unread }
+    expect(mergeSettings(stored, ownFile, [])).toEqual({
+      ...stored,
+      preview_domain: own,
+      letsencrypt: { ...letsencrypt, email: 'ops@example.org' },
+    })
+    // Saved since, or about something else: merged as it is.
+    const cleared = { preview_domain: 'localho.st', letsencrypt: noContact, cloud }
+    expect(mergeSettings(stored, cleared, [])).toEqual({ ...stored, ...cleared })
+    expect(mergeSettings(stored, { letsencrypt: { email: null } }, [])).toEqual({ ...stored, letsencrypt: noContact })
+    // Nothing is special on an instance Cloud supplies nothing to.
+    const selfHosted = { ...current, preview_domain: own }
+    expect(mergeSettings(selfHosted, { preview_domain: 'localho.st' }, [])).toEqual({ ...current, preview_domain: 'localho.st' })
   })
 
   test('a whole setting the server records cannot be set, from a file or by assignment', () => {

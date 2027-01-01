@@ -116,7 +116,7 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     rejectUnknownSectionFields(fromFile)
     rejectOwnCommandChanges(current, fromFile)
   }
-  const base = fromFile ? deepMerge(current, withWhatTheFileRead(current, fromFile, assignments)) : current
+  const base = fromFile ? deepMerge(current, withoutReplacedCloudValues(current, fromFile)) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
     // The server keeps its own value and reports success, so refuse it here.
@@ -180,22 +180,36 @@ const CLOUD_SUPPLIED_SETTINGS: Readonly<Record<string, string>> = {
   preview_domain: 'supplied_preview_domain',
 }
 
+/** Whether `value` is one nobody chose: empty, or the domain every installation starts with. */
+function isUnset(value: unknown): boolean {
+  return value === null || (typeof value === 'string' && ['', 'localho.st'].includes(value.trim()))
+}
+
 /**
- * `fromFile`, saying which value from Temps Cloud it was saved with. One
- * saved before Cloud supplied any does not say so, and merged as it is would
- * take the current one: to the server, the file's old value would then be a
- * choice made knowing Cloud's, and clear it. A setting that is also assigned
- * is such a choice.
+ * `fromFile` without what Temps Cloud has replaced since it was saved: a
+ * value that was unset or Cloud's earlier one, and the certificate contact
+ * that was missing then. The file's own record of what Cloud supplied goes
+ * too, so that the server takes what remains, and what is assigned beside the
+ * file, as a choice made knowing the current values.
  */
-function withWhatTheFileRead(current: JsonObject, fromFile: JsonObject, assignments: Assignment[]): JsonObject {
+function withoutReplacedCloudValues(current: JsonObject, fromFile: JsonObject): JsonObject {
   const supplied = isJsonObject(current.cloud) ? current.cloud : {}
-  const read = fromFile.cloud ?? {}
-  if (!isJsonObject(read)) return fromFile
-  const fromTheFile = (setting: string) => setting in fromFile && !assignments.some((a) => a.path[0] === setting)
-  const unread = Object.entries(CLOUD_SUPPLIED_SETTINGS)
-    .filter(([setting, field]) => fromTheFile(setting) && typeof supplied[field] === 'string' && !(field in read))
-    .map(([, field]) => [field, null])
-  return unread.length > 0 ? { ...fromFile, cloud: { ...read, ...Object.fromEntries(unread) } } : fromFile
+  const kept: JsonObject = { ...fromFile }
+  for (const [setting, field] of Object.entries(CLOUD_SUPPLIED_SETTINGS)) {
+    if (typeof supplied[field] !== 'string') continue
+    const read = isJsonObject(fromFile.cloud) ? fromFile.cloud[field] : undefined
+    if (isJsonObject(kept.cloud)) kept.cloud = without(kept.cloud, field)
+    if (!(setting in fromFile) || read === supplied[field]) continue
+    if (isUnset(fromFile[setting]) || fromFile[setting] === read) delete kept[setting]
+    if (setting === 'preview_domain' && isJsonObject(kept.letsencrypt) && isUnset(kept.letsencrypt.email)) {
+      kept.letsencrypt = without(kept.letsencrypt, 'email')
+    }
+  }
+  return kept
+}
+
+function without(object: JsonObject, field: string): JsonObject {
+  return Object.fromEntries(Object.entries(object).filter(([name]) => name !== field))
 }
 
 /** Refuse a whole section assigned at once that changes what the server records in it. */
