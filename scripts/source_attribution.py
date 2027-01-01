@@ -16,6 +16,16 @@ from pathlib import Path
 COPYRIGHT_TEXT = "SPDX-FileCopyrightText: 2024-2026 Temps Contributors"
 LICENSE_TEXT = "SPDX-License-Identifier: MIT OR Apache-2.0"
 
+# Contains files adapted from Sentry's Relay, which is Apache-2.0, so the whole
+# crate is. The adapted files also keep Sentry's notice and say they were changed.
+RELAY_ADAPTED_CRATE = "crates/temps-sentry-protocol"
+RELAY_ADAPTED_FILES = {
+    f"{RELAY_ADAPTED_CRATE}/src/{name}.rs" for name in ("envelope", "event", "security", "session")
+}
+APACHE_LICENSE_TEXT = "SPDX-License-Identifier: Apache-2.0"
+RELAY_COPYRIGHT_TEXT = "SPDX-FileCopyrightText: 2018-2024 Functional Software, Inc. dba Sentry"
+RELAY_CHANGED_TEXT = "changed by Temps Contributors"
+
 SLASH_SUFFIXES = {
     ".c",
     ".cc",
@@ -117,20 +127,42 @@ def source_files_for_paths(root: Path, values: list[str]) -> list[Path]:
     return sorted(files, key=lambda path: path.as_posix())
 
 
-def has_attribution(contents: str) -> bool:
+def license_text(path: Path) -> str:
+    in_crate = path.resolve().is_relative_to(repository_root() / RELAY_ADAPTED_CRATE)
+    return APACHE_LICENSE_TEXT if in_crate else LICENSE_TEXT
+
+
+def is_adapted(path: Path) -> bool:
+    return any(path.resolve() == repository_root() / name for name in RELAY_ADAPTED_FILES)
+
+
+def required_texts(path: Path) -> tuple[str, ...]:
+    texts = (COPYRIGHT_TEXT, license_text(path))
+    return (RELAY_COPYRIGHT_TEXT, *texts, RELAY_CHANGED_TEXT) if is_adapted(path) else texts
+
+
+def has_attribution(path: Path, contents: str) -> bool:
     first_lines = "\n".join(contents.splitlines()[:12])
-    return COPYRIGHT_TEXT in first_lines and LICENSE_TEXT in first_lines
+    return all(text in first_lines for text in required_texts(path))
 
 
 def render_header(path: Path, newline: str) -> str:
     prefix = comment_prefix(path)
+    license_line = license_text(path)
     if prefix == "/*":
-        return f"/* {COPYRIGHT_TEXT} */{newline}/* {LICENSE_TEXT} */{newline}{newline}"
+        return f"/* {COPYRIGHT_TEXT} */{newline}/* {license_line} */{newline}{newline}"
     if prefix == "<!--":
-        return f"<!-- {COPYRIGHT_TEXT} -->{newline}<!-- {LICENSE_TEXT} -->{newline}{newline}"
+        return f"<!-- {COPYRIGHT_TEXT} -->{newline}<!-- {license_line} -->{newline}{newline}"
     if prefix is None:
         raise AttributionError(f"unsupported source format: {path}")
-    return f"{prefix} {COPYRIGHT_TEXT}{newline}{prefix} {LICENSE_TEXT}{newline}{newline}"
+    header = f"{prefix} {COPYRIGHT_TEXT}{newline}{prefix} {license_line}{newline}"
+    if is_adapted(path):
+        header = (
+            f"{prefix} {RELAY_COPYRIGHT_TEXT}{newline}{header}{prefix}{newline}"
+            f"{prefix} Adapted from Sentry's Relay 24.12.1 and {RELAY_CHANGED_TEXT}.{newline}"
+            f"{prefix} See PROVENANCE.md.{newline}"
+        )
+    return header + newline
 
 
 def insertion_offset(path: Path, contents: str) -> int:
@@ -167,7 +199,7 @@ def annotate_file(path: Path) -> bool:
     except UnicodeDecodeError as error:
         raise AttributionError(f"source file is not UTF-8: {path}") from error
 
-    if has_attribution(contents):
+    if has_attribution(path, contents):
         return False
 
     first_lines = "\n".join(contents.splitlines()[:12])
@@ -193,7 +225,7 @@ def check_files(root: Path, files: list[Path]) -> int:
         except (OSError, UnicodeDecodeError) as error:
             unreadable.append(f"{path.relative_to(root)}: {error}")
             continue
-        if not has_attribution(contents):
+        if not has_attribution(path, contents):
             missing.append(path.relative_to(root).as_posix())
 
     if not missing and not unreadable:

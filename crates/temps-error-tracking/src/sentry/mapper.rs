@@ -3,11 +3,10 @@
 
 //! Sentry Event Mapper
 //!
-//! Converts Sentry SDK events (via relay-event-schema) to our internal error tracking format.
+//! Converts Sentry SDK events to our internal error tracking format.
 
-use relay_event_schema::protocol::Event;
-use relay_protocol::Annotated;
 use serde_json;
+use temps_sentry_protocol::event::{Event, EventId, Stacktrace};
 use thiserror::Error;
 
 use crate::services::types::{CreateErrorEventData, ExceptionData};
@@ -20,15 +19,27 @@ pub enum SentryMappingError {
     Validation(String),
 }
 
+/// Write the id an event is stored and deduplicated by into the event, and
+/// return it. An id in the envelope header wins over the event's own.
+pub fn set_event_id(
+    raw_event: &mut serde_json::Value,
+    envelope_id: Option<EventId>,
+) -> Option<EventId> {
+    let id = Event::new(raw_event).and_then(|event| envelope_id.or_else(|| event.id()))?;
+    raw_event
+        .as_object_mut()?
+        .insert("event_id".into(), id.to_string().into());
+    Some(id)
+}
+
 /// Convert a Sentry event to our internal error data format
 pub fn convert_sentry_event_to_error_data(
-    event: &Annotated<Event>,
     raw_event: serde_json::Value,
     project_id: i32,
     environment_id: Option<i32>,
     deployment_id: Option<i32>,
 ) -> Result<CreateErrorEventData, SentryMappingError> {
-    let event = event.value().ok_or(SentryMappingError::NoValue)?;
+    let event = Event::new(&raw_event).ok_or(SentryMappingError::NoValue)?;
 
     // SDKs use either a plain message or a structured log entry. Keep the
     // formatted text for display; the original template remains in source data.
@@ -57,53 +68,34 @@ pub fn convert_sentry_event_to_error_data(
     // Extract all exceptions with their stack traces
     let mut exceptions_list: Vec<ExceptionData> = Vec::new();
 
-    if let Some(exceptions) = event.exceptions.value() {
-        if let Some(values_vec) = exceptions.values.value() {
-            for (index, annotated_exception) in values_vec.iter().enumerate() {
-                if let Some(exc) = annotated_exception.value() {
-                    let exception_type = exc
-                        .ty
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "Error".to_string());
+    for (index, exc) in event.exceptions() {
+        // As the SDK sent it, with the fields Temps does not read.
+        let wire_exception = raw_event
+            .get("exception")
+            .and_then(|value| {
+                value
+                    .as_array()
+                    .or_else(|| value.get("values").and_then(|v| v.as_array()))
+            })
+            .and_then(|values| values.get(index));
+        let stack_trace = wire_exception
+            .and_then(|value| value.get("stacktrace"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| exc.stacktrace().and_then(convert_stacktrace_to_json));
+        let mechanism = wire_exception
+            .and_then(|value| value.get("mechanism"))
+            .filter(|v| v.is_object())
+            .cloned();
 
-                    let exception_value = exc.value.as_str().map(|s| s.to_string());
-
-                    let wire_exception = raw_event
-                        .get("exception")
-                        .and_then(|value| {
-                            value
-                                .as_array()
-                                .or_else(|| value.get("values").and_then(|v| v.as_array()))
-                        })
-                        .and_then(|values| values.get(index));
-                    // Extract stack trace for this exception
-                    let stack_trace = wire_exception
-                        .and_then(|value| value.get("stacktrace"))
-                        .filter(|v| v.is_object())
-                        .cloned()
-                        .or_else(|| exc.stacktrace.value().and_then(convert_stacktrace_to_json));
-
-                    // Extract mechanism if available
-                    let mechanism = wire_exception
-                        .and_then(|value| value.get("mechanism"))
-                        .filter(|v| v.is_object())
-                        .cloned();
-
-                    let module = exc.module.as_str().map(|s| s.to_string());
-                    let thread_id = exc.thread_id.value().map(|id| id.to_string());
-
-                    exceptions_list.push(ExceptionData {
-                        exception_type,
-                        exception_value,
-                        stack_trace,
-                        mechanism,
-                        module,
-                        thread_id,
-                    });
-                }
-            }
-        }
+        exceptions_list.push(ExceptionData {
+            exception_type: exc.ty().unwrap_or("Error").to_string(),
+            exception_value: exc.value().map(|v| v.into_owned()),
+            stack_trace,
+            mechanism,
+            module: exc.module().map(str::to_owned),
+            thread_id: exc.thread_id().map(|id| id.into_owned()),
+        });
     }
 
     // If no exceptions found but event has a stacktrace at the top level, create a generic exception
@@ -112,12 +104,7 @@ pub fn convert_sentry_event_to_error_data(
             .get("stacktrace")
             .filter(|v| v.is_object())
             .cloned()
-            .or_else(|| {
-                event
-                    .stacktrace
-                    .value()
-                    .and_then(convert_stacktrace_to_json)
-            });
+            .or_else(|| event.stacktrace().and_then(convert_stacktrace_to_json));
 
         exceptions_list.push(ExceptionData {
             exception_type: if raw_event.get("type").and_then(|v| v.as_str()) == Some("csp") {
@@ -170,16 +157,7 @@ pub fn convert_sentry_event_to_error_data(
         .cloned();
 
     // Extract user information
-    let (user_id, user_email, user_username, user_ip) = if let Some(user) = event.user.value() {
-        (
-            user.id.as_str().map(|s| s.to_string()),
-            user.email.as_str().map(|s| s.to_string()),
-            user.username.as_str().map(|s| s.to_string()),
-            user.ip_address.value().map(|ip| ip.to_string()),
-        )
-    } else {
-        (None, None, None, None)
-    };
+    let user = event.user().unwrap_or_default();
 
     let text = |path: &str| {
         raw_event
@@ -207,7 +185,6 @@ pub fn convert_sentry_event_to_error_data(
         received_at: None,
         grouping_key: None,
         source: Some("sentry".to_string()),
-        raw_sentry_event: Some(raw_event.clone()),
         exceptions: exceptions_list,
         exception_type,
         exception_value,
@@ -217,15 +194,15 @@ pub fn convert_sentry_event_to_error_data(
         referrer: header("referer"),
         method: text("/request/method"),
         headers: field("/request/headers"),
-        user_id: user_id.or_else(|| {
+        user_id: user.id.map(|id| id.into_owned()).or_else(|| {
             raw_event
                 .pointer("/user/id")
                 .filter(|v| v.is_number())
                 .map(ToString::to_string)
         }),
-        user_email,
-        user_username,
-        user_ip_address: user_ip,
+        user_email: user.email.map(str::to_owned),
+        user_username: user.username.map(|name| name.into_owned()),
+        user_ip_address: user.ip_address.map(str::to_owned),
         user_segment: text("/user/segment"),
         session_id: text("/contexts/replay/replay_id")
             .or_else(|| text("/replay_id"))
@@ -252,21 +229,15 @@ pub fn convert_sentry_event_to_error_data(
         viewport_height: None,
         request_context: field("/request"),
         extra_context: native_extra,
-        release_version: event.release.as_str().map(|r| r.to_string()),
+        release_version: event.release().map(|r| r.into_owned()),
         build_number: text("/dist"),
-        server_name: event.server_name.as_str().map(|s| s.to_string()),
-        environment: event.environment.as_str().map(|e| e.to_string()),
-        sdk_name: event
-            .client_sdk
-            .value()
-            .and_then(|s| s.name.as_str().map(|n| n.to_string())),
-        sdk_version: event
-            .client_sdk
-            .value()
-            .and_then(|s| s.version.as_str().map(|v| v.to_string())),
+        server_name: event.server_name().map(str::to_owned),
+        environment: event.environment().map(str::to_owned),
+        sdk_name: event.sdk_name().map(str::to_owned),
+        sdk_version: event.sdk_version().map(str::to_owned),
         sdk_integrations: field("/sdk/integrations"),
-        platform: event.platform.as_str().map(|p| p.to_string()),
-        transaction_name: event.transaction.as_str().map(|t| t.to_string()),
+        platform: event.platform().map(str::to_owned),
+        transaction_name: event.transaction().map(str::to_owned),
         breadcrumbs: json_breadcrumbs,
         request_cookies: field("/request/cookies"),
         request_query_string: field("/request/query_string"),
@@ -295,6 +266,8 @@ pub fn convert_sentry_event_to_error_data(
         deployment_id,
         visitor_id: None,
         ip_geolocation_id: None,
+        // Last: everything above reads it.
+        raw_sentry_event: Some(raw_event),
     })
 }
 
@@ -372,111 +345,23 @@ fn request_header(headers: Option<&serde_json::Value>, name: &str) -> Option<Str
     }
 }
 
-/// Convert a Relay stack trace to JSON
-pub fn convert_stacktrace_to_json(
-    stacktrace: &relay_event_schema::protocol::Stacktrace,
-) -> Option<serde_json::Value> {
-    stacktrace.frames.value().map(|frames| {
-        let frame_array: Vec<serde_json::Value> = frames
-            .iter()
-            .filter_map(|annotated_frame| {
-                annotated_frame.value().map(|frame| {
-                    let mut obj = serde_json::Map::new();
-
-                    // Filename is NativeImagePath - use as_str() to get inner string
-                    if let Some(filename) = frame.filename.value() {
-                        obj.insert(
-                            "filename".to_string(),
-                            serde_json::Value::String(filename.as_str().to_string()),
-                        );
-                    }
-
-                    // abs_path is the full URL/path (critical for server-side source map matching)
-                    if let Some(abs_path) = frame.abs_path.value() {
-                        obj.insert(
-                            "abs_path".to_string(),
-                            serde_json::Value::String(abs_path.as_str().to_string()),
-                        );
-                    }
-                    if let Some(function) = frame.function.as_str() {
-                        obj.insert(
-                            "function".to_string(),
-                            serde_json::Value::String(function.to_string()),
-                        );
-                    }
-                    if let Some(module) = frame.module.as_str() {
-                        obj.insert(
-                            "module".to_string(),
-                            serde_json::Value::String(module.to_string()),
-                        );
-                    }
-                    if let Some(lineno) = frame.lineno.value() {
-                        obj.insert(
-                            "lineno".to_string(),
-                            serde_json::Value::Number((*lineno).into()),
-                        );
-                    }
-                    if let Some(colno) = frame.colno.value() {
-                        obj.insert(
-                            "colno".to_string(),
-                            serde_json::Value::Number((*colno).into()),
-                        );
-                    }
-                    if let Some(in_app) = frame.in_app.value() {
-                        obj.insert("in_app".to_string(), serde_json::Value::Bool(*in_app));
-                    }
-                    if let Some(pre_context) = frame.pre_context.value() {
-                        let pre_array: Vec<serde_json::Value> = pre_context
-                            .iter()
-                            .filter_map(|s| {
-                                s.as_str().map(|v| serde_json::Value::String(v.to_string()))
-                            })
-                            .collect();
-                        obj.insert(
-                            "pre_context".to_string(),
-                            serde_json::Value::Array(pre_array),
-                        );
-                    }
-                    if let Some(context_line) = frame.context_line.as_str() {
-                        obj.insert(
-                            "context_line".to_string(),
-                            serde_json::Value::String(context_line.to_string()),
-                        );
-                    }
-                    if let Some(post_context) = frame.post_context.value() {
-                        let post_array: Vec<serde_json::Value> = post_context
-                            .iter()
-                            .filter_map(|s| {
-                                s.as_str().map(|v| serde_json::Value::String(v.to_string()))
-                            })
-                            .collect();
-                        obj.insert(
-                            "post_context".to_string(),
-                            serde_json::Value::Array(post_array),
-                        );
-                    }
-
-                    serde_json::Value::Object(obj)
-                })
-            })
-            .collect();
-
-        serde_json::json!({ "frames": frame_array })
-    })
+/// A stack trace's well-formed frames as JSON. `abs_path` matters most: source
+/// maps are matched by it.
+fn convert_stacktrace_to_json(stacktrace: Stacktrace<'_>) -> Option<serde_json::Value> {
+    let frames: Vec<_> = stacktrace.frames()?.collect();
+    let frames = serde_json::to_value(frames).ok()?;
+    Some(serde_json::json!({ "frames": frames }))
 }
 
 #[cfg(test)]
 mod conformance_tests {
     use super::*;
-    use relay_protocol::FromValue;
     use serde_json::json;
 
     #[test]
     fn sdk_metadata_populates_native_fields_and_preserves_source() {
         let raw = json!({"event_id":"11111111111111111111111111111111","logentry":{"formatted":"Synthetic item 42","message":"Synthetic item %s","params":[42]},"exception":{"values":[{"type":"InnerError","value":"inner"},{"type":"OuterError","value":"outer","stacktrace":{"frames":[{"filename":"synthetic.py","function":"run","lineno":7,"in_app":true,"vars":{"synthetic":null}}]},"mechanism":{"type":"generic","handled":false,"data":{"synthetic":true}}}]},"user":{"id":"synthetic-user","email":"synthetic@example.com","segment":"sample","custom":{"nullable":null}},"request":{"url":"https://synthetic.example/path","method":"POST","headers":[["User-Agent","synthetic-agent"],["Referer","https://synthetic.example/"]],"query_string":[["sample","yes"]],"cookies":"sample=synthetic","data":{"synthetic":true}},"tags":{"sample":"yes"},"extra":{"nullable":null,"integer":9007199254740993_u64},"contexts":{"browser":{"name":"SyntheticBrowser","version":"1"},"os":{"name":"SyntheticOS","version":"2","build":"sample","kernel_version":"3"},"device":{"family":"sample","arch":"arm64","processor_count":4,"screen_width_pixels":390,"screen_height_pixels":844,"memory_size":4096},"runtime":{"name":"synthetic-runtime","version":"4"},"culture":{"locale":"en","timezone":"UTC"},"custom":{"null":null,"flag":true}},"sdk":{"name":"synthetic-sdk","version":"1","integrations":["sample"]},"release":"synthetic-release","dist":"sample"});
-        let event = Event::from_value(raw.clone().into());
-        let data =
-            convert_sentry_event_to_error_data(&event, raw.clone(), 1, Some(2), Some(3)).unwrap();
+        let data = convert_sentry_event_to_error_data(raw.clone(), 1, Some(2), Some(3)).unwrap();
         assert_eq!(data.exception_type.as_deref(), Some("OuterError"));
         assert_eq!(data.exceptions.len(), 2);
         assert_eq!(
@@ -508,14 +393,12 @@ mod conformance_tests {
     #[test]
     fn messages_use_formatted_text_and_request_header_objects_are_supported() {
         let raw = json!({"event_id":"11111111111111111111111111111111","logentry":{"formatted":"Synthetic display","message":"Synthetic template"},"request":{"headers":{"user-AGENT":"synthetic-agent"}}});
-        let event = Event::from_value(raw.clone().into());
-        let data = convert_sentry_event_to_error_data(&event, raw, 1, None, None).unwrap();
+        let data = convert_sentry_event_to_error_data(raw, 1, None, None).unwrap();
         assert_eq!(data.exception_type.as_deref(), Some("Message"));
         assert_eq!(data.exception_value.as_deref(), Some("Synthetic display"));
         assert_eq!(data.user_agent.as_deref(), Some("synthetic-agent"));
         let raw = json!({"event_id":"11111111111111111111111111111111", "user":{"id":42}, "breadcrumbs":{"values":[{"timestamp":1790000000.25,"data":{"nullable":null,"values":[1,null,2],"large":9007199254740993_u64}}]}});
-        let event = Event::from_value(raw.clone().into());
-        let data = convert_sentry_event_to_error_data(&event, raw.clone(), 1, None, None).unwrap();
+        let data = convert_sentry_event_to_error_data(raw.clone(), 1, None, None).unwrap();
         assert_eq!(
             data.breadcrumbs,
             raw.pointer("/breadcrumbs/values").cloned()
@@ -526,8 +409,7 @@ mod conformance_tests {
     #[test]
     fn native_thread_stacks_match_ids_or_unique_primary_thread() {
         let raw = json!({"event_id":"11111111111111111111111111111111","exception":{"values":[{"type":"SyntheticError","value":"Synthetic failure"}]},"threads":{"values":[{"id":42,"current":true,"stacktrace":{"frames":[{"filename":"synthetic.rs","function":"run","lineno":7}]}}]}});
-        let event = Event::from_value(raw.clone().into());
-        let data = convert_sentry_event_to_error_data(&event, raw.clone(), 1, None, None).unwrap();
+        let data = convert_sentry_event_to_error_data(raw.clone(), 1, None, None).unwrap();
         assert_eq!(
             data.stack_trace.as_ref().unwrap()["frames"][0]["function"],
             "run"
@@ -535,9 +417,7 @@ mod conformance_tests {
         assert_eq!(data.exceptions[0].stack_trace, data.stack_trace);
         assert_eq!(data.raw_sentry_event, Some(raw.clone()));
         let legacy = json!({"event_id":"11111111111111111111111111111111","exception":[{"type":"SyntheticError","value":"Synthetic failure","stacktrace":{"frames":[{"filename":"synthetic.go","in_app":true,"vars":{"nullable":null}}]},"mechanism":{"type":"generic","handled":true,"data":{"nullable":null}}}]});
-        let event = Event::from_value(legacy.clone().into());
-        let legacy_data =
-            convert_sentry_event_to_error_data(&event, legacy, 1, None, None).unwrap();
+        let legacy_data = convert_sentry_event_to_error_data(legacy, 1, None, None).unwrap();
         assert_eq!(
             legacy_data.stack_trace.as_ref().unwrap()["frames"][0]["in_app"],
             true

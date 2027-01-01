@@ -1,0 +1,930 @@
+{
+ "legacy": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "legacy_full": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "referrer": "https://synthetic.example/from",
+   "status-code": "200",
+   "line-number": 5,
+   "column-number": "6",
+   "source-file": "https://synthetic.example/a.js",
+   "script-sample": "alert(1)",
+   "future": null,
+   "extra": {
+    "a": [
+     1,
+     null
+    ]
+   }
+  }
+ },
+ "reporting_api": {
+  "type": "csp-violation",
+  "age": 1,
+  "url": "https://synthetic.example/page",
+  "user_agent": "UA",
+  "body": {
+   "documentURL": "https://synthetic.example/page",
+   "effectiveDirective": "img-src",
+   "blockedURL": "https://cdn.synthetic.example/x.png?token=1",
+   "originalPolicy": "img-src 'self'",
+   "disposition": "report",
+   "referrer": "",
+   "statusCode": 200,
+   "lineNumber": 3,
+   "columnNumber": 9,
+   "sourceFile": "https://synthetic.example/a.js",
+   "sample": "s"
+  }
+ },
+ "reporting_api_no_body": {
+  "type": "csp-violation"
+ },
+ "reporting_api_minimal": {
+  "type": "csp-violation",
+  "body": {
+   "effectiveDirective": "font-src"
+  }
+ },
+ "no_type_with_body": {
+  "body": {
+   "documentURL": "https://synthetic.example/page",
+   "effectiveDirective": "img-src",
+   "blockedURL": "https://cdn.synthetic.example/x.png?token=1",
+   "originalPolicy": "img-src 'self'",
+   "disposition": "report",
+   "referrer": "",
+   "statusCode": 200,
+   "lineNumber": 3,
+   "columnNumber": 9,
+   "sourceFile": "https://synthetic.example/a.js",
+   "sample": "s"
+  }
+ },
+ "type_null_csp": {
+  "type": null,
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "type_other_with_csp_report": {
+  "type": "deprecation",
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "type_number": {
+  "type": 5,
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "no_effective": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "no_violated": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "no_directives": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "no_blocked": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "no_document": {
+  "csp-report": {
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "empty_report": {
+  "csp-report": {}
+ },
+ "unknown_directive": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "future-src",
+   "violated-directive": "future-src",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "unknown_effective_known_violated": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "future-src",
+   "violated-directive": "img-src x",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "effective_with_sources": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "img-src https://x 'self'",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "directive_null": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": null,
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "directive_number": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": 5,
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "directive_uppercase": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "IMG-SRC",
+   "violated-directive": "IMG-SRC",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "fenced_frame": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "fenced-frame-src",
+   "violated-directive": "fenced-frame-src",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "webrtc": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "webrtc",
+   "violated-directive": "webrtc",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "trusted_types": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "require-trusted-types-for",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "trusted-types-sink",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_empty": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_self": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_quoted_self": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "'self'",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_inline": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_eval": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "eval",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_data": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "data",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_blob": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "blob",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_https": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "https://cdn.example/x.js",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_port": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "https://cdn.example:8443/x.js",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_data_uri": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "data:text/plain,x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_ext": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "chrome-extension://abc/x.js",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_garbage": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "::::",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_idn": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "https://exämple.test/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_stripe": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "https://api.stripe.com/v1/tokens?card=1#f",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_no_scheme": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": "cdn.example/x.js",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_null": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": null,
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "blocked_number": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-inline'",
+   "blocked-uri": 5,
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_child-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "child-src",
+   "violated-directive": "child-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_connect-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "connect-src",
+   "violated-directive": "connect-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_font-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "font-src",
+   "violated-directive": "font-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_img-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "img-src",
+   "violated-directive": "img-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_manifest-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "manifest-src",
+   "violated-directive": "manifest-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_media-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "media-src",
+   "violated-directive": "media-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_object-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "object-src",
+   "violated-directive": "object-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_script-src-attr": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-attr",
+   "violated-directive": "script-src-attr",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_script-src-elem": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_style-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "style-src",
+   "violated-directive": "style-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_style-src-elem": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "style-src-elem",
+   "violated-directive": "style-src-elem",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_style-src-attr": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "style-src-attr",
+   "violated-directive": "style-src-attr",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_script-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_frame-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "frame-src",
+   "violated-directive": "frame-src",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "message_base-uri": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "base-uri",
+   "violated-directive": "base-uri",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_child-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "child-src",
+   "violated-directive": "child-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_connect-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "connect-src",
+   "violated-directive": "connect-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_font-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "font-src",
+   "violated-directive": "font-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_form-action": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "form-action",
+   "violated-directive": "form-action",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_img-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "img-src",
+   "violated-directive": "img-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_manifest-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "manifest-src",
+   "violated-directive": "manifest-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_media-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "media-src",
+   "violated-directive": "media-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_object-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "object-src",
+   "violated-directive": "object-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_script-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_script-src-attr": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-attr",
+   "violated-directive": "script-src-attr",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_script-src-elem": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_style-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "style-src",
+   "violated-directive": "style-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_style-src-elem": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "style-src-elem",
+   "violated-directive": "style-src-elem",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_style-src-attr": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "style-src-attr",
+   "violated-directive": "style-src-attr",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_worker-src": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "worker-src",
+   "violated-directive": "worker-src",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "remote_frame-ancestors": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "frame-ancestors",
+   "violated-directive": "frame-ancestors",
+   "blocked-uri": "https://cdn.example/x",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "eval_violated": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src",
+   "violated-directive": "script-src 'unsafe-eval'",
+   "blocked-uri": "self",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "culprit_sources": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "img-src  https://synthetic.example https://other.example data: 'none' synthetic.example cdn.example blob:x",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "culprit_file_document": {
+  "csp-report": {
+   "document-uri": "file:///a/b.html",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "img-src cdn.example 'self'",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "status_bad_string": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "status-code": "abc"
+  }
+ },
+ "status_empty_string": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "status-code": ""
+  }
+ },
+ "status_negative": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "status-code": -1
+  }
+ },
+ "status_float": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "status-code": 1.5
+  }
+ },
+ "status_null": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "status-code": null
+  }
+ },
+ "line_huge": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "line-number": 18446744073709551615
+  }
+ },
+ "document_number": {
+  "csp-report": {
+   "document-uri": 5,
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "document_empty": {
+  "csp-report": {
+   "document-uri": "",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  }
+ },
+ "referrer_null": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce",
+   "referrer": null
+  }
+ },
+ "mixed_case_keys": {
+  "csp-report": {
+   "documentURL": "https://a.example",
+   "effective-directive": "img-src",
+   "blocked_uri": "x:y",
+   "violatedDirective": "img-src"
+  }
+ },
+ "duplicate_aliases": {
+  "csp-report": {
+   "blocked-uri": "a",
+   "blocked_uri": "b",
+   "effective-directive": "img-src"
+  }
+ },
+ "report_string": {
+  "csp-report": "x"
+ },
+ "report_null": {
+  "csp-report": null
+ },
+ "report_array": {
+  "csp-report": [
+   1
+  ]
+ },
+ "report_and_body": {
+  "csp-report": {
+   "document-uri": "https://synthetic.example/page",
+   "effective-directive": "script-src-elem",
+   "violated-directive": "script-src-elem",
+   "blocked-uri": "inline",
+   "original-policy": "script-src 'none'",
+   "disposition": "enforce"
+  },
+  "body": {
+   "documentURL": "https://synthetic.example/page",
+   "effectiveDirective": "img-src",
+   "blockedURL": "https://cdn.synthetic.example/x.png?token=1",
+   "originalPolicy": "img-src 'self'",
+   "disposition": "report",
+   "referrer": "",
+   "statusCode": 200,
+   "lineNumber": 3,
+   "columnNumber": 9,
+   "sourceFile": "https://synthetic.example/a.js",
+   "sample": "s"
+  }
+ },
+ "hpkp": {
+  "date-time": "2014-04-06T13:00:50Z",
+  "hostname": "h.example",
+  "port": 443,
+  "known-pins": [
+   "pin-sha256=\"a\""
+  ]
+ },
+ "expect_ct": {
+  "expect-ct-report": {
+   "hostname": "h.example"
+  }
+ },
+ "expect_staple": {
+  "expect-staple-report": {
+   "hostname": "h.example"
+  }
+ },
+ "deprecation": {
+  "type": "deprecation",
+  "body": {}
+ },
+ "empty": {},
+ "array": [],
+ "string": "x",
+ "null": null
+}

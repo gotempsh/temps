@@ -1,0 +1,1864 @@
+{
+ "id_hyphenated_upper": {
+  "event_id": "AABBCCDD-0011-2233-4455-66778899AABB"
+ },
+ "id_urn": {
+  "event_id": "urn:uuid:aabbccdd-0011-2233-4455-66778899aabb"
+ },
+ "id_braced": {
+  "event_id": "{aabbccdd-0011-2233-4455-66778899aabb}"
+ },
+ "id_short": {
+  "event_id": "abc"
+ },
+ "id_nil": {
+  "event_id": "00000000000000000000000000000000"
+ },
+ "id_number": {
+  "event_id": 7
+ },
+ "id_null": {
+  "event_id": null
+ },
+ "id_missing": {
+  "message": "x"
+ },
+ "not_an_object_array": [
+  1
+ ],
+ "not_an_object_string": "x",
+ "not_an_object_null": null,
+ "empty_object": {},
+ "release_int": {
+  "event_id": "11111111111111111111111111111111",
+  "release": 7
+ },
+ "release_negative": {
+  "event_id": "11111111111111111111111111111111",
+  "release": -7
+ },
+ "release_float": {
+  "event_id": "11111111111111111111111111111111",
+  "release": 1.9
+ },
+ "release_negative_zero": {
+  "event_id": "11111111111111111111111111111111",
+  "release": -0.4
+ },
+ "release_huge_float": {
+  "event_id": "11111111111111111111111111111111",
+  "release": 1e+300
+ },
+ "release_big_int": {
+  "event_id": "11111111111111111111111111111111",
+  "release": 18446744073709551615
+ },
+ "release_true": {
+  "event_id": "11111111111111111111111111111111",
+  "release": true
+ },
+ "release_false": {
+  "event_id": "11111111111111111111111111111111",
+  "release": false
+ },
+ "release_null": {
+  "event_id": "11111111111111111111111111111111",
+  "release": null
+ },
+ "release_list": {
+  "event_id": "11111111111111111111111111111111",
+  "release": [
+   "a"
+  ]
+ },
+ "release_object": {
+  "event_id": "11111111111111111111111111111111",
+  "release": {
+   "a": 1
+  }
+ },
+ "release_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "release": ""
+ },
+ "release_spaces": {
+  "event_id": "11111111111111111111111111111111",
+  "release": "  a  "
+ },
+ "release_long": {
+  "event_id": "11111111111111111111111111111111",
+  "release": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+ },
+ "environment_int": {
+  "event_id": "11111111111111111111111111111111",
+  "environment": 7
+ },
+ "environment_true": {
+  "event_id": "11111111111111111111111111111111",
+  "environment": true
+ },
+ "environment_null": {
+  "event_id": "11111111111111111111111111111111",
+  "environment": null
+ },
+ "environment_list": {
+  "event_id": "11111111111111111111111111111111",
+  "environment": [
+   "a"
+  ]
+ },
+ "environment_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "environment": ""
+ },
+ "environment_string": {
+  "event_id": "11111111111111111111111111111111",
+  "environment": "qa"
+ },
+ "names_wrong_types": {
+  "event_id": "11111111111111111111111111111111",
+  "server_name": 1,
+  "platform": [
+   1
+  ],
+  "transaction": {
+   "a": 1
+  },
+  "sdk": "sentry",
+  "dist": 5,
+  "level": 99,
+  "logger": {}
+ },
+ "names_right_types": {
+  "event_id": "11111111111111111111111111111111",
+  "server_name": "h",
+  "platform": "python",
+  "transaction": "GET /x",
+  "sdk": {
+   "name": "sentry.synthetic",
+   "version": "1.0.0",
+   "integrations": [
+    "a"
+   ],
+   "settings": {
+    "infer_ip": "never"
+   }
+  },
+  "dist": "5",
+  "level": "fatal",
+  "logger": "root"
+ },
+ "sdk_partial": {
+  "event_id": "11111111111111111111111111111111",
+  "sdk": {
+   "name": 3,
+   "version": "1"
+  }
+ },
+ "sdk_list": {
+  "event_id": "11111111111111111111111111111111",
+  "sdk": [
+   1
+  ]
+ },
+ "user_int_id": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "id": 42
+  }
+ },
+ "user_float_id": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "id": 42.7
+  }
+ },
+ "user_huge_float_id": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "id": 1e+40
+  }
+ },
+ "user_bool_id": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "id": true
+  }
+ },
+ "user_object_id": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "id": {
+    "a": 1
+   }
+  }
+ },
+ "user_username_int": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "username": 9
+  }
+ },
+ "user_email_int": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "email": 9
+  }
+ },
+ "user_string": {
+  "event_id": "11111111111111111111111111111111",
+  "user": "bob"
+ },
+ "user_list": {
+  "event_id": "11111111111111111111111111111111",
+  "user": [
+   1
+  ]
+ },
+ "user_ip_v4": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": "192.0.2.1"
+  }
+ },
+ "user_ip_v6": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": "2001:DB8::1"
+  }
+ },
+ "user_ip_auto": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": "{{auto}}"
+  }
+ },
+ "user_ip_bad": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": "nope",
+   "id": "u"
+  }
+ },
+ "user_ip_int": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": 1
+  }
+ },
+ "user_ip_port": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": "192.0.2.1:80"
+  }
+ },
+ "user_ip_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "ip_address": ""
+  }
+ },
+ "user_legacy_key": {
+  "event_id": "11111111111111111111111111111111",
+  "sentry.interfaces.User": {
+   "id": "legacy",
+   "email": "legacy@example.com"
+  }
+ },
+ "user_null_beats_legacy_key": {
+  "event_id": "11111111111111111111111111111111",
+  "user": null,
+  "sentry.interfaces.User": {
+   "id": "legacy"
+  }
+ },
+ "user_both_keys": {
+  "event_id": "11111111111111111111111111111111",
+  "user": {
+   "id": "new"
+  },
+  "sentry.interfaces.User": {
+   "id": "legacy"
+  }
+ },
+ "exception_list": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": [
+   {
+    "type": "A",
+    "value": "1"
+   },
+   {
+    "type": "B",
+    "value": "2"
+   }
+  ]
+ },
+ "exception_single": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "1"
+  }
+ },
+ "exception_empty_object": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {}
+ },
+ "exception_empty_values": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": []
+  }
+ },
+ "exception_values_null": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": null
+  }
+ },
+ "exception_values_object": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": {
+    "type": "A"
+   }
+  }
+ },
+ "exception_values_string": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": "A"
+  }
+ },
+ "exception_string": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": "boom"
+ },
+ "exception_number": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": 3
+ },
+ "exception_null": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": null
+ },
+ "exception_null_entries": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    null,
+    {
+     "type": "A",
+     "value": "1"
+    },
+    null
+   ]
+  }
+ },
+ "exception_mixed_entries": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    "x",
+    7,
+    {
+     "type": "A",
+     "value": "1",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    },
+    [
+     1
+    ]
+   ]
+  }
+ },
+ "exception_legacy_key": {
+  "event_id": "11111111111111111111111111111111",
+  "sentry.interfaces.Exception": {
+   "values": [
+    {
+     "type": "L",
+     "value": "legacy"
+    }
+   ]
+  }
+ },
+ "exception_null_beats_legacy_key": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": null,
+  "sentry.interfaces.Exception": {
+   "values": [
+    {
+     "type": "L"
+    }
+   ]
+  }
+ },
+ "exception_type_int": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": 7,
+     "value": "m",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "exception_type_null": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": null,
+     "value": "m",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "exception_type_list": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": [
+      "a"
+     ],
+     "value": "m",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "exception_type_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "",
+     "value": "m",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "exception_type_object": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": {
+      "a": 1
+     },
+     "value": "m",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "exception_type_bool": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": true,
+     "value": "m",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "exception_value_int": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": 7
+    }
+   ]
+  }
+ },
+ "exception_value_negative": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": -7
+    }
+   ]
+  }
+ },
+ "exception_value_float": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": 1.5
+    }
+   ]
+  }
+ },
+ "exception_value_whole_float": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": 2.0
+    }
+   ]
+  }
+ },
+ "exception_value_exponent": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": 1e+300
+    }
+   ]
+  }
+ },
+ "exception_value_tiny": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": 1e-07
+    }
+   ]
+  }
+ },
+ "exception_value_big_int": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": 18446744073709551615
+    }
+   ]
+  }
+ },
+ "exception_value_bool": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": true
+    }
+   ]
+  }
+ },
+ "exception_value_null": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": null
+    }
+   ]
+  }
+ },
+ "exception_value_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": ""
+    }
+   ]
+  }
+ },
+ "exception_value_list": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": [
+      1,
+      null,
+      "a",
+      {
+       "z": 1,
+       "a": 2
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "exception_value_object": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": {
+      "z": 1,
+      "a": {
+       "y": null,
+       "b": [
+        1.0
+       ]
+      }
+     }
+    }
+   ]
+  }
+ },
+ "exception_value_unicode": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": {
+      "k": "é\u0000 \"\\"
+     }
+    }
+   ]
+  }
+ },
+ "exception_value_empty_list": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": []
+    }
+   ]
+  }
+ },
+ "exception_value_empty_object": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": {}
+    }
+   ]
+  }
+ },
+ "exception_value_deep": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": [
+      [
+       [
+        [
+         [
+          [
+           [
+            [
+             [
+              [
+               [
+                [
+                 [
+                  [
+                   [
+                    [
+                     [
+                      [
+                       [
+                        [
+                         [
+                          [
+                           [
+                            [
+                             [
+                              [
+                               [
+                                [
+                                 [
+                                  [
+                                   [
+                                    [
+                                     [
+                                      [
+                                       [
+                                        [
+                                         [
+                                          [
+                                           [
+                                            [
+                                             [
+                                              [
+                                               [
+                                                [
+                                                 [
+                                                  [
+                                                   [
+                                                    [
+                                                     [
+                                                      [
+                                                       [
+                                                        [
+                                                         [
+                                                          [
+                                                           [
+                                                            [
+                                                             [
+                                                              [
+                                                               [
+                                                                []
+                                                               ]
+                                                              ]
+                                                             ]
+                                                            ]
+                                                           ]
+                                                          ]
+                                                         ]
+                                                        ]
+                                                       ]
+                                                      ]
+                                                     ]
+                                                    ]
+                                                   ]
+                                                  ]
+                                                 ]
+                                                ]
+                                               ]
+                                              ]
+                                             ]
+                                            ]
+                                           ]
+                                          ]
+                                         ]
+                                        ]
+                                       ]
+                                      ]
+                                     ]
+                                    ]
+                                   ]
+                                  ]
+                                 ]
+                                ]
+                               ]
+                              ]
+                             ]
+                            ]
+                           ]
+                          ]
+                         ]
+                        ]
+                       ]
+                      ]
+                     ]
+                    ]
+                   ]
+                  ]
+                 ]
+                ]
+               ]
+              ]
+             ]
+            ]
+           ]
+          ]
+         ]
+        ]
+       ]
+      ]
+     ]
+    }
+   ]
+  }
+ },
+ "exception_module_wrong": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "module": 5
+    }
+   ]
+  }
+ },
+ "exception_extra_fields": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "module": "m",
+     "new_field": {
+      "x": 1
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_int": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": 42
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": 42,
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_string": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": "42"
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": "42",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_negative": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": -1
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": -1,
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_float": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": 42.0
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": 42.0,
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_big": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": 18446744073709551615
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": 18446744073709551615,
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_bool": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": true
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": true,
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_list": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": [
+      1
+     ]
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": [
+      1
+     ],
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "value": "v",
+     "thread_id": ""
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": "",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": 7,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "thread_id_string_matches_int": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": [
+   {
+    "type": "A",
+    "thread_id": "7"
+   }
+  ],
+  "threads": [
+   {
+    "id": 7,
+    "stacktrace": {
+     "frames": [
+      {
+       "filename": "worker.py",
+       "function": "run",
+       "lineno": 7,
+       "in_app": true
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "stack_wrapped_kept": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "worker.py",
+        "function": "run",
+        "lineno": "7",
+        "in_app": true,
+        "new": 1
+       }
+      ],
+      "registers": {
+       "x0": "0x1"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "stack_wrapped_string": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "stacktrace": "at main"
+    }
+   ]
+  }
+ },
+ "stack_wrapped_frames_missing": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "stacktrace": {}
+    }
+   ]
+  }
+ },
+ "stack_wrapped_frames_null": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "A",
+     "stacktrace": {
+      "frames": null
+     }
+    }
+   ]
+  }
+ },
+ "stack_lone_ok": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": [
+     {
+      "filename": "worker.py",
+      "function": "run",
+      "lineno": 7,
+      "in_app": true,
+      "abs_path": "/srv/app/worker.py",
+      "module": "worker",
+      "colno": 3,
+      "context_line": "run()",
+      "pre_context": [
+       "a",
+       "b"
+      ],
+      "post_context": [
+       "c"
+      ],
+      "vars": {
+       "x": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ "stack_lone_wrong_types": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": [
+     {
+      "filename": 1,
+      "abs_path": [],
+      "function": 2,
+      "module": {},
+      "lineno": "7",
+      "colno": true,
+      "in_app": "yes",
+      "pre_context": "a",
+      "context_line": 5,
+      "post_context": {
+       "a": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ "stack_lone_numbers": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": [
+     {
+      "function": "f",
+      "lineno": 7.9,
+      "colno": -1
+     },
+     {
+      "function": "g",
+      "lineno": -0.5,
+      "colno": 1e+30
+     },
+     {
+      "function": "h",
+      "lineno": 18446744073709551615,
+      "colno": 0
+     }
+    ]
+   }
+  }
+ },
+ "stack_lone_context_nulls": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": [
+     {
+      "function": "f",
+      "pre_context": [
+       "a",
+       null,
+       3,
+       "b"
+      ],
+      "post_context": []
+     }
+    ]
+   }
+  }
+ },
+ "stack_lone_null_frames": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": [
+     null,
+     {
+      "filename": "worker.py",
+      "function": "run",
+      "lineno": 7,
+      "in_app": true
+     },
+     "x",
+     7,
+     [
+      {
+       "filename": "worker.py",
+       "function": "run",
+       "lineno": 7,
+       "in_app": true
+      }
+     ]
+    ]
+   }
+  }
+ },
+ "stack_lone_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": []
+   }
+  }
+ },
+ "stack_lone_no_frames": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {}
+  }
+ },
+ "stack_lone_frames_object": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": {
+     "0": {
+      "filename": "worker.py",
+      "function": "run",
+      "lineno": 7,
+      "in_app": true
+     }
+    }
+   }
+  }
+ },
+ "stack_lone_frames_null": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": {
+    "frames": null
+   }
+  }
+ },
+ "stack_lone_string": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": "at main"
+  }
+ },
+ "stack_lone_list": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "value": "v",
+   "stacktrace": [
+    {
+     "filename": "worker.py",
+     "function": "run",
+     "lineno": 7,
+     "in_app": true
+    }
+   ]
+  }
+ },
+ "stack_lone_legacy_key": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "type": "A",
+   "sentry.interfaces.Stacktrace": {
+    "frames": [
+     {
+      "filename": "worker.py",
+      "function": "run",
+      "lineno": 7,
+      "in_app": true
+     }
+    ]
+   }
+  }
+ },
+ "stack_top_level": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "stacktrace": {
+   "frames": [
+    {
+     "filename": "worker.py",
+     "function": "run",
+     "lineno": 7,
+     "in_app": true
+    }
+   ]
+  }
+ },
+ "stack_top_level_legacy_key": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "sentry.interfaces.Stacktrace": {
+   "frames": [
+    {
+     "filename": "worker.py",
+     "function": "run",
+     "lineno": 7,
+     "in_app": true
+    }
+   ]
+  }
+ },
+ "stack_top_level_string": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "stacktrace": "x"
+ },
+ "message_string": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "Synthetic 42"
+ },
+ "message_object": {
+  "event_id": "11111111111111111111111111111111",
+  "message": {
+   "formatted": "f",
+   "message": "t %s",
+   "params": [
+    1
+   ]
+  }
+ },
+ "message_number": {
+  "event_id": "11111111111111111111111111111111",
+  "message": 5
+ },
+ "logentry": {
+  "event_id": "11111111111111111111111111111111",
+  "logentry": {
+   "formatted": "Item 42 failed",
+   "message": "Item %s failed",
+   "params": [
+    42
+   ]
+  }
+ },
+ "logentry_message_only": {
+  "event_id": "11111111111111111111111111111111",
+  "logentry": {
+   "message": "only"
+  }
+ },
+ "logentry_string": {
+  "event_id": "11111111111111111111111111111111",
+  "logentry": "s"
+ },
+ "fingerprint_default": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "fingerprint": [
+   "{{ default }}"
+  ]
+ },
+ "fingerprint_mixed": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "fingerprint": [
+   "{{ default }}",
+   "tenant"
+  ]
+ },
+ "fingerprint_custom": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "fingerprint": [
+   "a",
+   "b"
+  ]
+ },
+ "fingerprint_empty": {
+  "event_id": "11111111111111111111111111111111",
+  "message": "m",
+  "fingerprint": []
+ },
+ "fingerprint_string": {
+  "event_id": "11111111111111111111111111111111",
+  "fingerprint": "a"
+ },
+ "fingerprint_number": {
+  "event_id": "11111111111111111111111111111111",
+  "fingerprint": [
+   1
+  ]
+ },
+ "fingerprint_long": {
+  "event_id": "11111111111111111111111111111111",
+  "fingerprint": [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  ]
+ },
+ "everything_wrong": {
+  "event_id": "11111111111111111111111111111111",
+  "level": {},
+  "timestamp": "yesterday",
+  "tags": 5,
+  "extra": "x",
+  "contexts": [
+   1
+  ],
+  "breadcrumbs": "b",
+  "request": "r",
+  "modules": [
+   1
+  ],
+  "debug_meta": 1,
+  "errors": "e",
+  "threads": 3,
+  "template": [],
+  "spans": {},
+  "measurements": 1
+ },
+ "tags_pairs": {
+  "event_id": "11111111111111111111111111111111",
+  "tags": [
+   [
+    "a",
+    "1"
+   ],
+   [
+    "b",
+    null
+   ],
+   [
+    "c"
+   ]
+  ]
+ },
+ "tags_object": {
+  "event_id": "11111111111111111111111111111111",
+  "tags": {
+   "a": 1,
+   "b": null,
+   "c": {
+    "d": 1
+   }
+  }
+ },
+ "contexts_new": {
+  "event_id": "11111111111111111111111111111111",
+  "contexts": {
+   "flags": {
+    "values": [
+     {
+      "flag": "checkout-v2",
+      "result": true
+     }
+    ]
+   },
+   "page": {
+    "url": "https://synthetic.example"
+   },
+   "device": "x",
+   "os": null,
+   "unity": {
+    "editor_version": "6"
+   }
+  }
+ },
+ "unknown_top_level": {
+  "event_id": "11111111111111111111111111111111",
+  "future": {
+   "nested": [
+    1,
+    2
+   ]
+  },
+  "_meta": {
+   "message": {
+    "": {
+     "err": [
+      "invalid_data"
+     ]
+    }
+   }
+  }
+ },
+ "exception_group": {
+  "event_id": "11111111111111111111111111111111",
+  "exception": {
+   "values": [
+    {
+     "type": "ValueError",
+     "value": "first",
+     "mechanism": {
+      "type": "chained",
+      "handled": true,
+      "source": "exceptions[0]",
+      "exception_id": 1,
+      "parent_id": 0
+     }
+    },
+    {
+     "type": "ExceptionGroup",
+     "value": "several",
+     "mechanism": {
+      "type": "generic",
+      "handled": true,
+      "is_exception_group": true,
+      "exception_id": 0
+     }
+    }
+   ]
+  }
+ },
+ "cocoa_crash": {
+  "event_id": "11111111111111111111111111111111",
+  "platform": "cocoa",
+  "level": "fatal",
+  "release": "app.synthetic@3.1+7",
+  "dist": "7",
+  "exception": {
+   "values": [
+    {
+     "type": "EXC_BAD_ACCESS",
+     "value": "Attempted to dereference garbage pointer",
+     "thread_id": 259,
+     "mechanism": {
+      "type": "mach",
+      "handled": false,
+      "meta": {
+       "signal": {
+        "number": 11,
+        "code": 0,
+        "name": "SIGSEGV"
+       },
+       "mach_exception": {
+        "exception": 1,
+        "code": 257,
+        "subcode": 3,
+        "name": "EXC_BAD_ACCESS"
+       }
+      }
+     }
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": 259,
+     "crashed": true,
+     "current": true,
+     "main": true,
+     "stacktrace": {
+      "registers": {
+       "pc": "0x1"
+      },
+      "frames": [
+       {
+        "function": "main",
+        "package": "/a/Synthetic",
+        "image_addr": "0x100000000",
+        "instruction_addr": "0x100001000",
+        "in_app": true
+       },
+       {
+        "function": "-[Cart load]",
+        "package": "/a/Synthetic",
+        "instruction_addr": "0x100002000",
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  },
+  "debug_meta": {
+   "images": [
+    {
+     "type": "macho",
+     "debug_id": "00112233-4455-6677-8899-AABBCCDDEEFF",
+     "image_addr": "0x100000000",
+     "image_size": 4096,
+     "code_file": "/a/Synthetic"
+    }
+   ]
+  },
+  "contexts": {
+   "device": {
+    "family": "iOS",
+    "model": "iPhone17,1",
+    "arch": "arm64e",
+    "memory_size": 8000000000,
+    "boot_time": "2026-12-01T00:00:00Z"
+   },
+   "os": {
+    "name": "iOS",
+    "version": "27.0",
+    "build": "24A1",
+    "kernel_version": "Darwin 27"
+   },
+   "app": {
+    "app_start_time": "2026-12-29T12:00:00Z",
+    "app_memory": 1000
+   }
+  },
+  "sdk": {
+   "name": "sentry.cocoa",
+   "version": "9.0.0"
+  }
+ },
+ "android_anr": {
+  "event_id": "11111111111111111111111111111111",
+  "platform": "java",
+  "exception": {
+   "values": [
+    {
+     "type": "ApplicationNotResponding",
+     "value": "ANR for at least 5000 ms.",
+     "module": "com.example",
+     "thread_id": 2,
+     "stacktrace": {
+      "frames": [
+       {
+        "module": "com.example.Main",
+        "function": "onCreate",
+        "filename": "Main.kt",
+        "lineno": 12,
+        "in_app": true,
+        "lock": {
+         "type": 2,
+         "address": "0x1",
+         "package_name": "java.lang",
+         "class_name": "Object"
+        }
+       }
+      ],
+      "snapshot": true
+     },
+     "mechanism": {
+      "type": "ANR",
+      "handled": false
+     }
+    }
+   ]
+  },
+  "threads": {
+   "values": [
+    {
+     "id": 2,
+     "name": "main",
+     "state": "BLOCKED",
+     "crashed": false,
+     "current": true,
+     "held_locks": {
+      "0x1": {
+       "type": 1
+      }
+     }
+    }
+   ]
+  },
+  "user": {
+   "id": "install-1"
+  },
+  "sdk": {
+   "name": "sentry.java.android",
+   "version": "9.1.0"
+  }
+ },
+ "native_crash": {
+  "event_id": "11111111111111111111111111111111",
+  "platform": "native",
+  "exception": {
+   "values": [
+    {
+     "type": "SIGSEGV",
+     "value": "Segfault",
+     "mechanism": {
+      "type": "signalhandler",
+      "handled": false,
+      "synthetic": true
+     },
+     "stacktrace": {
+      "frames": [
+       {
+        "instruction_addr": "0x55d0",
+        "trust": "cfi"
+       },
+       {
+        "instruction_addr": 4096
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "react_native": {
+  "event_id": "11111111111111111111111111111111",
+  "platform": "javascript",
+  "exception": {
+   "values": [
+    {
+     "type": "TypeError",
+     "value": "undefined is not an object",
+     "stacktrace": {
+      "frames": [
+       {
+        "filename": "app:///index.android.bundle",
+        "function": "onPress",
+        "lineno": 1,
+        "colno": 90210,
+        "in_app": true
+       }
+      ]
+     }
+    }
+   ]
+  },
+  "dist": "7",
+  "release": "app.synthetic@3.1+7"
+ },
+ "minidump_placeholder": {
+  "event_id": "11111111111111111111111111111111",
+  "platform": "native",
+  "exception": {
+   "values": [
+    {
+     "type": "Minidump",
+     "value": "Invalid Minidump",
+     "mechanism": {
+      "type": "minidump",
+      "handled": false,
+      "synthetic": true
+     }
+    }
+   ]
+  }
+ }
+}

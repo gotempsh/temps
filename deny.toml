@@ -71,65 +71,14 @@ exceptions = [
     # LICENSE.txt is the GPL-3.0 text while headless_chrome itself is MIT.
     # Flagged for maintainer review rather than silently allowed.
     { crate = "auto_generate_cdp", allow = ["GPL-3.0-only"] },
-    # Sentry's relay (event schema used by the error-tracking ingest) is
-    # Functional Source License 1.1 with an Apache-2.0 future grant. Allowed
-    # for these crates only; see the clarification below.
-    { crate = "relay-base-schema", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-common", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-conventions", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-event-derive", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-event-schema", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-pattern", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-protocol", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
-    { crate = "relay-protocol-derive", allow = ["LicenseRef-FSL-1.1-Apache-2.0"] },
 ]
 
-# These crates ship a licence file but no `license` expression. cargo-deny
+# This crate ships a licence file but no `license` expression. cargo-deny
 # requires `license-files`; an empty list applies the expression without
 # pinning a licence-file hash.
 [[licenses.clarify]]
 crate = "auto_generate_cdp"
 expression = "GPL-3.0-only"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-base-schema"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-common"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-conventions"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-event-derive"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-event-schema"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-pattern"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-protocol"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "relay-protocol-derive"
-expression = "LicenseRef-FSL-1.1-Apache-2.0"
 license-files = []
 
 [licenses.private]
@@ -149,6 +98,7 @@ deny = [
     # Present only when something enables reqwest's default OpenSSL backend:
     # one `reqwest` with default features turns it on for the whole workspace.
     { crate = "hyper-tls", reason = "every idle OpenSSL client keeps its own parsed copy of the system roots, about 1 MB each; use reqwest with rustls (default-features = false)" },
+    { name = "opentelemetry_sdk", version = "<0.32.1", reason = "GHSA-w9wp-h8wv-79jx; upgrade or drop the dependency that brings it in" },
 ]
 
 [sources]
@@ -157,7 +107,6 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Every git dependency is pinned to a rev or tag in its Cargo.toml.
 allow-git = [
-    "https://github.com/getsentry/relay",
     "https://github.com/gotempsh/autopack",
     "https://github.com/cloudflare/cloudflare-rs",
     "https://github.com/gotempsh/agent-runtime-sdk.git",

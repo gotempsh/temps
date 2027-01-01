@@ -1,0 +1,18 @@
+{
+"count_float": {"unsupported":{"sessions":1}},
+"count_negative": {"unsupported":{"sessions":1}},
+"count_null": {"unsupported":{"sessions":1}},
+"count_too_big": {"unsupported":{"sessions":1}},
+"empty": {},
+"missing": {},
+"no_attrs": {"unsupported":{"sessions":1}},
+"null": {"unsupported":{"sessions":1}},
+"one": {"sessions":["Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T13:00:00Z }, started: 10, crashed: 1, abnormal: 2, errored_exact: 6, errored_session: None, user: None, crashed_user: None })"]},
+"one_bad": {"unsupported":{"sessions":1}},
+"several": {"sessions":["Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T13:00:00Z }, started: 1, crashed: 0, abnormal: 0, errored_exact: 0, errored_session: None, user: None, crashed_user: None })","Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T12:00:00Z }, started: 2, crashed: 2, abnormal: 0, errored_exact: 2, errored_session: None, user: None, crashed_user: None })"]},
+"unhandled": {"sessions":["Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T13:00:00Z }, started: 6, crashed: 0, abnormal: 0, errored_exact: 2, errored_session: None, user: None, crashed_user: None })"]},
+"unhandled_bad": {"unsupported":{"sessions":1}},
+"unhandled_only": {"sessions":["Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T13:00:00Z }, started: 2, crashed: 0, abnormal: 0, errored_exact: 2, errored_session: None, user: None, crashed_user: None })"]},
+"unknown": {"sessions":["Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T13:00:00Z }, started: 1, crashed: 0, abnormal: 0, errored_exact: 0, errored_session: None, user: None, crashed_user: None })"]},
+"with_user": {"sessions":["Ok(SessionDelta { key: SessionKey { project_id: 7, environment: \"prod\", release: \"app@1\", bucket_start: 2026-12-29T13:00:00Z }, started: 1, crashed: 0, abnormal: 0, errored_exact: 0, errored_session: None, user: Some(13511365189591354042), crashed_user: None })"]}
+}
