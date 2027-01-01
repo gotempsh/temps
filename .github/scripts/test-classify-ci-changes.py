@@ -100,6 +100,7 @@ class ClassificationTests(unittest.TestCase):
                 "web": "true",
                 "cli": "true",
                 "console": "true",
+                "protobuf": "true",
                 **dict.fromkeys(classify.SUITES, "true"),
                 "code_reason": "<empty diff>",
                 "rust_reason": "<empty diff>",
@@ -191,6 +192,73 @@ class AreaTests(unittest.TestCase):
                 self.assertTrue((REPO_ROOT / path).is_file(), path)
 
 
+class ProtobufCheckTests(unittest.TestCase):
+    """`protobuf` is set only by what decides how `protoc` is invoked."""
+
+    def test_the_inputs_of_the_protoc_invocation_set_it(self) -> None:
+        for path in (
+            "crates/temps-otel/build.rs",
+            "crates/temps-otel/Cargo.toml",
+            "crates/temps-otel/proto/opentelemetry/proto/metrics/v1/metrics.proto",
+            "crates/temps-otel/src/lib.rs",
+            ".cargo/config.toml",
+            *sorted(classify.PROTOBUF_INPUTS),
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(classify.is_protobuf_input(path))
+                self.assertEqual(classify.classify([path])["protobuf"], "true")
+                self.assertEqual(
+                    classify.classify(["crates/temps-core/src/lib.rs", path])["protobuf"], "true"
+                )
+
+    def test_nothing_else_sets_it(self) -> None:
+        for path in (
+            "crates/temps-core/src/lib.rs",
+            "crates/temps-proxy/build.rs",
+            # Prefixes are whole directories.
+            "crates/temps-otel-forward/build.rs",
+            "crates/temps-cli/Cargo.toml",
+            "Dockerfile",
+            ".github/workflows/release.yml",
+            "web/src/App.tsx",
+            "docs/concepts/page.mdx",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(classify.is_protobuf_input(path))
+                self.assertEqual(classify.classify([path])["protobuf"], "false")
+
+    def test_an_empty_change_set_runs_the_check(self) -> None:
+        self.assertEqual(classify.classify([])["protobuf"], "true")
+
+    def test_a_label_never_changes_it(self) -> None:
+        for labels in ((), ("ci-full",), None):
+            with self.subTest(labels=labels):
+                self.assertEqual(
+                    classify.classify(["crates/temps-core/src/lib.rs"], labels)["protobuf"], "false"
+                )
+
+    def test_the_inputs_exist(self) -> None:
+        # A renamed build script or schema directory would silently stop
+        # running the check on the pull requests that change it.
+        for path in sorted(classify.PROTOBUF_INPUTS):
+            with self.subTest(path=path):
+                self.assertTrue((REPO_ROOT / path).is_file(), path)
+        self.assertTrue((REPO_ROOT / "crates/temps-otel/build.rs").is_file())
+        self.assertTrue((REPO_ROOT / "crates/temps-otel/proto").is_dir())
+        self.assertIn("crates/temps-otel/", classify.PROTOBUF_INPUT_PREFIXES)
+
+    def test_temps_otel_is_the_only_crate_that_runs_protoc(self) -> None:
+        # The check compiles one crate. A second build script that shells out
+        # to `protoc` needs its directory in PROTOBUF_INPUT_PREFIXES, and its
+        # package in the job's `cargo check`.
+        callers = sorted(
+            str(path.relative_to(REPO_ROOT))
+            for path in REPO_ROOT.glob("crates/*/build.rs")
+            if re.search(r"prost_build|tonic_build|tonic_prost_build|protoc", path.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(callers, ["crates/temps-otel/build.rs"])
+
+
 class SuiteTests(unittest.TestCase):
     """Labels add suites to a pull request; nothing else about it changes."""
 
@@ -248,9 +316,10 @@ class SuiteTests(unittest.TestCase):
                         {key: unlabelled[key] for key in classify.AREAS},
                     )
 
-    def test_outputs_are_the_areas_then_the_suites(self) -> None:
-        self.assertEqual(classify.OUTPUTS, (*classify.AREAS, *classify.SUITES))
+    def test_outputs_are_the_areas_then_the_checks_then_the_suites(self) -> None:
+        self.assertEqual(classify.OUTPUTS, (*classify.AREAS, *classify.CHECKS, *classify.SUITES))
         self.assertEqual(set(classify.AREAS) & set(classify.SUITES), set())
+        self.assertEqual(set(classify.CHECKS) & (set(classify.AREAS) | set(classify.SUITES)), set())
 
     def test_labels_are_read_one_per_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -327,7 +396,7 @@ class GitDiffTests(unittest.TestCase):
         head = self.commit("docs")
         self.assertEqual(
             self.run_main(self.base, head),
-            (0, "code=false\nrust=false\nweb=false\ncli=false\nconsole=false\n" + self.EVERY_SUITE),
+            (0, "code=false\nrust=false\nweb=false\ncli=false\nconsole=false\nprotobuf=false\n" + self.EVERY_SUITE),
         )
 
     def test_web_commit_writes_rust_false(self) -> None:
@@ -336,7 +405,7 @@ class GitDiffTests(unittest.TestCase):
         head = self.commit("web")
         self.assertEqual(
             self.run_main(self.base, head),
-            (0, "code=true\nrust=false\nweb=true\ncli=false\nconsole=true\n" + self.EVERY_SUITE),
+            (0, "code=true\nrust=false\nweb=true\ncli=false\nconsole=true\nprotobuf=false\n" + self.EVERY_SUITE),
         )
 
     def test_code_commit_writes_everything_true(self) -> None:
@@ -344,7 +413,7 @@ class GitDiffTests(unittest.TestCase):
         head = self.commit("code")
         self.assertEqual(
             self.run_main(self.base, head),
-            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n" + self.EVERY_SUITE),
+            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\nprotobuf=false\n" + self.EVERY_SUITE),
         )
 
     def code_commit(self) -> str:
@@ -361,7 +430,7 @@ class GitDiffTests(unittest.TestCase):
                     self.run_main(self.base, head, "--labels-file", str(labels)),
                     (
                         0,
-                        "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n"
+                        "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\nprotobuf=false\n"
                         "integration=false\ne2e=false\nscenarios=false\n",
                     ),
                 )
@@ -374,7 +443,7 @@ class GitDiffTests(unittest.TestCase):
             self.run_main(self.base, head, "--labels-file", str(labels)),
             (
                 0,
-                "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n"
+                "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\nprotobuf=false\n"
                 "integration=false\ne2e=false\nscenarios=true\n",
             ),
         )
@@ -384,7 +453,7 @@ class GitDiffTests(unittest.TestCase):
         head = self.code_commit()
         self.assertEqual(
             self.run_main(self.base, head, "--labels-file", str(self.repo / "missing")),
-            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n" + self.EVERY_SUITE),
+            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\nprotobuf=false\n" + self.EVERY_SUITE),
         )
 
     def test_moving_rust_into_web_still_counts_as_rust(self) -> None:
@@ -393,7 +462,7 @@ class GitDiffTests(unittest.TestCase):
         head = self.commit("move")
         self.assertEqual(
             self.run_main(self.base, head),
-            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=true\n" + self.EVERY_SUITE),
+            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=true\nprotobuf=false\n" + self.EVERY_SUITE),
         )
 
     def test_unreadable_diff_fails_and_leaves_output_unset(self) -> None:
@@ -496,7 +565,11 @@ class WorkflowWiringTests(unittest.TestCase):
         "rust": ["crates/temps-core/src/lib.rs"],
         # Reaches neither temps-providers nor temps-backup.
         "rust-leaf": ["crates/temps-proxy/src/lib.rs"],
+        # Changes how `protoc` is invoked for the OpenTelemetry schema.
+        "rust-protobuf": ["crates/temps-otel/build.rs"],
     }
+    # Runs only on a change `protoc` can see (`protobuf`), and on `main`.
+    PROTOBUF_JOB = "otel-protobuf-compat"
     # Jobs that need the musl release build, which only the merge queue and
     # `main` compile.
     RELEASE_JOBS = {"build-binary", "compose-security"}
@@ -519,7 +592,6 @@ class WorkflowWiringTests(unittest.TestCase):
     # A Rust pull request without labels: the required checks, the jobs they
     # wait for, and the cheap checks that need no build.
     LEAN_RUST = ALWAYS | {
-        "otel-protobuf-compat",
         "web-typecheck",
         "workflows-sdk",
         "clippy",
@@ -700,8 +772,43 @@ class WorkflowWiringTests(unittest.TestCase):
         # e2e-ui, the non-blocking console report, runs only when web/ changed.
         outcome = self.outcome(self.scenario("rust", ("ci-full",)))
         self.assertEqual(
-            self.running(outcome), set(self.jobs) - self.RELEASE_JOBS - self.VERDICT_JOBS - {"e2e-ui"}
+            self.running(outcome),
+            set(self.jobs) - self.RELEASE_JOBS - self.VERDICT_JOBS - {"e2e-ui", self.PROTOBUF_JOB},
         )
+
+    def test_the_protobuf_check_runs_only_on_a_change_protoc_can_see(self) -> None:
+        job = self.jobs[self.PROTOBUF_JOB]
+        condition = self.condition(job)
+        # `!= 'false'`: an unset output (a failed classifier) runs it.
+        self.assertIn("needs.changes.outputs.protobuf != 'false'", condition)
+        self.assertIn(self.RUST_GATE, condition)
+        self.assertFalse(self.is_matrix(job))
+        self.assertNotIn(job["name"], self.REQUIRED_CHECKS)
+        for labels in self.LABEL_SETS:
+            with self.subTest(labels=labels):
+                seen = self.running(self.outcome(self.scenario("rust-protobuf", labels)))
+                self.assertIn(self.PROTOBUF_JOB, seen)
+                for name in ("rust", "rust-leaf", *self.EXPECTED_RUNNING):
+                    unseen = self.running(self.outcome(self.scenario(name, labels)))
+                    self.assertNotIn(self.PROTOBUF_JOB, unseen, name)
+        # It is the only difference such a change makes.
+        self.assertEqual(
+            self.running(self.outcome(self.scenario("rust-protobuf"))) - {self.PROTOBUF_JOB},
+            self.running(self.outcome(self.scenario("rust"))),
+        )
+        # Nothing else reads the output.
+        for job_id, other in self.jobs.items():
+            if job_id not in (self.PROTOBUF_JOB, "changes"):
+                with self.subTest(job=job_id):
+                    self.assertNotIn("outputs.protobuf", json.dumps(other))
+
+    def test_a_lockfile_or_workflow_change_runs_the_protobuf_check(self) -> None:
+        outputs = self.scenario("rust")
+        for path in ("Cargo.lock", "Cargo.toml", ".github/workflows/rust-tests.yml"):
+            with self.subTest(path=path):
+                result = classify.classify([path])
+                outputs.update({key: result[key] for key in classify.OUTPUTS})
+                self.assertIn(self.PROTOBUF_JOB, self.running(self.outcome(outputs)))
 
     def test_each_suite_label_adds_only_its_suite(self) -> None:
         for label, suites in classify.SUITE_LABELS.items():
@@ -785,8 +892,8 @@ class WorkflowWiringTests(unittest.TestCase):
         step = next(step for step in self.jobs["changes"]["steps"] if step.get("id") == "classify")
         not_a_pull_request, _, pull_request = step["run"].partition("exit 0")
         self.assertIn('"$GITHUB_EVENT_NAME" != "pull_request"', not_a_pull_request)
-        for suite in classify.SUITES:
-            with self.subTest(suite=suite):
+        for suite in (*classify.SUITES, *classify.CHECKS):
+            with self.subTest(output=suite):
                 self.assertIn(f"{suite}=true", not_a_pull_request)
         self.assertNotIn("--labels-file", not_a_pull_request)
         self.assertIn("--labels-file", pull_request)
@@ -830,7 +937,10 @@ class WorkflowWiringTests(unittest.TestCase):
         outcome = self.outcome(outputs)
         self.assertEqual(
             self.running(outcome),
-            set(self.jobs) - self.RELEASE_JOBS - self.VERDICT_JOBS - {"mariadb-pitr-e2e", "e2e-ui"},
+            set(self.jobs)
+            - self.RELEASE_JOBS
+            - self.VERDICT_JOBS
+            - {"mariadb-pitr-e2e", "e2e-ui", self.PROTOBUF_JOB},
         )
 
     def test_docker_tests_archive_steps_follow_docker_tests(self) -> None:

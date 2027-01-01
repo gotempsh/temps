@@ -31,6 +31,13 @@ Actions outputs, which areas the pull request touches:
 `temps` binary built for `main` (see find-reusable-binary.py) instead of
 compiling one.
 
+One output narrows a single check rather than an area:
+
+  protobuf  one of PROTOBUF_INPUTS changed: what decides how `protoc` is
+        invoked for the OpenTelemetry schema. It gates only the job that
+        compiles `temps-otel` on the release image's older `protoc`, which
+        no other change can turn red.
+
 It also reports which of the suites no required check depends on a pull
 request asked for. They took two thirds of a pull request's runner time, and
 one Rust pull request asked for more runners than the organisation may run at
@@ -106,6 +113,27 @@ CONSOLE_SUITE_INPUTS = frozenset(
     }
 )
 
+# What the OTEL protobuf compatibility job can see. It compiles `temps-otel`
+# on the image the release is built on, so that image's older `protoc` runs
+# the crate's build script; the build itself is covered, on a newer image, by
+# the test-binary build every Rust pull request already does. Only these can
+# change what `protoc` is asked to do: the crate (its build script, the
+# vendored schema, its manifest), the resolved and declared `prost-build`
+# (the lockfile and the root manifest), the compiler, and the workflow and
+# classifier that define and gate the job. The job took 5.8 minutes of runner
+# time at the median on every Rust pull request, and two in three change none
+# of these. `main` and the merge queue run it on every commit.
+PROTOBUF_INPUT_PREFIXES = ("crates/temps-otel/", ".cargo/")
+PROTOBUF_INPUTS = frozenset(
+    {
+        "Cargo.lock",
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        ".github/workflows/rust-tests.yml",
+        ".github/scripts/classify-ci-changes.py",
+    }
+)
+
 # Areas whose files cannot change the `temps` binary's Rust code. Prefix match
 # on the full directory, so `web-foo/` or `apps/temps-cli-ee/` stay Rust.
 FRONTEND_AREAS = {
@@ -134,6 +162,11 @@ def area(path: str) -> str:
         if path.startswith(prefix):
             return name
     return "rust"
+
+
+def is_protobuf_input(path: str) -> bool:
+    """Return True when changing `path` can change how `protoc` is invoked."""
+    return path in PROTOBUF_INPUTS or path.startswith(PROTOBUF_INPUT_PREFIXES)
 
 
 def _first_path(paths: Iterable[str], matches: Callable[[str], bool]) -> str | None:
@@ -211,6 +244,8 @@ def classify(paths: Iterable[str], labels: Iterable[str] | None = None) -> dict[
         "web": "true" if rust or "web" in areas else "false",
         "cli": "true" if rust or "cli" in areas else "false",
         "console": "true" if console else "false",
+        # Fail closed like the areas: an empty diff runs the check.
+        "protobuf": "true" if not paths or any(map(is_protobuf_input, paths)) else "false",
         **suites(labels),
         "code_reason": code_reason or "",
         "rust_reason": rust_reason or "",
@@ -235,7 +270,9 @@ def changed_paths(base: str, head: str) -> list[str]:
 
 
 AREAS = ("code", "rust", "web", "cli", "console")
-OUTPUTS = (*AREAS, *SUITES)
+# Outputs that narrow one check each, rather than a whole area.
+CHECKS = ("protobuf",)
+OUTPUTS = (*AREAS, *CHECKS, *SUITES)
 
 
 def write_outputs(result: dict[str, str]) -> None:

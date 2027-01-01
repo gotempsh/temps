@@ -55,6 +55,10 @@ jobs:
   #   console  "true" when web/ itself changed (or the workflow files that run
   #         the full Playwright report). A Rust change does not set it; it
   #         gates only the non-blocking `e2e-ui` report
+  #   protobuf  "true" when something that decides how `protoc` is invoked for
+  #         the OpenTelemetry schema changed (temps-otel, the lockfile, the
+  #         root manifest, the toolchain, this workflow). It gates only
+  #         `otel-protobuf-compat`
   #
   # .github/scripts/ci-affected-crates.py then narrows the Rust tests:
   #   tests         nextest filterset of the crates the change can reach (the
@@ -125,6 +129,7 @@ jobs:
       web: ${{ steps.classify.outputs.web }}
       cli: ${{ steps.classify.outputs.cli }}
       console: ${{ steps.classify.outputs.console }}
+      protobuf: ${{ steps.classify.outputs.protobuf }}
       integration: ${{ steps.classify.outputs.integration }}
       e2e: ${{ steps.classify.outputs.e2e }}
       scenarios: ${{ steps.classify.outputs.scenarios }}
@@ -161,7 +166,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "Not a pull request ($GITHUB_EVENT_NAME); running every job."
             printf '%s\n' code=true rust=true web=true cli=true console=true release=true \
-              integration=true e2e=true scenarios=true >> "$GITHUB_OUTPUT"
+              protobuf=true integration=true e2e=true scenarios=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
           python3 .github/scripts/classify-ci-changes.py --base HEAD^1 --head HEAD \
@@ -382,7 +387,14 @@ jobs:
   otel-protobuf-compat:
     name: OTEL protobuf compatibility (Ubuntu 22.04)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    # Only when the change can alter how `protoc` is invoked (`protobuf`, see
+    # PROTOBUF_INPUTS in classify-ci-changes.py). This job compiles temps-otel
+    # and everything it depends on from nothing, 5.8 minutes at the median, to
+    # run one build script; on two Rust pull requests in three nothing that
+    # script reads had changed. `main` and the merge queue always run it.
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.rust != 'false'
+      && needs.changes.outputs.protobuf != 'false' }}
     # The release workflow uses Ubuntu 22.04, whose protobuf compiler requires
     # an explicit proto3-optional flag for the OpenTelemetry metrics schema.
     # Keep this check on the same runner so newer `protoc` versions cannot mask
