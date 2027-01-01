@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **audit:** Detect edited or deleted audit rows and export the log with its proof ([#2649](https://github.com/gotempsh/temps/issues/2649))
 - **containers:** Open a terminal in a container from the console ([#2809](https://github.com/gotempsh/temps/issues/2809))
 - **domains:** Warn about certificates browsers refuse before they expire ([#2808](https://github.com/gotempsh/temps/issues/2808))
+- **cloud:** Give a hosted server the domain its apps are served under ([#2823](https://github.com/gotempsh/temps/issues/2823))
 
 ### Build
 
@@ -42,6 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deployments:** Support Kiri and, in part, Podman as the container engine ([#2802](https://github.com/gotempsh/temps/issues/2802))
 - **providers:** Check service permissions in the linked project for every change ([#2803](https://github.com/gotempsh/temps/issues/2803))
 - **kv,blob:** Check the permission in the project for every change ([#2805](https://github.com/gotempsh/temps/issues/2805))
+- **deps:** Patch security vulnerabilities reported by Dependabot ([#2820](https://github.com/gotempsh/temps/issues/2820))
+- **analytics-sdk:** Count engaged time once, also after a window switch ([#2812](https://github.com/gotempsh/temps/issues/2812))
+
+### Miscellaneous
+
+- **release:** Prepare SDKs for v0.1.0-beta.71 ([#2815](https://github.com/gotempsh/temps/issues/2815))
+
+### Refactor
+
+- **error-tracking:** Read Sentry events with our own library instead of Sentry's Relay ([#2822](https://github.com/gotempsh/temps/issues/2822))
 
 ## [0.1.0-beta.70] - 2026-12-30
 
