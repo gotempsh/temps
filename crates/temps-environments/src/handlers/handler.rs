@@ -2553,23 +2553,21 @@ pub async fn create_environment(
     )
     .await?;
 
-    let environment = state
+    let created = state
         .environment_service
         .create_new_environment_checked(project_id, request.name, request.branch, None, restore)
         .await?;
 
-    let audit = EnvironmentCreatedAudit {
-        context: AuditContext {
+    let audit = EnvironmentCreatedAudit::new(
+        AuditContext {
             user_id: auth.user_id(),
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
         project_id,
-        environment_id: environment.id,
-        environment_name: environment.name.clone(),
-        environment_slug: environment.slug.clone(),
-        branch: environment.branch.clone(),
-    };
+        &created,
+    );
+    let environment = created.environment;
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
             "Failed to create audit log for the creation of environment {} in project {project_id}: {e}",
@@ -4113,6 +4111,15 @@ mod tests {
             audit: Arc<dyn AuditLogger>,
             project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
         ) -> axum::Router {
+            app_with_waker(db, audit, project_access_checker, None)
+        }
+
+        pub(super) fn app_with_waker(
+            db: Arc<temps_database::DbConnection>,
+            audit: Arc<dyn AuditLogger>,
+            project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+            on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
+        ) -> axum::Router {
             let encryption = Arc::new(EncryptionService::new(ENCRYPTION_KEY).unwrap());
             let config = Arc::new(ConfigService::new(
                 Arc::new(
@@ -4139,7 +4146,7 @@ mod tests {
                     Arc::new(NoDeployments),
                     Arc::new(NoDeployments),
                 )),
-                on_demand_waker: None,
+                on_demand_waker,
                 integration_env_provider: None,
                 telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
                 project_access_checker,

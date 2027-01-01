@@ -455,6 +455,20 @@ fn hostname_is_inside_zone(host: &str, zone: &str) -> bool {
     host == zone || host.ends_with(&format!(".{zone}"))
 }
 
+/// The environment a create request ended with: a new one, or the deleted one
+/// of that name brought back with its variables and secrets.
+#[derive(Debug)]
+pub struct CreatedEnvironment {
+    pub environment: environments::Model,
+    pub restored: Option<RestoredEnvironment>,
+}
+
+/// What a restored environment was before it was deleted.
+#[derive(Debug)]
+pub struct RestoredEnvironment {
+    pub previous_branch: Option<String>,
+}
+
 /// The hostname an add request asked for, and whether that request attached it
 /// or found it already there.
 #[derive(Debug)]
@@ -985,6 +999,7 @@ impl EnvironmentService {
             RestoreOnBranch::Allowed,
         )
         .await
+        .map(|created| created.environment)
     }
 
     /// The deleted environment that creating one called `name` would bring
@@ -1013,7 +1028,7 @@ impl EnvironmentService {
         branch: String,
         replicas: Option<i32>,
         restore: RestoreOnBranch,
-    ) -> Result<environments::Model, EnvironmentError> {
+    ) -> Result<CreatedEnvironment, EnvironmentError> {
         let submitted = name;
         // The rules for a new environment name. They are applied only once no
         // deleted environment stored under exactly the submitted name is found
@@ -1116,6 +1131,7 @@ impl EnvironmentService {
                 deleted_env.id, name, project_id
             );
             let deleted_env_id = deleted_env.id;
+            let previous_branch = deleted_env.branch.clone();
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
@@ -1143,7 +1159,10 @@ impl EnvironmentService {
             txn.commit()
                 .await
                 .map_err(|error| EnvironmentError::Other(error.to_string()))?;
-            return Ok(restored);
+            return Ok(CreatedEnvironment {
+                environment: restored,
+                restored: Some(RestoredEnvironment { previous_branch }),
+            });
         }
 
         // Generate the environment identifier
@@ -1203,7 +1222,10 @@ impl EnvironmentService {
             .await
             .map_err(|e| EnvironmentError::Other(e.to_string()))?;
 
-        Ok(environment)
+        Ok(CreatedEnvironment {
+            environment,
+            restored: None,
+        })
     }
 
     /// Refuse a placement that names nodes which do not exist.
