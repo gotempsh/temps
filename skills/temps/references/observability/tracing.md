@@ -140,7 +140,7 @@ Apply [hygiene.md](hygiene.md) before enabling production export:
 - Use route-template span names and drop high-cardinality attributes.
 - Extract inbound and inject outbound W3C `traceparent`/`tracestate`. Temps configures export; application instrumentation remains responsible for propagation.
 - Preserve parent sampling decisions across services.
-- Flush/shut down the provider during `SIGTERM` inside Temps' 10-second container stop window.
+- Flush/shut down the provider during `SIGTERM` inside the container's stop timeout, 10 seconds by default.
 - Never put raw tokens, authorization/cookie headers, request bodies, sensitive query values, or unredacted GenAI prompts/completions in spans.
 
 ## Quickstart: instrument any language

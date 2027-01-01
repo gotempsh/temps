@@ -112,6 +112,18 @@ When the user opts in:
 | Prepare Rust | [howtos/rust.md](howtos/rust.md) |
 | Use another framework | [howtos/framework-routing.md](howtos/framework-routing.md) |
 
+## Product facts
+
+Most how-tos start with the docs pages that hold the facts behind them: defaults,
+limits, environment variables, console screens. Open one when the how-to doesn't
+answer a question, and only that one. Any docs page is plain Markdown with
+`.md` at the end of its address, and <https://temps.sh/llms.txt> lists them all.
+
+The docs hold facts, this skill holds the procedure. When a docs page shows a
+destructive command or a secret in a flag, the rules in
+[references/cli-runtime.md](references/cli-runtime.md) still apply. When a flag
+differs, trust `--help` of the version you run.
+
 ## CLI discovery
 
 Do not read a monolithic CLI manual. Open
