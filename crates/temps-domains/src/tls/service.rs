@@ -1209,7 +1209,7 @@ impl TlsService {
             message: if cert.has_lost_its_key() {
                 lost_key_message(cert, cert_type)
             } else if let Some(distrust) = &distrust {
-                early_distrust_message(cert, cert_type, distrust)
+                early_distrust_message(cert, cert_type, distrust, Utc::now())
             } else {
                 format!(
                 "Your {} for {} will expire in {} days.\n\nOpen Temps Dashboard → Domains → {} to check renewal status. {} Your current certificate remains active during renewal.",
@@ -1520,22 +1520,31 @@ fn early_distrust_message(
     cert: &Certificate,
     cert_type: &str,
     distrust: &temps_core::certificate_trust::EarlyDistrust,
+    now: temps_core::UtcDateTime,
 ) -> String {
+    let expires = cert.expiration_time.format("%-d %B %Y");
+    let domain = &cert.domain;
+    let state = if cert.expiration_time <= now {
+        format!(
+            "Your {cert_type} for {domain} expired on {expires}, and browsers refused it before."
+        )
+    } else if distrust.in_force(now) {
+        format!(
+            "Browsers refuse your {cert_type} for {domain}, although it does not expire until \
+             {expires}."
+        )
+    } else {
+        format!(
+            "Browsers will refuse your {cert_type} for {domain}, although it does not expire \
+             until {expires}."
+        )
+    };
     format!(
-        "Browsers {} your {} for {}, although it does not expire until {}. It was issued under \
-         {}, whose P-256 key Chrome, Edge, Firefox and Safari no longer accept in a certificate \
-         authority from {}.\n\nOpen Temps Dashboard → Domains → {}. {}",
-        if distrust.in_force(Utc::now()) {
-            "refuse"
-        } else {
-            "will refuse"
-        },
-        cert_type,
-        cert.domain,
-        cert.expiration_time.format("%-d %B %Y"),
+        "{state} It was issued under {}, whose P-256 key Chrome, Edge, Firefox and Safari no \
+         longer accept in a certificate authority from {}.\n\nOpen Temps Dashboard → Domains → \
+         {domain}. {}",
         distrust.authority,
         distrust.at.format("%-d %B %Y"),
-        cert.domain,
         match cert.verification_method.as_str() {
             "dns-01" =>
                 "Start renewal, publish the displayed TXT records, then verify and finalize.",
@@ -4469,12 +4478,29 @@ mod tests {
     #[test]
     fn the_alert_says_why_a_valid_certificate_is_refused() {
         let _root = temps_core::certificate_trust::testing::trust_the_example_root();
-        let message = |method: &str| {
+        let message = |method: &str, day: &str| {
             let cert = distrusted_cert(1, "shop.example.com", method);
             let distrust = cert.early_distrust().expect("refused early");
-            early_distrust_message(&cert, "certificate", &distrust)
+            let now = format!("{day}T12:00:00Z").parse().unwrap();
+            early_distrust_message(&cert, "certificate", &distrust, now)
         };
-        let uploaded = message("manual");
+        for (day, begins) in [
+            ("2027-03-14", "Browsers will refuse your certificate"),
+            ("2027-03-15", "Browsers refuse your certificate"),
+            (
+                "2028-01-02",
+                "Your certificate for shop.example.com expired on 1 January 2028,",
+            ),
+        ] {
+            let said = message("manual", day);
+            assert!(said.starts_with(begins), "{day}: {said}");
+            assert_eq!(
+                said.contains("does not expire"),
+                day != "2028-01-02",
+                "{said}"
+            );
+        }
+        let uploaded = message("manual", "2027-01-01");
         for part in [
             "shop.example.com",
             "EX1 (Example Trust)",
@@ -4484,7 +4510,7 @@ mod tests {
         ] {
             assert!(uploaded.contains(part), "{part}: {uploaded}");
         }
-        assert!(message("dns-01").contains("TXT records"));
+        assert!(message("dns-01", "2027-01-01").contains("TXT records"));
     }
 
     #[tokio::test]
