@@ -101,10 +101,13 @@ jobs:
   # build-binary 56 of its 67 building on `main`, both on the 4 vCPUs a
   # standard runner has. So the runner of each is a repository variable
   # (Settings -> Secrets and variables -> Actions -> Variables):
-  #   CI_RUNNER_TEST_BUILD  build-test-binaries; must be an Ubuntu 24.04 image
-  #                         (see the glibc note on that job)
+  #   CI_RUNNER_TEST_BUILD  build-test-binaries; must be an x86-64 Ubuntu
+  #                         24.04 image (see the glibc note on that job)
   #   CI_RUNNER_MUSL_BUILD  build-binary; any x86-64 Linux image with Docker,
   #                         since the build runs in the toolchain container
+  # Both build for the architecture they run on, and the jobs that run what
+  # they build stay on x86-64 runners, so each refuses any other architecture
+  # in its first step instead of handing over binaries that cannot start.
   # Unset, which is the default, each job runs where it always has. Set to the
   # label of a larger runner (a GitHub larger runner, or a provider installed
   # on the organisation), the job moves there with no change here, and
@@ -495,6 +498,15 @@ jobs:
     # time to save what was compiled. This one covers setup and both saves.
     timeout-minutes: 250
     steps:
+      - name: Require an x86-64 runner
+        # CI_RUNNER_MUSL_BUILD may name any runner. This job builds for the
+        # architecture it runs on and the jobs that run its output are x86-64,
+        # so stop here instead of failing them with an exec format error.
+        if: runner.arch != 'X64'
+        run: |
+          echo "::error title=Wrong runner architecture::CI_RUNNER_MUSL_BUILD names a $RUNNER_ARCH runner, but the jobs that run this build are x86-64. Point it at an x86-64 runner, or delete the variable."
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1250,11 +1262,21 @@ jobs:
     # binaries also built here run on newer runners unchanged.
     #
     # CI_RUNNER_TEST_BUILD moves it to a larger runner (see the note on
-    # runners at the top); whatever it names must be an Ubuntu 24.04 image too.
+    # runners at the top); whatever it names must be an x86-64 Ubuntu 24.04
+    # image too.
     runs-on: ${{ vars.CI_RUNNER_TEST_BUILD || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
+      - name: Require an x86-64 runner
+        # CI_RUNNER_TEST_BUILD may name any runner. This job builds for the
+        # architecture it runs on and the jobs that run its output are x86-64,
+        # so stop here instead of failing them with an exec format error.
+        if: runner.arch != 'X64'
+        run: |
+          echo "::error title=Wrong runner architecture::CI_RUNNER_TEST_BUILD names a $RUNNER_ARCH runner, but the jobs that run this build are x86-64. Point it at an x86-64 runner, or delete the variable."
+          exit 1
+
       - name: Free up disk space
         # In the background: deleting these took up to 3.6 minutes, and the
         # checkout and toolchain installs below do not need the space. The

@@ -993,6 +993,11 @@ class WorkflowWiringTests(unittest.TestCase):
             with self.subTest(job=job_id):
                 if job_id in movable:
                     self.assertEqual(job["runs-on"], movable[job_id])
+                    # Its output runs on x86-64 jobs, so a variable naming
+                    # another architecture stops the job before it builds.
+                    guard = job["steps"][0]
+                    self.assertEqual(guard["if"], "runner.arch != 'X64'")
+                    self.assertIn("exit 1", guard["run"])
                 else:
                     self.assertNotIn("vars.", str(job.get("runs-on", "")))
         # The variable decides where a job runs and nothing else.
