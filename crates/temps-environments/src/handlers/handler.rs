@@ -4685,12 +4685,12 @@ mod tests {
         }
     }
 
-    /// `GET /projects/{project_id}/env-vars/values`, through the router.
-    mod bulk_reveal_route;
-
     /// Who may change environments, their domains and a project's secrets, and
     /// what those changes leave in the audit log, through the router.
     mod environment_write_roles;
+
+    /// `GET /projects/{project_id}/env-vars/values`, through the router.
+    mod bulk_reveal_route;
 
     /// #2463: `PUT /projects/{project_id}/environments/{env_id}/settings`
     /// with `container_exec_enabled`, through the router. Nothing could turn
