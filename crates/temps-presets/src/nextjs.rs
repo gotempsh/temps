@@ -728,7 +728,7 @@ fn next_go_version(modules: &[PathBuf]) -> String {
         })
         .flatten()
         .filter(|version| go_version_at_least(version, 1, 24) && is_safe_go_image_version(version))
-        .max_by_key(|version| go_version_parts(version))
+        .max_by_key(|version| (go_version_parts(version), !is_go_prerelease(version)))
         .unwrap_or_else(|| MIN_NEXT_GO_VERSION.to_string())
 }
 
@@ -746,6 +746,14 @@ fn go_version_parts(version: &str) -> Option<(u32, u32, u32)> {
         .unwrap_or(0)
     };
     Some((major, component(parts.next()), component(parts.next())))
+}
+
+/// Whether a Go version is a beta or release candidate, written `1.26rc1`.
+fn is_go_prerelease(version: &str) -> bool {
+    version
+        .split('.')
+        .nth(1)
+        .is_some_and(|minor| minor.contains(|c: char| !c.is_ascii_digit()))
 }
 
 /// Whether a Go version string is at least `major.minor`, ignoring patch and suffix.
@@ -1806,6 +1814,25 @@ mod tests {
         }
         for version in ["1.23", "1.23.9", "devel"] {
             assert!(!go_version_at_least(version, 1, 24), "{version}");
+        }
+    }
+
+    /// A release candidate is older than the release it leads to, whichever of
+    /// the two lines names it.
+    #[test]
+    fn a_go_release_wins_over_its_release_candidate() {
+        for (go, toolchain, expected) in [
+            ("1.26.0", "go1.26rc1", "1.26.0"),
+            ("1.26rc1", "go1.26.0", "1.26.0"),
+            ("1.25.3", "go1.26rc1", "1.26rc1"),
+        ] {
+            let app = tempfile::tempdir().unwrap();
+            write(
+                app.path(),
+                "go.mod",
+                &format!("module example.com/site\n\ngo {go}\n\ntoolchain {toolchain}\n"),
+            );
+            assert_eq!(next_go_version(&[app.path().to_path_buf()]), expected);
         }
     }
 

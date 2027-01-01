@@ -1687,8 +1687,8 @@ fn dir_and_ancestors(dir: &str) -> impl Iterator<Item = &str> {
 
 /// The directories whose `go.mod` a Next.js app builds its native Go handlers
 /// with: for each handler the nearest one, from its own directory up to the app.
-/// A module around that one owns no handler: with a program to build it is a Go
-/// service of its own and not among them, without one it is code they share.
+/// A module around that one, or above the app, is theirs only when it has no
+/// program to build: then it is code they share, else it is a Go service.
 fn next_go_module_dirs(
     directory_files: &std::collections::HashMap<String, Vec<String>>,
 ) -> std::collections::HashSet<&str> {
@@ -1764,10 +1764,12 @@ fn next_go_module_dirs(
             }
             modules.extend(
                 dir_and_ancestors(handler_dir)
-                    .take_while(|dir| dir.len() >= app.len())
                     .filter(|dir| holds(dir, "go.mod"))
                     .enumerate()
-                    .filter(|(around, dir)| *around == 0 || !programs.contains(dir))
+                    .filter(|(around, dir)| {
+                        let owns_handler = *around == 0 && dir.len() >= app.len();
+                        owns_handler || !programs.contains(dir)
+                    })
                     .map(|(_, dir)| dir),
             );
         }
@@ -2714,6 +2716,43 @@ mod file_tree_detection_tests {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             let dir = if app.is_empty() { "./" } else { "apps/web" };
             assert_eq!(detect(&files), vec![pair(dir, "nextjs")]);
+        }
+    }
+
+    /// A monorepo may keep one `go.mod` above the app. With nothing to run it is
+    /// only the handlers' module; with a program it is a Go service as well.
+    #[test]
+    fn a_go_module_above_a_next_app_is_offered_only_with_a_program() {
+        let workspace = [
+            "package.json",
+            "go.mod",
+            "shared/auth.go",
+            "apps/web/package.json",
+            "apps/web/next.config.ts",
+            "apps/web/app/route.go",
+        ];
+        for own_module in [&[][..], &["apps/web/go.mod"][..]] {
+            let detected = detect(&[&workspace[..], own_module].concat());
+            assert!(
+                detected.contains(&pair("apps/web", "nextjs")),
+                "{detected:?}"
+            );
+            assert!(
+                !detected.iter().any(|(_, slug)| slug == "go"),
+                "{detected:?}"
+            );
+
+            for program in ["main.go", "cmd/api/main.go"] {
+                let detected = detect(&[&workspace[..], own_module, &[program]].concat());
+                assert!(
+                    detected.contains(&pair("apps/web", "nextjs")),
+                    "{program}: {detected:?}"
+                );
+                assert!(
+                    detected.contains(&pair("./", "go")),
+                    "{program}: {detected:?}"
+                );
+            }
         }
     }
 
