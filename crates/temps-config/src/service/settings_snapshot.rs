@@ -707,12 +707,12 @@ mod tests {
         svc.invalidate_settings_cache().await;
         assert!(!temps_core::tls::insecure_tls_enabled());
         tokio::time::advance(REPLACED_SETTINGS_LIMIT - Duration::from_secs(1)).await;
-        svc.forget_replaced_proxy_ranges().await;
+        svc.keep_settings_current().await;
         assert_eq!(served(&svc).await, "known");
         assert!(temps_core::trusted_proxies::is_trusted_proxy_peer(proxy));
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        svc.forget_replaced_proxy_ranges().await;
+        svc.keep_settings_current().await;
         assert!(svc.settings().await.is_err());
         assert!(!temps_core::trusted_proxies::is_trusted_proxy_peer(proxy));
     }
@@ -733,11 +733,11 @@ mod tests {
         assert_eq!(served(&svc).await, "known");
 
         tokio::time::advance(UNCONFIRMED_OUTBOUND_LIMIT - Duration::from_secs(1)).await;
-        svc.withdraw_unconfirmed_outbound_exceptions().await;
+        svc.keep_settings_current().await;
         assert!(temps_core::tls::insecure_tls_enabled());
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        svc.withdraw_unconfirmed_outbound_exceptions().await;
+        svc.keep_settings_current().await;
         assert!(!temps_core::tls::insecure_tls_enabled());
         assert!(temps_core::url_validation::trusted_private_networks().is_empty());
         assert_eq!(served(&svc).await, "known", "requests are not affected");

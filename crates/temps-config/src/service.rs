@@ -2743,6 +2743,14 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         }
     }
 
+    /// One round of the background loop: read the row, and when that fails stop
+    /// relying on what has been unconfirmed for too long.
+    async fn keep_settings_current(&self) {
+        self.refresh_settings_snapshot().await;
+        self.withdraw_unconfirmed_outbound_exceptions().await;
+        self.forget_replaced_proxy_ranges().await;
+    }
+
     /// Spawn the background task that LISTENs on the Postgres `settings_change`
     /// channel and invalidates the in-memory settings cache the instant any
     /// process writes the settings row. This makes cross-process settings
@@ -2769,9 +2777,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                     let Some(service) = refresh_service.upgrade() else {
                         return;
                     };
-                    service.refresh_settings_snapshot().await;
-                    service.withdraw_unconfirmed_outbound_exceptions().await;
-                    service.forget_replaced_proxy_ranges().await;
+                    service.keep_settings_current().await;
                     drop(service);
                     tokio::time::sleep(SETTINGS_CACHE_TTL).await;
                 }
