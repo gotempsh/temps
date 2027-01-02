@@ -3,7 +3,10 @@
 
 import { getDeploymentJobLogs } from '@/api/client'
 import { getDeploymentJobLogsQueryKey } from '@/api/client/@tanstack/react-query.gen'
-import { useQuery } from '@tanstack/react-query'
+import { isProxyNotFound } from '@/lib/http-error-status'
+import { isRefusedRead } from '@/lib/query-retry'
+import { createReconnector } from '@/lib/stream-reconnect'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import {
   deriveJobLogView,
@@ -15,7 +18,6 @@ import {
   mergeLogEntries,
   parseJobLogContent,
   parseStreamMessage,
-  reconnectDelayMs,
   shouldReadSnapshot,
   snapshotPollInterval,
   snapshotTailLines,
@@ -84,6 +86,7 @@ export function useDeploymentJobLogs({
     deployment_id: deploymentId,
     job_id: jobId,
   }
+  const queryClient = useQueryClient()
   const snapshotQuery = useQuery({
     // The phase is part of the key so the transition to `finished` always
     // performs a fresh read of the latest log tail instead of reusing a poll
@@ -102,7 +105,7 @@ export function useDeploymentJobLogs({
         parseAs: 'text',
         signal,
       })
-      if (response?.status === 404) {
+      if (response?.status === 404 && !isProxyNotFound(error)) {
         return {
           kind: 'gone',
           detail:
@@ -123,22 +126,26 @@ export function useDeploymentJobLogs({
     },
     enabled: shouldReadSnapshot(phase, socketState),
     refetchInterval: (query) =>
-      snapshotPollInterval(phase, socketState, query.state.data),
+      isRefusedRead(query.state.error)
+        ? false
+        : snapshotPollInterval(phase, socketState, query.state.data),
     // A poll that fails is retried by the next interval tick; a one-off read
     // of a finished job gets the usual retries.
     retry: phase === 'finished' ? 2 : false,
   })
 
+  // The HTTP read answers for the socket too: a browser does not say why an
+  // upgrade failed. Refused or gone is not an outage, so stop dialing.
+  const refused =
+    snapshotQuery.data?.kind === 'gone' || isRefusedRead(snapshotQuery.error)
   useEffect(() => {
-    if (phase !== 'live') return
+    if (phase !== 'live' || refused) return
 
     let disposed = false
-    let attempts = 0
     // Numbers plain-text frames that carry no line number of their own.
     let lastStreamLine = 0
     let socket: WebSocket | null = null
     let connectTimer: ReturnType<typeof setTimeout> | null = null
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 
     const clearConnectTimer = () => {
       if (connectTimer) clearTimeout(connectTimer)
@@ -175,9 +182,7 @@ export function useDeploymentJobLogs({
       if (target.readyState <= WebSocket.OPEN) target.close()
       socket = null
       setSocketState('failed')
-      const delay = reconnectDelayMs(attempts)
-      attempts += 1
-      reconnectTimer = setTimeout(connect, delay)
+      reconnector.schedule()
     }
 
     const connect = () => {
@@ -193,7 +198,7 @@ export function useDeploymentJobLogs({
         )
       } catch {
         // Invalid URL or a blocked scheme: treat it like a dropped socket.
-        reconnectTimer = setTimeout(connect, reconnectDelayMs(attempts++))
+        reconnector.schedule()
         queueMicrotask(() => {
           if (!disposed) setSocketState('failed')
         })
@@ -206,8 +211,20 @@ export function useDeploymentJobLogs({
       connectTimer = setTimeout(() => fail(target), SOCKET_CONNECT_TIMEOUT_MS)
       target.onopen = () => {
         clearConnectTimer()
-        attempts = 0
+        reconnector.reset()
         setSocketState('open')
+        // A poll still in flight was asked before this socket was accepted:
+        // a late refusal in it must not close the stream.
+        void queryClient.cancelQueries({
+          queryKey: getDeploymentJobLogsQueryKey({
+            path: {
+              project_id: projectId,
+              deployment_id: deploymentId,
+              job_id: jobId,
+            },
+            query: { tail: snapshotTailLines(phase) },
+          }),
+        })
       }
       target.onmessage = (event) => {
         const raw =
@@ -224,6 +241,7 @@ export function useDeploymentJobLogs({
       target.onclose = () => fail(target)
     }
 
+    const reconnector = createReconnector(connect)
     connect()
 
     return () => {
@@ -232,14 +250,14 @@ export function useDeploymentJobLogs({
       // The next live session (if any) starts from a fresh attempt.
       setSocketState('idle')
       clearConnectTimer()
-      if (reconnectTimer) clearTimeout(reconnectTimer)
+      reconnector.cancel()
       if (socket) {
         detach(socket)
         socket.close(1000, 'Log viewer closed')
         socket = null
       }
     }
-  }, [phase, projectId, deploymentId, jobId])
+  }, [phase, refused, projectId, deploymentId, jobId, queryClient])
 
   const snapshot = snapshotQuery.data
   const entries = useMemo(
@@ -252,7 +270,8 @@ export function useDeploymentJobLogs({
 
   const view = deriveJobLogView({
     phase,
-    socketState,
+    // No socket is dialed after a refusal, so nothing is connecting.
+    socketState: refused ? 'failed' : socketState,
     entryCount: entries.length,
     snapshot: {
       data: snapshot,

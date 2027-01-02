@@ -55,6 +55,8 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { ReadFailure } from '@/components/ui/read-failure'
+import { useRefusedRead } from '@/hooks/useRefusedRead'
 import {
   failedDeploymentImageRef,
   containerSecurityHref,
@@ -1109,6 +1111,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
   const {
     data: deployment,
     isLoading,
+    isFetching,
+    dataUpdatedAt,
     error,
     refetch,
   } = useQuery({
@@ -1134,6 +1138,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
       return false // Don't refresh for completed (with screenshot), failed, cancelled, or paused deployments
     },
   })
+
+  const refused = useRefusedRead({ error, dataUpdatedAt })
 
   // Whether the platform captures screenshots; off for roles that can't read it
   const screenshotsEnabled = useScreenshotsEnabled()
@@ -1396,7 +1402,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
 
   usePageTitle(`${project.slug} - Deployment ${deploymentId}`)
 
-  if (error) {
+  if (error && (!deployment || refused)) {
     return (
       <div className="flex-1 overflow-auto">
         <div className="space-y-6 p-6">
@@ -1549,7 +1555,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
         <DeploymentHeader
           project={project}
           deployment={deployment}
-          isLive={isLive}
+          // "Live" is a claim about this page: not while it cannot refresh.
+          isLive={isLive && !error}
           primaryUrl={primaryUrl}
           wasDeployed={
             deployment.status === 'completed' || deployment.status === 'paused'
@@ -1558,6 +1565,17 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           buildStats={buildStats}
           actions={overviewProps.actions}
         />
+
+        {error && (
+          <ReadFailure
+            resource="Latest deployment status"
+            error={error}
+            cached
+            onRetry={() => void refetch()}
+            retrying={isFetching}
+            routeLevel
+          />
+        )}
 
         <DeployedImage deployment={deployment} />
 
@@ -1733,7 +1751,11 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
 
         {/* Deployment Pipeline — failed stages expose a "Debug with AI" sidebar
           (ADR-023), gated by the user's project access */}
-        <DeploymentStages project={project} deployment={deployment} />
+        <DeploymentStages
+          project={project}
+          deployment={deployment}
+          refreshFailureShown={!!error}
+        />
 
         {/* Captured logs from previous containers (survive teardown) */}
         <DeploymentContainerLogs

@@ -22,6 +22,8 @@ import {
 } from '@/components/ui/dialog'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ReadFailure } from '@/components/ui/read-failure'
+import { useRefusedRead } from '@/hooks/useRefusedRead'
 import { useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -48,6 +50,8 @@ import { useDeploymentJobLogs } from './useDeploymentJobLogs'
 interface DeploymentStagesProps {
   project: ProjectResponse
   deployment: DeploymentResponse
+  /** The page already says that it could not refresh: once is enough. */
+  refreshFailureShown?: boolean
 }
 
 interface LogViewerProps {
@@ -307,6 +311,7 @@ function ConfigModal({ isOpen, onClose, stage }: ConfigModalProps) {
 export function DeploymentStages({
   project,
   deployment,
+  refreshFailureShown = false,
 }: DeploymentStagesProps) {
   const stagesQuery = useQuery({
     ...getDeploymentJobsOptions({
@@ -328,6 +333,8 @@ export function DeploymentStages({
       return hasActiveJobs ? 2500 : false
     },
   })
+
+  const refused = useRefusedRead(stagesQuery)
 
   // Track user's manual toggle overrides (true = force expanded, false = force collapsed)
   const [manualOverrides, setManualOverrides] = useState<Map<number, boolean>>(
@@ -410,7 +417,8 @@ export function DeploymentStages({
     return <Skeleton className="w-full h-48" />
   }
 
-  if (stagesQuery.isError) {
+  // A failed refresh keeps the stages, and the log pane open in one of them.
+  if (stagesQuery.isError && (!stagesQuery.data || refused)) {
     return (
       <div className="p-4">
         Error loading deployment stages: {stagesQuery.error.message}
@@ -473,6 +481,16 @@ export function DeploymentStages({
 
   return (
     <div className="space-y-4">
+      {stagesQuery.isError && !refreshFailureShown && (
+        <ReadFailure
+          resource="Latest stages"
+          error={stagesQuery.error}
+          cached
+          onRetry={() => void stagesQuery.refetch()}
+          retrying={stagesQuery.isFetching}
+          routeLevel
+        />
+      )}
       {/* Stages */}
       <div className="space-y-2">
         {stagesQuery.data?.jobs.map((stage) => (
