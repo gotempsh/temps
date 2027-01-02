@@ -7,7 +7,7 @@
 //! provider signs (DKIM) with keys of its own, so an email it sends passes
 //! only once its records are published.
 
-use sea_orm::{QuerySelect, TransactionTrait};
+use sea_orm::{ConnectionTrait, JoinType, QuerySelect, RelationTrait, TransactionTrait};
 use temps_entities::{email_domain_fallbacks, email_providers};
 
 use super::*;
@@ -49,17 +49,43 @@ impl DomainService {
         &self,
         domain_id: i32,
     ) -> Result<Vec<(email_domain_fallbacks::Model, email_providers::Model)>, EmailError> {
-        let rows = email_domain_fallbacks::Entity::find()
-            .filter(email_domain_fallbacks::Column::DomainId.eq(domain_id))
-            .order_by_asc(email_domain_fallbacks::Column::Position)
-            .order_by_asc(email_domain_fallbacks::Column::CreatedAt)
-            .find_also_related(email_providers::Entity)
+        stored_fallbacks(self.db.as_ref(), domain_id).await
+    }
+
+    /// The domains email can be sent from now: verified at a provider that is
+    /// active, their own or a fallback. Lowercase and sorted.
+    pub async fn sendable_domains(&self) -> Result<Vec<String>, EmailError> {
+        let own: Vec<String> = email_domains::Entity::find()
+            .select_only()
+            .column(email_domains::Column::Domain)
+            .inner_join(email_providers::Entity)
+            .filter(email_domains::Column::Status.eq("verified"))
+            .filter(email_providers::Column::IsActive.eq(true))
+            .into_tuple()
             .all(self.db.as_ref())
             .await?;
-        Ok(rows
+        let through_fallbacks: Vec<String> = email_domain_fallbacks::Entity::find()
+            .select_only()
+            .column(email_domains::Column::Domain)
+            .join(
+                JoinType::InnerJoin,
+                email_domain_fallbacks::Relation::EmailDomain.def(),
+            )
+            .join(
+                JoinType::InnerJoin,
+                email_domain_fallbacks::Relation::EmailProvider.def(),
+            )
+            .filter(email_domain_fallbacks::Column::Status.eq("verified"))
+            .filter(email_providers::Column::IsActive.eq(true))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
+        let names: std::collections::BTreeSet<String> = own
             .into_iter()
-            .filter_map(|(fallback, provider)| Some((fallback, provider?)))
-            .collect())
+            .chain(through_fallbacks)
+            .map(|domain| domain.to_ascii_lowercase())
+            .collect();
+        Ok(names.into_iter().collect())
     }
 
     /// The fallback providers of a domain with their DNS records, as last read
@@ -69,9 +95,20 @@ impl DomainService {
         domain_id: i32,
     ) -> Result<Vec<FallbackProvider>, EmailError> {
         let domain = self.get(domain_id).await?;
-        let mut before = self.build_dns_records(&domain);
+        self.described(self.db.as_ref(), &domain).await
+    }
+
+    /// The fallback providers of `domain` as `db` sees them. A change reads
+    /// its result in its own transaction: once committed, nothing that fails
+    /// can make it look as if it had not happened.
+    async fn described<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        domain: &email_domains::Model,
+    ) -> Result<Vec<FallbackProvider>, EmailError> {
+        let mut before = self.build_dns_records(domain);
         let mut listed = Vec::new();
-        for (fallback, provider) in self.fallbacks(domain_id).await? {
+        for (fallback, provider) in stored_fallbacks(db, domain.id).await? {
             let records: Vec<DnsRecord> = serde_json::from_value(fallback.dns_records.clone())?;
             listed.push(FallbackProvider {
                 dns_records: beside(&before, &records),
@@ -145,23 +182,26 @@ impl DomainService {
             created = Some(identity.provider_identity_id);
         }
 
-        if let Err(error) = self.store_fallback(&domain, row).await {
-            if let Some(identity_id) = created {
-                self.release_fallback_identity(
-                    instance.as_ref(),
-                    &domain,
-                    provider_id,
-                    &identity_id,
-                )
-                .await;
+        let added = match self.store_fallback(&provider, domain_id, row).await {
+            Ok(added) => added,
+            Err(error) => {
+                if let Some(identity_id) = created {
+                    self.release_fallback_identity(
+                        instance.as_ref(),
+                        &domain,
+                        provider_id,
+                        &identity_id,
+                    )
+                    .await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         info!(
             domain_id,
             provider_id, "Added a fallback provider to an email domain"
         );
-        self.fallback(domain_id, provider_id).await
+        Ok(added)
     }
 
     /// Check the domain at a fallback provider. It sends once verified.
@@ -202,7 +242,10 @@ impl DomainService {
             details.dkim_records,
             details.mx_record,
         )?);
-        match row.update(self.db.as_ref()).await {
+        let transaction = self.db.begin().await?;
+        hold_provider(&transaction, &provider).await?;
+        let domain = lock_domain(&transaction, domain_id).await?;
+        match row.update(&transaction).await {
             Ok(_) => {}
             Err(sea_orm::DbErr::RecordNotUpdated) => {
                 return Err(EmailError::FallbackNotFound {
@@ -212,7 +255,11 @@ impl DomainService {
             }
             Err(error) => return Err(error.into()),
         }
-        self.fallback(domain_id, provider_id).await
+        let verified = self
+            .described_one(&transaction, &domain, provider_id)
+            .await?;
+        transaction.commit().await?;
+        Ok(verified)
     }
 
     /// Stop using a fallback provider. `delete_from_provider` also removes the
@@ -257,7 +304,7 @@ impl DomainService {
         provider_ids: &[i32],
     ) -> Result<Vec<FallbackProvider>, EmailError> {
         let transaction = self.db.begin().await?;
-        lock_domain(&transaction, domain_id).await?;
+        let domain = lock_domain(&transaction, domain_id).await?;
         let mut current: Vec<i32> = email_domain_fallbacks::Entity::find()
             .select_only()
             .column(email_domain_fallbacks::Column::ProviderId)
@@ -284,8 +331,9 @@ impl DomainService {
             .update(&transaction)
             .await?;
         }
+        let ordered = self.described(&transaction, &domain).await?;
         transaction.commit().await?;
-        self.list_fallbacks(domain_id).await
+        Ok(ordered)
     }
 
     async fn fallback(
@@ -293,17 +341,28 @@ impl DomainService {
         domain_id: i32,
         provider_id: i32,
     ) -> Result<FallbackProvider, EmailError> {
-        self.list_fallbacks(domain_id)
+        let domain = self.get(domain_id).await?;
+        self.described_one(self.db.as_ref(), &domain, provider_id)
+            .await
+    }
+
+    async fn described_one<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        domain: &email_domains::Model,
+        provider_id: i32,
+    ) -> Result<FallbackProvider, EmailError> {
+        self.described(db, domain)
             .await?
             .into_iter()
             .find(|found| found.fallback.provider_id == provider_id)
             .ok_or(EmailError::FallbackNotFound {
-                domain_id,
+                domain_id: domain.id,
                 provider_id,
             })
     }
 
-    async fn refuse_fallback<C: sea_orm::ConnectionTrait>(
+    async fn refuse_fallback<C: ConnectionTrait>(
         &self,
         db: &C,
         domain: &email_domains::Model,
@@ -333,19 +392,23 @@ impl DomainService {
 
     async fn store_fallback(
         &self,
-        domain: &email_domains::Model,
+        provider: &email_providers::Model,
+        domain_id: i32,
         mut row: email_domain_fallbacks::ActiveModel,
-    ) -> Result<(), EmailError> {
-        let provider_id = *row.provider_id.as_ref();
+    ) -> Result<FallbackProvider, EmailError> {
         let transaction = self.db.begin().await?;
-        lock_domain(&transaction, domain.id).await?;
+        hold_provider(&transaction, provider).await?;
+        let domain = lock_domain(&transaction, domain_id).await?;
         let position = self
-            .refuse_fallback(&transaction, domain, provider_id)
+            .refuse_fallback(&transaction, &domain, provider.id)
             .await?;
         row.position = Set(position);
         row.insert(&transaction).await?;
+        let stored = self
+            .described_one(&transaction, &domain, provider.id)
+            .await?;
         transaction.commit().await?;
-        Ok(())
+        Ok(stored)
     }
 
     /// Remove an identity registered for a fallback that was not stored. Kept
@@ -388,14 +451,56 @@ impl DomainService {
     }
 }
 
+/// The fallback providers of a domain, in the order they are tried.
+async fn stored_fallbacks<C: ConnectionTrait>(
+    db: &C,
+    domain_id: i32,
+) -> Result<Vec<(email_domain_fallbacks::Model, email_providers::Model)>, EmailError> {
+    let rows = email_domain_fallbacks::Entity::find()
+        .filter(email_domain_fallbacks::Column::DomainId.eq(domain_id))
+        .order_by_asc(email_domain_fallbacks::Column::Position)
+        .order_by_asc(email_domain_fallbacks::Column::CreatedAt)
+        .find_also_related(email_providers::Entity)
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(fallback, provider)| Some((fallback, provider?)))
+        .collect())
+}
+
 /// Lock the domain, so that its fallbacks are counted and ordered by one
 /// request at a time.
-async fn lock_domain(db: &sea_orm::DatabaseTransaction, domain_id: i32) -> Result<(), EmailError> {
+async fn lock_domain(
+    db: &sea_orm::DatabaseTransaction,
+    domain_id: i32,
+) -> Result<email_domains::Model, EmailError> {
     email_domains::Entity::find_by_id(domain_id)
         .lock_exclusive()
         .one(db)
         .await?
-        .ok_or(EmailError::DomainNotFound(domain_id))?;
+        .ok_or(EmailError::DomainNotFound(domain_id))
+}
+
+/// Keep `provider` from changing while what it said about a domain is stored,
+/// and refuse to store it when it changed since it was asked: the answer is
+/// that of another account. Taken before the domain's lock, as an update of
+/// the provider does.
+async fn hold_provider(
+    db: &sea_orm::DatabaseTransaction,
+    provider: &email_providers::Model,
+) -> Result<(), EmailError> {
+    let now = email_providers::Entity::find_by_id(provider.id)
+        .lock_shared()
+        .one(db)
+        .await?
+        .ok_or(EmailError::ProviderNotFound(provider.id))?;
+    if now.credentials != provider.credentials || now.region != provider.region {
+        return Err(EmailError::Validation(format!(
+            "Email provider '{}' was changed while it was asked about the domain. Try again",
+            provider.name
+        )));
+    }
     Ok(())
 }
 

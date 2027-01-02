@@ -752,17 +752,6 @@ impl DomainService {
         Ok(domains)
     }
 
-    /// List verified domains
-    pub async fn list_verified(&self) -> Result<Vec<email_domains::Model>, EmailError> {
-        let domains = email_domains::Entity::find()
-            .filter(email_domains::Column::Status.eq("verified"))
-            .order_by_desc(email_domains::Column::CreatedAt)
-            .all(self.db.as_ref())
-            .await?;
-
-        Ok(domains)
-    }
-
     /// Verify a domain's DNS configuration and return the domain with DNS records
     ///
     /// `authority` says who asks: a domain on a provider that cannot check who
@@ -1241,7 +1230,7 @@ mod tests {
     }
 
     // Helper to setup test environment with real database
-    async fn setup_test_env() -> Option<(TestDatabase, DomainService, ProviderService)> {
+    pub(super) async fn setup_test_env() -> Option<(TestDatabase, DomainService, ProviderService)> {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error) => {
@@ -1259,7 +1248,7 @@ mod tests {
     }
 
     // Helper to create a test provider
-    async fn create_test_provider(service: &ProviderService) -> email_providers::Model {
+    pub(super) async fn create_test_provider(service: &ProviderService) -> email_providers::Model {
         let request = CreateProviderRequest {
             name: format!("Test Provider {}", uuid::Uuid::new_v4()),
             provider_type: EmailProviderType::Ses,
@@ -1275,7 +1264,7 @@ mod tests {
 
     // Helper to create a test domain directly in the database (bypasses the
     // provider's create_identity, which needs real credentials).
-    async fn create_test_domain(
+    pub(super) async fn create_test_domain(
         db: &Arc<sea_orm::DatabaseConnection>,
         provider_id: i32,
         domain_name: &str,
@@ -1946,19 +1935,6 @@ mod tests {
         };
 
         let result = domain_service.list().await;
-
-        assert!(result.is_ok());
-        let domains = result.unwrap();
-        assert!(domains.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_list_verified_domains_empty() {
-        let Some((_db, domain_service, _provider_service)) = setup_test_env().await else {
-            return;
-        };
-
-        let result = domain_service.list_verified().await;
 
         assert!(result.is_ok());
         let domains = result.unwrap();

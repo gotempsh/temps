@@ -25,7 +25,8 @@ pub const EMAIL_SETUP_PATH: &str = "/email";
 /// Whether subscriber mail can go out from a sender, and why not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailReadiness {
-    /// Verified domains whose provider is active: the senders that work.
+    /// Domains verified at an active provider, their own or a fallback: the
+    /// senders that work.
     pub verified_domains: Vec<String>,
     /// `None` when mail can be sent from the sender asked about.
     pub problem: Option<MailProblem>,
@@ -63,10 +64,17 @@ pub enum Sent {
 
 /// The outcome of a send from the status the email stack recorded for it.
 /// A captured email that was not suppressed was not sent (no verified domain,
-/// no active provider, a provider error), so it is an error to retry.
-pub fn outcome_of(status: &str, error_message: Option<&str>) -> Result<Sent, String> {
+/// no active provider, a refusal), so it is an error to retry, unless a
+/// provider answered so that it may have been sent: the retry is a new email,
+/// which another provider could then send a second time.
+pub fn outcome_of(
+    status: &str,
+    may_have_been_sent: bool,
+    error_message: Option<&str>,
+) -> Result<Sent, String> {
     match status {
         "sent" | "delivery_unknown" => Ok(Sent::Delivered),
+        "captured" if may_have_been_sent => Ok(Sent::Delivered),
         "captured"
             if error_message
                 .is_some_and(|message| message.starts_with(SUPPRESSED_RECIPIENTS_ERROR)) =>
@@ -173,26 +181,9 @@ impl SubscriberMailer for TempsEmailMailer {
         let setup = |e: temps_email::EmailError| SubscriptionError::EmailSetup {
             reason: e.to_string(),
         };
-        let active: Vec<i32> = self
-            .providers
-            .list_active()
-            .await
-            .map_err(setup)?
-            .into_iter()
-            .map(|provider| provider.id)
-            .collect();
-        let mut verified: Vec<String> = self
-            .domains
-            .list_verified()
-            .await
-            .map_err(setup)?
-            .into_iter()
-            .filter(|domain| active.contains(&domain.provider_id))
-            .map(|domain| domain.domain.to_ascii_lowercase())
-            .collect();
-        verified.sort();
-        verified.dedup();
-        Ok(judge_sender(!active.is_empty(), verified, sender))
+        let active = self.providers.list_active().await.map_err(setup)?;
+        let sendable = self.domains.sendable_domains().await.map_err(setup)?;
+        Ok(judge_sender(!active.is_empty(), sendable, sender))
     }
 
     async fn sender_granted(
@@ -260,7 +251,7 @@ impl SubscriberMailer for TempsEmailMailer {
             })
             .await
             .map_err(|e| failed(e.to_string()))?;
-        let error_message = if response.status == "captured" {
+        let error_message = if response.status == "captured" && !response.may_have_been_sent {
             self.email
                 .get(response.id)
                 .await
@@ -269,7 +260,12 @@ impl SubscriberMailer for TempsEmailMailer {
         } else {
             None
         };
-        outcome_of(&response.status, error_message.as_deref()).map_err(failed)
+        outcome_of(
+            &response.status,
+            response.may_have_been_sent,
+            error_message.as_deref(),
+        )
+        .map_err(failed)
     }
 }
 
@@ -279,22 +275,35 @@ mod tests {
 
     #[test]
     fn only_a_sent_or_suppressed_email_counts_as_done() {
-        assert_eq!(outcome_of("sent", None), Ok(Sent::Delivered));
-        assert_eq!(outcome_of("delivery_unknown", None), Ok(Sent::Delivered));
+        assert_eq!(outcome_of("sent", false, None), Ok(Sent::Delivered));
+        assert_eq!(
+            outcome_of("delivery_unknown", false, None),
+            Ok(Sent::Delivered)
+        );
         assert_eq!(
             outcome_of(
                 "captured",
+                false,
                 Some(&format!(
                     "{SUPPRESSED_RECIPIENTS_ERROR} (previous hard bounce)"
                 ))
             ),
             Ok(Sent::Suppressed)
         );
-        let unsent = outcome_of("captured", Some("Domain example.test is not verified"))
-            .expect_err("a capture is not a delivery");
+        let unsent = outcome_of(
+            "captured",
+            false,
+            Some("Domain example.test is not verified"),
+        )
+        .expect_err("a capture is not a delivery");
         assert!(unsent.contains("not verified"), "{unsent}");
-        assert!(outcome_of("captured", None).is_err());
-        assert!(outcome_of("failed", None).is_err());
+        assert!(outcome_of("captured", false, None).is_err());
+        // Its answer leaves open that it is on its way, so no second one.
+        assert_eq!(
+            outcome_of("captured", true, Some("Send failed: HTTP 503")),
+            Ok(Sent::Delivered)
+        );
+        assert!(outcome_of("failed", false, None).is_err());
     }
 
     #[test]

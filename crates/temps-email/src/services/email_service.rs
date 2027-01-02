@@ -7,7 +7,7 @@ use chrono::{SubsecRound, Utc};
 use sea_orm::{
     sea_query::{Expr, LockType},
     ActiveModelTrait,
-    ActiveValue::Set,
+    ActiveValue::{self, Set},
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult, IdenStatic, Iterable,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
@@ -94,6 +94,24 @@ pub struct SendEmailResponse {
     pub id: Uuid,
     pub status: String,
     pub provider_message_id: Option<String>,
+    /// A provider accepted the email, or answered so that it may have: an
+    /// email can be `captured` and still be on its way. Sending it again as a
+    /// new email could deliver it twice.
+    pub may_have_been_sent: bool,
+}
+
+impl SendEmailResponse {
+    /// The state `email` is in.
+    fn of(email: emails::Model) -> Self {
+        let may_have_been_sent = matches!(email.status.as_str(), "sent" | "delivery_unknown")
+            || failover::may_have_been_sent(email.delivery_attempts.as_ref());
+        Self {
+            id: email.id,
+            status: email.status,
+            provider_message_id: email.provider_message_id,
+            may_have_been_sent,
+        }
+    }
 }
 
 /// Query options for listing emails
@@ -932,12 +950,19 @@ impl EmailService {
                 .capture_project_email(email_id, lease, active_model)
                 .await;
         }
+        let may_have_been_sent = match &active_model.delivery_attempts {
+            Set(attempts) | ActiveValue::Unchanged(attempts) => {
+                failover::may_have_been_sent(attempts.as_ref())
+            }
+            ActiveValue::NotSet => false,
+        };
         self.save_capture(email_id, active_model, resend_claim)
             .await?;
         Ok(SendEmailResponse {
             id: email_id,
             status: "captured".to_string(),
             provider_message_id: None,
+            may_have_been_sent,
         })
     }
 
@@ -978,20 +1003,12 @@ impl EmailService {
                 status = %current.status,
                 "Capture discarded; a newer delivery attempt owns the email"
             );
-            return Ok(SendEmailResponse {
-                id: current.id,
-                status: current.status,
-                provider_message_id: current.provider_message_id,
-            });
+            return Ok(SendEmailResponse::of(current));
         }
 
-        active_model.update(&transaction).await?;
+        let captured = active_model.update(&transaction).await?;
         transaction.commit().await?;
-        Ok(SendEmailResponse {
-            id: email_id,
-            status: "captured".to_string(),
-            provider_message_id: None,
-        })
+        Ok(SendEmailResponse::of(captured))
     }
 
     /// Send an email, record it, and settle what is kept of its files.
@@ -1452,7 +1469,7 @@ impl EmailService {
             (None, None) => Hold::Nobody,
         };
         let Answered { outcome, record } = match self
-            .deliver(&email_model, &domain, &provider_request, &mut hold)
+            .deliver(&email_model, &domain, &provider_request, &mut hold, history)
             .await?
         {
             Delivery::Answered(answered) => answered,
@@ -1552,6 +1569,7 @@ impl EmailService {
                     id: email_id,
                     status: "sent".to_string(),
                     provider_message_id: Some(response.message_id),
+                    may_have_been_sent: true,
                 })
             }
             ProviderDeliveryOutcome::Rejected(e) => {
@@ -1561,6 +1579,7 @@ impl EmailService {
                     e
                 );
 
+                let may_have_been_sent = failover::may_have_been_sent(record.attempts.as_ref());
                 let mut active_model: emails::ActiveModel = email_model.into();
                 active_model.status = Set("captured".to_string());
                 active_model.error_message = Set(Some(format!("Send failed: {}", e)));
@@ -1580,6 +1599,7 @@ impl EmailService {
                     id: email_id,
                     status: "captured".to_string(),
                     provider_message_id: None,
+                    may_have_been_sent,
                 })
             }
             ProviderDeliveryOutcome::Unknown(reason) => {
@@ -1607,6 +1627,7 @@ impl EmailService {
                     id: email_id,
                     status: "delivery_unknown".to_string(),
                     provider_message_id: None,
+                    may_have_been_sent: true,
                 })
             }
         };
@@ -1621,11 +1642,7 @@ impl EmailService {
             "Resend result discarded; the email is no longer owned by this attempt"
         );
         let current = self.get(email_id).await?;
-        Ok(SendEmailResponse {
-            id: current.id,
-            status: current.status,
-            provider_message_id: current.provider_message_id,
-        })
+        Ok(SendEmailResponse::of(current))
     }
 
     /// Save the result of a provider call that has already happened. This
@@ -1691,11 +1708,7 @@ impl EmailService {
         };
         if !may_send {
             transaction.commit().await?;
-            return Ok(DeliveryClaim::Return(SendEmailResponse {
-                id: current.id,
-                status: current.status,
-                provider_message_id: current.provider_message_id,
-            }));
+            return Ok(DeliveryClaim::Return(SendEmailResponse::of(current)));
         }
 
         // Refresh the token at the last possible moment before provider I/O.
@@ -1787,30 +1800,20 @@ impl EmailService {
 
         if claim.lease_expires_at != attempt_token || current.status != "sending" {
             transaction.commit().await?;
-            return Ok(SendEmailResponse {
-                id: current.id,
-                status: current.status,
-                provider_message_id: current.provider_message_id,
-            });
+            return Ok(SendEmailResponse::of(current));
         }
 
-        let response = match provider_outcome {
+        let recorded = match provider_outcome {
             ProviderDeliveryOutcome::Accepted(provider_response) => {
                 let mut active: emails::ActiveModel = current.into();
                 active.status = Set("sent".to_string());
                 // A retried or resent email may carry the error of its
                 // earlier capture.
                 active.error_message = Set(None);
-                active.provider_message_id = Set(Some(provider_response.message_id.clone()));
+                active.provider_message_id = Set(Some(provider_response.message_id));
                 active.sent_at = Set(Some(Utc::now()));
                 record.apply(&mut active);
-                active.update(&transaction).await?;
-
-                SendEmailResponse {
-                    id: email_id,
-                    status: "sent".to_string(),
-                    provider_message_id: Some(provider_response.message_id),
-                }
+                active.update(&transaction).await?
             }
             ProviderDeliveryOutcome::Rejected(error) => {
                 info!(
@@ -1823,13 +1826,7 @@ impl EmailService {
                 active.error_message = Set(Some(format!("Send failed: {error}")));
                 active.sent_at = Set(Some(Utc::now()));
                 record.apply(&mut active);
-                active.update(&transaction).await?;
-
-                SendEmailResponse {
-                    id: email_id,
-                    status: "captured".to_string(),
-                    provider_message_id: None,
-                }
+                active.update(&transaction).await?
             }
             ProviderDeliveryOutcome::Unknown(reason) => {
                 warn!(
@@ -1844,18 +1841,12 @@ impl EmailService {
                 active.error_message = Set(Some(message));
                 active.sent_at = Set(Some(Utc::now()));
                 record.apply(&mut active);
-                active.update(&transaction).await?;
-
-                SendEmailResponse {
-                    id: email_id,
-                    status: "delivery_unknown".to_string(),
-                    provider_message_id: None,
-                }
+                active.update(&transaction).await?
             }
         };
 
         transaction.commit().await?;
-        Ok(response)
+        Ok(SendEmailResponse::of(recorded))
     }
 
     async fn idempotency_decision(
@@ -1890,11 +1881,7 @@ impl EmailService {
         let now = Utc::now();
         let stale_sending_attempt = email.status == "sending" && claim.lease_expires_at <= now;
         if !email_delivery_is_retryable(&email) && !stale_sending_attempt {
-            return Ok(IdempotencyDecision::Return(SendEmailResponse {
-                id: email.id,
-                status: email.status,
-                provider_message_id: email.provider_message_id,
-            }));
+            return Ok(IdempotencyDecision::Return(SendEmailResponse::of(email)));
         }
 
         let new_lease = fence_token(now + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS));
@@ -1932,11 +1919,7 @@ impl EmailService {
             })
         } else {
             transaction.commit().await?;
-            Ok(IdempotencyDecision::Return(SendEmailResponse {
-                id: email.id,
-                status: email.status,
-                provider_message_id: email.provider_message_id,
-            }))
+            Ok(IdempotencyDecision::Return(SendEmailResponse::of(email)))
         }
     }
 
@@ -2801,6 +2784,7 @@ mod tests {
             id: Uuid::new_v4(),
             status: "sent".to_string(),
             provider_message_id: Some("msg-123".to_string()),
+            may_have_been_sent: true,
         };
 
         assert_eq!(response.status, "sent");

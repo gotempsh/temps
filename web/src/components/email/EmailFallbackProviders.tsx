@@ -3,7 +3,6 @@
 
 import {
   addFallbackProvider,
-  listFallbackProviders,
   orderFallbackProviders,
   removeFallbackProvider,
   verifyFallbackProvider,
@@ -34,7 +33,7 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Button, Callout, Status, type StatusTone } from '@temps-sdk/ds'
 import { ArrowDown, ArrowUp, Plus } from 'lucide-react'
 import { useState } from 'react'
@@ -42,6 +41,10 @@ import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { DnsRecordsTable } from './EmailDomainsManagement'
 import { problemMessage } from './sharedUtils'
+import {
+  fallbackProvidersKey,
+  useFallbackProviders,
+} from './useFallbackProviders'
 
 /** The most the server accepts for one domain. */
 const MAX_FALLBACK_PROVIDERS = 3
@@ -307,7 +310,7 @@ export function EmailFallbackProviders({
   providers: EmailProviderResponse[]
 }) {
   const queryClient = useQueryClient()
-  const queryKey = ['email-domain-fallbacks', domainId]
+  const queryKey = fallbackProvidersKey(domainId)
   const [toRemove, setToRemove] = useState<FallbackProviderResponse | null>(
     null
   )
@@ -316,18 +319,7 @@ export function EmailFallbackProviders({
     isPending,
     error,
     refetch,
-  } = useQuery({
-    queryKey,
-    queryFn: async () => {
-      const response = await listFallbackProviders({ path: { id: domainId } })
-      if (response.error) {
-        throw new Error(
-          problemMessage(response.error, 'Failed to fetch fallback providers')
-        )
-      }
-      return response.data ?? []
-    },
-  })
+  } = useFallbackProviders(domainId)
   const refresh = () => queryClient.invalidateQueries({ queryKey })
 
   const add = useMutation({
@@ -375,7 +367,12 @@ export function EmailFallbackProviders({
       }
       return response.data
     },
-    onSuccess: (ordered) => queryClient.setQueryData(queryKey, ordered),
+    onSuccess: (ordered) => {
+      queryClient.setQueryData(queryKey, ordered)
+      // Asking again drops a list asked for before the change, which would
+      // arrive after it with the order it had.
+      void refresh()
+    },
     onError: (failure: Error) => {
       toast.error('Could not change the order', {
         description: failure.message,

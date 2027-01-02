@@ -11,7 +11,6 @@
 //! recorded before it starts wherever another process could take the email
 //! over, so a restart cannot forget one.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -65,13 +64,33 @@ pub struct DeliveryAttempt {
 
 /// The attempts recorded with `email`, oldest first.
 pub(crate) fn recorded_attempts(email: &emails::Model) -> Vec<DeliveryAttempt> {
-    let Some(stored) = &email.delivery_attempts else {
+    read_attempts(email.delivery_attempts.as_ref())
+}
+
+fn read_attempts(stored: Option<&serde_json::Value>) -> Vec<DeliveryAttempt> {
+    let Some(stored) = stored else {
         return Vec::new();
     };
     serde_json::from_value(stored.clone()).unwrap_or_else(|error| {
-        warn!(email_id = %email.id, %error, "Unreadable delivery attempts of an email");
+        warn!(%error, "Unreadable delivery attempts of an email");
         Vec::new()
     })
+}
+
+/// Whether one of the `stored` attempts at an email may have sent it without
+/// Temps knowing.
+pub(super) fn may_have_been_sent(stored: Option<&serde_json::Value>) -> bool {
+    maybe_sent_by(&read_attempts(stored)).is_some()
+}
+
+/// The last provider of `attempts` that may have sent the email.
+fn maybe_sent_by(attempts: &[DeliveryAttempt]) -> Option<i32> {
+    use DeliveryAttemptOutcome::{Started, Unclear};
+    attempts
+        .iter()
+        .rev()
+        .find(|attempt| matches!(attempt.outcome, Started | Unclear))
+        .map(|attempt| attempt.provider_id)
 }
 
 /// The attempts of an email: those of earlier sends and the ones made now.
@@ -79,6 +98,8 @@ struct Attempts {
     all: Vec<DeliveryAttempt>,
     /// How many of them, the last ones, were made now.
     now: usize,
+    /// The fallback providers could not be read, so there may be more to ask.
+    fallbacks_unread: bool,
 }
 
 impl Attempts {
@@ -86,18 +107,13 @@ impl Attempts {
         Self {
             all: recorded_attempts(email),
             now: 0,
+            fallbacks_unread: false,
         }
     }
 
     /// The provider that may have sent the email already, if one may.
     fn may_have_sent(&self) -> Option<i32> {
-        use DeliveryAttemptOutcome::{Started, Unclear};
-        let unclear = |attempt: &&DeliveryAttempt| matches!(attempt.outcome, Started | Unclear);
-        self.all
-            .iter()
-            .rev()
-            .find(unclear)
-            .map(|attempt| attempt.provider_id)
+        maybe_sent_by(&self.all)
     }
 
     /// The route of a provider that may have sent the email already and that the
@@ -169,6 +185,9 @@ impl Attempts {
                 let error = attempt.error.as_deref().unwrap_or("no reason given");
                 format!("{}: {error}", attempt.provider_name)
             })
+            .chain(self.fallbacks_unread.then(|| {
+                "Fallback providers: not asked, because Temps could not read them".to_string()
+            }))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -197,6 +216,36 @@ fn surely_not_sent(error: &EmailError) -> bool {
         _ => false,
     }
 }
+
+/// `error` without the words of the provider, for an email whose history keeps
+/// no recipient: an answer can name the address it refuses.
+fn without_its_words(error: &EmailError, provider_type: &str) -> EmailError {
+    let may_have_accepted = !surely_not_sent(error);
+    let retryable = matches!(
+        error,
+        EmailError::SendFailed {
+            retryable: true,
+            ..
+        }
+    );
+    let message = if may_have_accepted {
+        UNCLEAR_WITHHELD
+    } else if retryable {
+        "it refused the email for now, for example because too many were sent. What it answered \
+         is not kept, because it can name the recipient"
+    } else {
+        "it refused the email. What it answered is not kept, because it can name the recipient"
+    };
+    EmailError::SendFailed {
+        provider: provider_type.to_string(),
+        retryable,
+        may_have_accepted,
+        message: message.to_string(),
+    }
+}
+
+const UNCLEAR_WITHHELD: &str = "the provider may have sent the email. What it answered is not \
+                                kept, because it can name the recipient";
 
 /// One provider of a domain, and how to send through it or why not.
 struct Route {
@@ -255,45 +304,52 @@ impl DeliveryRecord {
 
 impl EmailService {
     /// Hand `request` to the providers of `domain` until one accepts it or may
-    /// have.
+    /// have. Each fallback is read right before it is asked, so one that was
+    /// removed, switched off or given other credentials meanwhile is not used
+    /// as it was.
     pub(super) async fn deliver(
         &self,
         email: &emails::Model,
         domain: &email_domains::Model,
         request: &ProviderSendRequest,
         hold: &mut Hold<'_>,
+        history: History,
     ) -> Result<Delivery, EmailError> {
         let began = Instant::now();
         let mut attempts = Attempts::of(email);
         // One that may have sent it is the only one that may send it again.
         let bound_to = attempts.may_have_sent();
-        let mut routes = VecDeque::new();
-        let mut fallbacks_left = bound_to.is_none();
-        if let Some(provider_id) = bound_to.filter(|id| *id != domain.provider_id) {
-            let fallbacks = self.fallback_routes(domain).await?;
-            let bound = fallbacks
-                .into_iter()
-                .find(|route| route.provider_id == provider_id);
-            routes.push_back(bound.unwrap_or_else(|| attempts.gone(provider_id)));
-        } else {
-            routes.push_back(self.primary_route(domain).await);
-        }
+        let mut first = Some(match bound_to.filter(|id| *id != domain.provider_id) {
+            Some(provider_id) => self
+                .next_fallback(domain, |id| id == provider_id)
+                .await?
+                .unwrap_or_else(|| attempts.gone(provider_id)),
+            None => self.primary_route(domain).await,
+        });
+        let mut had_a_turn = Vec::new();
 
         let mut refusal: Option<(EmailError, i32)> = None;
         let mut calls = 0;
         loop {
-            let Some(route) = routes.pop_front() else {
-                if !std::mem::take(&mut fallbacks_left) {
-                    break;
-                }
-                match self.fallback_routes(domain).await {
-                    Ok(fallbacks) => routes.extend(fallbacks),
+            let route = match first.take() {
+                Some(route) => route,
+                None if bound_to.is_some() => break,
+                None => match self
+                    .next_fallback(domain, |id| !had_a_turn.contains(&id))
+                    .await
+                {
+                    Ok(Some(route)) => route,
+                    Ok(None) => break,
+                    // Nobody was asked yet, so it fails as if nothing happened.
+                    Err(error) if refusal.is_none() => return Err(error),
                     Err(error) => {
                         error!(email_id = %email.id, domain_id = domain.id, %error, "Failed to read the fallback providers of an email domain");
+                        attempts.fallbacks_unread = true;
+                        break;
                     }
-                }
-                continue;
+                },
             };
+            had_a_turn.push(route.provider_id);
             let provider = match &route.via {
                 Ok(provider) => provider.as_ref(),
                 Err(reason) => {
@@ -328,6 +384,18 @@ impl EmailService {
 
             let (outcome, made) = send_with_retry(provider, request).await;
             calls += made;
+            let outcome = match (history, outcome) {
+                (History::Withheld, ProviderDeliveryOutcome::Rejected(error)) => {
+                    ProviderDeliveryOutcome::Rejected(without_its_words(
+                        &error,
+                        &route.provider_type,
+                    ))
+                }
+                (History::Withheld, ProviderDeliveryOutcome::Unknown(_)) => {
+                    ProviderDeliveryOutcome::Unknown(UNCLEAR_WITHHELD.to_string())
+                }
+                (_, outcome) => outcome,
+            };
             let record = |attempts: &Attempts| -> Result<DeliveryRecord, EmailError> {
                 Ok(DeliveryRecord {
                     provider_id: Some(route.provider_id),
@@ -371,7 +439,7 @@ impl EmailService {
             }
         }
 
-        let several = attempts.made_now().len() > 1;
+        let several = attempts.made_now().len() > 1 || attempts.fallbacks_unread;
         let Some((error, provider_id)) = refusal else {
             let reason = match attempts.made_now() {
                 [only] => only.error.clone(),
@@ -466,21 +534,26 @@ impl EmailService {
         self.route(provider, unverified).await
     }
 
-    async fn fallback_routes(
+    /// The first fallback provider of `domain` that is `wanted`, as it is now.
+    async fn next_fallback(
         &self,
         domain: &email_domains::Model,
-    ) -> Result<Vec<Route>, EmailError> {
-        let mut routes = Vec::new();
-        for (fallback, provider) in self.domain_service.fallbacks(domain.id).await? {
-            let unverified = (fallback.status != "verified").then(|| {
-                format!(
-                    "Domain '{}' not verified at this provider (status: {})",
-                    domain.domain, fallback.status
-                )
-            });
-            routes.push(self.route(provider, unverified).await);
-        }
-        Ok(routes)
+        wanted: impl Fn(i32) -> bool,
+    ) -> Result<Option<Route>, EmailError> {
+        let fallbacks = self.domain_service.fallbacks(domain.id).await?;
+        let Some((fallback, provider)) = fallbacks
+            .into_iter()
+            .find(|(fallback, _)| wanted(fallback.provider_id))
+        else {
+            return Ok(None);
+        };
+        let unverified = (fallback.status != "verified").then(|| {
+            format!(
+                "Domain '{}' not verified at this provider (status: {})",
+                domain.domain, fallback.status
+            )
+        });
+        Ok(Some(self.route(provider, unverified).await))
     }
 
     async fn route(&self, provider: email_providers::Model, unverified: Option<String>) -> Route {

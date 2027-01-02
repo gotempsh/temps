@@ -25,9 +25,14 @@ enum Answer {
     Accept,
     /// Refuse it with this HTTP status.
     Status(u16),
+    /// The same, once [`Ses::let_go`] is called.
+    Held(u16),
     /// Read it and cut the connection.
     HangUp,
 }
+
+/// Names the recipient, as providers do.
+const REFUSAL: &str = r#"{"message":"not today, recipient@example.net"}"#;
 
 /// A stand-in for the SES API that accepts every email once its script ran
 /// out.
@@ -36,6 +41,7 @@ struct Ses {
     endpoint: String,
     emails: Arc<AtomicUsize>,
     script: Arc<Mutex<VecDeque<Answer>>>,
+    held: Arc<tokio::sync::Notify>,
 }
 
 impl Ses {
@@ -45,6 +51,7 @@ impl Ses {
             endpoint: format!("http://{}", listener.local_addr().unwrap()),
             emails: Arc::default(),
             script: Arc::new(Mutex::new(script.into_iter().collect())),
+            held: Arc::default(),
         };
         let server = ses.clone();
         tokio::spawn(async move {
@@ -88,7 +95,11 @@ impl Ses {
         }
         let (status, body) = match answer {
             Answer::Accept => (200, r#"{"MessageId":"ses-1"}"#),
-            Answer::Status(status) => (status, r#"{"message":"not today"}"#),
+            Answer::Status(status) => (status, REFUSAL),
+            Answer::Held(status) => {
+                self.held.notified().await;
+                (status, REFUSAL)
+            }
             Answer::HangUp => return,
         };
         let response = format!(
@@ -102,6 +113,22 @@ impl Ses {
 
     fn emails(&self) -> usize {
         self.emails.load(Ordering::SeqCst)
+    }
+
+    /// Wait until it holds an email back.
+    async fn is_asked(&self) {
+        let asked = async {
+            while self.emails() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), asked)
+            .await
+            .expect("it is never asked");
+    }
+
+    fn let_go(&self) {
+        self.held.notify_one();
     }
 
     fn then(&self, answer: Answer) {
@@ -249,6 +276,7 @@ async fn an_email_the_first_provider_may_have_sent_is_never_sent_by_another() {
     for (answer, status) in [
         (Answer::HangUp, "delivery_unknown"),
         (Answer::Status(500), "captured"),
+        (Answer::Status(503), "captured"),
         (Answer::Status(504), "captured"),
     ] {
         // The provider's client tries again by itself, three times at most.
@@ -369,6 +397,114 @@ async fn a_provider_that_cannot_send_is_skipped() {
         sender.attempts(&email),
         [(0, Skipped), (1, Skipped), (2, Skipped)]
     );
+}
+
+/// A provider can take a while to refuse. What an administrator changes in the
+/// meantime counts for the providers after it.
+#[tokio::test]
+async fn a_fallback_changed_while_another_answers_is_not_used_as_it_was() {
+    for (change, outcome) in [
+        (
+            "DELETE FROM email_domain_fallbacks WHERE provider_id = $",
+            None,
+        ),
+        (
+            "UPDATE email_providers SET is_active = false WHERE id = $",
+            Some(Skipped),
+        ),
+        (
+            "UPDATE email_domain_fallbacks SET status = 'pending' WHERE provider_id = $",
+            Some(Skipped),
+        ),
+    ] {
+        let scripts: [&[Answer]; 3] = [&[Answer::Status(400)], &[Answer::Held(400)], &[]];
+        let Some(sender) = Sender::new(&scripts).await else {
+            return;
+        };
+        let change = change.replace('$', &sender.providers[2].1.to_string());
+        let (email, ()) = tokio::join!(sender.send(), async {
+            sender.providers[1].0.is_asked().await;
+            sender.run(&change).await;
+            sender.providers[1].0.let_go();
+        });
+        assert_eq!(email.status, "captured", "{change}");
+        assert_eq!(sender.handed(), [1, 1, 0], "{change}");
+        let mut attempts = vec![(0, Refused), (1, Refused)];
+        attempts.extend(outcome.map(|outcome| (2, outcome)));
+        assert_eq!(sender.attempts(&email), attempts, "{change}");
+    }
+}
+
+#[tokio::test]
+async fn fallbacks_that_cannot_be_read_are_reported() {
+    let Some(sender) = Sender::new(&[&[Answer::Status(400)], &[]]).await else {
+        return;
+    };
+    sender
+        .run("ALTER TABLE email_domain_fallbacks RENAME TO unreadable")
+        .await;
+    let email = sender.send().await;
+    assert_eq!(email.status, "captured");
+    let reason = email.error_message.unwrap();
+    assert!(reason.contains("Provider 0: "), "{reason}");
+    assert!(reason.contains("Temps could not read them"), "{reason}");
+
+    // With nobody asked, the send fails instead of looking like a capture of a
+    // domain that cannot send.
+    sender
+        .run("UPDATE email_domains SET status = 'pending'")
+        .await;
+    let sent = sender.service.send(sender.request()).await;
+    assert!(matches!(sent, Err(EmailError::Database(_))), "{sent:?}");
+    assert_eq!(sender.handed(), [1, 0]);
+}
+
+/// A new email instead of this one is what the caller must not send.
+#[tokio::test]
+async fn a_captured_email_says_whether_it_may_have_been_sent() {
+    let refusal: &[Answer] = &[Answer::Status(400)];
+    for (second, may_have_been_sent) in [(refusal, false), (&[Answer::Status(503); 3], true)] {
+        let Some(sender) = Sender::new(&[refusal, second]).await else {
+            return;
+        };
+        let sent = sender.service.send(sender.request()).await.unwrap();
+        assert_eq!(sent.status, "captured");
+        assert_eq!(sent.may_have_been_sent, may_have_been_sent);
+    }
+}
+
+/// A provider names the address it refuses, and an email sent without history
+/// keeps no recipient.
+#[tokio::test]
+async fn an_email_without_history_keeps_no_answer_that_names_its_recipient() {
+    let refusal: &[Answer] = &[Answer::Status(400)];
+    for (second, status) in [
+        (&[][..], "sent"),
+        (refusal, "captured"),
+        (&[Answer::Status(500); 3], "captured"),
+        (&[Answer::HangUp; 3], "delivery_unknown"),
+    ] {
+        let Some(sender) = Sender::new(&[refusal, second]).await else {
+            return;
+        };
+        let sent = sender
+            .service
+            .send_without_history(sender.request())
+            .await
+            .unwrap();
+        let email = sender.service.get(sent.id).await.unwrap();
+        assert_eq!(email.status, status);
+        let stored = format!("{email:?}");
+        assert!(!stored.contains("recipient@"), "{stored}");
+        let refused = &recorded_attempts(&email)[0];
+        assert_eq!(refused.outcome, Refused);
+        let reason = refused.error.as_ref().unwrap();
+        assert!(reason.contains("it refused the email"), "{reason}");
+
+        // Any other email keeps what was answered.
+        let ordinary = recorded_attempts(&sender.send().await);
+        assert_eq!(ordinary[0].outcome, Accepted);
+    }
 }
 
 #[tokio::test]
@@ -499,6 +635,7 @@ fn the_attempts_kept_are_bounded_and_keep_who_may_have_sent_it() {
     let mut attempts = Attempts {
         all: Vec::new(),
         now: 0,
+        fallbacks_unread: false,
     };
     attempts.add(&route(7), Unclear, Some(&"é".repeat(MAX_ERROR_CHARS * 2)));
     for _ in 0..MAX_RECORDED * 2 {

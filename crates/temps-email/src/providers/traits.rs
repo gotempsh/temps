@@ -56,10 +56,10 @@ impl EmailProviderType {
 }
 
 /// Whether an HTTP `status` that is not a success leaves open that the provider
-/// took the email: an error inside it, or a gateway that lost it, can come after
-/// that. 503 says that the request was not handled, and a 4xx refuses it.
+/// took the email: an error inside it, or a gateway in front of it, can come
+/// after that, and none of them says which (503 neither). A 4xx refuses it.
 pub(super) fn answer_leaves_acceptance_open(status: u16) -> bool {
-    status >= 500 && status != 503
+    status >= 500
 }
 
 /// DNS record verification status

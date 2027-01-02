@@ -410,13 +410,15 @@ test('a fallback shows the records to publish and is verified in place', async (
 
 test('the order of the fallbacks changes with one click', async () => {
   const second = { ...FALLBACK, provider_id: 11, provider_name: 'Third' }
+  let order = [FALLBACK, second]
   const sent: unknown[] = []
   const view = renderDomain({
     routes: {
-      [`GET ${FALLBACKS}`]: () => jsonResponse([FALLBACK, second]),
+      [`GET ${FALLBACKS}`]: () => jsonResponse(order),
       [`PUT ${FALLBACKS}`]: async (request) => {
         sent.push(await request.json())
-        return jsonResponse([second, FALLBACK])
+        order = [second, FALLBACK]
+        return jsonResponse(order)
       },
     },
   })
@@ -444,4 +446,84 @@ test('only an administrator enables a fallback on an SMTP relay', async () => {
   cleanup()
   const admin = renderDomain({ routes })
   await admin.findByRole('button', { name: 'Enable sending' })
+})
+
+test('a domain its fallback sends for is not shown as paused', async () => {
+  const smtp = { ...PROVIDER, provider_type: 'smtp' }
+  const pending = { ...DOMAIN, status: 'pending' }
+  const ready = { ...FALLBACK, status: 'verified' }
+  const captured = /are captured, not delivered/
+  const show = (fallback: typeof FALLBACK, storedDomain = pending) =>
+    renderDomain({
+      domain: pending,
+      provider: smtp,
+      storedDomain,
+      routes: { [`GET ${FALLBACKS}`]: () => jsonResponse([fallback]) },
+    })
+
+  const sending = show(ready)
+  await sending.findByText(/Backup SES sends the emails from mail.example.com/)
+  sending.getByText('Primary relay is not sending')
+  sending.getByText('Sending by fallback')
+  expect(sending.queryByText(captured)).toBeNull()
+  // Still enabled from here.
+  sending.getByRole('button', { name: 'Enable sending' })
+  cleanup()
+
+  const unknown = show(ready, { ...DOMAIN, id: 8 })
+  await unknown.findByText(/When Primary relay does not send, Backup SES does/)
+  expect(unknown.queryByText(/may be captured/)).toBeNull()
+  cleanup()
+
+  for (const fallback of [FALLBACK, { ...ready, provider_is_active: false }]) {
+    const paused = show(fallback)
+    await paused.findByText(captured)
+    paused.getByText('Sending is paused')
+    paused.getByText('Sending paused')
+    cleanup()
+  }
+})
+
+test('a list asked for before the order changed does not undo it', async () => {
+  const second = { ...FALLBACK, provider_id: 11, provider_name: 'Third' }
+  let order = [FALLBACK, second]
+  let asked = 0
+  let answerLate = () => {}
+  const view = renderDomain({
+    otherProviders: [BACKUP],
+    routes: {
+      [`GET ${FALLBACKS}`]: async () => {
+        asked += 1
+        const before = order
+        if (asked === 2) {
+          await new Promise<void>((resolve) => {
+            answerLate = resolve
+          })
+        }
+        return jsonResponse(before)
+      },
+      [`POST ${FALLBACKS}/9/verify`]: () => jsonResponse(FALLBACK),
+      [`PUT ${FALLBACKS}`]: () => {
+        order = [second, FALLBACK]
+        return jsonResponse(order)
+      },
+    },
+  })
+  const names = () =>
+    view
+      .getAllByRole('button', { name: /^Try .* earlier$/ })
+      .map((button) => button.getAttribute('aria-label'))
+  const row = (await view.findByText('Backup SES', { selector: 'a' })).closest(
+    'li'
+  ) as HTMLElement
+  // Asks for the list again, which takes its time.
+  fireEvent.click(within(row).getByRole('button', { name: 'Verify DNS' }))
+  await waitFor(() => expect(asked).toBe(2))
+  fireEvent.click(view.getByRole('button', { name: 'Try Third earlier' }))
+  const wanted = ['Try Third earlier', 'Try Backup SES earlier']
+  await waitFor(() => expect(names()).toEqual(wanted))
+  await waitFor(() => expect(asked).toBe(3))
+  answerLate()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(names()).toEqual(wanted)
 })

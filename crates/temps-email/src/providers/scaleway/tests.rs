@@ -141,7 +141,7 @@ fn only_a_server_error_leaves_open_whether_the_email_was_taken() {
         (429, false),
         (500, true),
         (502, true),
-        (503, false),
+        (503, true),
         (504, true),
     ] {
         let status = reqwest::StatusCode::from_u16(status).unwrap();

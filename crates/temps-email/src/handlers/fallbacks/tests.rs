@@ -314,3 +314,105 @@ async fn an_unknown_domain_or_fallback_is_not_found() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(setup.env.audit.operations().is_empty());
 }
+
+/// A browser or CLI that gives up drops the request. The change and its audit
+/// record still happen, both.
+#[tokio::test]
+async fn a_change_finishes_after_its_client_left() {
+    use sea_orm::TransactionTrait;
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    setup.add(setup.other).await;
+    let third = setup.env.ses_provider(&setup.aws).await;
+    let one = format!("/{}", setup.other);
+    for (method, rest, body, operation) in [
+        (
+            "POST",
+            "",
+            Some(json!({ "provider_id": third })),
+            "EMAIL_DOMAIN_FALLBACK_ADDED",
+        ),
+        (
+            "PUT",
+            "",
+            Some(json!({ "provider_ids": [third, setup.other] })),
+            "EMAIL_DOMAIN_FALLBACKS_ORDERED",
+        ),
+        (
+            "POST",
+            format!("{one}/verify").as_str(),
+            None,
+            "EMAIL_DOMAIN_FALLBACK_VERIFIED",
+        ),
+        (
+            "DELETE",
+            one.as_str(),
+            None,
+            "EMAIL_DOMAIN_FALLBACK_REMOVED",
+        ),
+    ] {
+        let audited = setup.env.audit.operations().len();
+        let lock = setup.env.db.db.begin().await.unwrap();
+        lock.execute_unprepared(
+            "SELECT 1 FROM email_domains FOR UPDATE; \
+             SELECT 1 FROM email_domain_fallbacks FOR UPDATE",
+        )
+        .await
+        .unwrap();
+        let waiting = setup.call(Role::User, method, rest, body);
+        let left = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
+        assert!(left.is_err(), "{method} {rest} did not wait: {left:?}");
+        lock.rollback().await.unwrap();
+
+        let finished = async {
+            while setup.env.audit.operations().len() == audited {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), finished)
+            .await
+            .unwrap_or_else(|_| panic!("{method} {rest} stopped with its client"));
+        assert_eq!(setup.env.audit.operations()[audited..], [operation]);
+    }
+    assert_eq!(setup.stored_ids().await, [third]);
+}
+
+/// A change that cannot be answered for is not made: an error must not hide
+/// one that was, and that no audit record mentions.
+#[tokio::test]
+async fn a_change_whose_result_cannot_be_read_is_not_made() {
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    let unreadable = setup.env.ses_provider(&setup.aws).await;
+    let third = setup.env.ses_provider(&setup.aws).await;
+    setup.add(setup.other).await;
+    setup.add(unreadable).await;
+    setup
+        .env
+        .db
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE email_domain_fallbacks SET dns_records = '{{}}' \
+             WHERE provider_id = {unreadable}"
+        ))
+        .await
+        .unwrap();
+    let before = setup.stored().await;
+    let audited = setup.env.audit.operations();
+    for (method, rest, body) in [
+        ("POST", String::new(), Some(json!({ "provider_id": third }))),
+        (
+            "PUT",
+            String::new(),
+            Some(json!({ "provider_ids": [unreadable, setup.other] })),
+        ),
+        ("POST", format!("/{}/verify", setup.other), None),
+    ] {
+        let (status, problem) = setup.call(Role::User, method, &rest, body).await;
+        assert!(status.is_server_error(), "{method} {rest}: {problem}");
+        assert_eq!(setup.stored().await, before, "{method} {rest}");
+    }
+    assert_eq!(setup.env.audit.operations(), audited);
+}

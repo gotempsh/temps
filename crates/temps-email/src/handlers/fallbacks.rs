@@ -14,7 +14,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use temps_authz::{permission_guard, AuthContext, RequireAuth};
-use temps_core::{problemdetails::Problem, AuditContext, RequestMetadata};
+use temps_core::{
+    detached_write::run_to_completion, problemdetails::Problem, AuditContext, RequestMetadata,
+};
 use tracing::error;
 use utoipa::ToSchema;
 
@@ -235,22 +237,19 @@ pub async fn add_fallback_provider(
         existing: request.existing,
         provider_identity_id: request.provider_identity_id,
     };
-    let added = state
-        .domain_service
-        .add_fallback(id, request, domain_authority(&auth))
-        .await
-        .map_err(|error| {
-            domain_operation_problem(
-                &format!("add fallback provider {provider_id} to email domain {id}"),
-                error,
-            )
-        })?;
-    let change = EmailDomainFallbackChange::Added { provider_id };
-    record(&state, &auth, &metadata, id, change).await;
-    Ok((
-        StatusCode::CREATED,
-        Json(FallbackProviderResponse::try_from(added)?),
-    ))
+    let operation = format!("add fallback provider {provider_id} to email domain {id}");
+    let added = run_to_completion(operation.clone(), async move {
+        let added = state
+            .domain_service
+            .add_fallback(id, request, domain_authority(&auth))
+            .await
+            .map_err(|error| domain_operation_problem(&operation, error))?;
+        let change = EmailDomainFallbackChange::Added { provider_id };
+        record(&state, &auth, &metadata, id, change).await;
+        Ok(FallbackProviderResponse::try_from(added)?)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(added)))
 }
 
 /// Change the order of an email domain's fallback providers
@@ -278,21 +277,20 @@ pub async fn order_fallback_providers(
     Json(request): Json<OrderFallbackProvidersRequest>,
 ) -> Result<Json<Vec<FallbackProviderResponse>>, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
-    let ordered = state
-        .domain_service
-        .order_fallbacks(id, &request.provider_ids)
-        .await
-        .map_err(|error| {
-            domain_operation_problem(
-                &format!("order the fallback providers of email domain {id}"),
-                error,
-            )
-        })?;
-    let change = EmailDomainFallbackChange::Ordered {
-        provider_ids: request.provider_ids,
-    };
-    record(&state, &auth, &metadata, id, change).await;
-    Ok(Json(responses(ordered)?))
+    let operation = format!("order the fallback providers of email domain {id}");
+    run_to_completion(operation.clone(), async move {
+        let ordered = state
+            .domain_service
+            .order_fallbacks(id, &request.provider_ids)
+            .await
+            .map_err(|error| domain_operation_problem(&operation, error))?;
+        let change = EmailDomainFallbackChange::Ordered {
+            provider_ids: request.provider_ids,
+        };
+        record(&state, &auth, &metadata, id, change).await;
+        Ok(Json(responses(ordered)?))
+    })
+    .await
 }
 
 /// Verify an email domain at a fallback provider
@@ -327,22 +325,21 @@ pub async fn verify_fallback_provider(
     Path((id, provider_id)): Path<(i32, i32)>,
 ) -> Result<Json<FallbackProviderResponse>, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
-    let verified = state
-        .domain_service
-        .verify_fallback(id, provider_id, domain_authority(&auth))
-        .await
-        .map_err(|error| {
-            domain_operation_problem(
-                &format!("verify email domain {id} at fallback provider {provider_id}"),
-                error,
-            )
-        })?;
-    let change = EmailDomainFallbackChange::Verified {
-        provider_id,
-        status: verified.fallback.status.clone(),
-    };
-    record(&state, &auth, &metadata, id, change).await;
-    Ok(Json(verified.try_into()?))
+    let operation = format!("verify email domain {id} at fallback provider {provider_id}");
+    run_to_completion(operation.clone(), async move {
+        let verified = state
+            .domain_service
+            .verify_fallback(id, provider_id, domain_authority(&auth))
+            .await
+            .map_err(|error| domain_operation_problem(&operation, error))?;
+        let change = EmailDomainFallbackChange::Verified {
+            provider_id,
+            status: verified.fallback.status.clone(),
+        };
+        record(&state, &auth, &metadata, id, change).await;
+        Ok(Json(verified.try_into()?))
+    })
+    .await
 }
 
 /// Remove a fallback provider from an email domain
@@ -376,25 +373,24 @@ pub async fn remove_fallback_provider(
     Query(query): Query<DeleteDomainQuery>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
-    let removed = state
-        .domain_service
-        .remove_fallback(id, provider_id, query.delete_from_provider)
-        .await;
-    // Only a removal that happened is audited.
-    if removed.as_ref().err().is_none_or(local_record_deleted) {
-        let change = EmailDomainFallbackChange::Removed {
-            provider_id,
-            delete_from_provider: query.delete_from_provider,
-        };
-        record(&state, &auth, &metadata, id, change).await;
-    }
-    removed.map_err(|error| {
-        domain_operation_problem(
-            &format!("remove fallback provider {provider_id} from email domain {id}"),
-            error,
-        )
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+    let operation = format!("remove fallback provider {provider_id} from email domain {id}");
+    run_to_completion(operation.clone(), async move {
+        let removed = state
+            .domain_service
+            .remove_fallback(id, provider_id, query.delete_from_provider)
+            .await;
+        // Only a removal that happened is audited.
+        if removed.as_ref().err().is_none_or(local_record_deleted) {
+            let change = EmailDomainFallbackChange::Removed {
+                provider_id,
+                delete_from_provider: query.delete_from_provider,
+            };
+            record(&state, &auth, &metadata, id, change).await;
+        }
+        removed.map_err(|error| domain_operation_problem(&operation, error))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 #[cfg(test)]

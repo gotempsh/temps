@@ -82,7 +82,7 @@ Temps asks the next provider only when the one before surely did not send the em
 | --- | --- |
 | The provider refused the email, for example because the account is suspended, out of quota or sending too fast | The next provider sends it |
 | The provider is inactive, or the domain is not verified there | The next provider sends it |
-| No clear answer: a timeout, a connection cut after the email was handed over, or a server error | No other provider sends it, now or later |
+| No clear answer: a timeout, a connection cut after the email was handed over, or a server error (any HTTP 5xx) | No other provider sends it, now or later |
 
 In the last case the recipient may already have the email. It is marked `delivery_unknown`, or `captured` when the provider reported an error; resending a captured one asks the same provider again. If you removed that provider from the domain, nobody sends the email again and its page says so.
 

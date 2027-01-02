@@ -10,7 +10,7 @@ use sea_orm::{
 use std::sync::Arc;
 use temps_core::escape::escape_html;
 use temps_core::EncryptionService;
-use temps_entities::{email_domains, email_providers};
+use temps_entities::{email_domain_fallbacks, email_domains, email_providers};
 use tracing::{debug, error, info};
 
 use crate::errors::EmailError;
@@ -486,14 +486,15 @@ impl ProviderService {
         })
     }
 
-    /// Reset every domain bound to `provider_id` back to `pending`, clearing
-    /// its last-verified timestamp and any administrator's confirmation, so
-    /// it must be verified again before Temps will send through it. Called
-    /// after a provider's credentials change, in the same transaction as that
-    /// change, so the two writes commit or roll back together; see the call
-    /// site for why that's necessary. The database clears the confirmation
-    /// too (trigger `email_domains_trust_needs_verified`), for releases that
-    /// do not know the column.
+    /// Reset every domain bound to `provider_id`, and every one that falls back
+    /// to it, back to `pending` there, clearing the last-verified timestamp and
+    /// any administrator's confirmation, so it must be verified again before
+    /// Temps will send through this provider. Called after a provider's
+    /// credentials change, in the same transaction as that change, so the
+    /// writes commit or roll back together; see the call site for why that's
+    /// necessary. The database clears a domain's own confirmation too (trigger
+    /// `email_domains_trust_needs_verified`), for releases that do not know the
+    /// column.
     async fn invalidate_domain_verification(
         conn: &impl ConnectionTrait,
         provider_id: i32,
@@ -520,11 +521,26 @@ impl ProviderService {
             .filter(email_domains::Column::Status.ne("pending"))
             .exec(conn)
             .await?;
+        let fallbacks = email_domain_fallbacks::Entity::update_many()
+            .set(email_domain_fallbacks::ActiveModel {
+                status: Set("pending".to_string()),
+                verification_error: Set(Some(
+                    "Provider credentials changed; domain must be re-verified".to_string(),
+                )),
+                last_verified_at: Set(None),
+                trust_confirmed_at: Set(None),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .filter(email_domain_fallbacks::Column::ProviderId.eq(provider_id))
+            .filter(email_domain_fallbacks::Column::Status.ne("pending"))
+            .exec(conn)
+            .await?;
 
-        if reset.rows_affected > 0 {
+        if reset.rows_affected + fallbacks.rows_affected > 0 {
             info!(
-                "Reset {} domain(s) for provider {} to pending after credential change",
-                reset.rows_affected, provider_id
+                "Reset {} domain(s) and {} fallback(s) for provider {} to pending after credential change",
+                reset.rows_affected, fallbacks.rows_affected, provider_id
             );
         }
 
@@ -1876,6 +1892,37 @@ mod tests {
         let pending_domain = create_test_domain(&db.db, created.id, "pending.example.com").await;
         assert_eq!(pending_domain.status, "pending");
 
+        // A domain of another provider that falls back to this one, and one
+        // that falls back to a provider whose credentials stay.
+        let other = email_providers::ActiveModel {
+            name: Set("Other".to_string()),
+            provider_type: Set("smtp".to_string()),
+            region: Set("us-east-1".to_string()),
+            credentials: Set("unused".to_string()),
+            is_active: Set(true),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let elsewhere = create_test_domain(&db.db, other.id, "elsewhere.example.com").await;
+        for (domain_id, provider_id) in [(elsewhere.id, created.id), (verified_domain.id, other.id)]
+        {
+            email_domain_fallbacks::ActiveModel {
+                domain_id: Set(domain_id),
+                provider_id: Set(provider_id),
+                position: Set(0),
+                status: Set("verified".to_string()),
+                dns_records: Set(serde_json::json!([])),
+                last_verified_at: Set(Some(chrono::Utc::now())),
+                trust_confirmed_at: Set(Some(chrono::Utc::now())),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .unwrap();
+        }
+
         let outcome = service
             .update(
                 created.id,
@@ -1908,6 +1955,27 @@ mod tests {
         );
         assert!(refreshed.verification_error.is_some());
         assert!(refreshed.last_verified_at.is_none());
+
+        let fallback = |domain_id, provider_id| {
+            let db = db.db.clone();
+            async move {
+                email_domain_fallbacks::Entity::find_by_id((domain_id, provider_id))
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let reset = fallback(elsewhere.id, created.id).await;
+        assert_eq!(reset.status, "pending");
+        assert!(reset.verification_error.is_some());
+        assert_eq!(
+            (reset.last_verified_at, reset.trust_confirmed_at),
+            (None, None)
+        );
+        let kept = fallback(verified_domain.id, other.id).await;
+        assert_eq!(kept.status, "verified");
+        assert!(kept.trust_confirmed_at.is_some());
 
         let refreshed_pending = email_domains::Entity::find_by_id(pending_domain.id)
             .one(db.db.as_ref())
