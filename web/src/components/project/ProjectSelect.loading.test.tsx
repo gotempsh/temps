@@ -50,7 +50,13 @@ function renderPicker(
       })
     },
     ...Object.fromEntries(
-      all.map((p) => [`GET /projects/${p.id}`, () => jsonResponse(p)])
+      all.map((p) => [
+        `GET /projects/${p.id}`,
+        () =>
+          all.includes(p)
+            ? jsonResponse(p)
+            : jsonResponse({ title: 'Not found', status: 404 }, 404),
+      ])
     ),
   })
   function Picker() {
@@ -309,4 +315,43 @@ test('a refresh updates the name of the project just picked', async () => {
   fireEvent.click(view.getByTitle('Refresh services'))
   expect(trigger()).toContain('App 0007')
   await waitFor(() => expect(trigger()).toContain('Renamed'), LARGE_LIST)
+})
+
+test('a refresh after a failed "Show more" keeps the list up while it loads', async () => {
+  let answer = () => {}
+  let step: 'open' | 'fail' | 'hold' = 'open'
+  const held = new Promise<void>((resolve) => {
+    answer = resolve
+  })
+  const { view, open, names } = renderPicker(500, {}, async () => {
+    if (step === 'fail') throw new Error('offline')
+    if (step === 'hold') await held
+  })
+  open()
+  await view.findByText('100 of 500', {}, LARGE_LIST)
+  step = 'fail'
+  fireEvent.click(view.getByText('Show more'))
+  await view.findByText('Could not load more. Retry', {}, LARGE_LIST)
+
+  step = 'hold'
+  fireEvent.click(view.getByTitle('Refresh services'))
+  await view.findByText('Show more', {}, LARGE_LIST)
+  expect(view.queryByText('Failed to load services')).toBeNull()
+  expect(names()).toHaveLength(100)
+  answer()
+})
+
+test('a refresh clears the name of a selected project that was deleted', async () => {
+  const { view, all, open } = renderPicker(2000, { value: 7 })
+  const trigger = () => view.getByLabelText('Service').textContent
+  await view.findByText('App 0007')
+
+  all.splice(
+    all.findIndex((p) => p.id === 7),
+    1
+  )
+  open()
+  await view.findByText('100 of 1999', {}, LARGE_LIST)
+  fireEvent.click(view.getByTitle('Refresh services'))
+  await waitFor(() => expect(trigger()).toBe('Select service…'), LARGE_LIST)
 })

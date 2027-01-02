@@ -126,8 +126,11 @@ export function useProjectOptions({
     /** The list is narrowed here as you type, not by the server. */
     filterInBrowser: !onServer,
     isPending: list.isPending,
-    /** The list itself failed. A failed "Show more" keeps what is loaded. */
-    isError: list.isError && !loadMoreFailed,
+    /**
+     * The list itself failed. A failed "Show more" keeps what is loaded, also
+     * while a refresh after it is under way.
+     */
+    isError: list.isError && !list.isFetching && !loadMoreFailed,
     isFetching: only.isFetching || first.isFetching || found.isFetching,
     /** The server has not answered this search yet. */
     isUpdating,
