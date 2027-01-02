@@ -201,7 +201,7 @@ pub(super) fn check_before_acquire<'c>(
             }
             Err(error) => {
                 watch.something_failed();
-                tracing::info!(
+                tracing::warn!(
                     idle_ms = metadata.idle_for.as_millis() as u64,
                     age_secs = metadata.age.as_secs(),
                     error = %error,
