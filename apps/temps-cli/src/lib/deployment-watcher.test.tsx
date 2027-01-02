@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { useEffect, useState } from 'react'
 import { PassThrough } from 'node:stream'
-import { render } from 'ink'
-import { DeploymentWatcher, fetchControlPlaneReach, formatDuration, lastLogLines, logRowsByJob, mergeLogTail, readJobStates, type JobState } from './deployment-watcher.js'
+import { render, Text } from 'ink'
+import Spinner from 'ink-spinner'
+import { DeploymentWatcher, WATCH_RENDER_OPTIONS, showsLiveLogs, fetchControlPlaneReach, formatDuration, lastLogLines, logRowsByJob, mergeLogTail, readJobStates, type JobState } from './deployment-watcher.js'
 
 type Answer = () => Response | Promise<Response>
 
-async function watch(response: Answer, jobs: Answer = () => Response.json({ jobs: [] }), timeoutSecs = 4, logs?: (path: string) => Response) {
+async function watch(response: Answer, jobs: Answer = () => Response.json({ jobs: [] }), timeoutSecs = 4, logs?: (path: string) => Response, terminal = false) {
   const paths: string[] = []
   const server = Bun.serve({
     port: 0,
@@ -26,6 +28,8 @@ async function watch(response: Answer, jobs: Answer = () => Response.json({ jobs
   })
   const output = new PassThrough()
   output.resume()
+  // A terminal, as far as the watcher can tell: it has a live view to fill.
+  if (terminal) Object.assign(output, { isTTY: true, columns: 100, rows: 40 })
   let instance: ReturnType<typeof render> | undefined
   try {
     const result = await new Promise<{ success: boolean; error?: string; statusUnknown?: boolean }>((resolve) => {
@@ -253,6 +257,7 @@ describe('deployment watcher job logs', () => {
       () => Response.json({ jobs: [{ id: 901, job_id: 'build_image', name: 'Build', status: 'running', log_id: 'x' }, { id: 902, job_id: 'deploy_container', name: 'Deploy', status: 'pending', log_id: 'y' }] }),
       8,
       () => new Response(logLine(1, 'Building')),
+      true,
     )
     expect(result.success).toBe(true)
     expect(paths.filter((path) => !path.endsWith('/control-plane-reach'))).toEqual([
@@ -262,6 +267,24 @@ describe('deployment watcher job logs', () => {
       '/api/projects/7/deployments/42',
       '/api/projects/7/deployments/42/jobs',
     ])
+  }, 15_000)
+
+  test('without a terminal there is no live view, so no log is read for it', async () => {
+    // A pipe, a file or a CI run: the lines of a running log would be shown
+    // to nobody.
+    let polls = 0
+    const { result, paths } = await watch(
+      () => Response.json({ id: 42, status: ++polls < 3 ? 'running' : 'completed' }),
+      () => Response.json({ jobs: [{ id: 901, job_id: 'build_image', name: 'Build', status: 'running', log_id: 'x' }] }),
+      8,
+      () => new Response(logLine(1, 'Building')),
+    )
+    expect(result.success).toBe(true)
+    expect(paths.filter((path) => path.includes('/logs'))).toEqual([])
+    expect(paths.filter((path) => path.endsWith('/jobs'))).toHaveLength(3)
+
+    expect(showsLiveLogs({ isTTY: true })).toBe(true)
+    expect([{ isTTY: false }, {}, undefined].map(showsLiveLogs)).toEqual([false, false, false])
   }, 15_000)
 })
 
@@ -416,6 +439,43 @@ describe('how many log lines each job shows', () => {
     const jobs = [state(1, 'running', 30), state(2, 'running', 30)]
     expect(logRowsByJob(jobs, undefined)).toEqual(logRowsByJob(jobs, 24))
     expect(logRowsByJob(jobs, 0)).toEqual(logRowsByJob(jobs, 24))
+  })
+})
+
+describe('how often the live view is drawn', () => {
+  /** Two spinners that step at different moments, as two that did not appear together do. */
+  function OutOfStep() {
+    const [second, setSecond] = useState(false)
+    useEffect(() => {
+      const timer = setTimeout(() => setSecond(true), 40)
+      return () => clearTimeout(timer)
+    }, [])
+    return <Text><Spinner type="dots" /> {second ? <Spinner type="dots" /> : null}</Text>
+  }
+
+  test('no more often than a spinner moves, however many spinners there are', async () => {
+    // Each spinner steps every 80 ms on its own clock, and every step of
+    // every one asks for a new frame: two of them, twice as many frames.
+    const output = new PassThrough()
+    output.resume()
+    const frames: number[] = []
+    const started = performance.now()
+    const instance = render(<OutOfStep />, {
+      ...WATCH_RENDER_OPTIONS,
+      stdout: output as unknown as NodeJS.WriteStream,
+      stdin: new PassThrough() as unknown as NodeJS.ReadStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+      onRender: () => frames.push(performance.now()),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    const elapsed = performance.now() - started
+    instance.unmount()
+    output.destroy()
+
+    expect(frames.length).toBeGreaterThan(2)
+    // One frame per 80 ms step at the most (and the one drawn on unmount).
+    expect(frames.length).toBeLessThanOrEqual(Math.ceil(elapsed / 80) + 2)
   })
 })
 

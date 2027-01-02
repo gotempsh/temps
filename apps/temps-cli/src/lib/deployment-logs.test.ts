@@ -36,6 +36,11 @@ class FakeLog {
     this.lines.push(JSON.stringify({ level: 'info', message, timestamp: `2026-01-01T00:00:00.${String(this.lines.length).padStart(6, '0')}Z`, line }))
   }
 
+  /** A line exactly as another one: same text, same number, same time. */
+  appendCopy(of = this.lines.length - 1, times = 1): void {
+    for (let index = 0; index < times; index++) this.lines.push(this.lines[of]!)
+  }
+
   appendMany(count: number, label = 'line'): void {
     for (let index = 0; index < count; index++) this.append(`${label} ${this.lines.length + 1}`)
   }
@@ -61,10 +66,24 @@ describe('reading what was appended to a job log', () => {
 
     // Nothing new: a window just large enough to find the place again.
     expect(await readNewJobLogLines(log.read, cursor)).toEqual([])
-    log.appendMany(3)
+    log.appendMany(2)
     expect(await readNewJobLogLines(log.read, cursor)).toEqual(log.lines.slice(500))
     expect(log.reads.slice(1)).toEqual([4, 4])
-    expect(cursor.delivered).toBe(503)
+    expect(cursor.delivered).toBe(502)
+  })
+
+  test('new lines that fill the window up to its first line cost one more read, not a guess', async () => {
+    // The window then begins with the last line handed out: the line before
+    // it, which the place is checked against, is not in it.
+    const log = new FakeLog()
+    log.appendMany(500)
+    const cursor = newJobLogCursor()
+    await readNewJobLogLines(log.read, cursor)
+    log.reads = []
+
+    log.appendMany(3)
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual(log.lines.slice(500))
+    expect(log.reads).toEqual([4, 16])
   })
 
   test('the window follows how much the log grew the time before', async () => {
@@ -232,20 +251,206 @@ describe('reading what was appended to a job log', () => {
     expect(log.reads).toEqual([undefined, 4])
   })
 
-  test('a log that no longer holds the lines read is continued by position', async () => {
+  test('a burst no window reaches back over is read from the whole log', async () => {
+    const log = new FakeLog()
+    log.appendMany(20)
+    const cursor = newJobLogCursor()
+    await readNewJobLogLines(log.read, cursor)
+    log.reads = []
+
+    // More is written before each read than the read asks for.
+    log.appendMany(50)
+    const read: ReadJobLog = (tail) => {
+      if (tail !== undefined) log.appendMany(tail * 8)
+      return log.read(tail)
+    }
+    expect(await readNewJobLogLines(read, cursor)).toEqual(log.lines.slice(20))
+    expect(log.reads.length).toBe(4)
+    expect(log.reads.at(-1)).toBeUndefined()
+    expect(cursor.delivered).toBe(log.lines.length)
+    // And the next read is a window again, which finds its place.
+    log.appendMany(2)
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual(log.lines.slice(-2))
+    expect(log.reads.at(-1)).toBe(4)
+  })
+
+  test('the same message written many times is read as many times', async () => {
+    // What repeats in a structured log is the message: the number and the
+    // time of each line still tell them apart.
+    const log = new FakeLog()
+    const cursor = newJobLogCursor()
+    const seen: string[] = []
+    for (let round = 0; round < 30; round++) {
+      for (let index = 0; index < round % 5; index++) log.append('Waiting for the container...')
+      seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    }
+    expect(seen).toEqual(log.lines)
+    expect(new Set(seen.map((line) => JSON.parse(line).message)).size).toBe(1)
+  })
+
+  test('lines that are the same to the last character are each read once', async () => {
+    const log = new FakeLog()
+    log.appendMany(10)
+    const cursor = newJobLogCursor()
+    const seen = [...(await readNewJobLogLines(log.read, cursor))]
+
+    // A copy of the last line read, alone, then followed by others.
+    log.appendCopy()
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+    log.appendCopy()
+    log.appendMany(2)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+    // A copy that arrives together with more lines than the window holds.
+    log.appendCopy()
+    log.appendCopy()
+    log.appendMany(40)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+    expect(cursor.delivered).toBe(log.lines.length)
+  })
+
+  test('a long run of one and the same line is counted, not guessed', async () => {
+    const log = new FakeLog()
+    log.appendMany(4)
+    const cursor = newJobLogCursor()
+    const seen = [...(await readNewJobLogLines(log.read, cursor))]
+    log.reads = []
+
+    // The run grows by one to nine copies between reads, to sixty in all.
+    let rounds = 0
+    for (; log.lines.length < 64; rounds++) {
+      log.appendCopy(3, Math.min(64 - log.lines.length, (rounds % 9) + 1))
+      seen.push(...(await readNewJobLogLines(log.read, cursor)))
+      expect(seen.length).toBe(log.lines.length)
+    }
+    log.appendMany(3)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+    // The window grows with the run, which has to be seen from its
+    // beginning: still one read each time, and never the whole log.
+    expect(log.reads).toHaveLength(rounds + 1)
+    expect(log.reads.every((tail) => tail !== undefined)).toBe(true)
+  })
+
+  test('a copy of the last line read that begins the window is not taken for it', async () => {
+    const log = new FakeLog()
+    log.appendMany(10)
+    const cursor = newJobLogCursor()
+    const seen = [...(await readNewJobLogLines(log.read, cursor))]
+
+    // The window of four holds the copy and three new lines, and not the
+    // line that was read: taking the copy for it would lose the copy.
+    log.appendCopy()
+    log.appendMany(3)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+  })
+
+  test('a line written once more further on is not taken for the place', async () => {
+    const log = new FakeLog()
+    log.appendMany(10)
+    const cursor = newJobLogCursor()
+    const seen = [...(await readNewJobLogLines(log.read, cursor))]
+
+    // The last line read comes again after two others: the place is where
+    // it follows the line it followed, not where it stands last.
+    log.appendMany(2)
+    log.appendCopy(9)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+    log.appendMany(1)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+  })
+
+  test('a log that begins with a run of one and the same line', async () => {
+    const log = new FakeLog()
+    log.append('same')
+    const cursor = newJobLogCursor()
+    const seen = [...(await readNewJobLogLines(log.read, cursor))]
+    for (let round = 0; round < 6; round++) {
+      log.appendCopy(0, round)
+      seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    }
+    log.appendMany(5)
+    seen.push(...(await readNewJobLogLines(log.read, cursor)))
+    expect(seen).toEqual(log.lines)
+  })
+
+  test('another log put in its place is read from its first line', async () => {
     const log = new FakeLog()
     log.appendMany(6)
     const cursor = newJobLogCursor()
     await readNewJobLogLines(log.read, cursor)
 
-    // The same entries, written again with other timestamps, and two more.
-    const rewritten = new FakeLog()
-    for (let index = 0; index < 8; index++) rewritten.append(`rewritten ${index + 1}`)
-    expect(await readNewJobLogLines(rewritten.read, cursor)).toEqual(rewritten.lines.slice(6))
-    // And a log that shrank gives nothing instead of everything again.
-    const shorter = new FakeLog()
-    shorter.appendMany(3, 'other')
-    expect(await readNewJobLogLines(shorter.read, cursor)).toEqual([])
+    // Other entries altogether, fewer or more than were read.
+    for (const count of [3, 8]) {
+      const other = new FakeLog()
+      other.appendMany(count, `other ${count}`)
+      const from = structuredClone(cursor)
+      expect(await readNewJobLogLines(other.read, from)).toEqual(other.lines)
+      expect(from.delivered).toBe(count)
+      // It is then followed like any log.
+      other.appendMany(2, 'more')
+      expect(await readNewJobLogLines(other.read, from)).toEqual(other.lines.slice(count))
+    }
+  })
+
+  test('a log cut short repeats nothing, and is read again once it grew past what was read', async () => {
+    const log = new FakeLog()
+    log.appendMany(8)
+    const cursor = newJobLogCursor()
+    await readNewJobLogLines(log.read, cursor)
+
+    // The same log, without its last five lines.
+    log.lines.length = 3
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual([])
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual([])
+    expect(cursor.delivered).toBe(8)
+    // Back to what it was, and further: only what is past the eighth line.
+    log.appendMany(7)
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual(log.lines.slice(8))
+    expect(cursor.delivered).toBe(10)
+  })
+
+  test('an answer with nothing in it, after lines were read, changes nothing', async () => {
+    const log = new FakeLog()
+    log.appendMany(8)
+    const cursor = newJobLogCursor()
+    await readNewJobLogLines(log.read, cursor)
+    log.appendMany(2)
+
+    const before = structuredClone(cursor)
+    expect(await readNewJobLogLines(async () => '', cursor)).toEqual([])
+    expect(cursor).toEqual({ ...before, lastBatch: 0 })
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual(log.lines.slice(8))
+  })
+
+  test('a log whose lines moved is followed from where the last lines read are now', async () => {
+    // Lines were put in before the ones read (an older part of the log was
+    // brought back): what follows the last line read is what is new.
+    const log = new FakeLog()
+    log.appendMany(6)
+    const cursor = newJobLogCursor()
+    await readNewJobLogLines(log.read, cursor)
+
+    const moved = new FakeLog()
+    moved.lines = [log.lines[0]!, 'brought back 1', 'brought back 2', ...log.lines.slice(1)]
+    moved.appendMany(2, 'new')
+    expect(await readNewJobLogLines(moved.read, cursor, { whole: true })).toEqual(moved.lines.slice(-2))
+  })
+
+  test('a plain-text log replaced by another one is read from its first line', async () => {
+    let lines = ['Cloning', 'Building', 'Done']
+    const read: ReadJobLog = async () => lines.join('\n')
+    const cursor = newJobLogCursor()
+    expect(await readNewJobLogLines(read, cursor)).toEqual(lines)
+    lines = ['Restarted', 'Cloning']
+    expect(await readNewJobLogLines(read, cursor)).toEqual(lines)
+    lines.push('Building')
+    expect(await readNewJobLogLines(read, cursor)).toEqual(['Building'])
   })
 
   test('a log with nothing in it yet is read whole until it has a line', async () => {
@@ -285,6 +490,8 @@ describe('reading what was appended to a job log', () => {
       for (let index = 0; index < burst; index++) {
         // One line in twenty takes the number of the line before it.
         log.append(`line ${log.lines.length + 1}`, next(20) === 0 ? log.lines.length : log.lines.length + 1)
+        // And one in fifteen is written twice or more, the same to the last character.
+        if (next(15) === 0) log.appendCopy(log.lines.length - 1, 1 + next(4))
       }
       if (next(4) === 0) log.duringNextRead = () => log.appendMany(next(30))
       seen.push(...(await readNewJobLogLines(log.read, cursor)))

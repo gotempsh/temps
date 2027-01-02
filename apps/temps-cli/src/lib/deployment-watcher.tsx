@@ -264,6 +264,26 @@ export function lastLogLines(logs: LogEntry[], max: number): LogEntry[] {
   return lines
 }
 
+/**
+ * How the live view is drawn. Drawing a frame costs in proportion to the
+ * characters on the screen, and it is drawn again whenever anything in it
+ * changes. Nothing changes more often than the spinners, every 80 ms, but
+ * each one ticks on its own clock: without a limit two spinners draw the
+ * whole view twice for every step either of them takes.
+ */
+export const WATCH_RENDER_OPTIONS = { maxFps: 12 } as const
+
+/**
+ * Whether the lines of a running job's log have anybody to be shown to. They
+ * are part of the live view only: the last frame, which stays, has none.
+ * Without a terminal there is no live view (a pipe or a file gets the frames
+ * one after the other, and a CI run only the last one), so the logs are not
+ * read for it, and what is written there is what it always was.
+ */
+export function showsLiveLogs(stdout: { isTTY?: boolean } | undefined): boolean {
+  return stdout?.isTTY === true
+}
+
 /** The rows of the live view that are not a job or its log: header, status, spacing. */
 const WATCH_FRAME_ROWS = 8
 /** The height assumed for a terminal that does not say its own. */
@@ -486,6 +506,7 @@ export function DeploymentWatcher({
   const [result, setResult] = useState<WatchDeploymentResult | null>(null)
   const [refusedStatus, setRefusedStatus] = useState(0)
   const [controlPlaneReach, setControlPlaneReach] = useState<ControlPlaneReach | null>(null)
+  const { stdout } = useStdout()
 
   // Update elapsed time
   useEffect(() => {
@@ -531,7 +552,7 @@ export function DeploymentWatcher({
     let answered = false
     let unread = ''
     // Turned off for good by a server that cannot send the end of a log.
-    const logs = { wanted: true }
+    const logs = { wanted: showsLiveLogs(stdout) }
 
     async function poll() {
       while (!cancelled && Date.now() - startTime < timeoutMs) {
@@ -620,7 +641,6 @@ export function DeploymentWatcher({
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const sortedJobs = Array.from(jobStates.values()).sort((a, b) => a.job.id - b.job.id)
-  const { stdout } = useStdout()
   const logRows = logRowsByJob(sortedJobs, stdout?.rows)
   const statusColor = deployment ? getStatusColor(deployment.status) : 'gray'
   const isFinished = !!result
@@ -806,7 +826,8 @@ export async function watchDeployment(
             resolve(res)
           }, 300)
         }}
-      />
+      />,
+      WATCH_RENDER_OPTIONS,
     )
   })
 }

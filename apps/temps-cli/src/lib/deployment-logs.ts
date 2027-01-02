@@ -36,8 +36,11 @@ export const LATE_LOG_WINDOW_MS = 20_000
 /** Largest `tail` the server accepts. */
 export const MAX_LOG_TAIL = 100_000
 
-/** Lines of context kept to find the place again in the next window. */
-const ANCHOR_LINES = 3
+/**
+ * Lines a window holds beyond the last line handed out and the new ones: the
+ * line before, which the place is checked against, and two to spare.
+ */
+const WINDOW_MARGIN = 3
 
 /** Windows tried before the whole log is read. */
 const MAX_WINDOWS = 3
@@ -123,12 +126,22 @@ export function splitLogLines(text: string): string[] {
   return text.split('\n').filter((line) => line.trim() !== '')
 }
 
-/** Where one job's log was read up to. */
+/**
+ * Where one job's log was read up to: how many lines were handed out, and
+ * what the end of them looks like, so that the place can be found again in a
+ * read that holds only the end of the log.
+ */
 export interface JobLogCursor {
   /** Lines handed out so far. */
   delivered: number
-  /** The last lines handed out, oldest first (at most {@link ANCHOR_LINES}). */
-  anchor: string[]
+  /** The first line ever handed out: it tells this log from another put in its place. */
+  first: string | undefined
+  /** The last line handed out. */
+  last: string | undefined
+  /** How many times in a row `last` ends what was handed out (1 unless lines repeat). */
+  repeats: number
+  /** The line before those; `undefined` when they begin the log. */
+  before: string | undefined
   /**
    * The `line` number of the last line handed out; `undefined` when it had
    * none (plain text), which leaves nothing to tell two equal lines apart.
@@ -139,7 +152,7 @@ export interface JobLogCursor {
 }
 
 export function newJobLogCursor(): JobLogCursor {
-  return { delivered: 0, anchor: [], lastNumber: undefined, lastBatch: 0 }
+  return { delivered: 0, first: undefined, last: undefined, repeats: 0, before: undefined, lastNumber: undefined, lastBatch: 0 }
 }
 
 /**
@@ -179,24 +192,61 @@ export function logTailWasCut(text: string, tail: number): boolean {
 }
 
 /**
- * The index of the first line after the cursor's anchor, searching from the
- * end; `undefined` when the window does not hold the last line handed out.
+ * The index in `lines` of the first line not handed out yet, or `undefined`
+ * when `lines` do not show where that is.
+ *
+ * What was handed out ends with `repeats` copies of `last` after the line
+ * `before`. The place is after the same in `lines`, searched from the end: a
+ * run of `last` that follows `before`, of which the first `repeats` copies
+ * were handed out and the rest are new. A run that begins `lines` says
+ * nothing unless `lines` begin where the log does (`fromStart`): how many
+ * copies came before it is not known, and a wider read is needed.
  */
-function indexAfterAnchor(lines: string[], anchor: string[]): number | undefined {
-  const last = anchor[anchor.length - 1]
-  for (let index = lines.length - 1; index >= 0; index--) {
-    if (lines[index] !== last) continue
-    let matches = true
-    // The lines before it must match too, as far back as the window reaches.
-    for (let back = 1; back < anchor.length && index - back >= 0; back++) {
-      if (lines[index - back] !== anchor[anchor.length - 1 - back]) {
-        matches = false
-        break
-      }
+function indexAfterLast(lines: string[], cursor: JobLogCursor, fromStart: boolean): number | undefined {
+  for (let end = lines.length - 1; end >= 0; end--) {
+    if (lines[end] !== cursor.last) continue
+    let start = end
+    while (start > 0 && lines[start - 1] === cursor.last) start--
+    const copies = end - start + 1
+    if (start === 0) {
+      return fromStart && cursor.before === undefined && copies >= cursor.repeats ? cursor.repeats : undefined
     }
-    if (matches) return index + 1
+    if (lines[start - 1] === cursor.before && copies >= cursor.repeats) return start + cursor.repeats
+    // Another run of the same line: the one handed out is further back.
+    end = start
   }
   return undefined
+}
+
+/**
+ * The index in a read of the whole log of the first line not handed out yet.
+ * The log is only appended to, so that is the number of lines handed out, as
+ * long as the log still ends there the way it did. When it does not, in
+ * this order:
+ *
+ * - the log holds the last lines handed out elsewhere: after them;
+ * - it does not, and begins with another line than it did: another log was
+ *   put in its place, which is read from its first line (the cursor starts
+ *   over);
+ * - it is the same log without those lines (cut short): by position, which
+ *   hands out nothing until the log grows past what was read.
+ */
+function indexInWholeLog(lines: string[], cursor: JobLogCursor): number {
+  if (cursor.delivered === 0 || lines.length === 0) return 0
+  const at = cursor.delivered
+  const endsThere =
+    lines.length >= at &&
+    lines[at - 1] === cursor.last &&
+    (cursor.repeats >= at ? cursor.before === undefined : lines[at - cursor.repeats - 1] === cursor.before)
+  if (endsThere) return at
+  // Plain text has nothing but the position to tell two equal lines apart.
+  const found = cursor.lastNumber === undefined ? undefined : indexAfterLast(lines, cursor, true)
+  if (found !== undefined) return found
+  if (lines[0] !== cursor.first) {
+    Object.assign(cursor, newJobLogCursor())
+    return 0
+  }
+  return Math.min(at, lines.length)
 }
 
 /**
@@ -206,8 +256,17 @@ function indexAfterAnchor(lines: string[], anchor: string[]): number | undefined
 function handOut(cursor: JobLogCursor, lines: string[], fromWindow: boolean): string[] {
   cursor.lastBatch = fromWindow ? lines.length : 0
   if (lines.length === 0) return lines
+  if (cursor.delivered === 0) cursor.first = lines[0]
+  for (const line of lines) {
+    if (line === cursor.last) {
+      cursor.repeats++
+    } else {
+      cursor.before = cursor.last
+      cursor.last = line
+      cursor.repeats = 1
+    }
+  }
   cursor.delivered += lines.length
-  cursor.anchor = [...cursor.anchor, ...lines].slice(-ANCHOR_LINES)
   cursor.lastNumber = lineNumber(lines[lines.length - 1])
   return lines
 }
@@ -223,30 +282,30 @@ export async function readNewJobLogLines(
   cursor: JobLogCursor,
   options: { whole?: boolean } = {},
 ): Promise<string[]> {
-  // Nothing handed out yet, or a plain-text log, whose repeated lines only
-  // their position tells apart: the whole log, past what was handed out.
-  if (cursor.delivered === 0 || cursor.lastNumber === undefined) {
-    const lines = splitLogLines(await read(undefined))
-    return handOut(cursor, lines.slice(cursor.delivered), false)
-  }
-
-  let tail = Math.min(MAX_LOG_TAIL, 2 * cursor.lastBatch + ANCHOR_LINES + 1)
-  // `whole`: the caller's windows fail where a read of the whole log may not.
-  for (let attempt = 0; attempt < MAX_WINDOWS && !options.whole; attempt++) {
-    const lines = splitLogLines(await read(tail))
-    const start = indexAfterAnchor(lines, cursor.anchor)
-    if (start !== undefined) return handOut(cursor, lines.slice(start), true)
-    // A window shorter than asked for is all the server gives for a window.
-    if (lines.length < tail || tail >= MAX_LOG_TAIL) break
-    // The window's last line says how far the log went: ask for that much,
-    // and some more for the lines written in the meantime.
-    const latest = lineNumber(lines[lines.length - 1])
-    const missed = latest === undefined ? 0 : latest - cursor.lastNumber
-    tail = Math.min(MAX_LOG_TAIL, Math.max(tail * 4, missed + Math.ceil(missed / 4) + ANCHOR_LINES + 1))
+  // A window at the end of the log, once something was handed out. Not for a
+  // plain-text log, whose repeated lines only their position tells apart,
+  // and not with `whole`: the caller's windows fail where a read of the
+  // whole log may not.
+  if (cursor.delivered > 0 && cursor.lastNumber !== undefined && !options.whole) {
+    // Room for the lines the place is found by, and for twice the new lines
+    // of the read before.
+    const place = cursor.repeats + WINDOW_MARGIN
+    let tail = Math.min(MAX_LOG_TAIL, 2 * cursor.lastBatch + place)
+    for (let attempt = 0; attempt < MAX_WINDOWS; attempt++) {
+      const lines = splitLogLines(await read(tail))
+      // Fewer lines than asked for: the log has no more (or the server
+      // stopped at its byte bound, and then the place is not in them).
+      const start = indexAfterLast(lines, cursor, lines.length < tail)
+      if (start !== undefined) return handOut(cursor, lines.slice(start), true)
+      if (lines.length < tail || tail >= MAX_LOG_TAIL) break
+      // The window's last line says how far the log went: ask for that much,
+      // and some more for the lines written in the meantime.
+      const latest = lineNumber(lines[lines.length - 1])
+      const missed = latest === undefined ? 0 : latest - cursor.lastNumber
+      tail = Math.min(MAX_LOG_TAIL, Math.max(tail * 4, missed + Math.ceil(missed / 4) + place))
+    }
   }
 
   const lines = splitLogLines(await read(undefined))
-  // A log that no longer holds the anchor was rewritten: go by position.
-  const start = indexAfterAnchor(lines, cursor.anchor) ?? Math.min(cursor.delivered, lines.length)
-  return handOut(cursor, lines.slice(start), false)
+  return handOut(cursor, lines.slice(indexInWholeLog(lines, cursor)), false)
 }
