@@ -1557,7 +1557,7 @@ mod tests {
             .into_transaction_log()
             .iter()
             .flat_map(|transaction| transaction.statements())
-            .find(|statement| statement.sql.starts_with("INSERT"))
+            .find(|statement| statement.sql.contains("INSERT INTO"))
             .and_then(|statement| statement.values.clone())
             .expect("a row was inserted")
             .0
