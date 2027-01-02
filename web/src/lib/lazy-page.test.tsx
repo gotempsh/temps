@@ -149,6 +149,35 @@ test('a download that fails after the page was left is forgotten too', async () 
   expect(loads).toBe(2)
 })
 
+test('a page opened right after its preload failed shows its error once', async () => {
+  // Without React's test batching, which hides a page that downloads forever.
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+  const before = env.IS_REACT_ACT_ENVIRONMENT
+  env.IS_REACT_ACT_ENVIRONMENT = false
+  try {
+    let loads = 0
+    const Page = lazyPage<typeof Deployments>(
+      async () => {
+        loads++
+        // Opened before the failed preload is a second old, and failing after.
+        if (loads > 1) await new Promise((resolve) => setTimeout(resolve, 1300))
+        return missing()
+      },
+      { fallback: <p>Loading page</p> }
+    )
+    expect(await Page.preload()).toBe(false)
+    render(<Page project="storefront" />)
+    expect(
+      await screen.findByText('This page could not be loaded', undefined, {
+        timeout: 3500,
+      })
+    ).toBeTruthy()
+    expect(loads).toBe(2)
+  } finally {
+    env.IS_REACT_ACT_ENVIRONMENT = before
+  }
+})
+
 test('a failed preload is silent and does not spend the page', async () => {
   let fails = true
   const Page = lazyPage<typeof Deployments>(() =>

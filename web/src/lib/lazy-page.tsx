@@ -62,17 +62,29 @@ export function lazyPage<C extends AnyComponent>(
       },
       (error: unknown) => {
         pending = undefined
-        const failed = view
-        setTimeout(() => {
-          if (view === failed) view = lazy(start)
-        }, FORGET_FAILURE_MS)
         throw error
       }
     )
     return pending
   }
 
-  let view = lazy(start)
+  // Only a view that was told of the failure is replaced. One that was not (the
+  // download was a preload) can still ask for the file, and replacing it while
+  // a page waits for it would start that page's download over, each time.
+  const createView = () => {
+    const created = lazy(() => {
+      const download = start()
+      download.catch(() => {
+        setTimeout(() => {
+          if (view === created) view = createView()
+        }, FORGET_FAILURE_MS)
+      })
+      return download
+    })
+    return created
+  }
+
+  let view = createView()
 
   function Page(props: ComponentProps<C>) {
     // Once downloaded, rendered as if it had been imported normally: not even
@@ -88,7 +100,7 @@ export function lazyPage<C extends AnyComponent>(
       <PageLoadBoundary
         fallback={(retry) => <PageLoadFailure retry={retry} />}
         onLoadFailure={() => {
-          view = lazy(start)
+          view = createView()
         }}
       >
         {fallback === undefined ? (
