@@ -2222,6 +2222,17 @@ impl NotificationRoutingService {
             .map(|(_, providers)| providers)
     }
 
+    /// The enabled providers a notification about `query` could reach at some
+    /// severity.
+    pub async fn resolve_provider_models_at_any_severity(
+        &self,
+        query: &RouteQuery,
+    ) -> Result<Vec<notification_providers::Model>, NotificationRouteError> {
+        self.routed_providers(None, query)
+            .await
+            .map(|(_, providers)| providers)
+    }
+
     /// Whether a notification about `query`, at some severity, reaches an
     /// enabled provider: a route accepts its project and source and has one.
     pub async fn has_routable_provider_for(

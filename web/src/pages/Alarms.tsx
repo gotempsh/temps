@@ -32,6 +32,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { AlarmNotificationNote } from '@/components/alarms/AlarmNotificationNote'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -959,6 +960,9 @@ export function Alarms({ embedded = false }: { embedded?: boolean } = {}) {
                     <TableCell>
                       <div className="flex flex-col gap-1">
                         {statusBadge(alarm.status)}
+                        <AlarmNotificationNote
+                          notification={alarm.notification}
+                        />
                         {isSilenced(alarm) && (
                           <span
                             className="flex items-center gap-1 text-[11px] text-muted-foreground"

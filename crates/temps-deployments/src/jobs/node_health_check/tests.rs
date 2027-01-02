@@ -1539,7 +1539,7 @@ async fn a_suppressed_lost_service_alarm_leaves_the_pass_to_retry() {
     assert!(
         statements
             .get(3)
-            .is_some_and(|sql| sql.starts_with("INSERT INTO \"alarms\"")),
+            .is_some_and(|sql| sql.contains("INSERT INTO \"alarms\"")),
         "{statements:#?}"
     );
 }

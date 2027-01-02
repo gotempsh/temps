@@ -1119,7 +1119,7 @@ function CronForm({
         {numeric('Successes before recovery', 'recoveries', 100)}
         <Field
           label="Alarm severity"
-          description="Notification routes filter alarms by severity. Applies from the next failure. An alarm that is already open keeps its severity."
+          description="Notification routes filter alarms by severity. Raising it notifies again about an alarm that is already open. Lowering it applies from the next failure."
         >
           {(props) => (
             <Select

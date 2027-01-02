@@ -733,16 +733,10 @@ async fn recoveries_under(
     open: Vec<alarms::Model>,
     announced: &[i32],
 ) -> Vec<(String, Vec<String>)> {
-    let closed_rows = |ids: Vec<i32>| {
-        ids.into_iter()
-            .map(|id| BTreeMap::from([("id", sea_orm::Value::from(id))]))
-            .collect::<Vec<_>>()
-    };
-    let quiet: Vec<i32> = open
+    let (told, quiet): (Vec<_>, Vec<_>) = open
         .iter()
-        .map(|alarm| alarm.id)
-        .filter(|id| !announced.contains(id))
-        .collect();
+        .cloned()
+        .partition(|alarm| announced.contains(&alarm.id));
     let total = open.len();
     let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([open])
@@ -751,12 +745,12 @@ async fn recoveries_under(
         // The announced alarms close, then the project and environment
         // their recovery notifications name are read once.
         mock = mock
-            .append_query_results([closed_rows(announced.to_vec())])
+            .append_query_results([told])
             .append_query_results([vec![project()]])
             .append_query_results([Vec::<temps_entities::environments::Model>::new()]);
     }
     if !quiet.is_empty() {
-        mock = mock.append_query_results([closed_rows(quiet)]);
+        mock = mock.append_query_results([quiet]);
     }
     let notifications = Arc::new(RecordingNotifications::default());
     let listener = listener(
@@ -1229,7 +1223,6 @@ async fn a_success_closes_many_alarms_in_batches() {
         }));
         alarm
     };
-    let closed_row = |id: i32| BTreeMap::from([("id", sea_orm::Value::from(id))]);
     let batch = i32::try_from(RESOLVE_BATCH).expect("a small batch");
     let first: Vec<i32> = (1001..=1000 + batch).collect();
     let last = 1001 + batch;
@@ -1238,9 +1231,9 @@ async fn a_success_closes_many_alarms_in_batches() {
             .append_query_results([first.iter().copied().map(silent).collect::<Vec<_>>()])
             // The preferences, read once for every batch.
             .append_query_results([Vec::<notification_preferences::Model>::new()])
-            .append_query_results([first.iter().copied().map(closed_row).collect::<Vec<_>>()])
+            .append_query_results([first.iter().copied().map(silent).collect::<Vec<_>>()])
             .append_query_results([vec![silent(last)]])
-            .append_query_results([vec![closed_row(last)]])
+            .append_query_results([vec![silent(last)]])
             .into_connection(),
     );
     let listener = listener(
