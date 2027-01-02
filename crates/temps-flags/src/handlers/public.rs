@@ -244,8 +244,20 @@ pub fn evaluate_visible<'a>(
     keys: Option<&[String]>,
     ctx: &EvalContext,
 ) -> Vec<(&'a DeliveredFlag, Evaluation)> {
+    visible_flags(environment, client_only, keys)
+        .into_iter()
+        .map(|flag| (flag, evaluate_compiled(&flag.snapshot, &flag.patterns, ctx)))
+        .collect()
+}
+
+/// The flags of an environment a caller may see, or those named by `keys`.
+fn visible_flags<'a>(
+    environment: &'a EnvironmentFlags,
+    client_only: bool,
+    keys: Option<&[String]>,
+) -> Vec<&'a DeliveredFlag> {
     let visible = |flag: &DeliveredFlag| !client_only || flag.client_visible;
-    let chosen: Vec<&DeliveredFlag> = match keys {
+    match keys {
         Some(keys) => keys
             .iter()
             .filter_map(|key| environment.get(key))
@@ -256,11 +268,7 @@ pub fn evaluate_visible<'a>(
             .iter()
             .filter(|flag| visible(flag))
             .collect(),
-    };
-    chosen
-        .into_iter()
-        .map(|flag| (flag, evaluate_compiled(&flag.snapshot, &flag.patterns, ctx)))
-        .collect()
+    }
 }
 
 fn ofrep_reason(reason: &EvalReason) -> &'static str {
@@ -410,6 +418,39 @@ fn no_store(mut response: Response) -> Response {
 struct PublicScope {
     environment: Arc<EnvironmentFlags>,
     implicit: EvalContext,
+    /// See [`country_is_pending`].
+    country_pending: bool,
+}
+
+/// The answer to a request for `keys` (or every client-visible flag) that
+/// cannot be evaluated yet, because one of them targets a country and this
+/// visitor's is still pending. Evaluating would skip the rule and serve the
+/// value meant for everyone else.
+fn refuse_while_country_is_pending(
+    environment: &EnvironmentFlags,
+    country_pending: bool,
+    keys: Option<&[String]>,
+    ctx: &EvalContext,
+) -> Option<Response> {
+    if !country_pending {
+        return None;
+    }
+    let waiting = visible_flags(environment, true, keys)
+        .into_iter()
+        .find(|flag| flag.lacks_attribute("country", ctx))?;
+    let mut response = public_problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Flags Unavailable",
+        format!(
+            "Flag '{}' targets a country, and the location database is still being loaded after \
+             a start; serve your fallbacks and try again in a few seconds.",
+            waiting.snapshot.key
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    Some(response)
 }
 
 fn public_problem(status: StatusCode, title: &str, detail: String) -> Response {
@@ -494,22 +535,9 @@ async fn resolve_public_scope(
             )
         })?;
 
-    if country_is_pending(&flags, true, state.geoip.as_deref(), metadata) {
-        let mut response = public_problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Flags Unavailable",
-            format!(
-                "A feature flag for host '{host}' targets a country, and the location database \
-                 is still being loaded after a start; serve your fallbacks and try again in a \
-                 few seconds."
-            ),
-        );
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return Err(Box::new(response));
-    }
-
+    // Asked before the context looks the country up, so a location database that
+    // is loaded in between is used.
+    let country_pending = country_is_pending(state.geoip.as_deref(), metadata);
     let subject = anonymous_subject(
         &state.cookieless_identity,
         project.id,
@@ -531,6 +559,7 @@ async fn resolve_public_scope(
     Ok(PublicScope {
         environment: flags,
         implicit,
+        country_pending,
     })
 }
 
@@ -583,20 +612,15 @@ pub async fn anonymous_subject(
     }
 }
 
-/// Whether a flag targets a country while this visitor's is unknown only
-/// because the location database is still expected after a start. Evaluating
-/// then would skip the rule and serve the value meant for everyone else, so the
-/// caller answers as it does when the flags could not be loaded.
-pub fn country_is_pending(
-    flags: &EnvironmentFlags,
-    client_only: bool,
-    geoip: Option<&GeoIpService>,
-    metadata: &RequestMetadata,
-) -> bool {
-    let (Some(geoip), Ok(address)) = (geoip, metadata.ip_address.parse::<IpAddr>()) else {
-        return false;
-    };
-    geoip.location_pending_for(address) && flags.targets_attribute("country", client_only)
+/// Whether this visitor's country is unknown only because the location database
+/// is still expected after a start. A flag that targets a country must not be
+/// evaluated then ([`DeliveredFlag::lacks_attribute`]). Ask before
+/// [`implicit_context`], which looks the country up.
+pub fn country_is_pending(geoip: Option<&GeoIpService>, metadata: &RequestMetadata) -> bool {
+    match (geoip, metadata.ip_address.parse::<IpAddr>()) {
+        (Some(geoip), Ok(address)) => geoip.location_pending_for(address),
+        _ => false,
+    }
 }
 
 /// The attributes a same-origin request carries without the page sending
@@ -735,6 +759,14 @@ pub async fn evaluate_public_flags(
         Err(response) => return *response,
     };
     let ctx = merge(scope.implicit, explicit);
+    if let Some(response) = refuse_while_country_is_pending(
+        &scope.environment,
+        scope.country_pending,
+        request.keys.as_deref(),
+        &ctx,
+    ) {
+        return response;
+    }
     let subject = ctx.key.clone();
 
     let flags = evaluate_visible(&scope.environment, true, request.keys.as_deref(), &ctx)
@@ -780,6 +812,11 @@ pub async fn ofrep_public_bulk(
         Err(response) => return *response,
     };
     let ctx = merge(scope.implicit, explicit);
+    if let Some(response) =
+        refuse_while_country_is_pending(&scope.environment, scope.country_pending, None, &ctx)
+    {
+        return response;
+    }
     let flags = evaluate_visible(&scope.environment, true, None, &ctx)
         .into_iter()
         .map(|(flag, evaluation)| ofrep_success(&flag.snapshot.key, evaluation))
@@ -820,6 +857,14 @@ pub async fn ofrep_public_single(
         Err(response) => return *response,
     };
     let ctx = merge(scope.implicit, explicit);
+    if let Some(response) = refuse_while_country_is_pending(
+        &scope.environment,
+        scope.country_pending,
+        Some(std::slice::from_ref(&key)),
+        &ctx,
+    ) {
+        return response;
+    }
     no_store(single_response(&scope.environment, true, &key, &ctx))
 }
 
@@ -1240,11 +1285,8 @@ mod tests {
         }
     }
 
-    /// A flag that targets a country must not be evaluated for a visitor whose
-    /// country is only not known yet: the rule would be skipped and the value
-    /// meant for everyone else served.
     #[test]
-    fn only_a_flag_that_targets_a_country_waits_for_the_location_database() {
+    fn the_country_is_pending_only_while_the_location_database_is_expected() {
         let missing = std::path::Path::new("/nonexistent/temps-geo.mmdb");
         let geo = |wait| {
             GeoIpService::open(
@@ -1254,30 +1296,67 @@ mod tests {
             )
             .unwrap()
         };
-        let (expected, not_coming) = (geo(600), geo(0));
         let visitor = browser_request("8.8.8.8", None);
-        let pending = |flags: &EnvironmentFlags, client_only, geo: &GeoIpService, metadata| {
-            country_is_pending(flags, client_only, Some(geo), metadata)
-        };
-
-        let env = environment();
-        assert!(pending(&env, true, &expected, &visitor));
-        assert!(!pending(&env, true, &not_coming, &visitor));
-        assert!(!country_is_pending(&env, true, None, &visitor));
+        assert!(country_is_pending(Some(&geo(600)), &visitor));
+        assert!(!country_is_pending(Some(&geo(0)), &visitor));
+        assert!(!country_is_pending(None, &visitor));
         // No database can place a private address, so nothing is coming.
         let private = browser_request("10.0.0.5", None);
-        assert!(!pending(&env, true, &expected, &private));
+        assert!(!country_is_pending(Some(&geo(600)), &private));
+    }
 
-        // A server-only flag must not show on the public surface, but decides
-        // for a survey conditioned on it.
-        let server_only = EnvironmentFlags::new(1, 10, vec![delivered("server.only", false, 0.0)]);
-        assert!(!pending(&server_only, true, &expected, &visitor));
-        assert!(pending(&server_only, false, &expected, &visitor));
-
+    /// A flag that targets a country must not be evaluated for a visitor whose
+    /// country is only not known yet: the rule would be skipped and the value
+    /// meant for everyone else served. Every other read is answered.
+    #[test]
+    fn only_a_read_that_needs_the_country_waits_for_it() {
+        let mut disabled = delivered("disabled.flag", true, 0.0);
+        disabled.snapshot.enabled = false;
         let mut plan = delivered("plan.flag", true, 0.0);
         plan.snapshot.rules[0].conditions[0].attribute = "plan".into();
-        let plan = EnvironmentFlags::new(1, 10, vec![plan]);
-        assert!(!pending(&plan, true, &expected, &visitor));
+        let others = EnvironmentFlags::new(
+            1,
+            10,
+            vec![disabled, plan, delivered("server.only", false, 0.0)],
+        );
+        let env = EnvironmentFlags::new(
+            1,
+            10,
+            vec![delivered("public.flag", true, 0.0), {
+                let mut plan = delivered("plan.flag", true, 0.0);
+                plan.snapshot.rules[0].conditions[0].attribute = "plan".into();
+                plan
+            }],
+        );
+        let unplaced = EvalContext::default();
+        let status = |env: &EnvironmentFlags, pending, keys: Option<&[&str]>, ctx| {
+            let keys = keys.map(|k| k.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+            refuse_while_country_is_pending(env, pending, keys.as_deref(), ctx)
+                .map(|response| response.status())
+        };
+        let refused = Some(StatusCode::SERVICE_UNAVAILABLE);
+
+        assert_eq!(status(&env, true, None, &unplaced), refused);
+        assert_eq!(
+            status(&env, true, Some(&["public.flag"]), &unplaced),
+            refused
+        );
+        assert_eq!(status(&env, false, None, &unplaced), None);
+        // Another flag, or one that does not exist (answered 404).
+        assert_eq!(status(&env, true, Some(&["plan.flag"]), &unplaced), None);
+        assert_eq!(status(&env, true, Some(&["unknown"]), &unplaced), None);
+        // Disabled, without a country, or not for browsers to know about.
+        assert_eq!(status(&others, true, None, &unplaced), None);
+        assert_eq!(
+            status(&others, true, Some(&["server.only"]), &unplaced),
+            None
+        );
+        // The page sent the country itself.
+        let mut placed = EvalContext::default();
+        placed
+            .attributes
+            .insert("country".into(), AttributeValue::String("DE".into()));
+        assert_eq!(status(&env, true, None, &placed), None);
     }
 
     fn half_rollout() -> crate::eval::FlagSnapshot {

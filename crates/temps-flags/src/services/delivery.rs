@@ -29,7 +29,7 @@ use arc_swap::ArcSwap;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use crate::eval::{CompiledPatterns, FlagSnapshot};
+use crate::eval::{CompiledPatterns, EvalContext, FlagSnapshot};
 
 /// How long an environment's flags are reused before they are reloaded.
 pub const TTL: Duration = Duration::from_secs(5);
@@ -49,6 +49,21 @@ pub struct DeliveredFlag {
     pub client_visible: bool,
     /// Share of subjects whose browser records an exposure event.
     pub exposure_sample_rate: f64,
+}
+
+impl DeliveredFlag {
+    /// Whether evaluating this flag can depend on the context attribute `name`,
+    /// which `ctx` does not have. A disabled flag never reads its rules.
+    pub fn lacks_attribute(&self, name: &str, ctx: &EvalContext) -> bool {
+        self.snapshot.enabled
+            && !ctx.attributes.contains_key(name)
+            && self
+                .snapshot
+                .rules
+                .iter()
+                .flat_map(|rule| &rule.conditions)
+                .any(|condition| condition.attribute == name)
+    }
 }
 
 /// Every live flag of one environment, sorted by key.
@@ -87,17 +102,6 @@ impl EnvironmentFlags {
             .binary_search_by(|flag| flag.snapshot.key.as_str().cmp(key))
             .ok()
             .map(|index| &self.flags[index])
-    }
-
-    /// Whether a targeting rule tests the context attribute `name`. With
-    /// `client_only`, looks only at the flags a browser may be served.
-    pub fn targets_attribute(&self, name: &str, client_only: bool) -> bool {
-        self.flags
-            .iter()
-            .filter(|flag| flag.client_visible || !client_only)
-            .flat_map(|flag| &flag.snapshot.rules)
-            .flat_map(|rule| &rule.conditions)
-            .any(|condition| condition.attribute == name)
     }
 
     fn is_fresh(&self) -> bool {

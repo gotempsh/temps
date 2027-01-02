@@ -1989,18 +1989,17 @@ async fn configured_maxmind_license_key(
 /// serves without them, and the file watcher (`temps_geo::refresh`) loads each
 /// one as soon as its file is there.
 ///
-/// The returned handle is for tests. Dropping it detaches the task.
-fn download_missing_geolite2_databases(
-    data_dir: &Path,
-    license_key: Option<String>,
-) -> tokio::task::JoinHandle<()> {
+/// Nothing stops the task when the console fails to start: in a single process
+/// the proxy keeps serving then, and its edge rules need the databases too. Each
+/// download has its own time limit, and the task ends with the process.
+fn download_missing_geolite2_databases(data_dir: &Path, license_key: Option<String>) {
     let city = data_dir.join(temps_geo::CITY_DB_FILENAME);
     let asn = data_dir.join(temps_geo::ASN_DB_FILENAME);
     tokio::spawn(async move {
         // One after the other: each download is held in memory until it is written.
         ensure_geolite2_database(&city, license_key.as_deref()).await;
         ensure_geolite2_asn_database(&asn, license_key.as_deref()).await;
-    })
+    });
 }
 
 /// Make sure the optional GeoLite2-ASN database is present, downloading the

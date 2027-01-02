@@ -572,6 +572,23 @@ fn block_on_refresh_runtime<F: Future>(future: F) -> Result<F::Output> {
     Ok(refresh_runtime()?.block_on(future))
 }
 
+/// Runs `wait`, for a missing location database, only in a process that is
+/// taking over from another one.
+///
+/// Such a process serves nobody yet, and the one it replaces keeps answering
+/// until it does, so waiting costs no request. Taking over at once would:
+/// requests that an edge rule decides by location are refused while the database
+/// is expected. Any other process serves first and loads the database when it
+/// arrives.
+async fn wait_before_taking_over(
+    upgrade: Option<&crate::config::GracefulUpgrade>,
+    wait: impl Future<Output = ()>,
+) {
+    if upgrade.is_some_and(|upgrade| upgrade.receive) {
+        wait.await;
+    }
+}
+
 /// Loads every project's edge rules (ADR-089) and starts the loops that keep
 /// them current and record their match counts. The initial load must
 /// succeed: serving a project without the rules its operator saved would
@@ -653,18 +670,10 @@ pub fn setup_proxy_server(
         preflight_check_listen_addresses(&proxy_config)?;
     }
 
-    // A process that is taking over serves nobody yet, and the one it replaces
-    // keeps answering until it does, so waiting for a missing location database
-    // costs no request here. Taking over at once would: requests that an edge
-    // rule decides by location are refused while the database is expected. Any
-    // other process serves first and loads the database when it arrives.
-    if proxy_config
-        .graceful_upgrade
-        .as_ref()
-        .is_some_and(|upgrade| upgrade.receive)
-    {
-        block_on_refresh_runtime(temps_geo::refresh::wait_for_city_database())?;
-    }
+    block_on_refresh_runtime(wait_before_taking_over(
+        proxy_config.graceful_upgrade.as_ref(),
+        temps_geo::refresh::wait_for_city_database(),
+    ))?;
 
     // Setup plugin system (async operation in sync context)
     let context = block_on_refresh_runtime(setup_proxy_plugins(db.clone(), config.clone()))??;
@@ -1493,6 +1502,26 @@ pub fn create_proxy_service(
 #[cfg(test)]
 mod plugin_setup_runtime_tests {
     use super::*;
+
+    /// Only the process that takes over waits for a missing location database:
+    /// any other one is the only one that can answer.
+    #[tokio::test]
+    async fn only_a_process_that_takes_over_waits_before_serving() {
+        let waits = |receive: Option<bool>| async move {
+            let upgrade = receive.map(|receive| crate::config::GracefulUpgrade {
+                receive,
+                socket_path: "/nonexistent/upgrade.sock".to_string(),
+                before_receive: None,
+                inherited_tunnel_origin: None,
+            });
+            let mut waited = false;
+            wait_before_taking_over(upgrade.as_ref(), async { waited = true }).await;
+            waited
+        };
+        assert!(waits(Some(true)).await);
+        assert!(!waits(Some(false)).await, "the process being replaced");
+        assert!(!waits(None).await, "an ordinary start");
+    }
 
     #[test]
     fn a_connection_opened_during_setup_stays_usable_afterwards() {
