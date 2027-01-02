@@ -96,7 +96,13 @@ test('an empty pool opens the suggested range in one click', async () => {
   mockApi({
     [`GET ${POOLS}`]: () =>
       jsonResponse({
-        servers: [pool(saved ? {} : closed('no_pool', 'No ports are open.'))],
+        servers: [
+          pool(
+            saved
+              ? {}
+              : { ...closed('no_pool', 'No ports are open.'), revision: 0 }
+          ),
+        ],
       }),
     'PUT /nodes/0/public-port-pool': async (request) => {
       saved = await request.json()
@@ -110,10 +116,39 @@ test('an empty pool opens the suggested range in one click', async () => {
       ranges: [{ start: 20000, end: 29999 }],
       publish_address: null,
       public_address: null,
-      revision: 41,
+      revision: 0,
     })
   )
   await view.findByRole('button', { name: 'Save' })
+})
+
+test('a pool that was cleared stays cleared when an address is saved', async () => {
+  let saved: unknown
+  const cleared = closed('no_pool', 'No ports are open.')
+  mockApi({
+    [`GET ${POOLS}`]: () => jsonResponse({ servers: [pool(cleared)] }),
+    'PUT /nodes/0/public-port-pool': async (request) => {
+      saved = await request.json()
+      return jsonResponse(
+        pool({ ...cleared, public_address: 'play.example.com', revision: 42 })
+      )
+    },
+  })
+  const view = renderAs('admin', controlPlane)
+  const ports = (await view.findByLabelText('Ports')) as HTMLInputElement
+  expect(ports.value).toBe('')
+  fireEvent.change(view.getByLabelText(/Address for clients/), {
+    target: { value: 'play.example.com' },
+  })
+  fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(saved).toEqual({
+      ranges: [],
+      publish_address: null,
+      public_address: 'play.example.com',
+      revision: 41,
+    })
+  )
 })
 
 test('a range that cannot be sent is corrected in the form', async () => {
