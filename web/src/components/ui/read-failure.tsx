@@ -38,9 +38,10 @@ export function ReadFailure({
   retrying?: boolean
   embedded?: boolean
   /**
-   * Set by the route-level report itself. Every other use is the page
-   * explaining its own failure, which tells the route-level report there is
-   * nothing left to add.
+   * The one-line form, for a page that still shows what it came for: the
+   * route-level report, or a page whose loaded data could not be refreshed
+   * (`cached`). Every other use is the page explaining its own failure, which
+   * tells the route-level report there is nothing left to add.
    */
   routeLevel?: boolean
 }) {

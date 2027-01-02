@@ -49,9 +49,14 @@ const container = (id: string) => ({
 
 function renderViewer(
   containers: ReturnType<typeof container>[],
-  subjects: PageSubjectStore = createPageSubjectStore()
+  subjects: PageSubjectStore = createPageSubjectStore(),
+  containerDetail?: () => Response
 ) {
   mockApi({
+    ...(containerDetail && {
+      'GET /projects/7/environments/3/containers/a': containerDetail,
+      'GET /projects/7/environments/3/containers/b': containerDetail,
+    }),
     'GET /projects/7/environments': () =>
       jsonResponse([
         { id: 3, name: 'production', slug: 'production', is_preview: false },
@@ -159,6 +164,91 @@ test('a single stream can end and be reconnected more than once', async () => {
   await view.findByText(/The log stream ended/)
   act(() => view.getByRole('button', { name: 'Reconnect' }).click())
   await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(3))
+})
+
+const serverDown = () => {
+  throw new TypeError('Failed to fetch')
+}
+const lastSocket = () => FakeWebSocket.opened[FakeWebSocket.opened.length - 1]!
+/** Fails the open socket and dials again at once, as `online` does. */
+async function failAndRedial() {
+  const dialed = FakeWebSocket.opened.length
+  await act(async () => {
+    lastSocket().onclose?.({ code: 1006 })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    window.dispatchEvent(new Event('online'))
+  })
+  expect(FakeWebSocket.opened).toHaveLength(dialed + 1)
+}
+const line = (second: number) =>
+  `2026-01-01T00:00:${String(second).padStart(2, '0')}.000000000Z line ${second}`
+
+test('a stream lost to an outage keeps trying, never says Live, and resumes without repeating lines', async () => {
+  const view = renderViewer([container('a')], undefined, serverDown)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  act(() => {
+    lastSocket().onopen?.()
+    for (const second of [1, 2, 3])
+      lastSocket().onmessage?.({ data: line(second) })
+  })
+  await view.findByText(/^Live · 3 lines/)
+
+  // Well past the three attempts that used to end it.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await failAndRedial()
+    expect(view.getByText(/Connection lost/)).toBeTruthy()
+    expect(view.getByText(/^Reconnecting · 3 lines/)).toBeTruthy()
+    expect(view.queryByText(/^Live ·/)).toBeNull()
+  }
+
+  act(() => {
+    lastSocket().onopen?.()
+    for (const second of [2, 3, 4, 5])
+      lastSocket().onmessage?.({ data: line(second) })
+  })
+  await view.findByText(/^Live · 5 lines/)
+  expect(view.queryByText(/Connection lost/)).toBeNull()
+})
+
+test('a stream the server refuses stops, says why, and is not dialed again', async () => {
+  const view = renderViewer([container('a')], undefined, () =>
+    jsonResponse({ title: 'Forbidden' }, 403)
+  )
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  await failAndRedial()
+  await failAndRedial()
+  act(() => lastSocket().onclose?.({ code: 1006 }))
+
+  await view.findByText('You no longer have access to these logs.')
+  expect(view.getByText(/^Disconnected ·/)).toBeTruthy()
+  act(() => void window.dispatchEvent(new Event('online')))
+  expect(FakeWebSocket.opened).toHaveLength(3)
+})
+
+test('leaving the page stops the reconnecting', async () => {
+  const view = renderViewer([container('a')], undefined, serverDown)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  act(() => lastSocket().onclose?.({ code: 1006 }))
+  view.unmount()
+  window.dispatchEvent(new Event('online'))
+  await new Promise((resolve) => setTimeout(resolve, 1_100))
+  expect(FakeWebSocket.opened).toHaveLength(1)
+})
+
+test('one container lost to an outage is named while the others stream', async () => {
+  const view = renderViewer(
+    [container('a'), container('b')],
+    undefined,
+    serverDown
+  )
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(2))
+  const [healthy, failing] = FakeWebSocket.opened
+  act(() => {
+    healthy!.onopen?.()
+    failing!.onclose?.({ code: 1006 })
+  })
+  await view.findByText(/Lost the stream from example-b/)
+  expect(view.queryByText(/Connection lost/)).toBeNull()
 })
 
 test('an environment with no containers says so instead of connecting forever', async () => {

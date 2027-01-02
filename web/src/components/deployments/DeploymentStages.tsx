@@ -22,6 +22,7 @@ import {
 } from '@/components/ui/dialog'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
+import { isRefusedRead } from '@/lib/query-retry'
 import { useQuery } from '@tanstack/react-query'
 import AnsiToHtml from 'ansi-to-html'
 import {
@@ -513,7 +514,11 @@ export function DeploymentStages({
     return <Skeleton className="w-full h-48" />
   }
 
-  if (stagesQuery.isError) {
+  // A failed refresh keeps the stages, and the log pane open in one of them.
+  if (
+    stagesQuery.isError &&
+    (!stagesQuery.data || isRefusedRead(stagesQuery.error))
+  ) {
     return (
       <div className="p-4">
         Error loading deployment stages: {stagesQuery.error.message}

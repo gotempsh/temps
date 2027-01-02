@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { httpStatusOf } from './http-error-status'
+import { httpStatusOf, isProxyNotFound } from './http-error-status'
 
 /** How many times a failed read is retried when a retry can help. */
 export const MAX_QUERY_RETRIES = 3
@@ -35,6 +35,20 @@ export function shouldRetryQuery(
     return false
   }
   return failureCount < MAX_QUERY_RETRIES
+}
+
+/**
+ * Whether the server refused this record itself: signed out, not permitted,
+ * or no longer there. A page that already shows the record keeps showing it
+ * through any other failed refresh, which says nothing about the record.
+ */
+export function isRefusedRead(error: unknown): boolean {
+  const status = httpStatusOf(error)
+  return (
+    status === 401 ||
+    status === 403 ||
+    (status === 404 && !isProxyNotFound(error))
+  )
 }
 
 /**

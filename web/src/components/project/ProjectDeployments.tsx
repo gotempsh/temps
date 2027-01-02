@@ -34,6 +34,7 @@ import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { KeyboardShortcut } from '@/components/ui/keyboard-shortcut'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { ReadFailure } from '@/components/ui/read-failure'
 import {
   historicalImageRuntime,
   serviceTemplateDeployOverrides,
@@ -73,6 +74,7 @@ import {
   Globe,
 } from 'lucide-react'
 import { EmptyPlaceholder } from '@/components/ui/empty-placeholder'
+import { isRefusedRead } from '@/lib/query-retry'
 import { projectDeploymentsRefetchInterval } from '@/lib/recent-deployments'
 import { reportSubmitFailure } from '@/lib/unhandled-rejections'
 import { unlessHeldForApproval } from '@/lib/approvals'
@@ -840,7 +842,7 @@ export function ProjectDeployments({
     </Dialog>
   )
 
-  if (error) {
+  if (error && (!deploymentsData || isRefusedRead(error))) {
     return (
       <ErrorAlert
         title="Failed to load deployments"
@@ -1013,6 +1015,18 @@ export function ProjectDeployments({
           />
         }
       />
+      {error && (
+        <div className="mb-3">
+          <ReadFailure
+            resource="Latest deployments"
+            error={error}
+            cached
+            onRetry={() => void refetch()}
+            retrying={isFetching}
+            routeLevel
+          />
+        </div>
+      )}
       <FirstDeployment project={project} environmentId={environmentId} />
 
       <ul aria-label="Deployments" className="space-y-3">

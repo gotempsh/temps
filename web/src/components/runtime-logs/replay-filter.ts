@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/** Shown where a replay starts after the newest line already on screen. */
+export const REPLAY_GAP_LINE =
+  'WARN Some lines written while the stream was closed are not shown here. Search them in History.'
+
+const TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z(?:\s|$)/
+
+/** Sortable form of the timestamp the server puts before a line, if any. */
+function timestampKey(line: string): string | undefined {
+  const match = TIMESTAMP.exec(line)
+  // Runtimes differ in how many fraction digits they send.
+  return match ? `${match[1]}.${(match[2] ?? '').padEnd(9, '0')}` : undefined
+}
+
+export type ReplayVerdict = 'show' | 'repeated' | 'after-gap'
+
+/**
+ * Keeps one container's lines from repeating when its stream is reopened.
+ *
+ * Every socket starts by replaying the last `tail` lines, most of which are
+ * already on screen. They are recognised by the timestamp the container
+ * runtime gave them, so the buffer keeps its older lines and the reader keeps
+ * their place. A replay that starts after the newest line seen means more was
+ * written meanwhile than the tail holds: `after-gap` marks that line.
+ */
+export function createReplayFilter() {
+  let newest = ''
+  // Lines sharing the newest timestamp: one of them being known says nothing
+  // about the others.
+  let atNewest = new Set<string>()
+  let replayLeft = 0
+  let firstOfReplay = false
+
+  return {
+    /** A new socket is about to replay up to `tail` lines. */
+    replayStarts(tail: number) {
+      replayLeft = newest === '' ? 0 : tail
+      firstOfReplay = replayLeft > 0
+    },
+    verdict(line: string): ReplayVerdict {
+      const key = timestampKey(line)
+      // The server's own messages carry no timestamp and are never a replay.
+      if (key === undefined) return 'show'
+      const first = firstOfReplay
+      firstOfReplay = false
+      if (replayLeft > 0) {
+        // Bounded by the tail, so a host clock set back during the outage
+        // cannot hide new lines for longer than one replay.
+        replayLeft -= 1
+        if (key < newest || (key === newest && atNewest.has(line))) {
+          return 'repeated'
+        }
+        if (key > newest) replayLeft = 0
+      }
+      if (key === newest) {
+        atNewest.add(line)
+      } else {
+        newest = key
+        atNewest = new Set([line])
+      }
+      return first && replayLeft === 0 ? 'after-gap' : 'show'
+    },
+    /** The buffer was cleared: nothing is on screen to repeat. */
+    reset() {
+      newest = ''
+      atNewest = new Set()
+      replayLeft = 0
+      firstOfReplay = false
+    },
+  }
+}
+
+export type ReplayFilter = ReturnType<typeof createReplayFilter>

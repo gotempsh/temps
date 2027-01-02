@@ -55,6 +55,8 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { ReadFailure } from '@/components/ui/read-failure'
+import { isRefusedRead } from '@/lib/query-retry'
 import {
   failedDeploymentImageRef,
   containerSecurityHref,
@@ -1109,6 +1111,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
   const {
     data: deployment,
     isLoading,
+    isFetching,
     error,
     refetch,
   } = useQuery({
@@ -1396,7 +1399,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
 
   usePageTitle(`${project.slug} - Deployment ${deploymentId}`)
 
-  if (error) {
+  if (error && (!deployment || isRefusedRead(error))) {
     return (
       <div className="flex-1 overflow-auto">
         <div className="space-y-6 p-6">
@@ -1549,7 +1552,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
         <DeploymentHeader
           project={project}
           deployment={deployment}
-          isLive={isLive}
+          // "Live" is a claim about this page: not while it cannot refresh.
+          isLive={isLive && !error}
           primaryUrl={primaryUrl}
           wasDeployed={
             deployment.status === 'completed' || deployment.status === 'paused'
@@ -1558,6 +1562,17 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           buildStats={buildStats}
           actions={overviewProps.actions}
         />
+
+        {error && (
+          <ReadFailure
+            resource="Latest deployment status"
+            error={error}
+            cached
+            onRetry={() => void refetch()}
+            retrying={isFetching}
+            routeLevel
+          />
+        )}
 
         <DeployedImage deployment={deployment} />
 

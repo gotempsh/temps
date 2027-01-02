@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import type {
   DeploymentJobResponse,
   DeploymentResponse,
@@ -84,5 +84,42 @@ test('each stage toggle has a name and reports whether its logs are shown', asyn
     name: 'Hide logs for Build image',
   })
   expect(expanded.getAttribute('aria-expanded')).toBe('true')
+  api.restore()
+})
+
+test('a failed refresh keeps the stages and the log pane open in one', async () => {
+  let respond = () => jsonResponse({ jobs: [job(1, 'Build image')], total: 1 })
+  const api = mockApi({
+    'GET /projects/1/deployments/7/jobs': () => respond(),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <AiAssistantContext.Provider value={ASSISTANT}>
+        <DeploymentStages
+          project={{ id: 1, slug: 'demo', name: 'demo' } as ProjectResponse}
+          deployment={{ id: 7 } as DeploymentResponse}
+        />
+      </AiAssistantContext.Provider>
+    </QueryClientProvider>
+  )
+  fireEvent.click(
+    await view.findByRole('button', { name: 'Show logs for Build image' })
+  )
+  const refreshed = async (answer: () => Response) => {
+    respond = answer
+    await act(() => client.refetchQueries())
+  }
+  await refreshed(() => {
+    throw new TypeError('Failed to fetch')
+  })
+  expect(
+    view.getByRole('button', { name: 'Hide logs for Build image' })
+  ).toBeTruthy()
+
+  await refreshed(() => jsonResponse({ title: 'Not Found' }, 404))
+  await view.findByText(/Error loading deployment stages/)
   api.restore()
 })
