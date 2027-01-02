@@ -1580,8 +1580,6 @@ pub async fn deploy_from_image(
         ..Default::default()
     };
 
-    // An approved deployment is not created once its approval's time is over.
-    clearance.start()?;
     let deployment = crate::services::insert_deployment_with_generation_lock(
         state.db.as_ref(),
         project_id,
@@ -1772,8 +1770,6 @@ pub async fn deploy_from_static(
         ..Default::default()
     };
 
-    // An approved deployment is not created once its approval's time is over.
-    clearance.start()?;
     let deployment = crate::services::insert_deployment_with_generation_lock(
         state.db.as_ref(),
         project_id,

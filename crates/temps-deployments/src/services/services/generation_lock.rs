@@ -6,6 +6,7 @@
 
 use super::*;
 use temps_core::Clearance;
+use temps_entities::approval_settings::{self, ConfirmError};
 
 /// Lock the environment row that orders deployment generations. All code paths
 /// that insert a deployment must take this lock before assigning `created_at`
@@ -59,6 +60,9 @@ pub enum DeploymentInsertError {
         environment_id: i32,
         environment_name: String,
     },
+    /// The deployment was approved, and its approval's time is over.
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
 }
 
 impl DeploymentInsertError {
@@ -129,7 +133,8 @@ pub(crate) async fn refuse_unasked(
 }
 
 /// Insert a deployment a person started by hand, under
-/// [`lock_environment_to_deploy`].
+/// [`lock_environment_to_deploy`]. An approved one starts here: it is not
+/// created once its approval's time is over.
 pub(crate) async fn insert_deployment_with_generation_lock(
     db: &temps_database::DbConnection,
     project_id: i32,
@@ -142,13 +147,20 @@ pub(crate) async fn insert_deployment_with_generation_lock(
         environment_id,
         source,
     };
-    let transaction = db.begin().await.map_err(database)?;
+    let transaction = approval_settings::begin_cleared(db, clearance)
+        .await
+        .map_err(database)?;
     lock_environment_to_deploy(&transaction, project_id, environment_id, clearance).await?;
     let generation_time = chrono::Utc::now();
     deployment.created_at = Set(generation_time);
     deployment.updated_at = Set(generation_time);
     let deployment = deployment.insert(&transaction).await.map_err(database)?;
-    transaction.commit().await.map_err(database)?;
+    approval_settings::commit_cleared::<ConfirmError>(transaction, clearance)
+        .await
+        .map_err(|error| match error {
+            ConfirmError::Refused(refused) => refused.into(),
+            ConfirmError::Database(source) => database(source),
+        })?;
     Ok(deployment)
 }
 
@@ -156,7 +168,6 @@ pub(crate) async fn insert_deployment_with_generation_lock(
 mod tests {
     use super::*;
     use sea_orm::{DatabaseConnection, MockDatabase};
-    use temps_entities::approval_settings;
 
     fn environment(protected: bool) -> environments::Model {
         serde_json::from_value(serde_json::json!({
@@ -285,5 +296,29 @@ mod tests {
         assert!(log.contains("FOR UPDATE"), "{log}");
         assert!(!log.contains("INSERT"), "{log}");
         assert!(log.contains("ROLLBACK"), "{log}");
+    }
+
+    /// Looking up images and workers can take long. A rollback or promotion
+    /// that started before that could no longer be stopped while it only
+    /// prepares; the insert above starts it, and a queued rebuild starts right
+    /// before it is queued (ADR-136).
+    #[test]
+    fn a_rollback_or_promotion_only_starts_where_it_is_made() {
+        let rollback = include_str!("rollback.rs");
+        for (source, looks) in [
+            (rollback, "rollback"),
+            (include_str!("promote.rs"), "promote"),
+        ] {
+            assert!(source.contains("clearance.still_current("), "{looks}");
+            assert!(!source.contains("clearance.ensure_current("), "{looks}");
+        }
+        let queued = ".rollback_by_rebuilding(target_deployment, caller, rebuild)";
+        let calls: Vec<_> = rollback.split(queued).collect();
+        assert_eq!(calls.len(), 3, "two ways to a rebuild");
+        for before in &calls[..2] {
+            let statements: Vec<_> = before.trim_end().lines().rev().take(2).collect();
+            assert_eq!(statements[0].trim(), "return self");
+            assert_eq!(statements[1].trim(), "clearance.start()?;");
+        }
     }
 }

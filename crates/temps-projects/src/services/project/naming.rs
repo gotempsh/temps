@@ -69,6 +69,15 @@ pub(super) enum NamedWrite<'a> {
     Update(&'a super::SourceCheck),
 }
 
+impl<'a> NamedWrite<'a> {
+    fn clearance(self) -> &'a temps_core::Clearance {
+        match self {
+            Self::Create(caller) => super::creation_clearance::of(caller),
+            Self::Update(checked_source) => checked_source.clearance(),
+        }
+    }
+}
+
 impl ProjectService {
     /// Take the row lock and report the rename `new_name` would perform against
     /// the currently-stored name, or `None` when it matches and no write is
@@ -138,7 +147,8 @@ impl ProjectService {
             })?;
         let id = active.id.clone().take();
         let slug = active.slug.clone().take().unwrap_or_default();
-        let txn = self.db.begin().await?;
+        let clearance = write.clearance();
+        let txn = temps_entities::approval_settings::begin_cleared(&self.db, clearance).await?;
         let mut previous = None;
         let changing_name = if let NamedWrite::Update(checked_source) = write {
             if let Some(project_id) = id {
@@ -233,7 +243,7 @@ impl ProjectService {
             )
             .await?;
         }
-        txn.commit().await?;
+        temps_entities::approval_settings::commit_cleared::<ProjectError>(txn, clearance).await?;
         Ok(result)
     }
 

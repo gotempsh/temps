@@ -170,7 +170,10 @@ async fn refusal_reason(
     // deploys the image once approvals or the protection are off.
     match refuse_unasked(transaction, environment).await {
         Ok(()) => {}
-        Err(refused @ DeploymentInsertError::NeedsSecondPerson { .. }) => {
+        Err(
+            refused @ (DeploymentInsertError::NeedsSecondPerson { .. }
+            | DeploymentInsertError::Clearance(_)),
+        ) => {
             return Ok(Some(refused.to_string()));
         }
         Err(DeploymentInsertError::Database { source, .. }) => return Err(source),

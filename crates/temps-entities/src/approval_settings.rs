@@ -7,7 +7,7 @@
 //! means the same defaults.
 
 use sea_orm::entity::prelude::*;
-use sea_orm::QuerySelect;
+use sea_orm::{DatabaseConnection, DatabaseTransaction, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use temps_core::{Clearance, ClearanceRefused, DBDateTime};
 
@@ -96,9 +96,49 @@ where
     Ok(())
 }
 
+/// How long an approved change waits for one database lock. A change that is
+/// stopped while it waits keeps the locks it holds until PostgreSQL has
+/// answered that wait, because the rollback is sent after it. Every lock a
+/// gated write waits for is held for one short transaction.
+const LOCK_WAIT_SECONDS: u32 = 60;
+
+/// Begin the transaction a gate cleared. Each lock an approved change waits
+/// for in it is given up after [`LOCK_WAIT_SECONDS`].
+pub async fn begin_cleared(
+    db: &DatabaseConnection,
+    clearance: &Clearance,
+) -> Result<DatabaseTransaction, DbErr> {
+    let transaction = db.begin().await?;
+    if matches!(clearance, Clearance::Approved { .. }) {
+        transaction
+            .execute_unprepared(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECONDS}s'"))
+            .await?;
+    }
+    Ok(transaction)
+}
+
+/// Commit what a gate cleared. This is where an approved change starts its
+/// write: nothing is left to wait for, and when its time is over everything
+/// before this is rolled back.
+pub async fn commit_cleared<E>(
+    transaction: DatabaseTransaction,
+    clearance: &Clearance,
+) -> Result<(), E>
+where
+    E: From<ClearanceRefused> + From<DbErr>,
+{
+    if let Err(refused) = clearance.start() {
+        // Before the answer, so that the locks are free when it arrives.
+        transaction.rollback().await?;
+        return Err(refused.into());
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use sea_orm::{DatabaseBackend, MockDatabase};
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 
     use super::*;
 
@@ -194,5 +234,61 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    /// Writes a row in a transaction `clearance` covers, and returns what
+    /// answered and the statements that were sent.
+    async fn written(clearance: &Clearance) -> (Result<(), Refused>, String) {
+        let done = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([done.clone(), done])
+            .into_connection();
+        let transaction = begin_cleared(&db, clearance).await.unwrap();
+        transaction
+            .execute_unprepared("UPDATE projects SET name = 'shop'")
+            .await
+            .unwrap();
+        let answer = commit_cleared(transaction, clearance).await;
+        (answer, format!("{:?}", db.into_transaction_log()))
+    }
+
+    #[tokio::test]
+    async fn an_approved_change_starts_where_it_is_committed() {
+        let change = temps_core::ApprovedChange::new(3, "create_user");
+        let approved = Clearance::approved(&change);
+        let (answer, log) = written(&approved).await;
+        assert_eq!(answer, Ok(()));
+        assert!(log.contains("COMMIT") && !log.contains("ROLLBACK"), "{log}");
+        assert!(!change.run().end(), "its approval waits for it");
+
+        let late = temps_core::ApprovedChange::new(3, "create_user");
+        assert!(late.run().end());
+        let (answer, log) = written(&Clearance::approved(&late)).await;
+        assert!(matches!(
+            answer,
+            Err(Refused::Clearance(ClearanceRefused::RunEnded {
+                request_id: 3,
+                ..
+            }))
+        ));
+        assert!(log.contains("ROLLBACK") && !log.contains("COMMIT"), "{log}");
+    }
+
+    /// Anybody else is waiting for the answer, and waits as before.
+    #[tokio::test]
+    async fn only_an_approved_change_gives_up_waiting_for_a_lock() {
+        let approved = Clearance::approved(&temps_core::ApprovedChange::new(3, "create_user"));
+        for (clearance, limited) in [
+            (approved, true),
+            (not_asked(), false),
+            (Clearance::Settled, false),
+        ] {
+            let (answer, log) = written(&clearance).await;
+            assert_eq!(answer, Ok(()));
+            assert_eq!(log.contains("SET LOCAL lock_timeout"), limited, "{log}");
+        }
     }
 }

@@ -95,7 +95,8 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DeploymentError::NotFound("Project not found".to_string()))?;
-        clearance.ensure_current(|| rebuild_state(&source, &project))?;
+        // Only looked at: the run starts where the deployment is inserted.
+        clearance.still_current(|| rebuild_state(&source, &project))?;
 
         info!(
             "Promoting deployment {} to environment '{}' (project {}, image: {})",

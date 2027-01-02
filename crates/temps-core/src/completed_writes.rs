@@ -35,7 +35,7 @@ pub async fn run_writes_to_completion(request: Request, next: Next) -> Response 
 /// the client must not be behind it.
 ///
 /// An approved change is stopped when its time is over before its write has
-/// started, which also gives back the locks it held while it waited. One whose
+/// started, which also rolls back what it had not committed. One whose
 /// write has started goes on like any other, so that it is also recorded: see
 /// [`ApprovalRun`](crate::ApprovalRun).
 pub async fn run_to_completion(request: Request, next: Next) -> Response {

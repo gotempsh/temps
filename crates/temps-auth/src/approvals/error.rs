@@ -188,6 +188,10 @@ pub enum ApprovalError {
         current: super::settings::ApprovalSettings,
     },
 
+    /// The save was approved, and its approval's time is over.
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("Failed to {operation} the stored request of approval request {request_id}: {reason}")]
     Encryption {
         operation: &'static str,

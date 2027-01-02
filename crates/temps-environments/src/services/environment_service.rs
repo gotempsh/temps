@@ -197,20 +197,26 @@ pub fn settings_fingerprint(environment: &environments::Model) -> String {
 
 /// The deleted environment of `project_id` that a creation under `submitted`
 /// restores, with the name it is stored under: the exact submitted name
-/// first, then `name`, the name as it would be stored.
+/// first, then `name`, the name as it would be stored. `lock` takes its row,
+/// for the transaction that restores it.
 async fn deleted_environment<C: ConnectionTrait>(
     conn: &C,
     project_id: i32,
     submitted: &str,
     name: Option<String>,
+    lock: Option<sea_orm::sea_query::LockType>,
 ) -> Result<Option<(String, environments::Model)>, EnvironmentError> {
     let names = std::iter::once(submitted.to_string())
         .chain(name.filter(|name| name.as_str() != submitted));
     for name in names {
-        let deleted = environments::Entity::find()
+        let mut deleted = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id))
             .filter(environments::Column::Name.eq(name.as_str()))
-            .filter(environments::Column::DeletedAt.is_not_null())
+            .filter(environments::Column::DeletedAt.is_not_null());
+        if let Some(lock) = lock {
+            deleted = deleted.lock(lock);
+        }
+        let deleted = deleted
             .one(conn)
             .await
             .map_err(|e| EnvironmentError::Other(e.to_string()))?;
@@ -1012,7 +1018,7 @@ impl EnvironmentService {
     ) -> Result<Option<environments::Model>, EnvironmentError> {
         let name_as_stored =
             temps_core::names::display_name("name", name, MAX_ENVIRONMENT_NAME_LEN).ok();
-        let deleted = deleted_environment(self.db.as_ref(), project_id, name, name_as_stored)
+        let deleted = deleted_environment(self.db.as_ref(), project_id, name, name_as_stored, None)
             .await?
             .map(|(_, deleted)| deleted);
         Ok(deleted.filter(|deleted| deleted.branch.as_deref() != Some(branch)))
@@ -1047,7 +1053,12 @@ impl EnvironmentService {
         }
 
         // Verify project exists
-        let txn = self.db.begin().await?;
+        let txn = match &restore {
+            RestoreOnBranch::Cleared(clearance) => {
+                approval_settings::begin_cleared(self.db.as_ref(), clearance).await?
+            }
+            RestoreOnBranch::Unasked | RestoreOnBranch::Allowed => self.db.begin().await?,
+        };
         let project = self.lock_project(&txn, project_id).await?;
 
         // The active-name conflict check below compares both the name as it
@@ -1092,9 +1103,14 @@ impl EnvironmentService {
         // A soft-deleted environment with this name is restored rather than
         // recreated. The exact submitted name is tried first, so one stored
         // before names were trimmed and checked is still found.
-        let deleted =
-            deleted_environment(&txn, project_id, &submitted, checked.as_ref().ok().cloned())
-                .await?;
+        let deleted = deleted_environment(
+            &txn,
+            project_id,
+            &submitted,
+            checked.as_ref().ok().cloned(),
+            Some(sea_orm::sea_query::LockType::Update),
+        )
+        .await?;
         let (name, deleted) = match (deleted, checked) {
             (Some((name, deleted_env)), _) => (name, Some(deleted_env)),
             (None, Ok(name)) => (name, None),
@@ -1121,15 +1137,13 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
-            // Confirmed once no lock is left to wait for. Nobody has to be
-            // asked about the branch it was deleted on, but an approval was
-            // for the environment as it was then, and has a limited time.
             if let RestoreOnBranch::Cleared(clearance) = &restore {
-                if !same_branch || clearance.not_asked().is_none() {
-                    approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
-                        settings_fingerprint(&deleted_env)
-                    })
-                    .await?;
+                // An approval was for the environment as it was then. Nobody
+                // has to be asked about the branch it was deleted on.
+                clearance.still_current(|| settings_fingerprint(&deleted_env))?;
+                if !same_branch && clearance.not_asked().is_some() {
+                    approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, String::new)
+                        .await?;
                 }
             }
             // A restored environment starts without an image source, also
@@ -1153,9 +1167,16 @@ impl EnvironmentService {
                 .map_err(|e| EnvironmentError::Other(e.to_string()))?;
             self.reconcile_managed_domain(&txn, &restored, project.source_type, None)
                 .await?;
-            txn.commit()
-                .await
-                .map_err(|error| EnvironmentError::Other(error.to_string()))?;
+            // An approved restore starts here, when nothing is left to wait for.
+            match &restore {
+                RestoreOnBranch::Cleared(clearance) => {
+                    approval_settings::commit_cleared::<EnvironmentError>(txn, clearance).await?
+                }
+                RestoreOnBranch::Unasked | RestoreOnBranch::Allowed => txn
+                    .commit()
+                    .await
+                    .map_err(|error| EnvironmentError::Other(error.to_string()))?,
+            }
             return Ok(CreatedEnvironment {
                 environment: restored,
                 restored: Some(RestoredEnvironment { previous_branch }),
@@ -4434,10 +4455,15 @@ pub(crate) mod tests {
                 // Confirmed after its hostname is claimed, the last lock it
                 // waits for.
                 db = db
-                    .append_exec_results([MockExecResult {
-                        rows_affected: 1,
-                        last_insert_id: 0,
-                    }])
+                    // The limit on an approved change's lock waits comes before
+                    // the claim of the hostname.
+                    .append_exec_results(vec![
+                        MockExecResult {
+                            rows_affected: 1,
+                            last_insert_id: 0,
+                        };
+                        2
+                    ])
                     .append_query_results([Vec::<environments::Model>::new()]);
             }
             let db = Arc::new(
@@ -4497,10 +4523,13 @@ pub(crate) mod tests {
             )]])
             .append_query_results([Vec::<environments::Model>::new()])
             .append_query_results([vec![deleted_again]])
-            .append_exec_results([MockExecResult {
-                rows_affected: 1,
-                last_insert_id: 0,
-            }])
+            .append_exec_results(vec![
+                MockExecResult {
+                    rows_affected: 1,
+                    last_insert_id: 0,
+                };
+                2
+            ])
             .append_query_results([Vec::<environments::Model>::new()])
             .into_connection();
         let error = make_service(db)

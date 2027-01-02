@@ -340,6 +340,7 @@ impl DeploymentError {
                 environment_id,
                 environment_name,
             },
+            DeploymentInsertError::Clearance(refused) => Self::Clearance(refused),
             error @ DeploymentInsertError::Database { .. } => {
                 Self::Other(format!("Failed to create {kind} deployment: {error}"))
             }

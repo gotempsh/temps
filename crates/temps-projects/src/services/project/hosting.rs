@@ -149,7 +149,7 @@ impl ProjectService {
         let mut active_project: projects::ActiveModel = project.into();
         active_project.source_type = Set(source_type);
         active_project.updated_at = Set(chrono::Utc::now());
-        let txn = self.db.begin().await?;
+        let txn = super::source_check::begin(&self.db, checked_source).await?;
         super::source_check::order_with_protection(&txn, checked_source, project_id).await?;
         let locked_project = projects::Entity::find_by_id(project_id)
             .lock_exclusive()
@@ -169,7 +169,7 @@ impl ProjectService {
         if enable_hosting {
             self.activate_hosting_domains(&txn, project_id).await?;
         }
-        txn.commit().await?;
+        super::source_check::commit(txn, checked_source).await?;
         if enable_hosting {
             self.notify_hosting_enabled(project_id).await;
         }

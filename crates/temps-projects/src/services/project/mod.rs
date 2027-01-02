@@ -63,6 +63,8 @@ use temps_core::docker_socket_grant::DeployCaller;
 
 #[cfg(test)]
 mod api_access_tests;
+#[cfg(test)]
+mod approval_deadline_tests;
 mod build_change;
 mod create;
 mod creation_clearance;

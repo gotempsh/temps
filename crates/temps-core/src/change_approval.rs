@@ -307,7 +307,7 @@ pub struct RequesterRights {
 enum RunState {
     /// The change is being prepared, or waits for a lock.
     Waiting,
-    /// The write confirmed its [`crate::Clearance`] and is being made.
+    /// The write started its [`crate::Clearance`] and is being made.
     Started,
     /// The time ran out first.
     Ended,

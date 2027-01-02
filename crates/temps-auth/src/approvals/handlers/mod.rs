@@ -64,7 +64,14 @@ pub fn configure_routes() -> Router<Arc<ApprovalsState>> {
         .route("/approvals/status", get(get_approvals_status))
         .route(
             "/approvals/settings",
-            get(get_approval_settings).put(update_approval_settings),
+            // A save goes on to its audit entry, also when its approval has
+            // stopped waiting for it. Approving is not among these: it waits
+            // for the change it runs.
+            get(get_approval_settings)
+                .put(update_approval_settings)
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route("/approvals/requests", get(list_approval_requests))
         .route("/approvals/requests/{id}", get(get_approval_request))
@@ -222,6 +229,7 @@ impl From<ApprovalError> for Problem {
                 .detail(detail)
                 .value("error_code", "APPROVAL_SETTINGS_CHANGED")
                 .build(),
+            ApprovalError::Clearance(refused) => refused.into(),
             ApprovalError::NoEligibleApprover { .. } => conflict()
                 .title("Nobody Could Approve")
                 .detail(detail)
@@ -387,10 +395,10 @@ pub async fn update_approval_settings(
     // or the settings already match: the gate claims the approval, and its
     // precondition refuses a request held against other settings than these
     // (one held while approvals were on would otherwise turn them back on).
-    if approved.is_some() || (current.enabled && wanted != current) {
-        // `update` confirms more than this clearance does: under the settings
-        // lock, that they are still the ones this was decided from.
-        let clearance: temps_core::Clearance = state
+    // `update` compares more than the clearance does: under the settings lock,
+    // that they are still the ones this was decided from.
+    let clearance = if approved.is_some() || (current.enabled && wanted != current) {
+        state
             .gate
             .require(
                 &auth,
@@ -434,9 +442,10 @@ pub async fn update_approval_settings(
                     request: held,
                 },
             )
-            .await?;
-        clearance.start()?;
-    }
+            .await?
+    } else {
+        temps_core::Clearance::Settled
+    };
 
     // A replay runs as the approver; somebody else has to be able to approve
     // what the person who asked asks for next.
@@ -446,7 +455,7 @@ pub async fn update_approval_settings(
         .unwrap_or_else(|| auth.user_id());
     let change = state
         .settings
-        .update(auth.user_id(), requester_id, current, wanted)
+        .update(auth.user_id(), requester_id, current, wanted, &clearance)
         .await?;
     let audit = ApprovalSettingsUpdatedAudit {
         context: audit_context(&auth, &metadata),

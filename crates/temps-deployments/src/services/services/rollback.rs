@@ -295,7 +295,9 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DeploymentError::NotFound("Project not found".to_string()))?;
-        clearance.ensure_current(|| rebuild_state(&target_deployment, &project))?;
+        // Only looked at: the run starts where the rollback is queued or
+        // inserted.
+        clearance.still_current(|| rebuild_state(&target_deployment, &project))?;
         // A rebuild is made from a queue, where the project may have changed
         // again: it stands for the project compared here.
         let rebuild = clearance.queued(|| project.built_from());
@@ -335,6 +337,7 @@ impl DeploymentService {
                 target_deployment.commit_sha,
                 deployment_id
             );
+            clearance.start()?;
             return self
                 .rollback_by_rebuilding(target_deployment, caller, rebuild)
                 .await;
@@ -371,6 +374,7 @@ impl DeploymentService {
                             commit = ?target_deployment.commit_sha,
                             "Rollback: the target's image is no longer on this server; rebuilding its recorded commit"
                         );
+                        clearance.start()?;
                         return self
                             .rollback_by_rebuilding(target_deployment, caller, rebuild)
                             .await;

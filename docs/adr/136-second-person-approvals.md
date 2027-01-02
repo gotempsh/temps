@@ -272,15 +272,28 @@ changes:
   enables an identity provider therefore never undoes a disable that committed
   just before it, and an approved rollback never builds from settings saved
   while it waited.
-  Confirming it also starts the write, which has to happen within 30 minutes
-  of the approval. Whichever comes first decides, once. When the time is over
-  first, the change is stopped where it waits, gives back the locks it holds,
-  and its request is recorded as `interrupted`; a write that gets that far all
-  the same answers `409 APPROVAL_RUN_ENDED`. When the write has started first,
-  it can no longer be called back: it goes on and is audit-logged, and the
-  approval waits up to 10 minutes more to record what it answered. Only a
+  An approved change also has to start its write within 30 minutes of the
+  approval. Whichever comes first decides, once. When the time is over first,
+  the change is stopped where it waits, what it had not committed is rolled
+  back, and its request is recorded as `interrupted`; a write that gets that
+  far all the same answers `409 APPROVAL_RUN_ENDED`. When the write has started
+  first, it can no longer be called back: it goes on and is audit-logged, and
+  the approval waits up to 10 minutes more to record what it answered. Only a
   write still unanswered after that is recorded as `interrupted` and may take
   effect later, which is why that outcome says to check the target.
+
+  A write starts when nothing is left to wait for. Project saves and
+  creations, restored environments, deployments and the approval settings start
+  with the commit of their (first) transaction (`commit_cleared`), and a
+  deployment built from a queue starts where it is queued. A creation that
+  makes a repository at the Git provider starts before that, because no
+  rollback removes it. Every other write starts where it confirms, with the
+  rows it changes locked.
+
+  A change stopped while it waits for a database lock keeps the locks it holds
+  until PostgreSQL has answered that wait. So the writes that start with their
+  commit wait at most a minute for each lock (`begin_cleared`) and fail after
+  that, with nothing saved.
 - `NotAsked`: approvals were off when the gate looked. That can go out of date
   too: checking a repository takes as long as its host likes, and somebody may
   turn approvals on meanwhile. The write reads the settings row `FOR SHARE` and
