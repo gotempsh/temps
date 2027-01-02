@@ -830,3 +830,189 @@ async fn forget_chunks_and_retention_over_real_clickhouse() {
         tombstones.engine_full
     );
 }
+
+// ── Unfinished merges ───────────────────────────────────────────────────
+
+/// A merge that stopped between indexing the merged chunk and retiring its
+/// sources leaves the lines of both in the index. Finishing it, or purging
+/// what it was merged from, leaves each line in the index once or not at all.
+#[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
+async fn a_stopped_merge_leaves_no_line_twice_in_the_index() {
+    use temps_log_aggregator::chunk::cache::ChunkCache;
+    use temps_log_aggregator::services::{attribute_page, CompactorService};
+    use temps_log_aggregator::store::chunk_store::{ChunkStore, NoHeads};
+    use temps_log_aggregator::store::manifest::ManifestRepo;
+    use temps_log_aggregator::{
+        ChunkWriterService, FilesystemStorage, LogMetadataService, LogStorage, RetentionService,
+    };
+
+    let Some(cfg) = shared_config().await else {
+        eprintln!("Skipping: Docker unavailable");
+        return;
+    };
+    let db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+            eprintln!("Skipping: no database ({e})");
+            return;
+        }
+        Err(e) => panic!("test database: {e}"),
+    };
+    let idx = ClickHouseLineIndex::connect(LineIndexTarget::Local(cfg.clone()))
+        .await
+        .expect("connect");
+    // Chunk seqs no other test of this file uses.
+    db.execute_sql("SELECT setval(pg_get_serial_sequence('log_chunks', 'seq'), 940000)")
+        .await
+        .expect("move the chunk seqs");
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn LogStorage> =
+        Arc::new(FilesystemStorage::new(dir.path().join("store")).unwrap());
+    let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+    let writer = ChunkWriterService::open_with_index(
+        storage.clone(),
+        manifests.clone(),
+        Some(dir.path().join("wal")),
+        None,
+        idx.clone(),
+    )
+    .await
+    .expect("open the writer");
+    let compactor = CompactorService::new(manifests.clone(), storage.clone(), None)
+        .with_line_index(idx.clone());
+    let cache = ChunkCache::open(Some(dir.path().join("cache")), 8 * 1024 * 1024)
+        .await
+        .expect("open the cache");
+    let store = ChunkStore::new(
+        ManifestRepo::new(db.connection_arc()),
+        storage.clone(),
+        cache,
+        Arc::new(NoHeads),
+    );
+    let attrs = [AttrPredicate {
+        key: "worker".into(),
+        op: AttrOp::Exists,
+        value: None,
+    }];
+    let (start, end) = (
+        Utc::now() - Duration::minutes(30),
+        Utc::now() + Duration::minutes(1),
+    );
+
+    for (project_id, purged) in [(9401, false), (9402, true)] {
+        let container = format!("ch-stopped-merge-{project_id}");
+        let mut ts = Utc::now() - Duration::minutes(10);
+        for _ in 0..4 {
+            for _ in 0..10 {
+                ts += Duration::milliseconds(3);
+                let line = LogLine {
+                    project_id,
+                    container_id: container.clone(),
+                    ..mkline(ts, LogLevel::Info, "x", "hit", "", 200, 1.0)
+                };
+                writer.write_line(line).await.expect("write a line");
+            }
+            writer.flush_all().await;
+        }
+        // The swap can neither retire the sources nor withdraw the merge, as
+        // when the process stops right there.
+        db.execute_sql(
+            "CREATE OR REPLACE FUNCTION stop_the_swap() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test: stopped'; END $$",
+        )
+        .await
+        .unwrap();
+        db.execute_sql(
+            "CREATE TRIGGER stop_the_swap BEFORE UPDATE ON log_chunks FOR EACH ROW \
+             WHEN (NEW.deleted_at IS DISTINCT FROM OLD.deleted_at) \
+             EXECUTE FUNCTION stop_the_swap()",
+        )
+        .await
+        .unwrap();
+        compactor.compact_window(start, end).await;
+        db.execute_sql("DROP TRIGGER stop_the_swap ON log_chunks")
+            .await
+            .unwrap();
+        let indexed = |idx: Arc<ClickHouseLineIndex>| async move {
+            let mut seqs = idx
+                .matching_chunks(&scoped_query(vec![project_id]), &[], 100)
+                .await
+                .expect("matching chunks");
+            seqs.sort_unstable();
+            seqs
+        };
+        let live = manifests
+            .for_container_window(&container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 4, "the merged chunk is not live yet: {live:?}");
+        let before = indexed(idx.clone()).await;
+        assert_eq!(before.len(), 5, "the merged chunk is indexed: {before:?}");
+        // Every line is in the index twice, the copy that is not live first. A
+        // search by attribute shows the live one, also when it asks for a
+        // single line.
+        let mut query = scoped_query(vec![project_id]);
+        let scope = query.scope.clone();
+        query.limit = 1;
+        let hidden = idx.search_pointers(&query, &attrs).await.unwrap().remove(0);
+        assert!(live.iter().all(|m| m.seq != hidden.chunk_seq));
+        for limit in [1, 7, 200] {
+            query.limit = limit;
+            query.before = None;
+            let mut seen = Vec::new();
+            loop {
+                let page = attribute_page(idx.as_ref(), &store, query.clone(), &attrs, &scope)
+                    .await
+                    .expect("search by attribute");
+                assert!(page.stopped_at.is_none());
+                assert!(page.next.is_none() || page.records.len() == limit as usize);
+                seen.extend(
+                    page.records
+                        .iter()
+                        .map(|r| r.key().chunk_position().unwrap()),
+                );
+                match page.next {
+                    Some(next) => query.before = Some(next),
+                    None => break,
+                }
+            }
+            assert!(seen
+                .iter()
+                .all(|(seq, _)| live.iter().any(|m| m.seq == *seq)));
+            let lines = seen.len();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!((lines, seen.len()), (40, 40), "page size {limit}");
+        }
+
+        if purged {
+            let result = RetentionService::new(
+                manifests.clone(),
+                Arc::new(LogMetadataService::new(db.connection_arc())),
+            )
+            .with_line_index(idx.clone())
+            .manual_purge(project_id, Utc::now())
+            .await
+            .expect("purge");
+            assert_eq!(result.chunks_failed, 0);
+            assert!(
+                indexed(idx.clone()).await.is_empty(),
+                "neither the sources' lines nor the merged chunk's"
+            );
+            continue;
+        }
+        let report = compactor.compact_window(start, end).await;
+        assert_eq!(report.failed, 0, "{report:?}");
+        let live = manifests
+            .for_container_window(&container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(indexed(idx.clone()).await, [live[0].seq]);
+        assert_eq!(
+            row_count(&idx, &format!("chunk_seq = {}", live[0].seq)).await,
+            40
+        );
+    }
+}

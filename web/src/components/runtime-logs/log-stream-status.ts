@@ -1,53 +1,46 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-export type LogConnectionStatus =
-  'connecting' | 'connected' | 'error' | 'permanent_error' | 'ended'
-
-/** Attempts per stream before the viewer stops and offers Retry. */
-export const MAX_STREAM_ATTEMPTS = 3
-
-/** One container's stream in "All containers" mode. */
-export interface MergedStream {
-  open: boolean
-  /** Closes since it last proved stable. */
-  failures: number
-  /** The server closed it normally: nothing more will arrive on it. */
-  ended: boolean
-}
-
-/** A stream stops reconnecting at the limit, whatever the others are doing. */
-export function streamGaveUp(stream: Pick<MergedStream, 'failures'>) {
-  return stream.failures >= MAX_STREAM_ATTEMPTS
-}
+import type { LogStreamStatus } from '@/hooks/logStreamConnection'
 
 /**
  * The one status shown for the streams merged in "All containers" mode: any
  * open stream means there is something to read, and only when none is open do
- * failures become the answer. Which sources gave up is reported apart, so a
+ * failures become the answer. Which sources are down is reported apart, so a
  * failed one still shows while the others keep streaming.
  */
-export function mergedStreamStatus(streams: readonly MergedStream[]): {
-  status: LogConnectionStatus
-  attempt: number
-} {
-  if (streams.some((stream) => stream.open)) {
-    return { status: 'connected', attempt: 0 }
+export function mergedStreamStatus(
+  streams: readonly LogStreamStatus[]
+): LogStreamStatus {
+  for (const status of [
+    'connected',
+    // Still dialing or waiting to redial, so this is not the final answer yet.
+    'reconnecting',
+    'connecting',
+    'error',
+  ] as const) {
+    if (streams.includes(status)) return status
   }
-  const attempt = Math.min(
-    MAX_STREAM_ATTEMPTS,
-    Math.max(0, ...streams.map((stream) => stream.failures))
-  )
-  // Still dialing or waiting to redial, so this is not the final answer yet.
-  const pending = streams.filter(
-    (stream) => !stream.ended && !streamGaveUp(stream)
-  )
-  if (pending.length > 0) {
-    return { status: attempt === 0 ? 'connecting' : 'error', attempt }
-  }
-  return {
-    status: streams.some(streamGaveUp) ? 'permanent_error' : 'ended',
-    attempt,
+  return 'complete'
+}
+
+/** What the status line calls the stream: "Live" only while it is open. */
+export function streamLabel(
+  status: LogStreamStatus,
+  nothingToStream: boolean
+): string {
+  if (nothingToStream) return 'Not streaming'
+  switch (status) {
+    case 'connected':
+      return 'Live'
+    case 'connecting':
+      return 'Connecting'
+    case 'reconnecting':
+      return 'Reconnecting'
+    case 'complete':
+      return 'Ended'
+    case 'error':
+      return 'Disconnected'
   }
 }
 
@@ -63,7 +56,7 @@ export function logPaneEmptyMessage({
   allContainers,
 }: {
   mode: 'live' | 'pause' | 'interval'
-  status: LogConnectionStatus
+  status: LogStreamStatus
   totalLines: number
   noContainers: boolean
   allContainers: boolean

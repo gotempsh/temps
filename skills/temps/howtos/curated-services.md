@@ -1,5 +1,8 @@
 # Provision a curated service
 
+Defaults, limits and console screens:
+<https://temps.sh/docs/service-templates.md>.
+
 Use this journey when the user wants a catalog application, such as Keycloak or
 Browserless, rather than deployment of their own source. The console entry is
 **Projects → New service → Services**. These are curated app templates, distinct

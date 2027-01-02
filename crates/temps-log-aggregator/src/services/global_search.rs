@@ -31,13 +31,88 @@ use utoipa::ToSchema;
 use super::LogSearchService;
 use crate::{
     error::LogAggregatorError,
+    index::analytics::{AttrPredicate, LinePointer, LogAnalytics},
     services::search::to_search_line,
     store::{
-        decode_cursor, encode_cursor, FacetField, FacetValue, LogAccessScope, LogQuery,
-        LogSelection, LogSourceKind, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
+        decode_cursor, encode_cursor, FacetField, FacetValue, LogAccessScope, LogLineKey,
+        LogLineRecord, LogLineStore, LogQuery, LogSelection, LogSourceKind, DEFAULT_PAGE_SIZE,
+        MAX_PAGE_SIZE,
     },
     types::{LogLevel, LogSearchLine},
 };
+
+/// Most index pages one attribute search reads to fill its own.
+const MAX_POINTER_PAGES: usize = 10;
+
+/// One page of an attribute search the line index answers.
+pub struct AttributePage {
+    pub records: Vec<LogLineRecord>,
+    /// Where the next page starts, if there may be one.
+    pub next: Option<LogLineKey>,
+    /// Set when the search stopped before the page was full: how far back it
+    /// got.
+    pub stopped_at: Option<DateTime<Utc>>,
+}
+
+/// Fill a page with the lines the index finds for `attrs`.
+///
+/// The index also holds lines of chunks that are not live: a merged chunk is
+/// indexed just before it takes the place of its sources, and a chunk leaves
+/// the index just after it is retired. The store drops those, so a page of
+/// the index can hold fewer live lines than it has room for, even none; the
+/// search then goes on from where that page ended.
+pub async fn attribute_page<I: LogAnalytics + ?Sized>(
+    index: &I,
+    store: &dyn LogLineStore,
+    mut query: LogQuery,
+    attrs: &[AttrPredicate],
+    scope: &LogAccessScope,
+) -> Result<AttributePage, LogAggregatorError> {
+    let wanted = query.limit as usize;
+    let mut records: Vec<LogLineRecord> = Vec::new();
+    let mut last: Option<LinePointer> = None;
+    for _ in 0..MAX_POINTER_PAGES {
+        let pointers = index.search_pointers(&query, attrs).await?;
+        let more = pointers.len() >= wanted;
+        let positions: Vec<(i64, u32)> = pointers
+            .iter()
+            .map(|p| (p.chunk_seq, p.line_index))
+            .collect();
+        records.extend(store.lines_by_position(scope, &positions).await?);
+        last = pointers.into_iter().last().or(last);
+        if records.len() > wanted || (more && records.len() == wanted) {
+            records.truncate(wanted);
+            return Ok(AttributePage {
+                next: records.last().map(LogLineRecord::key),
+                records,
+                stopped_at: None,
+            });
+        }
+        if !more {
+            return Ok(AttributePage {
+                records,
+                next: None,
+                stopped_at: None,
+            });
+        }
+        query.before = last.as_ref().map(pointer_key);
+    }
+    Ok(AttributePage {
+        records,
+        next: last.as_ref().map(pointer_key),
+        stopped_at: last.map(|p| p.ts),
+    })
+}
+
+/// The position of an index entry. The index compares only the time and the
+/// line's position in its chunk, never the container.
+fn pointer_key(pointer: &LinePointer) -> LogLineKey {
+    LogLineKey {
+        timestamp: pointer.ts,
+        container_id: String::new(),
+        line_id: LogLineKey::sealed_line_id(pointer.chunk_seq, pointer.line_index),
+    }
+}
 
 /// Which family of log sources a global query covers.
 pub type GlobalLogSource = LogSourceKind;

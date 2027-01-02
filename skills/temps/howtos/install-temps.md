@@ -6,6 +6,9 @@ started from the temps.sh install prompt. To connect to an instance that
 already exists, skip to [Sign in](#sign-in), then
 [Connect the AI client](#connect-the-ai-client).
 
+These pages follow the newest release on the beta channel, the one they install.
+On an older version, a command can be missing: check its `--help`.
+
 This page holds the rules and the steps every install shares. Each target has a
 page of its own. Follow one row, in order, and open no other target's page:
 

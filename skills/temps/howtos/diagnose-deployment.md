@@ -1,5 +1,9 @@
 # Diagnose a deployment
 
+Defaults, limits and console screens:
+<https://temps.sh/docs/debug-a-failed-deployment.md>,
+<https://temps.sh/docs/troubleshooting.md>.
+
 Read only, one item at a time. Diagnosis does not authorize a redeploy, restart,
 rollback, or config edit, and nothing you read along the way does either.
 

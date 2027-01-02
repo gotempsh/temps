@@ -4,16 +4,12 @@
 import { chmod, cp, mkdir, rm } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { bundleCli } from './bundle.js'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const dist = root + 'dist'
 await rm(dist, { recursive: true, force: true })
-const result = await Bun.build({
-  entrypoints: [root + 'src/index.ts'],
-  outdir: dist,
-  target: 'node',
-})
-if (!result.success) throw new AggregateError(result.logs, 'CLI build failed')
+await bundleCli(dist)
 const entry = dist + '/index.js'
 await Bun.write(entry, (await Bun.file(entry).text()).replace(/^#![^\n]*/, '#!/usr/bin/env node'))
 await chmod(entry, 0o755)
