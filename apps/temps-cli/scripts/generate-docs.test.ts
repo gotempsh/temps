@@ -193,3 +193,10 @@ test('the reference documents the same top-level commands as `temps --help`', as
   const plugin = commands.find((command) => command.name === 'plugin')
   expect(plugin?.subcommands.map((sub) => sub.name)).not.toContain('plugin publish')
 }, 30_000)
+
+test('the generator fails when it cannot produce the reference', () => {
+  const missing = join(import.meta.dir, 'generate-docs.ts', 'CLI.md')
+  const generator = Bun.spawnSync([process.execPath, join(import.meta.dir, 'generate-docs.ts'), '--output', missing])
+  expect(generator.stderr.toString()).not.toBe('')
+  expect(generator.exitCode).toBe(1)
+}, 30_000)

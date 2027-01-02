@@ -221,7 +221,9 @@ test('the single executable runs away from the package it was built from', async
   const dir = mkdtempSync(join(tmpdir(), 'temps-executable-'))
   try {
     const file = join(dir, 'temps')
-    const [, ...build] = scripts['build:bin']!.replace('bin/temps', file).split(' ')
+    // Split first: the temporary directory may have spaces in its name.
+    const [, ...build] = scripts['build:bin']!.split(' ').map((word) => (word === 'bin/temps' ? file : word))
+    expect(build).toContain(file)
     const built = Bun.spawnSync([process.execPath, ...build], { cwd: join(src, '..') })
     expect({ code: built.exitCode, stderr: built.exitCode ? built.stderr.toString() : '' }).toEqual({ code: 0, stderr: '' })
     const run = (...argv: string[]) => Bun.spawnSync([file, ...argv], { cwd: dir, env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: dir } })
