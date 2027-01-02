@@ -31,7 +31,8 @@ import {
 import { Link, useNavigate } from 'react-router'
 import { format, subDays } from 'date-fns'
 import type { DateRange } from 'react-day-picker'
-import { EarthGlobe, type ProjectedMarker } from './EarthGlobe'
+import type { ProjectedMarker } from './EarthGlobe'
+import { LazyEarthGlobe } from './LazyEarthGlobe'
 
 interface VisitorGlobePageProps {
   project: ProjectResponse
@@ -679,7 +680,7 @@ export function VisitorGlobePage({ project }: VisitorGlobePageProps) {
           onMouseEnter={() => setIsHovered(true)}
           onMouseLeave={() => setIsHovered(false)}
         >
-          <EarthGlobe
+          <LazyEarthGlobe
             visitors={allVisitors}
             liveVisitorIds={liveVisitorIds}
             globeSize={550}

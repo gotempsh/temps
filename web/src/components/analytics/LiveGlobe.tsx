@@ -36,7 +36,8 @@ import {
   ArrowUpRight,
 } from 'lucide-react'
 import { Link, useNavigate } from 'react-router'
-import { EarthGlobe, type ProjectedMarker } from './EarthGlobe'
+import type { ProjectedMarker } from './EarthGlobe'
+import { LazyEarthGlobe } from './LazyEarthGlobe'
 import {
   activityFeedReducer,
   initialActivityFeedState,
@@ -446,7 +447,7 @@ export function LiveGlobePage({ project }: LiveGlobePageProps) {
           onMouseEnter={() => setIsHovered(true)}
           onMouseLeave={() => setIsHovered(false)}
         >
-          <EarthGlobe
+          <LazyEarthGlobe
             visitors={allVisitors}
             liveVisitorIds={liveVisitorIds}
             globeSize={550}

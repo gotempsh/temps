@@ -1083,9 +1083,12 @@ jobs:
       - name: Web ESLint
         run: cd web && bunx eslint . --quiet
 
-      - name: Build the console for E2E to reuse
-        if: github.ref == 'refs/heads/main' && steps.console-cache.outputs.cache-hit != 'true'
-        run: cd web && bun run build
+      # Builds the console and fails when a page downloads what it does not
+      # show: a library meant to load on demand, or more script than its limit.
+      # A step here rather than a job: it reuses this checkout and Bun, and on
+      # main its build is the one saved below for E2E to reuse.
+      - name: Check what each console page downloads
+        run: cd web && bun run check:bundle
 
       - name: Save the console build
         if: github.ref == 'refs/heads/main' && steps.console-cache.outputs.cache-hit != 'true'

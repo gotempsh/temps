@@ -24,6 +24,11 @@ manager is `bun`.
   which applies. The "operator ink" prototype is retired and is no reference.
 - **React**: no IIFEs in JSX (extract a helper or component); no hooks after an
   early return; no conditional mounting of stateful components (use `open` props).
+- **Page weight**: a page is `lazyPage(() => import(..))` (`src/lib/lazy-page.tsx`),
+  not `React.lazy`, which can never retry a failed download. A library one page
+  shows (a globe, a player, an editor) gets an `import()` of its own. A new page
+  of a service goes in `src/pages/project-pages.tsx`. CI runs
+  `bun run check:bundle`.
 - **State**: React Query's `isPending`/`isLoading`/`isError`, never a `useState`
   loading flag; React Hook Form + Zod for every form; invalidate queries after
   mutations.

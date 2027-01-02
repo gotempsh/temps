@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { Suspense } from 'react'
+import { ErrorBoundary } from '@/components/error/ErrorBoundary'
+import { lazyPage } from './lazy-page'
+
+let errorLog: ReturnType<typeof spyOn>
+beforeEach(() => {
+  errorLog = spyOn(console, 'error').mockImplementation(() => {})
+})
+afterEach(() => {
+  cleanup()
+  errorLog.mockRestore()
+})
+
+/** A file the server no longer has: not retried by itself, so tests are quick. */
+const missing = () =>
+  Promise.reject(
+    Object.assign(new Error('Loading chunk 27 failed'), { type: 'missing' })
+  )
+
+const Deployments = ({ project }: { project: string }) => (
+  <p>Deployments of {project}</p>
+)
+
+test('shows its fallback while downloading, then the page with its props', async () => {
+  const Page = lazyPage(async () => ({ default: Deployments }), {
+    fallback: <p>Loading page</p>,
+  })
+  render(<Page project="storefront" />)
+  expect(screen.getByText('Loading page')).toBeTruthy()
+  expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
+})
+
+test('without a fallback it suspends to the boundary above', async () => {
+  const Page = lazyPage(async () => ({ default: Deployments }))
+  render(
+    <Suspense fallback={<p>Shell placeholder</p>}>
+      <Page project="storefront" />
+    </Suspense>
+  )
+  expect(screen.getByText('Shell placeholder')).toBeTruthy()
+  expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
+})
+
+test('a preloaded page opens without a frame of its fallback', async () => {
+  let loads = 0
+  const Page = lazyPage(
+    async () => {
+      loads++
+      return { default: Deployments }
+    },
+    { fallback: <p>Loading page</p> }
+  )
+  expect(await Page.preload()).toBe(true)
+  render(<Page project="storefront" />)
+  expect(screen.queryByText('Loading page')).toBeNull()
+  expect(screen.getByText('Deployments of storefront')).toBeTruthy()
+  expect(loads).toBe(1)
+})
+
+test('a page that re-renders after its download keeps what was typed', async () => {
+  const Form = ({ project }: { project: string }) => (
+    <input aria-label={`Name of ${project}`} />
+  )
+  const Page = lazyPage(async () => ({ default: Form }), {
+    fallback: <p>Loading page</p>,
+  })
+  const view = render(<Page project="storefront" />)
+  const input = (await screen.findByLabelText(
+    'Name of storefront'
+  )) as HTMLInputElement
+  input.value = 'unsaved'
+  await Page.preload()
+  view.rerender(<Page project="shop" />)
+  expect(
+    (screen.getByLabelText('Name of shop') as HTMLInputElement).value
+  ).toBe('unsaved')
+})
+
+test('a failed download is an error in place, and Try again downloads it', async () => {
+  let fails = true
+  const Page = lazyPage<typeof Deployments>(
+    () => (fails ? missing() : Promise.resolve({ default: Deployments })),
+    { fallback: <p>Loading page</p> }
+  )
+  render(
+    <>
+      <nav>Service tabs</nav>
+      <Page project="storefront" />
+    </>
+  )
+  expect(await screen.findByText('This page could not be loaded')).toBeTruthy()
+  expect(screen.getByText('Service tabs')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Reload page' })).toBeTruthy()
+
+  // Still broken: the same error again, not a blank page or a spinner.
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  })
+  expect(await screen.findByText('This page could not be loaded')).toBeTruthy()
+
+  fails = false
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  })
+  expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
+})
+
+test('leaving a page that failed and coming back asks for it again', async () => {
+  let fails = true
+  const Page = lazyPage<typeof Deployments>(
+    () => (fails ? missing() : Promise.resolve({ default: Deployments })),
+    { fallback: <p>Loading page</p> }
+  )
+  const first = render(<Page project="storefront" />)
+  await screen.findByText('This page could not be loaded')
+  first.unmount()
+  fails = false
+  render(<Page project="storefront" />)
+  expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
+})
+
+test('a failed preload is silent and does not spend the page', async () => {
+  let fails = true
+  const Page = lazyPage<typeof Deployments>(() =>
+    fails ? missing() : Promise.resolve({ default: Deployments })
+  )
+  expect(await Page.preload()).toBe(false)
+  fails = false
+  expect(await Page.preload()).toBe(true)
+})
+
+test("an error of the page's own goes to the boundary above, as before", async () => {
+  const Broken = () => {
+    throw new Error('render failed')
+  }
+  const Page = lazyPage(async () => ({ default: Broken }), {
+    fallback: <p>Loading page</p>,
+  })
+  render(
+    <ErrorBoundary fallback={(error) => <p>Caught above: {error.message}</p>}>
+      <Page />
+    </ErrorBoundary>
+  )
+  expect(await screen.findByText('Caught above: render failed')).toBeTruthy()
+  expect(screen.queryByText('This page could not be loaded')).toBeNull()
+})

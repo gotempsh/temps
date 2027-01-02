@@ -11,7 +11,7 @@ import {
   getSessionReplayEventsOptions,
   getSessionReplayOptions,
 } from '@/api/client/@tanstack/react-query.gen'
-import { SessionReplayPlayer } from '@/components/session-replay/SessionReplayPlayer'
+import { LazySessionReplayPlayer } from '@/components/session-replay/LazySessionReplayPlayer'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -226,6 +226,11 @@ export function SessionReplayDetail({ project }: { project: ProjectResponse }) {
   const selectedEventId = get('event')
 
   usePageTitle(`Session Replay - ${sessionId}`)
+
+  // Downloads beside the recording, not after it.
+  useEffect(() => {
+    void LazySessionReplayPlayer.preload()
+  }, [])
 
   useEffect(() => {
     setBreadcrumbs([
@@ -461,7 +466,7 @@ export function SessionReplayDetail({ project }: { project: ProjectResponse }) {
       }
       facts={facts}
       main={
-        <SessionReplayPlayer
+        <LazySessionReplayPlayer
           events={events}
           sessionData={{
             id: sessionId || '',
