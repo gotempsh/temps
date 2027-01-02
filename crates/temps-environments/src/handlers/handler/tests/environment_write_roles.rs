@@ -6,11 +6,11 @@ use super::dismiss_secret_suggestion_route::{
     app, app_with_waker, insert_project, is_problem, test_database, untouchable_db,
 };
 use super::*;
-use crate::handlers::domain_changes::require_domain_role;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, Set, Statement, TransactionTrait,
 };
 use serde_json::json;
 use temps_core::problemdetails::{PermissionDenialKind, PermissionDenialMarker};
@@ -133,6 +133,16 @@ fn writes() -> Vec<Write> {
     ]
 }
 
+/// The ones that change where the environment is reached.
+fn hostname_changes() -> Vec<Write> {
+    let changes: Vec<_> = writes()
+        .into_iter()
+        .filter(|write| write.path.contains("/domains") || write.path.ends_with("/subdomain"))
+        .collect();
+    assert_eq!(changes.len(), 3);
+    changes
+}
+
 /// A viewer changes nothing. A deployer creates and changes, but deleting and
 /// changing public hostnames take an admin. The refusal comes before the
 /// database is read: it has no answer prepared, so a request that gets past
@@ -189,12 +199,7 @@ async fn every_hostname_change_takes_a_role_that_includes_domains() {
         Permission::EnvironmentsWrite,
         Permission::EnvironmentsDelete,
     ];
-    let hostname_changes: Vec<_> = writes()
-        .into_iter()
-        .filter(|write| write.path.contains("/domains") || write.path.ends_with("/subdomain"))
-        .collect();
-    assert_eq!(hostname_changes.len(), 3);
-    for write in hostname_changes {
+    for write in hostname_changes() {
         let case = format!("{} {}", write.method, write.path);
         let response = respond(
             app(
@@ -228,20 +233,42 @@ async fn every_hostname_change_takes_a_role_that_includes_domains() {
 /// administrator, and a role that cannot be read stops everyone else.
 #[tokio::test]
 async fn changing_a_hostname_reads_the_role_of_whoever_it_restricts() {
-    let viewer = role_checker(Some(TeamRole::Viewer));
-    let admin = test_auth_context(temps_auth::Role::Admin);
-    require_domain_role(viewer.as_ref(), &admin, 3)
-        .await
-        .expect("an instance administrator is not restricted by a project role");
-
     let unreadable = Some(checker(Err(())));
-    let problem = require_domain_role(unreadable.as_ref(), &caller(), 3)
-        .await
-        .expect_err("a role that cannot be read allows nothing");
-    assert_eq!(
-        problem.into_response().status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
+    for write in hostname_changes() {
+        let case = format!("{} {}", write.method, write.path);
+        for (auth, role, stopped) in [
+            (
+                test_auth_context(temps_auth::Role::Admin),
+                role_checker(Some(TeamRole::Viewer)),
+                false,
+            ),
+            (caller(), unreadable.clone(), true),
+        ] {
+            let (status, _, answer) = send(
+                app(
+                    untouchable_db(),
+                    Arc::new(RecordingAuditLogger::default()),
+                    role,
+                ),
+                write.method,
+                &format!("/projects/3/{}", write.path),
+                write.body.clone(),
+                auth,
+            )
+            .await;
+            // Past the guards, the unprepared database ends it.
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: {answer}"
+            );
+            assert_eq!(
+                answer["title"] == "Project Permission Check Failed",
+                stopped,
+                "{case}: {answer}"
+            );
+        }
+    }
 }
 
 /// Without credentials, no route gets as far as the database.
@@ -382,6 +409,46 @@ async fn insert_domain(
     .id
 }
 
+/// The answer of `request`, which meets a row that `change` has locked.
+/// `change` is committed once PostgreSQL says that somebody waits for it, so a
+/// slow machine cannot let the request start after the change is done.
+async fn held_up_by<F: std::future::Future>(
+    test_db: &temps_test_utils::TestDatabase,
+    change: sea_orm::DatabaseTransaction,
+    request: F,
+) -> F::Output {
+    let sql = |text: String| Statement::from_string(DatabaseBackend::Postgres, text);
+    let pid: i32 = change
+        .query_one(sql("SELECT pg_backend_pid() AS pid".to_string()))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
+    let held_up = async {
+        let waiting =
+            format!("SELECT 1 FROM pg_stat_activity WHERE {pid} = ANY(pg_blocking_pids(pid))");
+        while test_db
+            .connection()
+            .query_one(sql(waiting.clone()))
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::pin!(request);
+    tokio::select! {
+        _ = &mut request => panic!("answered before the change was done"),
+        held = tokio::time::timeout(std::time::Duration::from_secs(30), held_up) => {
+            held.expect("the request never met the change");
+        }
+    }
+    change.commit().await.unwrap();
+    request.await
+}
+
 /// Two people can remove the same domain at once. Only the request that
 /// removed it made a change; the other finds nothing to remove.
 #[tokio::test]
@@ -401,13 +468,8 @@ async fn a_domain_another_request_just_removed_is_not_logged_as_removed_again() 
         .unwrap();
     let uri = format!("/projects/{project_id}/environments/{environment_id}/domains/{domain_id}");
     let second = app(test_db.connection_arc(), audit.clone(), None);
-    let mut second = Box::pin(send(second, "DELETE", &uri, json!({}), caller()));
-    // It still sees the domain, and waits for the first request to finish.
-    let waiting = tokio::time::timeout(std::time::Duration::from_millis(500), &mut second).await;
-    assert!(waiting.is_err(), "answered before the first was done");
-    first.commit().await.unwrap();
-
-    let (status, _, body) = second.await;
+    let second = send(second, "DELETE", &uri, json!({}), caller());
+    let (status, _, body) = held_up_by(&test_db, first, second).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(
         body["detail"],
@@ -439,12 +501,8 @@ async fn deleting_a_domain_that_is_being_renamed_logs_the_name_it_removed() {
     .unwrap();
     let uri = format!("/projects/{project_id}/environments/{environment_id}/domains/{domain_id}");
     let deletion = app(test_db.connection_arc(), audit.clone(), None);
-    let mut deletion = Box::pin(send(deletion, "DELETE", &uri, json!({}), caller()));
-    let waiting = tokio::time::timeout(std::time::Duration::from_millis(500), &mut deletion).await;
-    assert!(waiting.is_err(), "answered before the rename was done");
-    rename.commit().await.unwrap();
-
-    let (status, _, body) = deletion.await;
+    let deletion = send(deletion, "DELETE", &uri, json!({}), caller());
+    let (status, _, body) = held_up_by(&test_db, rename, deletion).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let recorded = audit.serialized_operations.lock().unwrap().clone();
     let [(kind, entry)] = recorded.as_slice() else {
@@ -532,8 +590,26 @@ async fn bringing_back_a_deleted_environment_is_logged_as_a_restore() {
     assert_eq!(entry["previous_branch"], "main");
 }
 
-/// Wakes an environment as the container manager does, without containers.
+/// Wakes an environment and puts it to sleep as the container manager does,
+/// without containers.
 struct DatabaseWaker(Arc<temps_database::DbConnection>);
+
+impl DatabaseWaker {
+    async fn set_sleeping(
+        &self,
+        environment_id: i32,
+        sleeping: bool,
+    ) -> Result<(), sea_orm::DbErr> {
+        environments::ActiveModel {
+            id: Set(environment_id),
+            sleeping: Set(sleeping),
+            ..Default::default()
+        }
+        .update(self.0.as_ref())
+        .await
+        .map(drop)
+    }
+}
 
 #[temps_core::async_trait::async_trait]
 impl temps_core::OnDemandWaker for DatabaseWaker {
@@ -542,70 +618,70 @@ impl temps_core::OnDemandWaker for DatabaseWaker {
         environment_id: i32,
         _wake_timeout_seconds: i32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        environments::ActiveModel {
-            id: Set(environment_id),
-            sleeping: Set(false),
-            ..Default::default()
-        }
-        .update(self.0.as_ref())
-        .await?;
-        Ok(())
+        Ok(self.set_sleeping(environment_id, false).await?)
     }
 
     async fn sleep_environment(
         &self,
         environment_id: i32,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Err(format!("environment {environment_id} was not asked to sleep").into())
+        self.set_sleeping(environment_id, true).await?;
+        Ok(true)
     }
 }
 
 #[tokio::test]
-async fn a_deployer_wakes_a_sleeping_environment() {
+async fn a_deployer_wakes_an_environment_and_puts_it_to_sleep() {
     let Some(test_db) = test_database().await else {
         return;
     };
     let project_id = insert_project(&test_db).await;
     let environment_id = insert_environment(&test_db, project_id).await;
-    // Past the pause between two changes of state. Saving the model would set
-    // `updated_at` to now.
-    environments::Entity::update_many()
-        .set(environments::ActiveModel {
-            sleeping: Set(true),
-            updated_at: Set(chrono::Utc::now() - chrono::Duration::minutes(5)),
-            ..Default::default()
-        })
-        .filter(environments::Column::Id.eq(environment_id))
-        .exec(test_db.connection())
-        .await
-        .unwrap();
-    let audit = Arc::new(RecordingAuditLogger::default());
+    for (action, sleeping, previous_state, new_state) in [
+        ("wake", false, "sleeping", "awake"),
+        ("sleep", true, "awake", "sleeping"),
+    ] {
+        // Past the pause between two changes of state. Saving the model would
+        // set `updated_at` to now.
+        environments::Entity::update_many()
+            .set(environments::ActiveModel {
+                sleeping: Set(!sleeping),
+                updated_at: Set(chrono::Utc::now() - chrono::Duration::minutes(5)),
+                ..Default::default()
+            })
+            .filter(environments::Column::Id.eq(environment_id))
+            .exec(test_db.connection())
+            .await
+            .unwrap();
+        let audit = Arc::new(RecordingAuditLogger::default());
 
-    let (status, _, body) = send(
-        app_with_waker(
-            test_db.connection_arc(),
-            audit.clone(),
-            role_checker(Some(TeamRole::Deployer)),
-            Some(Arc::new(DatabaseWaker(test_db.connection_arc()))),
-        ),
-        "POST",
-        &format!("/projects/{project_id}/environments/{environment_id}/wake"),
-        json!({}),
-        caller(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["id"], environment_id);
-    assert_eq!(body["sleeping"], false);
+        let (status, _, body) = send(
+            app_with_waker(
+                test_db.connection_arc(),
+                audit.clone(),
+                role_checker(Some(TeamRole::Deployer)),
+                Some(Arc::new(DatabaseWaker(test_db.connection_arc()))),
+            ),
+            "POST",
+            &format!("/projects/{project_id}/environments/{environment_id}/{action}"),
+            json!({}),
+            caller(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        assert_eq!(body["id"], environment_id, "{action}");
+        assert_eq!(body["sleeping"], sleeping, "{action}");
 
-    let recorded = audit.serialized_operations.lock().unwrap().clone();
-    let [(kind, entry)] = recorded.as_slice() else {
-        panic!("one entry for one wake: {recorded:?}");
-    };
-    assert_eq!(kind, "ENVIRONMENT_SLEEP_STATE_CHANGED");
-    let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
-    assert_eq!(entry["environment_id"], environment_id);
-    assert_eq!(entry["new_state"], "awake");
+        let recorded = audit.serialized_operations.lock().unwrap().clone();
+        let [(kind, entry)] = recorded.as_slice() else {
+            panic!("one entry for one {action}: {recorded:?}");
+        };
+        assert_eq!(kind, "ENVIRONMENT_SLEEP_STATE_CHANGED", "{action}");
+        let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
+        assert_eq!(entry["environment_id"], environment_id, "{action}");
+        assert_eq!(entry["previous_state"], previous_state, "{action}");
+        assert_eq!(entry["new_state"], new_state, "{action}");
+    }
 }
 
 /// The environment exists by the time it is logged, so a failed log entry does
