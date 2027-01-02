@@ -35,9 +35,7 @@ use temps_log_aggregator::index::analytics::{
 };
 use temps_log_aggregator::index::clickhouse::{ClickHouseLineIndex, LineIndexTarget};
 use temps_log_aggregator::index::{IndexOutcome, LineIndexSink};
-use temps_log_aggregator::store::{
-    FacetField, LogAccessScope, LogLineKey, LogQuery, LogSourceKind,
-};
+use temps_log_aggregator::store::{FacetField, LogAccessScope, LogQuery, LogSourceKind};
 use temps_log_aggregator::types::{LogLevel, LogLine, LogStream};
 
 // ── Shared container ────────────────────────────────────────────────────
@@ -841,7 +839,9 @@ async fn forget_chunks_and_retention_over_real_clickhouse() {
 #[tokio::test]
 #[serial_test::serial(clickhouse_tombstones)]
 async fn a_stopped_merge_leaves_no_line_twice_in_the_index() {
-    use temps_log_aggregator::services::CompactorService;
+    use temps_log_aggregator::chunk::cache::ChunkCache;
+    use temps_log_aggregator::services::{attribute_page, CompactorService};
+    use temps_log_aggregator::store::chunk_store::{ChunkStore, NoHeads};
     use temps_log_aggregator::store::manifest::ManifestRepo;
     use temps_log_aggregator::{
         ChunkWriterService, FilesystemStorage, LogMetadataService, LogStorage, RetentionService,
@@ -881,6 +881,20 @@ async fn a_stopped_merge_leaves_no_line_twice_in_the_index() {
     .expect("open the writer");
     let compactor = CompactorService::new(manifests.clone(), storage.clone(), None)
         .with_line_index(idx.clone());
+    let cache = ChunkCache::open(Some(dir.path().join("cache")), 8 * 1024 * 1024)
+        .await
+        .expect("open the cache");
+    let store = ChunkStore::new(
+        ManifestRepo::new(db.connection_arc()),
+        storage.clone(),
+        cache,
+        Arc::new(NoHeads),
+    );
+    let attrs = [AttrPredicate {
+        key: "worker".into(),
+        op: AttrOp::Exists,
+        value: None,
+    }];
     let (start, end) = (
         Utc::now() - Duration::minutes(30),
         Utc::now() + Duration::minutes(1),
@@ -935,20 +949,42 @@ async fn a_stopped_merge_leaves_no_line_twice_in_the_index() {
         assert_eq!(live.len(), 4, "the merged chunk is not live yet: {live:?}");
         let before = indexed(idx.clone()).await;
         assert_eq!(before.len(), 5, "the merged chunk is indexed: {before:?}");
-        // The newest line is in the index twice, the copy that is not live
-        // first. A search goes on from it, and the next entry is the live one.
-        let mut newest = scoped_query(vec![project_id]);
-        newest.limit = 1;
-        let hidden = idx.search_pointers(&newest, &[]).await.unwrap().remove(0);
+        // Every line is in the index twice, the copy that is not live first. A
+        // search by attribute shows the live one, also when it asks for a
+        // single line.
+        let mut query = scoped_query(vec![project_id]);
+        let scope = query.scope.clone();
+        query.limit = 1;
+        let hidden = idx.search_pointers(&query, &attrs).await.unwrap().remove(0);
         assert!(live.iter().all(|m| m.seq != hidden.chunk_seq));
-        newest.before = Some(LogLineKey {
-            timestamp: hidden.ts,
-            container_id: String::new(),
-            line_id: LogLineKey::sealed_line_id(hidden.chunk_seq, hidden.line_index),
-        });
-        let shown = idx.search_pointers(&newest, &[]).await.unwrap().remove(0);
-        assert_eq!(shown.ts, hidden.ts);
-        assert!(live.iter().any(|m| m.seq == shown.chunk_seq));
+        for limit in [1, 7, 200] {
+            query.limit = limit;
+            query.before = None;
+            let mut seen = Vec::new();
+            loop {
+                let page = attribute_page(idx.as_ref(), &store, query.clone(), &attrs, &scope)
+                    .await
+                    .expect("search by attribute");
+                assert!(page.stopped_at.is_none());
+                assert!(page.next.is_none() || page.records.len() == limit as usize);
+                seen.extend(
+                    page.records
+                        .iter()
+                        .map(|r| r.key().chunk_position().unwrap()),
+                );
+                match page.next {
+                    Some(next) => query.before = Some(next),
+                    None => break,
+                }
+            }
+            assert!(seen
+                .iter()
+                .all(|(seq, _)| live.iter().any(|m| m.seq == *seq)));
+            let lines = seen.len();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!((lines, seen.len()), (40, 40), "page size {limit}");
+        }
 
         if purged {
             let result = RetentionService::new(
