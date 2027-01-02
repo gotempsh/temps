@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { fontLicence } from './font-licence'
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), fontLicence()],
   resolve: {
     alias: {
       // @temps-sdk/ds and @temps-sdk/ui reach into web/src by relative path

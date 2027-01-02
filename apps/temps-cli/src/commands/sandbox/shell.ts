@@ -29,7 +29,7 @@ import WebSocket from 'ws'
 import { requireAuth, credentials, config } from '../../config/store.js'
 import { normalizeApiUrl } from '../../lib/api-client.js'
 import { colors, info, newline, warning } from '../../ui/output.js'
-import { sandboxUrl } from './index.js'
+import { sandboxUrl } from './url.js'
 
 export interface ShellOptions {
   tab?: string

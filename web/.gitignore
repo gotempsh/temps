@@ -1,4 +1,6 @@
 *.txt
+# A font's licence travels with the font files (OFL.txt next to them).
+!/src/fonts/**/OFL.txt
 
 # Playwright: browser binaries, run artifacts and the saved login state.
 # e2e/.auth/user.json holds a real session cookie -- never commit it.

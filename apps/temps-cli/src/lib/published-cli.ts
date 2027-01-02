@@ -8,6 +8,7 @@
 
 import { copyFileSync, mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
+import { bundleCli } from '../../scripts/bundle.js'
 
 export const sourceCli: string[] = [process.execPath, join(import.meta.dir, '..', 'index.ts')]
 
@@ -17,9 +18,8 @@ export const node = Bun.which('node')
 /** Bundle the CLI into `dir` as scripts/build.ts does, and return how to run it. */
 export async function buildPublishedCli(dir: string): Promise<string[]> {
   const root = join(import.meta.dir, '..', '..')
-  const built = await Bun.build({ entrypoints: [join(root, 'src/index.ts')], outdir: join(dir, 'dist'), target: 'node' })
-  if (!built.success) throw new AggregateError(built.logs, 'CLI build failed')
-  // The bundle reads its version from the package it is in.
+  await bundleCli(join(dir, 'dist'))
+  // It says the files are ES modules, as in the installed package.
   copyFileSync(join(root, 'package.json'), join(dir, 'package.json'))
   return [node ?? 'node', join(dir, 'dist', 'index.js')]
 }
