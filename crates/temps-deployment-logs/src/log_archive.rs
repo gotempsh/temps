@@ -269,6 +269,29 @@ impl S3LogArchive {
         }
     }
 
+    /// Tell an object that does not exist from one that could not be read. The
+    /// SDK's error text says neither, and some servers answer a bare 404.
+    fn get_object_error(
+        &self,
+        key: String,
+        error: &aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>,
+    ) -> LogArchiveStorageError {
+        let bucket = self.bucket.clone();
+        if error.as_service_error().is_some_and(|e| e.is_no_such_key())
+            || error
+                .raw_response()
+                .is_some_and(|response| response.status().as_u16() == 404)
+        {
+            LogArchiveStorageError::NotFound { bucket, key }
+        } else {
+            LogArchiveStorageError::Download {
+                bucket,
+                key,
+                reason: error.to_string(),
+            }
+        }
+    }
+
     fn chunk_prefix(&self, log_id: &str) -> String {
         self.full_key(&format!("{CHUNK_KEY_PREFIX}/{}/", hex::encode(log_id)))
     }
@@ -629,25 +652,19 @@ impl LogArchiveStorage for S3LogArchive {
             .key(&full_key)
             .range(format!("bytes=-{max_bytes}"))
             .send()
-            .await
-            .map_err(|error| {
-                if error.as_service_error().is_some_and(|e| e.is_no_such_key())
-                    || error
-                        .raw_response()
-                        .is_some_and(|response| response.status().as_u16() == 404)
-                {
-                    LogArchiveStorageError::NotFound {
-                        bucket: self.bucket.clone(),
-                        key: full_key.clone(),
-                    }
-                } else {
-                    LogArchiveStorageError::Download {
-                        bucket: self.bucket.clone(),
-                        key: full_key.clone(),
-                        reason: error.to_string(),
-                    }
-                }
-            })?;
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            // No suffix of an empty object can be asked for.
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|response| response.status().as_u16() == 416) =>
+            {
+                return Ok((Vec::new(), false));
+            }
+            Err(error) => return Err(self.get_object_error(full_key, &error)),
+        };
         let starts_inside = response
             .content_range()
             .is_some_and(|range| !range.starts_with("bytes 0-"));
@@ -693,21 +710,7 @@ impl LogArchiveStorage for S3LogArchive {
             .key(&full_key)
             .send()
             .await
-            .map_err(|e| {
-                let err_str = e.to_string();
-                if err_str.contains("NoSuchKey") || err_str.contains("404") {
-                    LogArchiveStorageError::NotFound {
-                        bucket: self.bucket.clone(),
-                        key: full_key.clone(),
-                    }
-                } else {
-                    LogArchiveStorageError::Download {
-                        bucket: self.bucket.clone(),
-                        key: full_key.clone(),
-                        reason: err_str,
-                    }
-                }
-            })?;
+            .map_err(|error| self.get_object_error(full_key.clone(), &error))?;
 
         let data = response
             .body
@@ -795,6 +798,33 @@ mod tests {
             Err(LogArchiveStorageError::NotFound { .. })
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archived_suffix_of_an_empty_object_is_empty() {
+        let (archive, server) = suffix_test_server(
+            "HTTP/1.1 416 Requested Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let suffix = archive.download_log_suffix("log", 4).await.unwrap();
+        assert_eq!(suffix, (Vec::new(), false));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_object_is_not_found_and_a_refused_one_is_an_error() {
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: 39\r\nConnection: close\r\n\r\n<Error><Code>NoSuchKey</Code></Error>\r\n";
+        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: 42\r\nConnection: close\r\n\r\n<Error><Code>AccessDenied</Code></Error>\r\n";
+        for (response, not_found) in [(missing, true), (refused, false)] {
+            let (archive, server) = suffix_test_server(response).await;
+            let error = archive.download_log("log").await.unwrap_err();
+            assert_eq!(
+                matches!(error, LogArchiveStorageError::NotFound { .. }),
+                not_found,
+                "{error}"
+            );
+            server.await.unwrap();
+        }
     }
 
     async fn chunk_budget_test_server(

@@ -9,9 +9,9 @@
 //! - Tailing logs in real-time
 //! - Reading log content
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::Stream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::fs::{create_dir_all, File};
@@ -19,6 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom
 use tokio::time::Duration;
 use tracing::{debug, warn};
 
+use crate::late_lines::{self, EarlierOutput};
 use crate::log_archive::{
     DurableLogChunk, LogArchiveStorage, LogArchiveStorageError, TAIL_STORAGE_TIMEOUT,
 };
@@ -62,6 +63,27 @@ const ARCHIVE_UPLOAD_RETRIES: u32 = 3;
 /// file).
 const ARCHIVE_MAX_CONCURRENT_UPLOADS: usize = 4;
 const MAX_DURABLE_LOG_LINE_BYTES: usize = 1024 * 1024;
+
+/// How often `archive_log` uploads a log that keeps growing while it is being
+/// uploaded, and how long it waits in between. Together they outlast the 15
+/// seconds for which a container's start-up output is copied into the log of
+/// a deploy job that has ended.
+const ARCHIVE_GROWTH_ROUNDS: u32 = 4;
+const ARCHIVE_GROWTH_DELAY: Duration = Duration::from_secs(10);
+
+/// Locks that keep a log's local file from being removed while a line is
+/// being appended to it. A log always uses the same one; a fixed number keeps
+/// the memory constant however many logs there are.
+const APPEND_LOCKS: usize = 64;
+
+/// Durable entries fetched at a time when reading those written after a log
+/// was compacted. Each is at most 1 MiB.
+const LATE_CHUNK_PAGE: usize = 16;
+
+const ARCHIVE_UNCHECKED_NOTICE: &str =
+    "The log archive could not be read, so earlier output of this log may be missing here.";
+const ARCHIVE_GONE_NOTICE: &str =
+    "The earlier output of this log was archived and is no longer in the log archive.";
 
 /// Default number of trailing lines replayed when a tail stream first attaches.
 ///
@@ -236,6 +258,29 @@ pub struct LogService {
     /// writes are control-plane operations; one global lock keeps ordering
     /// deterministic without unbounded per-log lock cardinality.
     append_lines: tokio::sync::Mutex<std::collections::HashMap<String, u64>>,
+    append_locks: [tokio::sync::Mutex<()>; APPEND_LOCKS],
+    /// Logs being archived right now: two uploads of one log must not overlap.
+    archiving: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Every log archived since then left a marker, so an unmarked local file
+    /// started after it is a whole log.
+    started_at: DateTime<Utc>,
+}
+
+/// Removes a log from `LogService::archiving` on every way out of
+/// `archive_log`, cancellation included.
+struct ArchivingLog<'a> {
+    service: &'a LogService,
+    log_id: &'a str,
+}
+
+impl Drop for ArchivingLog<'_> {
+    fn drop(&mut self) {
+        self.service
+            .archiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(self.log_id);
+    }
 }
 
 impl LogService {
@@ -268,6 +313,9 @@ impl LogService {
             )),
             durable_chunks,
             append_lines: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            append_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            archiving: std::sync::Mutex::new(std::collections::HashSet::new()),
+            started_at: Utc::now(),
         }
     }
 
@@ -329,33 +377,107 @@ impl LogService {
     /// - no archive backend is configured (default filesystem-only mode), or
     /// - the local file does not exist -- either the job never wrote a log
     ///   line (e.g. it was cancelled before starting), or the log was already
-    ///   archived by an earlier call.
+    ///   archived by an earlier call, or
+    /// - the log is being archived by another call right now.
     ///
     /// Call this only once a job has reached a terminal state (success,
-    /// failure, cancelled, skipped): while a job is still running, deleting
-    /// the local file out from under `tail_log`'s live reader would silently
-    /// truncate the in-progress log view.
+    /// failure, cancelled, skipped). Lines may still arrive afterwards: those
+    /// written during the upload are uploaded too, and those written later
+    /// stay in a local file that reads join to the archived output.
+    ///
+    /// An archived object is only ever replaced by one that contains it. A
+    /// local file that holds nothing but late lines is therefore kept, not
+    /// uploaded, however often this is called.
     pub async fn archive_log(&self, log_id: &str) -> Result<(), std::io::Error> {
         validate_log_id(log_id)?;
         let Some(archive) = &self.archive else {
             return Ok(());
         };
-
-        // Bound concurrent file streams and outbound S3 requests. Acquired
-        // before touching the file, so queued callers hold no log data.
-        let _permit = self.archive_semaphore.acquire().await.map_err(|e| {
-            std::io::Error::other(format!(
-                "archive concurrency semaphore closed unexpectedly: {e}"
-            ))
-        })?;
-
+        let Some(_archiving) = self.start_archiving(log_id) else {
+            return Ok(());
+        };
         let log_path = self.get_log_path(log_id);
-        match tokio::fs::metadata(&log_path).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
 
+        for round in 0..ARCHIVE_GROWTH_ROUNDS {
+            if round > 0 {
+                tokio::time::sleep(ARCHIVE_GROWTH_DELAY).await;
+            }
+            // Bound concurrent file streams and outbound S3 requests. Acquired
+            // before touching the file, so queued callers hold no log data.
+            let _permit = self.archive_semaphore.acquire().await.map_err(|e| {
+                std::io::Error::other(format!(
+                    "archive concurrency semaphore closed unexpectedly: {e}"
+                ))
+            })?;
+
+            let mut file = match File::open(&log_path).await {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let size = file.metadata().await?.len();
+            if self.durable_chunks {
+                // Every line is a durable chunk already. A scratch file that
+                // starts later than the log does must not become, or replace,
+                // the compacted copy.
+                let (first, _) = late_lines::first_line(&mut file).await?;
+                if late_lines::line_number(&first).is_none_or(|line| line <= 1) {
+                    self.upload_to_archive(archive.as_ref(), log_id, &log_path)
+                        .await?;
+                }
+            } else {
+                match self.earlier_output(log_id, &mut file, false).await? {
+                    EarlierOutput::Nothing => {
+                        self.upload_to_archive(archive.as_ref(), log_id, &log_path)
+                            .await?;
+                    }
+                    EarlierOutput::Archived { .. } => {
+                        debug!(
+                            log_id,
+                            "Log is already archived; keeping its late lines on local disk"
+                        );
+                        return Ok(());
+                    }
+                    EarlierOutput::Missing(reason) => {
+                        return Err(std::io::Error::other(format!(
+                            "log '{log_id}' was not archived, to keep what the archive may hold: {reason}"
+                        )));
+                    }
+                }
+            }
+            if self.remove_archived_file(log_id, &log_path, size).await? {
+                self.append_lines.lock().await.remove(log_id);
+                return Ok(());
+            }
+        }
+        warn!(
+            log_id,
+            rounds = ARCHIVE_GROWTH_ROUNDS,
+            "Log kept growing while it was archived; keeping the whole log on local disk too"
+        );
+        Ok(())
+    }
+
+    /// Claim `log_id` for archiving, or `None` when another call holds it.
+    fn start_archiving<'a>(&'a self, log_id: &'a str) -> Option<ArchivingLog<'a>> {
+        let claimed = self
+            .archiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(log_id.to_string());
+        // Built only for the caller that made the claim: dropping it ends it.
+        claimed.then(|| ArchivingLog {
+            service: self,
+            log_id,
+        })
+    }
+
+    async fn upload_to_archive(
+        &self,
+        archive: &dyn LogArchiveStorage,
+        log_id: &str,
+        log_path: &Path,
+    ) -> Result<(), std::io::Error> {
         let key = self.archive_key(log_id);
 
         // Hand-rolled retry loop rather than `temps_core::retry::RetryConfig::retry`
@@ -372,7 +494,7 @@ impl LogService {
         'attempts: for attempt in 0..ARCHIVE_UPLOAD_RETRIES {
             let upload = tokio::time::timeout(
                 ARCHIVE_UPLOAD_TIMEOUT,
-                archive.upload_log_file(&key, &log_path),
+                archive.upload_log_file(&key, log_path),
             )
             .await;
             match upload {
@@ -408,11 +530,33 @@ impl LogService {
                 "failed to archive log '{log_id}' to S3: {e}"
             )));
         }
+        Ok(())
+    }
 
-        if let Err(e) = tokio::fs::remove_file(&log_path).await {
+    /// Remove the local file of a log that was just uploaded, unless it is no
+    /// longer the `size` it had before the upload: then the archive may lack
+    /// its last lines. Returns whether the log is done with.
+    async fn remove_archived_file(
+        &self,
+        log_id: &str,
+        log_path: &Path,
+        size: u64,
+    ) -> Result<bool, std::io::Error> {
+        let _appends = self.append_lock(log_id).lock().await;
+        if tokio::fs::metadata(log_path).await?.len() != size {
+            return Ok(false);
+        }
+        // The marker comes first: a reader that finds a file started after
+        // this removal must also find the marker.
+        let marker = late_lines::archived_marker(log_path);
+        let removed = match File::create(&marker).await {
+            Ok(_) => tokio::fs::remove_file(log_path).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
             // The archive upload succeeded -- the important half of this
             // operation -- so don't fail the caller over cleanup. The next
-            // read will still find local content (harmless), just at the
+            // read will still find the whole log here (harmless), just at the
             // cost of the local disk this call was meant to free.
             warn!(
                 log_id,
@@ -421,9 +565,102 @@ impl LogService {
                 "Archived log to S3 but failed to remove local scratch file"
             );
         }
-        self.append_lines.lock().await.remove(log_id);
+        Ok(true)
+    }
 
-        Ok(())
+    fn append_lock(&self, log_id: &str) -> &tokio::sync::Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        log_id.hash(&mut hasher);
+        &self.append_locks[(hasher.finish() % APPEND_LOCKS as u64) as usize]
+    }
+
+    /// What comes before the lines in `file`, the open local file of a log.
+    ///
+    /// Asks the archive only when it has to: the log left a marker when it was
+    /// archived, or the file was started before this process, when releases
+    /// without markers may have run. Reading a log that is being written, or
+    /// one that was archived and never written to again, costs no request here.
+    ///
+    /// `file` must be opened before this is called, and its position is left
+    /// unspecified. `whole` fetches all of the archived output instead of its
+    /// last [`MAX_LOG_TAIL_BYTES`].
+    async fn earlier_output(
+        &self,
+        log_id: &str,
+        file: &mut File,
+        whole: bool,
+    ) -> Result<EarlierOutput, std::io::Error> {
+        if self.archive.is_none() {
+            return Ok(EarlierOutput::Nothing);
+        }
+        let marker = late_lines::archived_marker(&self.get_log_path(log_id));
+        let marked = tokio::fs::try_exists(&marker).await?;
+        if !marked {
+            let (first, complete) = late_lines::first_line(file).await?;
+            // Only structured entries are ever appended late.
+            let whole_log = match LogEntry::from_jsonl(&first) {
+                Ok(entry) => entry.timestamp >= self.started_at,
+                Err(_) => complete,
+            };
+            if whole_log {
+                return Ok(EarlierOutput::Nothing);
+            }
+        }
+
+        let archived = if whole {
+            self.archived_log(log_id).await
+        } else {
+            self.read_archived_tail(log_id, usize::MAX).await
+        };
+        let text = match archived {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(if marked {
+                    EarlierOutput::Missing(ARCHIVE_GONE_NOTICE)
+                } else {
+                    EarlierOutput::Nothing
+                });
+            }
+            Err(error) if marked => return Err(error),
+            Err(error) => {
+                // Most likely the whole log, left here by a failed upload or
+                // an interrupted job. Show it, but not as if it were known to
+                // be complete.
+                warn!(log_id, error = %error, "Could not check the archive for earlier output of a log");
+                return Ok(EarlierOutput::Missing(ARCHIVE_UNCHECKED_NOTICE));
+            }
+        };
+        let Some(last) = late_lines::last_line(&text) else {
+            return Ok(EarlierOutput::Nothing);
+        };
+        // The local file may be the one that was archived: its removal failed,
+        // or the process stopped before it.
+        if late_lines::contains_line(file, last).await? {
+            return Ok(EarlierOutput::Nothing);
+        }
+        let last_line = late_lines::line_number(last).unwrap_or(0);
+        Ok(EarlierOutput::Archived { text, last_line })
+    }
+
+    /// All of a log's archived output.
+    async fn archived_log(&self, log_id: &str) -> Result<String, std::io::Error> {
+        let Some(archive) = &self.archive else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("log '{log_id}' not found"),
+            ));
+        };
+        match archive.download_log(&self.archive_key(log_id)).await {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(LogArchiveStorageError::NotFound { .. }) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("log '{log_id}' not found"),
+            )),
+            Err(other) => Err(std::io::Error::other(format!(
+                "failed to read archived log '{log_id}': {other}"
+            ))),
+        }
     }
 
     pub fn get_log_path(&self, log_id: &str) -> PathBuf {
@@ -480,9 +717,12 @@ impl LogService {
     /// Reads the local file first -- this is the only path for logs still in
     /// progress and preserves exact current behavior when no archive backend
     /// is configured (the default for every existing self-hosted install).
-    /// Only when the local file is missing (archived after job completion,
-    /// or a server restart raced a delete) does this fall back to the
-    /// configured archive backend. When the archive lookup also comes back
+    /// A local file holding only what was written after the log was archived
+    /// is joined to the archived output; when that output cannot be read, the
+    /// read fails rather than pass the late lines off as the whole log.
+    /// When the local file is missing (archived after job completion, or a
+    /// server restart raced a delete) this falls back to the configured
+    /// archive backend. When the archive lookup also comes back
     /// not-found, the *original* local `NotFound` error is returned so
     /// callers see the same error shape as before this feature existed.
     pub async fn get_log_content(&self, log_id: &str) -> Result<String, std::io::Error> {
@@ -506,26 +746,27 @@ impl LogService {
             }
         }
         let log_path = self.get_log_path(log_id);
-        match tokio::fs::read_to_string(&log_path).await {
-            Ok(content) => Ok(content),
+        let mut file = match File::open(&log_path).await {
+            Ok(file) => file,
             Err(local_err) if local_err.kind() == std::io::ErrorKind::NotFound => {
-                let Some(archive) = &self.archive else {
-                    return Err(local_err);
+                return match self.archived_log(log_id).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(local_err),
+                    archived => archived,
                 };
-                let key = self.archive_key(log_id);
-                match archive.download_log(&key).await {
-                    Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-                    Err(LogArchiveStorageError::NotFound { .. }) if self.durable_chunks => {
-                        self.read_durable_chunks(log_id).await.or(Err(local_err))
-                    }
-                    Err(LogArchiveStorageError::NotFound { .. }) => Err(local_err),
-                    Err(other) => Err(std::io::Error::other(format!(
-                        "failed to read archived log '{log_id}': {other}"
-                    ))),
-                }
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        let earlier = self.earlier_output(log_id, &mut file, true).await?;
+        file.seek(SeekFrom::Start(0)).await?;
+        let mut content = String::new();
+        file.read_to_string(&mut content).await?;
+        Ok(match earlier {
+            EarlierOutput::Nothing => content,
+            EarlierOutput::Archived { text, last_line } => {
+                late_lines::join(&text, last_line, &content, usize::MAX)
+            }
+            EarlierOutput::Missing(reason) => late_lines::missing_notice(reason)? + &content,
+        })
     }
 
     /// Read the last `max_lines` lines, fetching at most 8 MiB. A suffix
@@ -543,8 +784,9 @@ impl LogService {
         if self.durable_chunks {
             // Finished durable logs have a compacted object. Read that in
             // one bounded Range request before scanning immutable chunks.
-            match self.read_archived_tail(log_id, max_lines).await {
-                Ok(content) => return Ok(content),
+            match self.compacted_tail(log_id, max_lines).await {
+                Ok(Some(content)) => return Ok(content),
+                Ok(None) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -570,6 +812,7 @@ impl LogService {
         let log_path = self.get_log_path(log_id);
         match File::open(&log_path).await {
             Ok(mut file) => {
+                let earlier = self.earlier_output(log_id, &mut file, false).await?;
                 let file_size = file.metadata().await?.len();
                 let start = file_size.saturating_sub(MAX_LOG_TAIL_BYTES as u64);
                 file.seek(SeekFrom::Start(start)).await?;
@@ -577,7 +820,16 @@ impl LogService {
                 file.take(MAX_LOG_TAIL_BYTES as u64)
                     .read_to_end(&mut bytes)
                     .await?;
-                tail_content(&bytes, start > 0, max_lines)
+                let local = tail_content(&bytes, start > 0, max_lines)?;
+                let (text, last_line) = match earlier {
+                    EarlierOutput::Nothing => return Ok(local),
+                    EarlierOutput::Archived { text, last_line } => (text, last_line),
+                    EarlierOutput::Missing(reason) => (late_lines::missing_notice(reason)?, 0),
+                };
+                // With the local lines themselves cut, nothing goes before them.
+                let text = if start > 0 { "" } else { text.as_str() };
+                let joined = late_lines::join(text, last_line, &local, MAX_LOG_TAIL_BYTES);
+                Ok(last_lines(&joined, max_lines).to_string())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.read_archived_tail(log_id, max_lines).await
@@ -586,11 +838,80 @@ impl LogService {
         }
     }
 
+    /// The last lines of a compacted durable log: the compacted copy, followed
+    /// by the entries stored since. `None` when that copy does not start where
+    /// the log does, so that only the entries themselves hold all of it.
+    async fn compacted_tail(
+        &self,
+        log_id: &str,
+        max_lines: usize,
+    ) -> Result<Option<String>, std::io::Error> {
+        let (bytes, starts_inside) = self.archived_suffix(log_id).await?;
+        let compacted = tail_content(&bytes, starts_inside, usize::MAX)?;
+        let first = compacted.lines().next().and_then(late_lines::line_number);
+        if !starts_inside && first.is_some_and(|line| line > 1) {
+            return Ok(None);
+        }
+        let Some(mut after_line) =
+            late_lines::last_line(&compacted).and_then(late_lines::line_number)
+        else {
+            return Ok(Some(last_lines(&compacted, max_lines).to_string()));
+        };
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        let read = async {
+            let mut late = String::new();
+            let mut cut = false;
+            loop {
+                let chunks = archive
+                    .download_log_chunks(log_id, after_line, LATE_CHUNK_PAGE)
+                    .await
+                    .map_err(|error| {
+                        std::io::Error::other(format!(
+                            "failed to read entries of log '{log_id}' after line {after_line}: {error}"
+                        ))
+                    })?;
+                for chunk in &chunks {
+                    late.push_str(&String::from_utf8_lossy(&chunk.data));
+                    after_line = after_line.max(chunk.line);
+                }
+                if late.len() > MAX_LOG_TAIL_BYTES {
+                    late = late_lines::last_bytes(&late, MAX_LOG_TAIL_BYTES).to_string();
+                    cut = true;
+                }
+                if chunks.len() < LATE_CHUNK_PAGE {
+                    return Ok::<_, std::io::Error>((late, cut));
+                }
+            }
+        };
+        let (late, cut) = tokio::time::timeout(TAIL_STORAGE_TIMEOUT, read)
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "entries of log '{log_id}' stored after it was compacted timed out after {TAIL_STORAGE_TIMEOUT:?}"
+                    ),
+                )
+            })??;
+        let compacted = if cut { "" } else { compacted.as_str() };
+        let joined = late_lines::join(compacted, 0, &late, MAX_LOG_TAIL_BYTES);
+        Ok(Some(last_lines(&joined, max_lines).to_string()))
+    }
+
     async fn read_archived_tail(
         &self,
         log_id: &str,
         max_lines: usize,
     ) -> Result<String, std::io::Error> {
+        let (bytes, starts_inside) = self.archived_suffix(log_id).await?;
+        tail_content(&bytes, starts_inside, max_lines)
+    }
+
+    /// The last [`MAX_LOG_TAIL_BYTES`] of an archived log, and whether they
+    /// start inside it.
+    async fn archived_suffix(&self, log_id: &str) -> Result<(Vec<u8>, bool), std::io::Error> {
         let Some(archive) = &self.archive else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -599,7 +920,7 @@ impl LogService {
         };
         // Bound the entire suffix read, including the response body. Only a
         // confirmed miss can safely fall back to creating a local log.
-        let (bytes, starts_inside) = tokio::time::timeout(
+        tokio::time::timeout(
             TAIL_STORAGE_TIMEOUT,
             archive.download_log_suffix(&self.archive_key(log_id), MAX_LOG_TAIL_BYTES),
         )
@@ -620,8 +941,7 @@ impl LogService {
             other => std::io::Error::other(format!(
                 "failed to read archived tail for log '{log_id}': {other}"
             )),
-        })?;
-        tail_content(&bytes, starts_inside, max_lines)
+        })
     }
 
     async fn read_durable_chunks(&self, log_id: &str) -> Result<String, std::io::Error> {
@@ -739,7 +1059,7 @@ impl LogService {
 
         // Opening first keeps an active local log authoritative and pins the
         // file even if archival removes its directory entry while we read.
-        let file = match File::open(&log_path).await {
+        let mut file = match File::open(&log_path).await {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Creating an empty scratch file over an archived job would
@@ -770,16 +1090,32 @@ impl LogService {
             }
             Err(error) => return Err(error),
         };
+        let (earlier, last_line) = match self.earlier_output(log_id, &mut file, false).await? {
+            EarlierOutput::Nothing => (String::new(), 0),
+            EarlierOutput::Archived { text, last_line } => (text, last_line),
+            EarlierOutput::Missing(reason) => (late_lines::missing_notice(reason)?, 0),
+        };
+        // What the lines in the local file leave of the backlog.
+        let earlier = if earlier.is_empty() {
+            earlier
+        } else {
+            let local_lines = late_lines::count_lines(&mut file).await?;
+            last_lines(&earlier, replay_lines.saturating_sub(local_lines)).to_string()
+        };
+
         let file_size = file.metadata().await?.len();
         let mut reader = BufReader::new(file);
-
-        // If file has content, seek to the start of the last `replay_lines` lines.
-        if file_size > 0 {
-            let start_pos = find_tail_offset(&mut reader, file_size, replay_lines).await?;
-            reader.seek(SeekFrom::Start(start_pos)).await?;
-        }
+        // Start at the last `replay_lines` lines of the file.
+        let start_pos = find_tail_offset(&mut reader, file_size, replay_lines).await?;
+        reader.seek(SeekFrom::Start(start_pos)).await?;
 
         Ok(Box::pin(async_stream::stream! {
+            for line in earlier.lines().map(str::trim_end) {
+                if !line.is_empty() {
+                    yield Ok(line.to_owned());
+                }
+            }
+            drop(earlier);
             let mut buffer = String::new();
 
             loop {
@@ -790,7 +1126,7 @@ impl LogService {
                         continue;
                     }
                     Ok(_) => {
-                        let line = buffer.trim_end().to_string();
+                        let line = late_lines::renumber(buffer.trim_end(), last_line);
                         if !line.is_empty() {
                             yield Ok(line);
                         }
@@ -835,6 +1171,12 @@ impl LogService {
         self.append_durable_entry(log_id, entry).await
     }
 
+    async fn append_local(&self, log_id: &str, entry: LogEntry) -> Result<(), std::io::Error> {
+        let _append = self.append_lock(log_id).lock().await;
+        self.structured_service.append_log(log_id, entry).await?;
+        Ok(())
+    }
+
     async fn append_durable_entry(
         &self,
         log_id: &str,
@@ -842,8 +1184,7 @@ impl LogService {
     ) -> Result<(), std::io::Error> {
         validate_log_id(log_id)?;
         if !self.durable_chunks {
-            self.structured_service.append_log(log_id, entry).await?;
-            return Ok(());
+            return self.append_local(log_id, entry).await;
         }
         let encoded_size = entry
             .to_jsonl()
@@ -929,7 +1270,7 @@ impl LogService {
             )));
         }
         durable_lines.insert(log_id.to_string(), entry.line);
-        if let Err(error) = self.structured_service.append_log(log_id, entry).await {
+        if let Err(error) = self.append_local(log_id, entry).await {
             warn!(
                 log_id,
                 error = %error,
@@ -1031,6 +1372,9 @@ impl LogService {
             .await
     }
 }
+
+#[cfg(test)]
+mod late_line_tests;
 
 #[cfg(test)]
 mod tests {
