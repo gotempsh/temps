@@ -52,7 +52,6 @@ export const SOCKET_CONNECT_TIMEOUT_MS = 5_000
 export const FALLBACK_POLL_INTERVAL_MS = 2_000
 /** HTTP poll cadence for a job that has not started yet. */
 export const WAITING_POLL_INTERVAL_MS = 2_500
-const MAX_RECONNECT_DELAY_MS = 15_000
 /**
  * Most recent lines the viewer keeps in memory. HTTP reads request a bounded
  * suffix and the socket streams indefinitely, so the browser-side buffer
@@ -74,11 +73,6 @@ export function jobLogPhase(status: string): JobLogPhase {
       // single HTTP read, which can never hang.
       return 'finished'
   }
-}
-
-/** Backoff before reconnect attempt `attempt` (0-based): 1s, 2s, 4s, 8s, 15s… */
-export function reconnectDelayMs(attempt: number): number {
-  return Math.min(1_000 * 2 ** Math.max(0, attempt), MAX_RECONNECT_DELAY_MS)
 }
 
 /** Whether the HTTP log read should run at all for this phase/socket state. */

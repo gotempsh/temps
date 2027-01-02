@@ -1,5 +1,10 @@
 # Deploy an application
 
+Defaults, limits and console screens:
+<https://temps.sh/docs/deploy-from-local-files.md>,
+<https://temps.sh/docs/deployments.md>,
+<https://temps.sh/docs/supported-platforms.md>.
+
 Use this journey for a repository that should become a Temps project or a new
 deployment of an existing project.
 

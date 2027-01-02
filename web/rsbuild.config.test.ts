@@ -9,6 +9,7 @@ import config, {
   consoleSocketProxy,
   deriveConsoleTarget,
   devServerCors,
+  fontLicence,
   htmlTemplatePath,
   isApiHttpRequest,
   isApiWebSocket,
@@ -233,5 +234,16 @@ describe("release notes bundled for What's new", () => {
   it('stops the build on a changelog it cannot read', () => {
     // A directory is there and is not a file: not the "absent" case.
     expect(() => loadReleaseNotes(import.meta.dirname)).toThrow()
+  })
+})
+
+describe('Font licence', () => {
+  it('ships in the built console next to the fonts it covers', () => {
+    expect(config.output?.copy).toContainEqual(fontLicence)
+    // Rsbuild emits fonts under static/font; the licence goes with them.
+    expect(fontLicence.to).toMatch(/^static\/font\//)
+    expect(readFileSync(fontLicence.from, 'utf8')).toContain(
+      'SIL Open Font License'
+    )
   })
 })

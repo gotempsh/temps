@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { attachHttpStatus } from './http-error-status'
 import {
+  isRefusedRead,
   MAX_QUERY_RETRIES,
   refetchUnlessRefused,
   shouldRetryQuery,
@@ -61,5 +63,38 @@ describe('refetchUnlessRefused', () => {
     expect(interval(stateOf({ title: 'Unauthorized', status: 401 }))).toBe(
       false
     )
+  })
+})
+
+describe('isRefusedRead', () => {
+  test('is about the record only when the server said so', () => {
+    for (const status of [401, 403, 404]) {
+      expect(isRefusedRead({ title: 'x', status })).toBe(true)
+    }
+    for (const error of [
+      null,
+      new TypeError('Failed to fetch'),
+      'Bad gateway',
+      { title: 'x', status: 429 },
+      { title: 'x', status: 500 },
+      { title: 'x', status: 503 },
+    ]) {
+      expect(isRefusedRead(error)).toBe(false)
+    }
+  })
+  test('a bare 404 from a proxy is not the server saying the record is gone', () => {
+    const answer = { ok: false, status: 404 }
+    for (const body of ['404 page not found', '<html>Not Found</html>', '']) {
+      expect(isRefusedRead(attachHttpStatus<unknown>(body, answer))).toBe(false)
+    }
+    expect(
+      isRefusedRead(attachHttpStatus<unknown>({ title: 'Not Found' }, answer))
+    ).toBe(true)
+    // A refusal is one whoever sends it: a proxy may hold the sign-in.
+    expect(
+      isRefusedRead(
+        attachHttpStatus<unknown>('denied', { ok: false, status: 403 })
+      )
+    ).toBe(true)
   })
 })

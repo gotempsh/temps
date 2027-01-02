@@ -5,9 +5,15 @@ import type { DeploymentResponse } from '@/api/client'
 
 import { liveListInterval } from './live-refetch'
 
+// The server's in-flight states (`IN_FLIGHT_DEPLOYMENT_STATES` in
+// crates/temps-deployments/src/services/job_processor.rs), and two that older
+// servers used.
 const ACTIVE_DEPLOYMENT_STATUSES = new Set([
   'pending',
   'running',
+  'deploying',
+  'built',
+  'ready',
   'building',
   'queued',
 ])

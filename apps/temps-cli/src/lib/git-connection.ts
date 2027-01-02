@@ -9,6 +9,7 @@ import { client } from './api-client.js'
 import { getErrorMessage } from './api-client.js'
 import {
   listConnections,
+  listPresets,
   listRepositoriesByConnection,
   syncRepositories,
   getRepositoryPresetLive,
@@ -19,7 +20,7 @@ import type {
   RepositoryResponse,
   ProjectPresetResponse,
 } from '../api/types.gen.js'
-import { promptSearch, promptSelect, type SelectOption, type SearchOption } from '../ui/prompts.js'
+import { promptSearch, promptSelect, promptText, type SelectOption, type SearchOption } from '../ui/prompts.js'
 import { startSpinner, succeedSpinner, failSpinner, warnSpinner } from '../ui/spinner.js'
 import { info, warning, newline, colors } from '../ui/output.js'
 
@@ -272,8 +273,6 @@ export async function detectAndSelectPreset(
 export async function selectPresetFromDetected(
   detectedPresets: ProjectPresetResponse[]
 ): Promise<{ preset: string; directory: string }> {
-  const { listPresets } = await import('../api/sdk.gen.js')
-
   // Load all available presets
   const { data: allPresetsData } = await listPresets({ client })
   const allPresets = allPresetsData?.presets || []
@@ -329,7 +328,6 @@ export async function selectPresetFromDetected(
   })
 
   // Ask for directory
-  const { promptText } = await import('../ui/prompts.js')
   const directory = await promptText({
     message: 'Root directory (relative to repo)',
     default: './',

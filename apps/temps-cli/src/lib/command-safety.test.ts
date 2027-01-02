@@ -19,7 +19,7 @@ function* walk(command: Command, parent = ''): Generator<[string, Command]> {
     yield* walk(sub, name)
   }
 }
-const commands = new Map(walk(createProgram()))
+const commands = new Map(walk(await createProgram()))
 
 describe('command safety notes', () => {
   test('every command and flag named exists in this CLI', () => {

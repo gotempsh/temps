@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { Command } from 'commander'
 import {
+  __resetMaturityNotices,
+  announceCommandMaturity,
   maturityCommandName,
   maturityNotice,
   topLevelCommandName,
   type FeatureMaturity,
 } from './feature-maturity'
+import { getProjects } from '../api/sdk.gen.js'
+import { runWithApi } from './mock-api'
 
 const registry: FeatureMaturity[] = [
   {
@@ -73,5 +77,52 @@ describe('CLI feature maturity notices', () => {
     // Their neighbours are not affected.
     expect(maturityNotice(maturityCommandName(list, root), registry)).toBeUndefined()
     expect(maturityNotice(maturityCommandName(show, root), registry)).toBeUndefined()
+  })
+})
+
+describe('the request behind the notice', () => {
+  afterEach(__resetMaturityNotices)
+
+  const REGISTRY = 'GET /v1/platform/feature-maturity'
+  /** Run `argv` in a program whose every action reads the projects, as `run()` would. */
+  const runAnnounced = (argv: string[], answer: unknown = registry) =>
+    runWithApi(
+      (program) => {
+        program.hook('preAction', async (root, action) => announceCommandMaturity(action, root))
+        // No setupClient() here: the hook leaves the client ready.
+        const act = async () => void (await getProjects({ throwOnError: true }))
+        program.command('projects').command('list').action(act)
+        program.command('analytics').command('overview').action(act)
+        program.command('setup').action(() => {})
+      },
+      argv,
+      { [REGISTRY]: answer, 'GET /projects': { projects: [] } },
+    )
+
+  test('is not made for a command that can have no notice', async () => {
+    const run = await runAnnounced(['projects', 'list'])
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['GET /projects'])
+    expect(run.stderr).toBe('')
+  })
+
+  test('is made before a command that can, and the notice comes first', async () => {
+    const run = await runAnnounced(['analytics', 'overview'])
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual([REGISTRY, 'GET /projects'])
+    expect(run.stderr).toContain('[temps] Beta: analytics')
+  })
+
+  test('never fails the command, whatever it answers', async () => {
+    for (const answer of [{}, null, new Response('not found', { status: 404 })]) {
+      const run = await runAnnounced(['analytics', 'overview'], answer)
+      expect(run.error).toBeUndefined()
+      expect(run.requests).toEqual([REGISTRY, 'GET /projects'])
+      expect(run.stderr).toBe('')
+    }
+  })
+
+  test('is never made during setup', async () => {
+    expect((await runAnnounced(['setup'])).requests).toEqual([])
   })
 })

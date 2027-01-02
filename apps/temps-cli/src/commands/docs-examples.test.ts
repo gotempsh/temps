@@ -396,8 +396,8 @@ describe('documented CLI examples', () => {
     ])
   })
 
-  test('rejects the command shapes that docs used to show', () => {
-    const program = createProgram()
+  test('rejects the command shapes that docs used to show', async () => {
+    const program = await createProgram()
     expect(rejectReason(program, ['backups', 'create', '--project', 'my-app'])).toContain("unknown command 'create'")
     expect(rejectReason(program, ['service', 'create', 'postgres', 'my-db'])).toContain("unknown command 'service'")
     expect(rejectReason(program, ['login', '--url', 'https://a.example.com'])).toContain("unknown option '--url'")
@@ -408,8 +408,8 @@ describe('documented CLI examples', () => {
     expect(rejectReason(program, ['logs', '--project', 'my-app', '--follow'])).not.toBeNull()
   })
 
-  test('requires a value for options that take one', () => {
-    const program = createProgram()
+  test('requires a value for options that take one', async () => {
+    const program = await createProgram()
     expect(rejectReason(program, ['backups', 'show', '--id'])).toContain("option '--id'")
     // The unknown flag must not be swallowed as the ID.
     expect(rejectReason(program, ['backups', 'show', '--id', '--unknown'])).toContain('needs a value')
@@ -417,8 +417,8 @@ describe('documented CLI examples', () => {
     expect(rejectReason(program, ['backups', 'show', '--id=12'])).toBeNull()
   })
 
-  test('requires mandatory options and required arguments', () => {
-    const program = createProgram()
+  test('requires mandatory options and required arguments', async () => {
+    const program = await createProgram()
     expect(rejectReason(program, ['containers', 'list'])).toContain("missing required option '--project-id")
     expect(rejectReason(program, ['containers', 'list', '--project-id', '7'])).toBeNull()
     expect(
@@ -428,7 +428,7 @@ describe('documented CLI examples', () => {
   })
 
   test('checks server binary examples against the full clap shape', async () => {
-    const program = createProgram()
+    const program = await createProgram()
     const shapes = await serverCommandShapes()
     const either = (args: string[]) => exampleRejectReason(program, shapes, { binary: 'either', args })
 
@@ -448,8 +448,8 @@ describe('documented CLI examples', () => {
     ).not.toBeNull()
   })
 
-  test('accepts parent options anywhere and positional values', () => {
-    const program = createProgram()
+  test('accepts parent options anywhere and positional values', async () => {
+    const program = await createProgram()
     expect(
       rejectReason(program, ['environments', 'vars', 'set', '--project', 'my-app', 'DATABASE_URL', '--environments', 'production']),
     ).toBeNull()
@@ -459,7 +459,7 @@ describe('documented CLI examples', () => {
   })
 
   test('every example in the checked pages names a real command and real flags', async () => {
-    const program = createProgram()
+    const program = await createProgram()
     const shapes = await serverCommandShapes()
     expect(shapes.get('backup')?.get('restore')?.flags.get('--backup-id')).toBe(true)
 

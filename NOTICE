@@ -40,3 +40,16 @@ a0baec224b407fc12aef3e57250f535a6f6d6a57), Copyright 2018-2024 Functional
 Software, Inc. dba Sentry, and changed by Temps Contributors. It is used under
 the Apache License 2.0, which is also the license of that crate. The file
 PROVENANCE.md in the crate says which parts were adapted.
+
+
+---------------------------------------------------------------------------
+Third-party fonts: Geist and Geist Mono
+---------------------------------------------------------------------------
+
+The files web/src/fonts/geist/*.woff2 are the Geist 1.800 and Geist Mono
+1.701 typefaces (https://github.com/vercel/geist-font), Copyright 2024 The
+Geist Project Authors, in the web subsets published by Google Fonts. They are
+not covered by the Temps license (MIT OR Apache-2.0). They are licensed under
+the SIL Open Font License, Version 1.1, whose text is in
+web/src/fonts/geist/OFL.txt and is copied into the built console as
+static/font/geist-OFL.txt.

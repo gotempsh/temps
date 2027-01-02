@@ -47,6 +47,7 @@ mod node_liveness;
 mod pinned_upstream;
 mod private_view;
 mod redirects;
+mod route_rows;
 pub use pinned_upstream::{PinnedUpstream, UpstreamAddresses, REFRESH_INTERVAL};
 use redirects::{redirect_target, same_host};
 
@@ -1735,6 +1736,9 @@ pub struct CachedPeerTable {
     /// then went live: every route change numbered at or below it is in this
     /// table. 0 until the first tracked reload.
     applied_route_change: std::sync::atomic::AtomicI64,
+    /// How tests steer and observe a rebuild's row reads.
+    #[cfg(test)]
+    pub(crate) route_rows_probe: route_rows::RouteRowsProbe,
 }
 
 impl CachedPeerTable {
@@ -1870,6 +1874,8 @@ impl CachedPeerTable {
             direct_dial: std::sync::OnceLock::new(),
             route_change_tracking: std::sync::atomic::AtomicBool::new(false),
             applied_route_change: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            route_rows_probe: route_rows::RouteRowsProbe::default(),
         }
     }
 
@@ -2338,30 +2344,6 @@ impl CachedPeerTable {
         snapshot.legacy.reserved_ingress_host = Some(host.to_string());
         snapshot.ownership.reserved_hosts.insert(host.to_string());
         self.route_snapshot.store(Arc::new(snapshot));
-    }
-
-    /// Retain paused containers' port metadata to distinguish workers from
-    /// unavailable web applications. Backend construction separately excludes
-    /// paused deployments, even when a container status is stale.
-    async fn load_deployment_containers(
-        &self,
-        deployment: &deployments::Model,
-    ) -> Result<Vec<temps_entities::deployment_containers::Model>, RouteLoadError> {
-        use sea_orm::{ColumnTrait, Condition, QueryFilter};
-        use temps_entities::deployment_containers;
-
-        let mut query = deployment_containers::Entity::find()
-            .filter(deployment_containers::Column::DeploymentId.eq(deployment.id))
-            .filter(deployment_containers::Column::DeletedAt.is_null());
-        if deployment.state != "paused" {
-            query = query.filter(
-                Condition::any()
-                    .add(deployment_containers::Column::ContainerPort.is_null())
-                    .add(deployment_containers::Column::Status.is_null())
-                    .add(deployment_containers::Column::Status.eq("running")),
-            );
-        }
-        Ok(query.all(self.db.as_ref()).await?)
     }
 
     /// The path route (ADR 050) serving `path` on `host`, if any. One
@@ -5025,20 +5007,19 @@ mod tests {
                             private_service: None,
                             generated_by_connector_id: None,
                         }]])
+                        // The rows the environment address needs, a
+                        // table at a time; later phases reuse them.
                         .append_query_results([vec![environment.clone()]])
                         .append_query_results([vec![deployment.clone()]])
-                        .append_query_results([containers.clone()])
+                        .append_query_results([containers])
                         .append_query_results([vec![project.clone()]])
                         .append_query_results([Vec::<custom_routes::Model>::new()])
                         .append_query_results([vec![environment.clone()]])
-                        .append_query_results([containers.clone()])
                         .append_query_results([vec![environment.clone()]])
-                        .append_query_results([containers.clone()])
                         .append_query_results([vec![custom_domain]])
                         .append_query_results([Vec::<
                             std::collections::BTreeMap<String, sea_orm::Value>,
                         >::new()])
-                        .append_query_results([containers])
                         .append_query_results([Vec::<
                             std::collections::BTreeMap<String, sea_orm::Value>,
                         >::new()])

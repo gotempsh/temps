@@ -62,7 +62,9 @@
     )
 )]
 
+mod chunk_locks;
 mod hostname_claim;
+pub use chunk_locks::{chunks_locked_by, LockedChunks};
 pub use hostname_claim::claim_while_console_moves_to;
 
 use sea_orm::*;

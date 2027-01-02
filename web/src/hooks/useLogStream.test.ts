@@ -3,12 +3,15 @@
 
 import { describe, expect, test } from 'bun:test'
 import { connectLogStream } from './logStreamConnection'
+import { installBrowserWindow } from '@/test/dom'
 import {
   buildLogStreamUrl,
   createReplayGate,
   mergeLogLines,
   parseLogFrame,
 } from './useLogStream'
+
+installBrowserWindow()
 
 describe('buildLogStreamUrl', () => {
   test('requests a bounded Docker backlog for restart-heavy containers', () => {
@@ -67,13 +70,16 @@ function logView(maxLogs: number) {
         gate.replacesBuffer(frame)
       )
     },
-    ((fn: () => void) => {
-      retry = fn
-      return 1
-    }) as unknown as typeof setTimeout,
-    (() => {
-      retry = undefined
-    }) as typeof clearTimeout
+    {
+      // The last timer set is the pending reconnect.
+      schedule: ((fn: () => void) => {
+        retry = fn
+        return 1
+      }) as unknown as typeof setTimeout,
+      cancel: (() => {
+        retry = undefined
+      }) as typeof clearTimeout,
+    }
   )
   const socket = () => sockets[sockets.length - 1]!
   return {

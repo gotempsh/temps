@@ -15,6 +15,8 @@ use crate::types::{
 };
 
 mod property_timeline;
+#[cfg(test)]
+mod range_bound_tests;
 
 #[derive(Debug, Error)]
 pub enum EventsError {
@@ -1102,7 +1104,14 @@ WHERE project_id = $1
             });
         }
 
-        // Determine what to count based on metric
+        // Determine what to count based on metric.
+        //
+        // The distinct counts take an expression, never a bare indexed
+        // column (`visitor_id + 0`, `page_path || ''`). For a bare column
+        // PostgreSQL feeds the aggregate through the per-chunk index on that
+        // column, merged in the aggregate's order, and reading a range that
+        // way measured two to three times slower than sorting its rows. The
+        // expression counts the same values.
         let count_expr = match metric.as_str() {
             "sessions" => r#"COUNT(DISTINCT CASE
                     WHEN session_id LIKE 'v2|%' THEN split_part(session_id, '|', 2)
@@ -1111,13 +1120,13 @@ WHERE project_id = $1
                     WHERE session_id IS NOT NULL
                       AND event_type = 'page_view'
                 )::bigint"#,
-            "visitors" => "COUNT(DISTINCT visitor_id) FILTER (
+            "visitors" => "COUNT(DISTINCT visitor_id + 0) FILTER (
                     WHERE visitor_id IS NOT NULL
                       AND event_type = 'page_view'
                 )::bigint",
             "page_views" => "COUNT(*) FILTER (WHERE event_type = 'page_view')::bigint",
             "paths" => {
-                "COUNT(DISTINCT page_path) FILTER (WHERE event_type = 'page_view')::bigint"
+                "COUNT(DISTINCT page_path || '') FILTER (WHERE event_type = 'page_view')::bigint"
             }
             _ => {
                 return Err(EventsError::Validation(format!(
@@ -1136,8 +1145,8 @@ WHERE project_id = $1
                 {} as count
             FROM events
             WHERE project_id = $1
-              AND timestamp >= $2::timestamp
-              AND timestamp <= $3::timestamp
+              AND timestamp >= $2::timestamptz
+              AND timestamp <= $3::timestamptz
               AND is_crawler = false
               AND ($4::int IS NULL OR environment_id = $4)
               AND ($5::int IS NULL OR deployment_id = $5)
@@ -1407,8 +1416,8 @@ WHERE project_id = $1
         // Build WHERE conditions with parameterized queries
         let mut where_conditions = vec![
             "project_id = $1".to_string(),
-            "timestamp >= $2::timestamp".to_string(),
-            "timestamp <= $3::timestamp".to_string(),
+            "timestamp >= $2::timestamptz".to_string(),
+            "timestamp <= $3::timestamptz".to_string(),
             temps_entities::events::not_excluded_by_traffic_filter(""),
         ];
         let mut values: Vec<sea_orm::Value> =

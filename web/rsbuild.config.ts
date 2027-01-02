@@ -167,6 +167,15 @@ const releaseNotes = loadReleaseNotes(changelogPath)
 
 /** HTML shell for the console; carries `<html lang="en">`. */
 export const htmlTemplatePath = path.resolve(import.meta.dirname, 'index.html')
+/**
+ * The licence of the Geist fonts the console serves (`src/fonts/geist`). The
+ * SIL Open Font License asks for it with every copy, so the built console
+ * carries it next to the font files the bundler emits.
+ */
+export const fontLicence = {
+  from: path.resolve(import.meta.dirname, 'src/fonts/geist/OFL.txt'),
+  to: 'static/font/geist-OFL.txt',
+}
 const consoleKitEntry = path.resolve(
   import.meta.dirname,
   'packages/console-kit/src/index.ts'
@@ -262,6 +271,7 @@ export default defineConfig({
     },
   },
   output: {
+    copy: [fontLicence],
     // Allow custom output path from environment variable (used by Rust build.rs)
     ...(rsbuildOutputPath && {
       distPath: {

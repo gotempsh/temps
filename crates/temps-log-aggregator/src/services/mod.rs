@@ -29,6 +29,7 @@ pub use forget_sweeper::{
     ForgetSweepReport, ForgetSweeper, DEFAULT_FORGET_BATCH, FORGET_SWEEP_BURST_PAUSE,
     FORGET_SWEEP_INTERVAL,
 };
+pub use global_search::{attribute_page, AttributePage};
 pub use ingest_budget::{
     Admission, IngestBudget, IngestDropReason, IngestLimiter, IngestLimits, IngestOverride,
     IngestOverrides, IngestSource, ThrottledLogSource, BURST_SECONDS, STATS_WINDOW,
