@@ -7,7 +7,9 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { toast } from 'sonner'
+import { ALL_SERVICES_QUERY_KEY } from '@/hooks/useAllServices'
 import { useAddPluginFromImage } from '@/hooks/usePlugins'
+import { serverDatabasesQuery } from '@/lib/server-databases'
 import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -111,17 +113,20 @@ function renderForm(props: React.ComponentProps<typeof Harness>) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <Harness {...props} />
       </MemoryRouter>
     </QueryClientProvider>
   )
+  return Object.assign(view, { client })
 }
 
 function temps({ status = 'completed', refuseAdd = false } = {}) {
   const sent: Record<string, unknown> = {}
+  /** Every service asked for, in the order it was. */
+  const projects: Array<Record<string, unknown>> = []
   const api = mockApi({
     'GET /projects/by-slug/reports': () =>
       jsonResponse({ title: 'Not found' }, 404),
@@ -129,6 +134,7 @@ function temps({ status = 'completed', refuseAdd = false } = {}) {
       jsonResponse({ title: 'Not found' }, 404),
     'POST /projects': async (request) => {
       sent.project = await request.json()
+      projects.push(sent.project as Record<string, unknown>)
       return jsonResponse({ id: 7, name: 'reports', slug: 'reports' }, 201)
     },
     'GET /projects/7/environments': () =>
@@ -156,7 +162,7 @@ function temps({ status = 'completed', refuseAdd = false } = {}) {
             201
           ),
   })
-  return { api, sent }
+  return { api, sent, projects }
 }
 
 test('one click creates the service, deploys the image and adds the plugin', async () => {
@@ -334,4 +340,242 @@ test('the terminal command has its own row, with only a copy button beside it', 
       view.getByRole('button', { name: 'Copy command' })
     )
   ).toBe(true)
+})
+
+test('a plugin is given a database with its service, and the command says the same', async () => {
+  const { api, sent } = temps()
+  const added: string[] = []
+  const view = renderForm({
+    onAdded: (name) => added.push(name),
+    onCancel: () => {},
+  })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  // Nothing is created for a plugin that was not given one.
+  expect(
+    (view.getByRole('radio', { name: 'None' }) as HTMLButtonElement).dataset
+      .state
+  ).toBe('checked')
+
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  expect(view.getAllByText(/Created as reports-db and linked/)).toHaveLength(4)
+  expect(
+    view.getByText(`temps plugin add --image ${IMAGE} --database postgres`)
+  ).toBeTruthy()
+  // The installation's services are listed only when one of them is asked for.
+  expect(api.called('GET', '/external-services')).toBe(false)
+
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await waitFor(() => expect(added).toEqual(['reports']))
+  expect(sent.project).toMatchObject({
+    name: 'reports',
+    managed_services: [{ name: 'reports-db', service_type: 'postgres' }],
+  })
+  expect(view.getByRole('status').textContent).toContain(
+    'Create the service and its database: Done'
+  )
+  api.restore()
+})
+
+test('once the service exists its database is the one it was created with', async () => {
+  const { api } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('radio', { name: 'Redis' }))
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+
+  await view.findByRole('button', { name: 'Try again' })
+  await view.findByText(/The service was created with this choice/)
+  for (const radio of view.getAllByRole('radio'))
+    expect((radio as HTMLButtonElement).disabled).toBe(true)
+  // The rest of the form is still there to correct.
+  expect((view.getByLabelText('Image') as HTMLInputElement).disabled).toBe(
+    false
+  )
+  api.restore()
+})
+
+test('another plugin gets a database of its own, never the one made for the first', async () => {
+  const { api, projects } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByText(/The service was created with this choice/)
+  expect(projects).toHaveLength(1)
+  expect(projects[0]).toMatchObject({
+    name: 'reports',
+    managed_services: [{ name: 'reports-db', service_type: 'postgres' }],
+  })
+
+  // Only the image is changed: the service is named after it, and the
+  // choice, which is open again, creates a database named after it too.
+  fireEvent.change(view.getByLabelText('Image'), {
+    target: { value: 'registry.example.com/acme/audit:2' },
+  })
+  expect(
+    view.queryByText(/The service was created with this choice/)
+  ).toBeNull()
+  for (const radio of view.getAllByRole('radio'))
+    expect((radio as HTMLButtonElement).disabled).toBe(false)
+  expect(
+    view.getAllByText(
+      'Created as audit-db and linked before the image first runs.'
+    ).length
+  ).toBeGreaterThan(0)
+
+  fireEvent.click(view.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(projects).toHaveLength(2))
+  expect(projects[1]).toMatchObject({
+    name: 'audit',
+    managed_services: [{ name: 'audit-db', service_type: 'postgres' }],
+  })
+  expect(projects[1]).not.toHaveProperty('storage_service_ids')
+  api.restore()
+})
+
+test('only a database of its own is offered to a plugin', () => {
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  // A service that exists may hold what others keep there, and its login may
+  // open all of it.
+  expect(
+    view
+      .getAllByRole('radio')
+      .map(
+        (radio) =>
+          radio.getAttribute('aria-label') ?? radio.getAttribute('value')
+      )
+  ).toEqual(['none', 'postgres', 'mariadb', 'mongodb', 'redis'])
+})
+
+test('the name of the service that was created is that service again, with its database', async () => {
+  const { api, projects } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  const checked = (name: string) =>
+    (view.getByRole('radio', { name }) as HTMLButtonElement).dataset.state ===
+    'checked'
+  const deployments = () =>
+    api.calls.filter(({ path }) => path.endsWith('/deploy/image')).length
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByText(/The service was created with this choice/)
+
+  // Another service is named, and given no database.
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'audit' },
+  })
+  fireEvent.click(view.getByRole('radio', { name: 'None' }))
+  // What the last run did is not rewritten by what is chosen for the next.
+  expect(view.getByRole('status').textContent).toContain(
+    'Create the service and its database: Done'
+  )
+
+  // The first name again: the service that exists has PostgreSQL, whatever
+  // was chosen for the other since, and trying again goes on with it.
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'reports' },
+  })
+  expect(checked('PostgreSQL')).toBe(true)
+  expect(checked('None')).toBe(false)
+  expect(
+    view.getByText(/The service was created with this choice/)
+  ).toBeTruthy()
+  // The command for a terminal creates the service: there is none for one
+  // that exists, and none is made up from what this server calls it.
+  expect(
+    view.getByText(
+      'The command creates the service, which exists now. This form continues with it.'
+    )
+  ).toBeTruthy()
+  expect(view.queryByText(/temps plugin add/)).toBeNull()
+  expect(view.queryByRole('button', { name: 'Copy command' })).toBeNull()
+  const before = deployments()
+  fireEvent.click(view.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(deployments()).toBe(before + 1))
+  await view.findByRole('button', { name: 'Try again' })
+  expect(view.queryByText(/The service has another database/)).toBeNull()
+  expect(projects).toHaveLength(1)
+
+  // And the other name is still the choice made for it.
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'audit' },
+  })
+  expect(checked('None')).toBe(true)
+  expect(
+    (view.getByRole('radio', { name: 'None' }) as HTMLButtonElement).disabled
+  ).toBe(false)
+  api.restore()
+})
+
+test('a choice made for the next service does not rewrite the steps of the last run', async () => {
+  const { api } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByRole('button', { name: 'Try again' })
+  expect(view.getByRole('status').textContent).toContain(
+    'Create the service: Done'
+  )
+
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'audit' },
+  })
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  // No database was made: the run that is shown created a service without.
+  expect(view.getByRole('status').textContent).toContain(
+    'Create the service: Done'
+  )
+  expect(view.getByRole('status').textContent).not.toContain('its database')
+  api.restore()
+})
+
+test("a database made with the service is read again by what lists the server's databases", async () => {
+  const { api } = temps({ status: 'failed' })
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  // What the sidebar's Server row and the pages that link databases read.
+  const lists = [serverDatabasesQuery().queryKey, ALL_SERVICES_QUERY_KEY]
+  for (const key of lists) view.client.setQueryData(key, [])
+  const stale = () =>
+    lists.map((key) => view.client.getQueryState(key)?.isInvalidated)
+
+  // Nothing is made for a plugin without a database: nothing is read again.
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
+  await view.findByRole('button', { name: 'Try again' })
+  expect(stale()).toEqual([false, false])
+
+  // Made with another service, it is there although the deployment failed.
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'audit' },
+  })
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
+  fireEvent.click(view.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(stale()).toEqual([true, true]))
+  api.restore()
+})
+
+test('the names of services break where the screen ends', () => {
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  // The rule is inherited by the names and the descriptions under them.
+  expect(
+    view.getByRole('radiogroup', { name: 'Database' }).closest('fieldset')
+      ?.className
+  ).toContain('[overflow-wrap:anywhere]')
+})
+
+// Given directly: no listing names an engine yet, so nothing opens the form
+// this way today.
+test('a form opened with an engine starts on it', () => {
+  const view = renderForm({
+    initial: { image: IMAGE, name: 'reports', database: 'postgres' },
+    onAdded: () => {},
+    onCancel: () => {},
+  })
+  expect(
+    (view.getByRole('radio', { name: 'PostgreSQL' }) as HTMLButtonElement)
+      .dataset.state
+  ).toBe('checked')
+  expect(
+    view.getByText(`temps plugin add --image ${IMAGE} --database postgres`)
+  ).toBeTruthy()
 })

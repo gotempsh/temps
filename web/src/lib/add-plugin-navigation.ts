@@ -1,11 +1,18 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import {
+  isPluginDatabaseEngine,
+  type PluginDatabaseEngine,
+} from './plugin-image'
+
 /** An image and the plugin it belongs to, to start the form with. */
 export interface PluginImageChoice {
   image: string
   /** The plugin's name, which its service is named after. */
   name?: string
+  /** The engine the plugin keeps its data in, which the form starts on. */
+  database?: PluginDatabaseEngine
 }
 
 export const PLUGINS_URL = '/settings/plugins'
@@ -39,7 +46,13 @@ function field(state: unknown, key: string): unknown {
 
 /** The state that opens the add page on the image a listing offers. */
 export function offeredImageState(choice: PluginImageChoice) {
-  return { pluginImage: { image: choice.image, name: choice.name } }
+  return {
+    pluginImage: {
+      image: choice.image,
+      name: choice.name,
+      database: choice.database,
+    },
+  }
 }
 
 /** The image the page was opened on, or undefined. */
@@ -47,6 +60,11 @@ export function offeredImage(state: unknown): PluginImageChoice | undefined {
   const offered = field(state, 'pluginImage')
   const image = field(offered, 'image')
   const name = field(offered, 'name')
+  const database = field(offered, 'database')
   if (typeof image !== 'string') return undefined
-  return { image, name: typeof name === 'string' ? name : undefined }
+  return {
+    image,
+    name: typeof name === 'string' ? name : undefined,
+    database: isPluginDatabaseEngine(database) ? database : undefined,
+  }
 }

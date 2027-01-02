@@ -18,6 +18,21 @@ test('the image a listing offers reaches the add page', () => {
   })
 })
 
+// No listing names an engine yet: the catalogue does not carry one. What is
+// checked is that the state takes one and hands on only an engine Temps offers.
+test('the state that opens the add page can carry an engine, and only one that is offered', () => {
+  const choice = {
+    image: 'registry.example.com/acme/reports:1',
+    name: 'reports',
+    database: 'postgres' as const,
+  }
+  expect(offeredImage(offeredImageState(choice))).toEqual(choice)
+  // An engine Temps does not offer a plugin is no choice at all.
+  expect(
+    offeredImage({ pluginImage: { image: 'a', database: 'oracle' } })
+  ).toEqual({ image: 'a', name: undefined, database: undefined })
+})
+
 test('each plugin has a page for its permissions and one for its update', () => {
   expect(pluginPermissionsUrl('reports')).toBe(
     '/settings/plugins/reports/permissions'

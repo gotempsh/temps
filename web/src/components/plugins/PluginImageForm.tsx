@@ -2,27 +2,33 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { Button } from '@/components/ui/button'
+import { ChoiceList, type Choice } from '@/components/ui/choice-list'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import type { useAddPluginFromImage } from '@/hooks/usePlugins'
 import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import {
+  PLUGIN_DATABASE_ENGINES,
+  PLUGIN_DATABASE_ENGINE_NAMES,
   PLUGIN_DEFAULT_PORT,
-  PLUGIN_IMAGE_STEPS,
   PLUGIN_SERVICE_NAME_MAX,
   imagePinnedByDigest,
+  pluginDatabaseName,
   pluginImageCommand,
+  pluginImageSteps,
   pluginServiceName,
+  type PluginDatabase,
   type PluginImageProgress,
   type PluginImageStep,
+  type PluginImageValues,
 } from '@/lib/plugin-image'
 import { addServiceFailure } from '@/lib/plugin-services'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { SettingsGroup } from '@temps-sdk/ds'
 import { AlertCircle, Check, Circle, Loader2 } from 'lucide-react'
 import { useId } from 'react'
-import { useForm, useWatch } from 'react-hook-form'
+import { Controller, useForm, useWatch } from 'react-hook-form'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -50,9 +56,35 @@ const schema = z.object({
     .int('A port is a whole number.')
     .min(1, 'A port is between 1 and 65535.')
     .max(65535, 'A port is between 1 and 65535.'),
+  database: z.enum(['none', ...PLUGIN_DATABASE_ENGINES]),
 })
 
 type Values = z.infer<typeof schema>
+type DatabaseChoice = Values['database']
+
+/** The choice as the flow takes it. */
+function chosenDatabase(choice: DatabaseChoice): PluginDatabase {
+  return choice === 'none' ? { kind: 'none' } : { kind: 'new', engine: choice }
+}
+
+function databaseChoices(serviceName: string): Choice<DatabaseChoice>[] {
+  const named = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(serviceName)
+    ? `Created as ${pluginDatabaseName(serviceName)} and linked`
+    : 'Created and linked'
+  return [
+    {
+      value: 'none',
+      label: 'None',
+      description:
+        "Every update replaces the plugin's container and the files in it.",
+    },
+    ...PLUGIN_DATABASE_ENGINES.map((engine) => ({
+      value: engine,
+      label: PLUGIN_DATABASE_ENGINE_NAMES[engine],
+      description: `${named} before the image first runs.`,
+    })),
+  ]
+}
 
 /**
  * Add a plugin from its image in one click: the service is created, the
@@ -83,6 +115,7 @@ export function PluginImageForm({
       image: initialImage,
       name: initial?.name || pluginServiceName(initialImage),
       port: PLUGIN_DEFAULT_PORT,
+      database: initial?.database ?? 'none',
     },
   })
   const { setValue, register } = form
@@ -90,12 +123,28 @@ export function PluginImageForm({
   const image = useWatch({ control: form.control, name: 'image' })
   const name = useWatch({ control: form.control, name: 'name' })
   const port = useWatch({ control: form.control, name: 'port' })
-  // What the form would do, for a terminal: the same service name and port.
-  const command = pluginImageCommand(image, { name, port })
+  const databaseChoice = useWatch({ control: form.control, name: 'database' })
+  // The database is set up with the service: once that exists, the choice
+  // is the one it was created with, whatever was chosen since for a service
+  // of another name. Another name is another service, which is created with
+  // what is chosen now.
+  const created =
+    flow.at?.progress.projectId !== undefined &&
+    flow.at.progress.name === name.trim()
+      ? flow.at.progress
+      : undefined
+  const serviceCreated = created !== undefined
+  const made: PluginDatabase | undefined = created
+    ? (created.database ?? { kind: 'none' })
+    : undefined
+  const database = made ?? chosenDatabase(databaseChoice)
+  // What the form would do, for a terminal: the same service name, port and
+  // database. It creates the service, so there is none once that exists.
+  const command = pluginImageCommand(image, { name, port, database })
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
 
-  async function submit(values: Values) {
+  async function run(values: PluginImageValues) {
     try {
       const { added } = await flow.mutateAsync(values)
       toast.success(
@@ -104,9 +153,20 @@ export function PluginImageForm({
       onAdded(added.name)
     } catch (error) {
       // Any other failure is shown by the app-wide mutation error handler
-      // with the reason, and repeated below the steps.
-      onSensitiveError(error, () => void submit(values))
+      // with the reason, and repeated below the steps. What is tried again
+      // is what was asked for, not what the form shows by then.
+      onSensitiveError(error, () => void run(values))
     }
+  }
+
+  async function submit(values: Values) {
+    await run({
+      image: values.image,
+      name: values.name,
+      port: values.port,
+      // A service that exists keeps the database it was created with.
+      database: made ?? chosenDatabase(values.database),
+    })
   }
 
   return (
@@ -185,22 +245,65 @@ export function PluginImageForm({
           </div>
         </fieldset>
       </SettingsGroup>
-      <SettingsGroup title="From a terminal">
-        <div className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/40 py-1.5 pl-3 pr-1.5">
-          {/* An image named by digest is one long word: it breaks anywhere. */}
-          <code className="min-w-0 flex-1 break-all py-1 font-mono text-xs leading-5">
-            {command}
-          </code>
-          <CopyButton
-            value={command}
-            label="Copy command"
-            className="size-7 shrink-0 rounded-md text-muted-foreground"
+      <SettingsGroup title="Database">
+        {/* The database is named after the service, in one long word: it
+            breaks anywhere. */}
+        <fieldset
+          disabled={!configured || flow.isPending}
+          className="min-w-0 space-y-3 [overflow-wrap:anywhere]"
+        >
+          <Controller
+            control={form.control}
+            name="database"
+            render={({ field }) => (
+              <ChoiceList
+                label="Database"
+                value={database.kind === 'new' ? database.engine : 'none'}
+                onValueChange={field.onChange}
+                choices={databaseChoices(name.trim())}
+                disabled={!configured || flow.isPending || serviceCreated}
+              />
+            )}
           />
-        </div>
+          {serviceCreated && (
+            <p className="text-xs text-muted-foreground">
+              The service was created with this choice. What is linked to it is
+              changed under its Storage.
+            </p>
+          )}
+        </fieldset>
+      </SettingsGroup>
+      <SettingsGroup title="From a terminal">
+        {serviceCreated ? (
+          // No command goes on with a service this form created: what the
+          // form knows of it is true of this server, and a terminal may be
+          // connected to another.
+          <p className="text-sm text-muted-foreground">
+            The command creates the service, which exists now. This form
+            continues with it.
+          </p>
+        ) : (
+          <div className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/40 py-1.5 pl-3 pr-1.5">
+            {/* An image named by digest is one long word: it breaks anywhere. */}
+            <code className="min-w-0 flex-1 break-all py-1 font-mono text-xs leading-5">
+              {command}
+            </code>
+            <CopyButton
+              value={command}
+              label="Copy command"
+              className="size-7 shrink-0 rounded-md text-muted-foreground"
+            />
+          </div>
+        )}
       </SettingsGroup>
       <div className="flex min-w-0 flex-col gap-4 border-t pt-6">
         <PluginImageSteps
           at={flow.at?.step ?? null}
+          // The steps are those of the last run, with the database it
+          // set up or asked for, whatever is chosen for the next one.
+          database={
+            flow.at?.progress.database ?? flow.variables?.database ?? database
+          }
           running={flow.isPending}
           failed={flow.isError}
         />
@@ -239,20 +342,24 @@ export function PluginImageForm({
  */
 export function PluginImageSteps({
   at,
+  database,
   running,
   failed,
 }: {
   at: PluginImageStep | null
+  /** The database the run sets up, which its first step names. */
+  database?: PluginDatabase
   running: boolean
   failed: boolean
 }) {
   if (at === null) return null
-  const current = PLUGIN_IMAGE_STEPS.findIndex(({ step }) => step === at)
+  const steps = pluginImageSteps(database)
+  const current = steps.findIndex(({ step }) => step === at)
   // Not running and not failed: the last step finished too.
   const finished = !running && !failed
   return (
     <ol role="status" aria-label="Progress" className="space-y-1 text-sm">
-      {PLUGIN_IMAGE_STEPS.map(({ step, label }, index) => {
+      {steps.map(({ step, label }, index) => {
         const done = finished || index < current
         const state = done
           ? 'Done'

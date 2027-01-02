@@ -9,6 +9,8 @@ import {
   getEnvironments,
   getProject,
   getProjectBySlug,
+  getSettings,
+  listProjectServices,
 } from "../../api/sdk.gen.js";
 import { requireAuth } from "../../config/store.js";
 import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
@@ -61,6 +63,101 @@ interface PluginImageOptions {
   port?: string;
   healthCheckPath?: string;
   timeout?: string;
+  database?: string;
+}
+
+/** The engines a plugin can be given a database of, and how each is written. */
+const DATABASE_ENGINES = {
+  postgres: "PostgreSQL",
+  mariadb: "MariaDB",
+  mongodb: "MongoDB",
+  redis: "Redis",
+} as const;
+
+type DatabaseEngine = keyof typeof DATABASE_ENGINES;
+
+/**
+ * Where the plugin keeps its data: a managed service created with the
+ * plugin's service, and for it alone. Its container is replaced by every
+ * update, so nothing kept there survives one.
+ *
+ * A service that exists is not offered: the plugin's image runs with what it
+ * is linked to before anyone approved it, and some engines give every
+ * service linked to one the same login, to the data of all of them.
+ */
+type PluginDatabase =
+  | { kind: "none" }
+  | { kind: "new"; engine: DatabaseEngine };
+
+/**
+ * The name of the managed service created for a plugin's service. A service
+ * may be named with spaces and capitals; a managed service names containers
+ * and volumes, so it is named after the service in the characters those take.
+ */
+export function pluginDatabaseName(serviceName: string): string {
+  return `${serviceSlug(serviceName) || "plugin"}-db`;
+}
+
+/** The MongoDB image Temps maintains, which the console offers first. */
+const MONGODB_IMAGE = "gotempsh/mongodb-walg:8.0";
+
+/**
+ * What the server cannot create an engine without. It chooses the database
+ * name and user of the others itself; MongoDB is refused without both. They
+ * are named after the plugin's service, with no character a name cannot have.
+ *
+ * The image is the one the console creates MongoDB with. Its backup is of the
+ * whole server. That of a plain MongoDB image is of the database named here,
+ * and the plugin is given another: one named after its environment too.
+ */
+export function pluginDatabaseParameters(
+  engine: DatabaseEngine,
+  serviceName: string,
+): Record<string, string> | undefined {
+  if (engine !== "mongodb") return undefined;
+  const named = (serviceSlug(serviceName) || "plugin").replace(/-+/g, "_");
+  return {
+    database: named,
+    username: named,
+    docker_image: MONGODB_IMAGE,
+  };
+}
+
+/**
+ * What the database options ask for, refusing what cannot be done before
+ * anything is created. A database is set up with a new service, in the
+ * request that creates it: an existing service is not changed from here.
+ */
+export function databaseOption(options: PluginImageOptions): PluginDatabase {
+  const engine = options.database?.trim().toLowerCase();
+  if (engine === undefined) return { kind: "none" };
+  if (options.project) {
+    // The link command takes a slug: an id given here is not one.
+    const slug = /^\d+$/.test(options.project.trim())
+      ? "<project-slug>"
+      : options.project;
+    throw new PluginCommandError(
+      `--database sets a database up with a new service, and ${options.project} exists. Run this again without the option: a database it has is used as it is. If it has none, link one first with temps services link --id <service-id> --project ${slug}.`,
+    );
+  }
+  if (!engine || !(engine in DATABASE_ENGINES))
+    throw new PluginCommandError(
+      `--database is one of ${Object.keys(DATABASE_ENGINES).join(", ")}.`,
+    );
+  return { kind: "new", engine: engine as DatabaseEngine };
+}
+
+/** The largest id the server gives: its ids are 32-bit. */
+const MAX_SERVICE_ID = 2 ** 31 - 1;
+
+/** Whether a value is an id the server can have given. */
+function isId(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_SERVICE_ID
+  );
 }
 
 /** The image reference as given, refusing what cannot be one. */
@@ -176,10 +273,26 @@ interface Service {
   slug: string;
 }
 
+/**
+ * How the command is run again for a service it made. The database was made
+ * with the service: asking for one again is refused, and another is not needed.
+ */
+function again(found: Service, database: PluginDatabase): string {
+  return `run this again with --project ${found.id}${database.kind === "new" ? " without --database, as its database is linked already" : ""}`;
+}
+
+/** What was created, with where the plugin keeps its data. */
+function createdLine(found: Service, database: PluginDatabase): string {
+  if (database.kind === "new")
+    return `Created the service ${found.slug} with the ${DATABASE_ENGINES[database.engine]} database ${pluginDatabaseName(found.name)}, linked to it.`;
+  return `Created the service ${found.slug}. It has no database: what the plugin keeps in its container is discarded by every update. A plugin that stores data gets one with --database <engine>.`;
+}
+
 /** The service named on the command line, or a new one made for the image. */
 async function service(
   options: PluginImageOptions,
   defaultName: string,
+  database: PluginDatabase,
 ): Promise<{ found: Service; created: boolean }> {
   if (options.project) {
     const result = /^\d+$/.test(options.project)
@@ -193,12 +306,17 @@ async function service(
   }
   const name = options.name?.trim() || defaultName;
   // A plugin's image is never deployed over a service that merely shares
-  // its name: that has to be asked for with --project.
+  // its name: that has to be asked for with --project, by the id, which
+  // names one service whatever the others are called.
   const existing = await getProjectBySlug({ client, path: { slug: name } });
   if (existing.data)
     throw new PluginCommandError(
-      `A service named ${name} already exists. To deploy this image to it, pass --project ${name}; to create another service, pass --name.`,
+      `A service named ${name} already exists. To deploy this image to it, pass --project ${existing.data.id}; to create another service, pass --name.`,
     );
+  const parameters =
+    database.kind === "new"
+      ? pluginDatabaseParameters(database.engine, name)
+      : undefined;
   const created = await createProject({
     client,
     body: {
@@ -210,13 +328,69 @@ async function service(
       project_type: "docker",
       automatic_deploy: false,
       exposed_port: port(options.port),
+      // In the same request as the service: the server creates both or
+      // neither, and the image's first run has the database's variables.
+      ...(database.kind === "new"
+        ? {
+            managed_services: [
+              {
+                name: pluginDatabaseName(name),
+                service_type: database.engine,
+                ...(parameters ? { parameters } : {}),
+              },
+            ],
+          }
+        : {}),
     },
   });
-  if (created.error || !created.data)
+  // A reply that does not say what was made is no word that it was: the
+  // id, the name and the slug are what every later step goes by.
+  const made = created.data as Partial<Service> | undefined;
+  if (
+    created.error ||
+    !made ||
+    !isId(made.id) ||
+    typeof made.name !== "string" ||
+    typeof made.slug !== "string"
+  ) {
+    const reason = created.error
+      ? getErrorMessage(created.error)
+      : "the server's reply does not say what it created";
+    const kept = database.kind === "new" ? pluginDatabaseName(name) : undefined;
+    const status = created.response?.status;
+    // Only a refusal is the server's word that it made nothing. Without an
+    // answer, or with a failure of its own, it may have made the service,
+    // the database or both: creation goes on after a connection is lost,
+    // and a failed clean-up names what it left behind.
+    if (status !== undefined && status >= 400 && status < 500)
+      throw new PluginCommandError(
+        `The service ${name} could not be created${kept ? `, and neither was its database ${kept}` : ""}: ${reason}`,
+      );
+    // Where to look is said so that it is found: the list shows ten
+    // services unless asked for more, with one never deployed last, and
+    // shortens a long id. Nothing is said to be deleted: the server goes on
+    // creating after a reply is lost, and makes the service before what it
+    // links to it, so a service alone may be one still being made; and a
+    // database alone may be older than this run, which is then what the
+    // server refused. Neither list says which, so what was made is told by
+    // what is linked, once the server had time to finish.
+    const look =
+      "temps projects list --per-page 100 (one never deployed is listed last; past 100 services, go on with --page 2; --json gives a long id in full)";
+    const unknown = `The server goes on creating after a reply is lost, so delete nothing on what a list shows now: wait a few minutes, then`;
+    if (kept)
+      throw new PluginCommandError(
+        `Whether the service ${name} and its database ${kept} were created is not known: ${reason}. ${unknown} look for the service with ${look} and for the database with temps services list. Continue with --project <the service's id> once temps services projects --id <the database's id> lists the service: the database was then made for it and is linked. A service that stays without a database is not deleted either: link one to it with temps services link --id <service-id> --project <the service's slug>, then continue. A ${kept} that the service is not linked to may be older than this run, and the reason nothing was created: give the plugin's service another name with --name.`,
+        EXIT_OUTCOME_UNKNOWN,
+      );
     throw new PluginCommandError(
-      `The service ${name} could not be created: ${getErrorMessage(created.error)}`,
+      `Whether the service ${name} was created is not known: ${reason}. ${unknown} look for it with ${look}. If it is there, continue with --project <its id>.`,
+      EXIT_OUTCOME_UNKNOWN,
     );
-  return { found: created.data, created: true };
+  }
+  return {
+    found: { id: made.id, name: made.name, slug: made.slug },
+    created: true,
+  };
 }
 
 async function environmentOf(
@@ -295,6 +469,7 @@ async function uploaded(
   image: string,
   health: string,
   timeoutSecs: number,
+  retry: string,
 ): Promise<{ id: number }> {
   const started = await imageDeployment.upload({
     imageName: image,
@@ -305,13 +480,66 @@ async function uploaded(
   });
   if (!started)
     throw new PluginCommandError(
-      `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Run this again with --project ${found.slug} once the reason above is fixed.`,
+      `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Once the reason above is fixed, ${retry}.`,
     );
   // The upload leaves its progress line running for whoever goes on from
   // there. Left running, it would write over the deployment's progress and
   // keep the command from ending once the plugin is added.
   succeedSpinner(`Image uploaded: deployment ${started.id} started`);
   return started;
+}
+
+/**
+ * Whether a database is linked to the plugin's service. What is linked to it
+ * is listed by name, and a bucket is linked like a database is: the engines
+ * are read when there is something linked. When they cannot be read, what is
+ * linked is taken for a database, and the update goes on without the note.
+ */
+async function hasDatabase(
+  found: Service,
+  plugin: ServicePlugin,
+): Promise<boolean> {
+  if (plugin.own_storage.length === 0) return false;
+  const linked = await listProjectServices({
+    client,
+    path: { project_id: found.id },
+    query: { page: 1, page_size: PLUGIN_PAGE_SIZE },
+  });
+  if (linked.error || !linked.data) return true;
+  // More than a page of links is more than was read: not called none.
+  if (linked.data.length >= PLUGIN_PAGE_SIZE) return true;
+  return linked.data.some(
+    (link) => link.service.service_type in DATABASE_ENGINES,
+  );
+}
+
+/**
+ * Refuse to go on when the server would not add a plugin for this login, or
+ * cannot run one as a service.
+ */
+async function canAddPlugins() {
+  const { data, error } = await client.get<
+    { 200: PluginServicesResponse },
+    unknown
+  >({ url: "/x/plugins/services", query: { page: 1, page_size: 1 } });
+  if (error || !data)
+    throw new PluginCommandError(
+      `Whether a plugin can be added here could not be confirmed, so nothing was created: ${getErrorMessage(error)}`,
+    );
+  // Only a server that says it can is taken at its word.
+  if (data.configured !== true)
+    throw new PluginCommandError(
+      `This server cannot run a plugin as a service, so nothing was created: ${data.reason ?? "it does not say why"}`,
+    );
+  // Where a second factor is asked for, the server refuses to add a plugin to
+  // a login that has none to give, which every login of this command is. It
+  // says so only when the plugin is added, after all of it is running. When
+  // the setting cannot be read, that is where the refusal is still told.
+  const settings = await getSettings({ client });
+  if (settings.data?.require_mfa_for_sensitive_actions === true)
+    throw new PluginCommandError(
+      "This server asks for a second factor before a plugin is added, and a login of this command has none to give, so nothing was created. Add the plugin in the console, under Settings, Plugins, Add plugin.",
+    );
 }
 
 /** How many plugins are asked for at a time: the most the server gives. */
@@ -360,7 +588,7 @@ async function pluginOf(
  * never holds a token that works, not even between its first start and
  * being added. Asking again for the same service changes nothing.
  */
-async function reserve(found: Service) {
+async function reserve(found: Service, retry: string) {
   try {
     await client.post<{ 200: { project_id: number } }, unknown, true>({
       url: "/x/plugins/services/reserve",
@@ -370,7 +598,7 @@ async function reserve(found: Service) {
     });
   } catch (error) {
     throw new PluginCommandError(
-      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Run this again with --project ${found.slug} once that is fixed.`,
+      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Once that is fixed, ${retry}.`,
     );
   }
 }
@@ -389,6 +617,14 @@ async function addFromImage(options: PluginImageOptions) {
   if (timeoutSecs < 1)
     throw new PluginCommandError(
       "--timeout is a whole number of seconds, like 300.",
+    );
+  const database = databaseOption(options);
+  // A new service has one environment. Asked for another, it would be
+  // created, with its database, for a deployment that cannot happen.
+  const wanted = options.environment ?? "production";
+  if (!options.project && wanted !== "production")
+    throw new PluginCommandError(
+      `A new service has one environment, production, and not ${wanted}. Leave --environment out, or name a service that has ${wanted} with --project.`,
     );
   // Refused before anything is created: a service is never left behind for
   // an image that is not there.
@@ -409,25 +645,42 @@ async function addFromImage(options: PluginImageOptions) {
       throw new PluginCommandError(
         `Your Docker has no image ${source.image}. List what it has with docker images, build the plugin here with --build, or name a registry image with --image.`,
       );
+    // Asked before anything is built or created: whoever may create a
+    // service and a database may still not add a plugin, and both would be
+    // left running for nothing.
+    if (!options.project) await canAddPlugins();
     const image = await builtImage(source, options, defaultName);
-    const { found, created } = await service(options, defaultName);
-    const environment = await environmentOf(
-      found,
-      options.environment ?? "production",
-    );
-    if (created) console.log(`Created the service ${found.slug}.`);
+    const { found, created } = await service(options, defaultName, database);
+    // Said before anything else can fail: what exists now is known even
+    // when the run stops at the next step.
+    if (created) console.log(createdLine(found, database));
+    const retry = again(found, database);
+    const environment = await environmentOf(found, wanted);
     const bound = () => pluginOf(found, environment.id);
     const existing = created ? undefined : await bound();
+    // Said before the update is deployed: the container it replaces takes
+    // with it whatever the plugin kept there.
+    if (existing && !(await hasDatabase(found, existing)))
+      console.error(
+        `Plugin ${existing.name} has no database linked. Whatever it keeps in its container, outside a volume, does not survive this update. Link one with temps services link --id <service-id> --project ${found.slug}.`,
+      );
     // A service that is a plugin already has no working token. Any other is
     // set aside before the image first runs in it.
     if (!existing) {
-      await reserve(found);
+      await reserve(found, retry);
       setAside = found;
     }
     const deployment =
       source.kind === "registry"
         ? await pulled(found, environment.id, image, health)
-        : await uploaded(found, environment.id, image, health, timeoutSecs);
+        : await uploaded(
+            found,
+            environment.id,
+            image,
+            health,
+            timeoutSecs,
+            retry,
+          );
     const deployed = await imageDeployment.watch({
       projectId: found.id,
       deploymentId: deployment.id,
@@ -437,12 +690,12 @@ async function addFromImage(options: PluginImageOptions) {
     });
     if (deployed.statusUnknown)
       throw new PluginCommandError(
-        `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, run this again with --project ${found.slug}.`,
+        `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, ${retry}.`,
         EXIT_OUTCOME_UNKNOWN,
       );
     if (!deployed.success)
       throw new PluginCommandError(
-        `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and run this again with --project ${found.slug}.`,
+        `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and ${retry}.`,
       );
 
     if (!existing) {
@@ -493,7 +746,7 @@ async function addFromImage(options: PluginImageOptions) {
     // refusing its deployment tokens: say so, and how that is undone.
     throw new PluginCommandError(
       setAside
-        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. Run this again with --project ${setAside.slug}, or give the service back with temps plugin release-service --project ${setAside.id}.`
+        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. To go on, ${again(setAside, database)}, or give the service back with temps plugin release-service --project ${setAside.id}.`
         : message,
       error instanceof PluginCommandError ? error.exitCode : EXIT_FAILURE,
     );
@@ -504,7 +757,7 @@ export function registerPluginImageCommands(plugin: Command) {
   plugin
     .command("add")
     .description(
-      "Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)",
+      "Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build). A plugin that stores data is given a database of its own with --database: its container is replaced by every update",
     )
     .option(
       "--image <image>",
@@ -539,6 +792,10 @@ export function registerPluginImageCommands(plugin: Command) {
       "--port <port>",
       "Port the plugin listens on, for a service that is created",
       "8080",
+    )
+    .option(
+      "--database <engine>",
+      "Create a database with the new service and link it, so the plugin's data outlives its updates: postgres, mariadb, mongodb or redis",
     )
     .option(
       "--health-check-path <path>",

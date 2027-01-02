@@ -7,6 +7,12 @@ import { useQuery } from '@tanstack/react-query'
 
 const SERVICE_PAGE_SIZE = 100
 
+/** The key of the inventory, for what creates or removes a service. */
+export const ALL_SERVICES_QUERY_KEY = [
+  'external-services',
+  'all-for-project-creation',
+] as const
+
 export async function collectAllServicePages(
   fetchPage: (page: number, pageSize: number) => Promise<ExternalServiceInfo[]>,
   pageSize = SERVICE_PAGE_SIZE
@@ -22,7 +28,7 @@ export async function collectAllServicePages(
 /** Load the complete database inventory used by project-creation selectors. */
 export function useAllServices() {
   return useQuery({
-    queryKey: ['external-services', 'all-for-project-creation'],
+    queryKey: ALL_SERVICES_QUERY_KEY,
     queryFn: ({ signal }) =>
       collectAllServicePages(async (page, pageSize) => {
         const { data } = await listServices({

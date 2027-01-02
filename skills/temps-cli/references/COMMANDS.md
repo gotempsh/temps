@@ -28230,7 +28230,7 @@ Add a plugin from its image, approve its updates and manage its permissions; cre
 
 **Subcommands:**
 
-- `add` - Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
+- `add` - Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build). A plugin that stores data is given a database of its own with --database: its container is replaced by every update
 - `grants` - Inspect or replace a plugin's host API permissions and AI limits
 - `services` - List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
 - `reserve-service` - Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
@@ -28249,7 +28249,7 @@ Add a plugin from its image, approve its updates and manage its permissions; cre
 
 ### `plugin add`
 
-Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
+Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build). A plugin that stores data is given a database of its own with --database: its container is replaced by every update
 
 **Options:**
 
@@ -28264,6 +28264,7 @@ Deploy a plugin's image as a service and add it as a plugin, in one step; for a 
 | `--name <name>` | Name of the service to create (default: taken from the image, or from the directory that is built) | - | No |
 | `-e, --environment <env>` | Environment name | `production` | No |
 | `--port <port>` | Port the plugin listens on, for a service that is created | `8080` | No |
+| `--database <engine>` | Create a database with the new service and link it, so the plugin's data outlives its updates: postgres, mariadb, mongodb or redis | - | No |
 | `--health-check-path <path>` | Path the deployment is checked on; a plugin answers /health unless its manifest says otherwise | `/health` | No |
 | `--timeout <seconds>` | Seconds to wait for the deployment to be live | `300` | No |
 

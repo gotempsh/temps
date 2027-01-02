@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
+import { MONGO_MANAGED_IMAGE } from '@/components/forms/ServiceTypePresets-shared'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import {
   PluginImageError,
   addPluginFromImage,
   imagePinnedByDigest,
   imageWithContent,
+  pluginDatabaseParameters,
   pluginImageCommand,
+  pluginImageSteps,
   pluginServiceName,
   shortImageId,
   type PluginImageProgress,
   type PluginImageStep,
+  type PluginImageValues,
   type PluginImageWait,
 } from './plugin-image'
 
@@ -20,7 +24,16 @@ afterEach(restoreAllMockApis)
 
 const IMAGE = 'registry.example.com/acme/reports:1.2.0'
 const DIGEST = `registry.example.com/acme/reports@sha256:${'a'.repeat(64)}`
-const VALUES = { image: IMAGE, name: 'reports', port: 8080 }
+const VALUES: PluginImageValues = {
+  image: IMAGE,
+  name: 'reports',
+  port: 8080,
+  database: { kind: 'none' },
+}
+const POSTGRES: PluginImageValues = {
+  ...VALUES,
+  database: { kind: 'new', engine: 'postgres' },
+}
 
 test('an image names its service, and only a digest names exact content', () => {
   expect(pluginServiceName(IMAGE)).toBe('reports')
@@ -408,4 +421,142 @@ test('another image is deployed to the service that was made; another name start
   // its new name first.
   expect(server.api.called('GET', '/projects/by-slug/audit')).toBe(true)
   expect(renamed.name).toBe('audit')
+})
+
+test('the terminal command carries the database the form would set up', () => {
+  expect(pluginImageCommand(IMAGE, { database: { kind: 'none' } })).toBe(
+    `temps plugin add --image ${IMAGE}`
+  )
+  expect(
+    pluginImageCommand(IMAGE, {
+      port: 3000,
+      database: { kind: 'new', engine: 'postgres' },
+    })
+  ).toBe(`temps plugin add --image ${IMAGE} --port 3000 --database postgres`)
+})
+
+test('the first step says what it sets up for the plugin data', () => {
+  const first = (database?: PluginImageValues['database']) =>
+    pluginImageSteps(database)[0].label
+  expect(first()).toBe('Create the service')
+  expect(first({ kind: 'new', engine: 'redis' })).toBe(
+    'Create the service and its database'
+  )
+  expect(pluginImageSteps().map(({ step }) => step)).toEqual([
+    'service',
+    'deploy',
+    'live',
+    'add',
+  ])
+})
+
+test('a database is created with the service, in the one request that makes both', async () => {
+  const server = temps({})
+  const progress: PluginImageProgress = {}
+  await run(progress, POSTGRES).result
+
+  // The server creates the service and its database or neither, and links
+  // them before the image first runs: nothing is created or linked here.
+  expect(server.bodies.project).toMatchObject({
+    name: 'reports',
+    managed_services: [{ name: 'reports-db', service_type: 'postgres' }],
+  })
+  expect(server.bodies.project).not.toHaveProperty('storage_service_ids')
+  expect(server.posts()).toEqual([
+    '/projects',
+    '/x/plugins/services/reserve',
+    '/projects/7/environments/9/deploy/image',
+    '/x/plugins/services',
+  ])
+  expect(progress.database).toEqual({ kind: 'new', engine: 'postgres' })
+})
+
+test('MongoDB is created with the database and user the server requires', async () => {
+  const server = temps({})
+  await run(
+    {},
+    {
+      ...VALUES,
+      name: 'weekly-reports',
+      database: { kind: 'new', engine: 'mongodb' },
+    }
+  ).result.catch(() => {})
+
+  // The server refuses a MongoDB without both, and the form asks for neither.
+  expect(server.bodies.project).toMatchObject({
+    managed_services: [
+      {
+        name: 'weekly-reports-db',
+        service_type: 'mongodb',
+        parameters: {
+          database: 'weekly_reports',
+          username: 'weekly_reports',
+          // The image whose backup is of the whole server: the plugin's own
+          // database is not the one that is named here.
+          docker_image: MONGO_MANAGED_IMAGE,
+        },
+      },
+    ],
+  })
+  // The other engines choose theirs themselves: nothing is sent for them.
+  for (const engine of ['postgres', 'mariadb', 'redis'] as const)
+    expect(pluginDatabaseParameters(engine, 'reports')).toBeUndefined()
+  await run({}, POSTGRES).result
+  expect(
+    (server.bodies.project as { managed_services: object[] })
+      .managed_services[0]
+  ).not.toHaveProperty('parameters')
+})
+
+test('without a database the service is created as before', async () => {
+  const server = temps({})
+  await run({}).result
+  expect(server.bodies.project).not.toHaveProperty('managed_services')
+  expect(server.bodies.project).not.toHaveProperty('storage_service_ids')
+})
+
+test('trying again does not create the service or its database twice', async () => {
+  const server = temps({ statuses: ['failed'] })
+  const progress: PluginImageProgress = {}
+  await run(progress, POSTGRES).result.catch(() => {})
+  await run(progress, POSTGRES).result.catch(() => {})
+
+  expect(server.posts().filter((path) => path === '/projects')).toHaveLength(1)
+})
+
+test('a database chosen after the service exists is not silently left out', async () => {
+  const server = temps({ statuses: ['failed'] })
+  const progress: PluginImageProgress = {}
+  await run(progress).result.catch(() => {})
+  const before = server.api.calls.length
+
+  const failure = await run(progress, POSTGRES).result.catch(
+    (error: unknown) => error
+  )
+  expect(failure).toBeInstanceOf(PluginImageError)
+  expect((failure as PluginImageError).title).toBe(
+    'The service has another database'
+  )
+  expect((failure as PluginImageError).detail).toContain(
+    'The service reports was created without a database.'
+  )
+  // Nothing is deployed for a choice the service does not have.
+  expect(server.api.calls.slice(before)).toEqual([])
+
+  // The other way round says which database it has.
+  const made: PluginImageProgress = {}
+  await run(made, POSTGRES).result.catch(() => {})
+  const other = await run(made, VALUES).result.catch((error: unknown) => error)
+  expect((other as PluginImageError).detail).toContain(
+    'with the PostgreSQL database reports-db'
+  )
+
+  // Another name is another service, with the database now asked for.
+  const asked = server.bodies.project
+  await run(progress, { ...POSTGRES, name: 'audit' }).result.catch(() => {})
+  expect(server.bodies.project).not.toBe(asked)
+  expect(server.bodies.project).toMatchObject({
+    name: 'audit',
+    managed_services: [{ name: 'audit-db', service_type: 'postgres' }],
+  })
 })
