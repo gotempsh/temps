@@ -38,6 +38,62 @@ struct CreatedReplica<'a> {
     container_port: Option<u16>,
 }
 
+/// How often a starting replica is polled during its first seconds.
+const FAST_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a replica is polled at [`FAST_POLL_INTERVAL`].
+const FAST_POLL_WINDOW: Duration = Duration::from_secs(10);
+/// How often it is polled after that: at most 40 polls in the first 10 s,
+/// then one a second.
+const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Pause after the first probe an application answered but did not pass. It
+/// doubles each time up to [`STARTUP_REPORT_INTERVAL`]: unlike a refused
+/// connection, each of these is a request the application served, so they
+/// stay rare enough not to trip its rate limiter or fill its access log.
+const FIRST_UNHEALTHY_RETRY: Duration = Duration::from_millis(500);
+/// Time between the two healthy probes that make a replica ready. Nothing
+/// looks at the container again before it replaces the previous deployment,
+/// so this is what catches an application that answers once and then exits.
+const CONFIRMATION_DELAY: Duration = Duration::from_secs(2);
+/// How often a wait that polls faster than this inspects the container again
+/// and writes to the deployment log.
+const STARTUP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The pause after the `failures`th consecutive probe (from 1) that reached
+/// the application without passing.
+fn unhealthy_retry_delay(failures: u32) -> Duration {
+    FIRST_UNHEALTHY_RETRY
+        .saturating_mul(2_u32.saturating_pow(failures.saturating_sub(1)))
+        .min(STARTUP_REPORT_INTERVAL)
+}
+
+/// The pause between polls of a replica that has been starting for `waited`.
+fn poll_interval(waited: Duration) -> Duration {
+    if waited < FAST_POLL_WINDOW {
+        FAST_POLL_INTERVAL
+    } else {
+        SLOW_POLL_INTERVAL
+    }
+}
+
+/// Lets something through at once, then at most once per
+/// [`STARTUP_REPORT_INTERVAL`].
+#[derive(Default)]
+struct StartupThrottle {
+    last: Option<std::time::Instant>,
+}
+
+impl StartupThrottle {
+    fn due(&mut self) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| last.elapsed() >= STARTUP_REPORT_INTERVAL);
+        if due {
+            self.last = Some(std::time::Instant::now());
+        }
+        due
+    }
+}
+
 /// The readiness budget, shared by the wait-for-running and health phases.
 struct StartupClock {
     started: std::time::Instant,
@@ -71,6 +127,11 @@ impl StartupClock {
     /// Sleep for `delay`, or for what is left of the budget when that is less.
     async fn pause(&self, delay: Duration) {
         tokio::time::sleep(delay.min(self.remaining())).await;
+    }
+
+    /// Sleep until the next poll of a replica that is still starting.
+    async fn pause_before_poll(&self) {
+        self.pause(poll_interval(self.started.elapsed())).await;
     }
 }
 
@@ -1190,6 +1251,7 @@ impl DeployImageJob {
         // the error from the attempt before it usually does (e.g. permission
         // denied), so carry it until an inspection succeeds.
         let mut last_inspection_error: Option<temps_deployer::DeployerError> = None;
+        let mut report = StartupThrottle::default();
         loop {
             // Try to get container info, but don't fail hard if it can't be found
             // (container might have been removed by Docker or other processes)
@@ -1213,19 +1275,21 @@ impl DeployImageJob {
                 Err(e) => {
                     // Container not found - might have been removed, but that's okay
                     // Log a warning but don't fail the deployment
-                    tracing::warn!(
-                        "Cannot verify container {} during deployment - container may have been removed: {}",
-                        container_id,
-                        e
-                    );
-                    self.log(
-                        context,
-                        format!(
-                            "⏳ Container status check failed (may have been removed): {}",
+                    if report.due() {
+                        tracing::warn!(
+                            "Cannot verify container {} during deployment - container may have been removed: {}",
+                            container_id,
                             e
-                        ),
-                    )
-                    .await?;
+                        );
+                        self.log(
+                            context,
+                            format!(
+                                "⏳ Container status check failed (may have been removed): {}",
+                                e
+                            ),
+                        )
+                        .await?;
+                    }
 
                     // Wait a bit and try again, but don't fail if we can't verify
                     if clock.expired() {
@@ -1237,7 +1301,7 @@ impl DeployImageJob {
                         ));
                     }
                     last_inspection_error = Some(e);
-                    clock.pause(Duration::from_secs(5)).await;
+                    clock.pause_before_poll().await;
                     continue;
                 }
             };
@@ -1287,6 +1351,7 @@ impl DeployImageJob {
                         clock,
                         "created",
                         &container_info.status,
+                        &mut report,
                     )
                     .await?;
                 }
@@ -1297,6 +1362,7 @@ impl DeployImageJob {
                         clock,
                         &state,
                         &container_info.status,
+                        &mut report,
                     )
                     .await?;
                 }
@@ -1310,6 +1376,7 @@ impl DeployImageJob {
         clock: &StartupClock,
         state: &str,
         status: &DeployerContainerStatus,
+        report: &mut StartupThrottle,
     ) -> Result<(), WorkflowError> {
         if clock.expired() {
             let message = format!(
@@ -1321,12 +1388,14 @@ impl DeployImageJob {
             self.log(context, format!("⏱️  {message}")).await?;
             return Err(WorkflowError::JobExecutionFailed(message));
         }
-        self.log(
-            context,
-            format!("Container status: {:?}, waiting...", status),
-        )
-        .await?;
-        clock.pause(Duration::from_secs(5)).await;
+        if report.due() {
+            self.log(
+                context,
+                format!("Container status: {:?}, waiting...", status),
+            )
+            .await?;
+        }
+        clock.pause_before_poll().await;
         Ok(())
     }
 
@@ -1491,6 +1560,13 @@ impl DeployImageJob {
         // app never became ready instead of a bare "timed out".
         let mut probe = ReadinessProbeState::default();
         let probe_port = replica.result.container_port;
+        let mut unhealthy_probes = 0;
+        // One each, so that an application that starts answering with an error
+        // is reported at once and not hidden behind the refusals before it.
+        let mut unreachable_report = StartupThrottle::default();
+        let mut unhealthy_report = StartupThrottle::default();
+        let mut inspection = StartupThrottle::default();
+        let mut last_restart_count = None;
 
         loop {
             // Check for overall timeout
@@ -1505,7 +1581,17 @@ impl DeployImageJob {
                 return Err(WorkflowError::JobExecutionFailed(message));
             }
 
-            self.fail_if_replica_stopped(replica, clock).await?;
+            // Always inspect before the probe that would confirm readiness;
+            // otherwise probing faster must not inspect more often.
+            if inspection.due() || consecutive_successes > 0 {
+                let restart_count = self.fail_if_replica_stopped(replica, clock).await?;
+                if last_restart_count.is_some_and(|last| last != restart_count) {
+                    // The process that answered is gone; its successor has to
+                    // pass both probes itself.
+                    consecutive_successes = 0;
+                }
+                last_restart_count = Some(restart_count);
+            }
 
             let request_budget = clock.remaining().min(Duration::from_secs(5));
             match client
@@ -1525,6 +1611,7 @@ impl DeployImageJob {
                     probe.responded = true;
                     if is_healthy {
                         consecutive_successes += 1;
+                        unhealthy_probes = 0;
 
                         let message = format!(
                             "Health check passed - server healthy with status {} ({}/{})",
@@ -1547,32 +1634,43 @@ impl DeployImageJob {
                                 .await?;
                             return Ok(());
                         }
-                        clock.pause(Duration::from_secs(2)).await;
+                        clock.pause(CONFIRMATION_DELAY).await;
                     } else {
                         // 4xx, 5xx = application error
                         consecutive_successes = 0;
                         probe.last_failure = Some(format!("HTTP {status}"));
 
-                        self.log(
-                            context,
-                            format!(
-                                "Health check failed - server returned error status {} (not healthy), retrying... ({}/{}s)",
-                                status, clock.elapsed_secs(), clock.limit_secs()
-                            ),
-                        )
-                        .await?;
-                        clock.pause(Duration::from_secs(5)).await;
+                        if unhealthy_report.due() {
+                            self.log(
+                                context,
+                                format!(
+                                    "Health check failed - server returned error status {} (not healthy), retrying... ({}/{}s)",
+                                    status, clock.elapsed_secs(), clock.limit_secs()
+                                ),
+                            )
+                            .await?;
+                        }
+                        unhealthy_probes += 1;
+                        clock.pause(unhealthy_retry_delay(unhealthy_probes)).await;
                     }
                 }
                 Err(e) => {
                     consecutive_successes = 0; // Reset counter on connection error
                     probe.record_transport_error(&e);
-                    self.log(
-                        context,
-                        format!("Connectivity check failed ({}), retrying...", e),
-                    )
-                    .await?;
-                    clock.pause(Duration::from_secs(5)).await;
+                    if unreachable_report.due() {
+                        self.log(
+                            context,
+                            format!("Connectivity check failed ({}), retrying...", e),
+                        )
+                        .await?;
+                    }
+                    if e.is_timeout() {
+                        // The application took the request and is working on it.
+                        unhealthy_probes += 1;
+                        clock.pause(unhealthy_retry_delay(unhealthy_probes)).await;
+                    } else {
+                        clock.pause_before_poll().await;
+                    }
                 }
             }
         }
@@ -1582,11 +1680,12 @@ impl DeployImageJob {
     /// This prevents waiting the full timeout for a container that
     /// already exited — or that Docker keeps restarting, which
     /// `RestartPolicy::UnlessStopped` reports as running between crashes.
+    /// Returns how often Docker has restarted it.
     async fn fail_if_replica_stopped(
         &self,
         replica: &CreatedReplica<'_>,
         clock: &StartupClock,
-    ) -> Result<(), WorkflowError> {
+    ) -> Result<i64, WorkflowError> {
         let context = replica.context;
         let container_id = replica.result.container_id.as_str();
         let container_info = tokio::time::timeout(
@@ -1639,7 +1738,7 @@ impl DeployImageJob {
             }
             _ => {
                 // Container is still running, continue with connectivity checks
-                Ok(())
+                Ok(restarts)
             }
         }
     }
