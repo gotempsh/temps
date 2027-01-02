@@ -553,8 +553,9 @@ export class SessionRecorder {
       // A stop()/destroy() during init — a StrictMode double-mount, or the
       // React binding's effect cleanup — returned before this session existed,
       // so it could not tear it down. Release it here instead of leaving a
-      // server-side session that never receives an event.
-      if (superseded()) {
+      // server-side session that never receives an event. The same goes for a
+      // visitor who has reached an excluded path by now.
+      if (superseded() || !this.shouldRecord()) {
         this.clearSession();
         return;
       }

@@ -246,6 +246,23 @@ describe("while the library is downloading", () => {
   });
 });
 
+describe("while the session is being created", () => {
+  it("moving to an excluded path wins, and leaving it records again", async () => {
+    let answer: (value: { status: number; ok: boolean }) => void = () => {};
+    newRecorder();
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    await vi.waitFor(() => expect(inits()).toHaveLength(1));
+    window.history.pushState({}, "", "/checkout/card");
+    await settle();
+    answer({ status: 201, ok: true });
+    await settle();
+    expect(recordCalls).toHaveLength(0);
+
+    window.history.pushState({}, "", "/thanks");
+    await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
+  });
+});
+
 describe("when the library cannot be downloaded", () => {
   beforeEach(() => {
     loadReplayLibrary.mockImplementation(() => Promise.reject(new Error("blocked by policy")));
