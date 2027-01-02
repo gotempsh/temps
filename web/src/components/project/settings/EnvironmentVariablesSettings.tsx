@@ -134,7 +134,7 @@ import {
   variablePage,
 } from './variable-pages'
 import { useElementWidth } from '@/hooks/useElementWidth'
-import { Link, useLocation, useNavigate } from 'react-router'
+import { Link, useLocation, useNavigate, useNavigationType } from 'react-router'
 import { detailReturnState } from '@/lib/detail-return-path'
 import { useVariableChangeRedeploy } from '@/hooks/useVariableChangeRedeploy'
 import { combinedScope } from '@/lib/variable-change-redeploy'
@@ -2196,17 +2196,18 @@ export function EnvironmentVariablesSettings({
   }
 
   // Another environment's list starts at its first page. Not before the
-  // environment is known, or the page in a link would be dropped on arrival.
+  // environment is known, or the page in a link would be dropped on arrival,
+  // and not on Back or Forward, which return to the page they left.
+  const navigationType = useNavigationType()
   const environmentKnown = !environmentsPending && !linkedSlug
   const pagedEnvironment = useRef<number | null | undefined>(undefined)
   useEffect(() => {
     if (!environmentKnown) return
     const previous = pagedEnvironment.current
     pagedEnvironment.current = selectedEnvId
-    if (previous !== undefined && previous !== selectedEnvId) {
-      patch({ page: null })
-    }
-  }, [environmentKnown, selectedEnvId, patch])
+    if (previous === undefined || previous === selectedEnvId) return
+    if (navigationType !== 'POP') patch({ page: null })
+  }, [environmentKnown, selectedEnvId, navigationType, patch])
 
   const handleSelectVariable = useCallback((id: number) => {
     setSelectedVariables((prev) => {

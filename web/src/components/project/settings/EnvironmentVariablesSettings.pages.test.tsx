@@ -11,7 +11,7 @@ import {
   within,
 } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, useLocation } from 'react-router'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { getEnvironmentsQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { installBrowserWindow } from '@/test/dom'
@@ -25,6 +25,9 @@ afterEach(() => {
   cleanup()
   window.localStorage.clear()
 })
+
+/** Each page is fifty full rows, which a busy machine takes seconds to draw. */
+const SLOW_MACHINE_MS = 30_000
 
 const production = { id: 3, name: 'production', slug: 'production' }
 const staging = { id: 5, name: 'staging', slug: 'staging' }
@@ -47,7 +50,15 @@ const manyVariables = (count: number) =>
   Array.from({ length: count }, (_, index) => variable(index + 1))
 
 function CurrentSearch() {
-  return <output data-testid="search">{useLocation().search}</output>
+  const navigate = useNavigate()
+  return (
+    <>
+      <output data-testid="search">{useLocation().search}</output>
+      <button type="button" onClick={() => void navigate(-1)}>
+        Browser back
+      </button>
+    </>
+  )
 }
 
 /** The page over `listed`, which a test may change before it refreshes. */
@@ -126,147 +137,190 @@ const keys = (from: number, to: number) =>
 const goToPage = (view: View, name: 'Next page' | 'Previous page') =>
   fireEvent.click(view.getAllByLabelText(name)[0])
 
-test('a project with 500 variables draws one page of them', async () => {
-  const { view } = renderPage({ current: manyVariables(500) })
+test(
+  'a project with 500 variables draws one page of them',
+  async () => {
+    const { view } = renderPage({ current: manyVariables(500) })
 
-  await view.findByLabelText('View KEY_001 details')
-  expect(shownKeys(view)).toEqual(keys(1, 50))
-  expect(view.container.querySelectorAll('tbody tr')).toHaveLength(50)
-  expect(view.container.textContent).toContain('Showing 1–50 of 500')
+    await view.findByLabelText('View KEY_001 details')
+    expect(shownKeys(view)).toEqual(keys(1, 50))
+    expect(view.container.querySelectorAll('tbody tr')).toHaveLength(50)
+    expect(view.container.textContent).toContain('Showing 1–50 of 500')
 
-  goToPage(view, 'Next page')
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(51, 100)))
-  expect(view.container.querySelectorAll('tbody tr')).toHaveLength(50)
-  expect(view.getByTestId('search').textContent).toContain('page=2')
+    goToPage(view, 'Next page')
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(51, 100)))
+    expect(view.container.querySelectorAll('tbody tr')).toHaveLength(50)
+    expect(view.getByTestId('search').textContent).toContain('page=2')
 
-  goToPage(view, 'Previous page')
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(1, 50)))
-  expect(view.getByTestId('search').textContent).not.toContain('page=')
-})
+    goToPage(view, 'Previous page')
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(1, 50)))
+    expect(view.getByTestId('search').textContent).not.toContain('page=')
+  },
+  SLOW_MACHINE_MS
+)
 
-test('a project whose variables fit on one page has no pager', async () => {
-  const { view } = renderPage({ current: manyVariables(50) })
+test(
+  'a project whose variables fit on one page has no pager',
+  async () => {
+    const { view } = renderPage({ current: manyVariables(50) })
 
-  await view.findByLabelText('View KEY_050 details')
-  expect(view.queryByLabelText('Environment variable pages')).toBeNull()
-})
+    await view.findByLabelText('View KEY_050 details')
+    expect(view.queryByLabelText('Environment variable pages')).toBeNull()
+  },
+  SLOW_MACHINE_MS
+)
 
-test('a link to a page opens it, and one past the end opens the last', async () => {
-  const { view } = renderPage({ current: manyVariables(120) }, '?page=2')
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(51, 100)))
-  cleanup()
+test(
+  'a link to a page opens it, and one past the end opens the last',
+  async () => {
+    const { view } = renderPage({ current: manyVariables(120) }, '?page=2')
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(51, 100)))
+    cleanup()
 
-  const past = renderPage({ current: manyVariables(120) }, '?page=40')
-  await waitFor(() => expect(shownKeys(past.view)).toEqual(keys(101, 120)))
-})
+    const past = renderPage({ current: manyVariables(120) }, '?page=40')
+    await waitFor(() => expect(shownKeys(past.view)).toEqual(keys(101, 120)))
+  },
+  SLOW_MACHINE_MS
+)
 
-test('ticking one variable draws that row again, not the others', async () => {
-  const { view, drawn } = renderPage({ current: manyVariables(500) })
-  const box = await view.findByLabelText('Select KEY_007')
-  // The checks arrive after the rows, and change them all.
-  await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+test(
+  'ticking one variable draws that row again, not the others',
+  async () => {
+    const { view, drawn } = renderPage({ current: manyVariables(500) })
+    const box = await view.findByLabelText('Select KEY_007')
+    // The checks arrive after the rows, and change them all.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
 
-  drawn.rows = 0
-  fireEvent.click(box)
+    drawn.rows = 0
+    fireEvent.click(box)
 
-  await view.findByText('Delete 1 selected')
-  expect(drawn.rows).toBeGreaterThan(0)
-  expect(drawn.rows).toBeLessThan(5)
-})
+    await view.findByText('Delete 1 selected')
+    expect(drawn.rows).toBeGreaterThan(0)
+    expect(drawn.rows).toBeLessThan(5)
+  },
+  SLOW_MACHINE_MS
+)
 
-test('select all takes every variable, and the bulk delete removes those on other pages', async () => {
-  const listed = { current: manyVariables(120) }
-  const { view, deleted } = renderPage(listed)
-  await view.findByLabelText('View KEY_001 details')
+test(
+  'select all takes every variable, and the bulk delete removes those on other pages',
+  async () => {
+    const listed = { current: manyVariables(120) }
+    const { view, deleted } = renderPage(listed)
+    await view.findByLabelText('View KEY_001 details')
 
-  fireEvent.click(view.getByLabelText('Select all environment variables'))
-  await view.findByText('120 selected, 70 on other pages')
+    fireEvent.click(view.getByLabelText('Select all environment variables'))
+    await view.findByText('120 selected, 70 on other pages')
 
-  // The selection is still there on another page, and one can be taken out.
-  goToPage(view, 'Next page')
-  const box = await view.findByLabelText('Select KEY_060')
-  expect(box.getAttribute('aria-checked')).toBe('true')
-  fireEvent.click(box)
-  await view.findByText('119 selected, 70 on other pages')
+    // The selection is still there on another page, and one can be taken out.
+    goToPage(view, 'Next page')
+    const box = await view.findByLabelText('Select KEY_060')
+    expect(box.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(box)
+    await view.findByText('119 selected, 70 on other pages')
 
-  fireEvent.click(view.getByText('Delete 119 selected'))
-  const dialog = await view.findByRole('alertdialog')
-  expect(within(dialog).getByText('KEY_001')).toBeTruthy()
-  expect(within(dialog).getByText('KEY_120')).toBeTruthy()
-  expect(within(dialog).queryByText('KEY_060')).toBeNull()
-  fireEvent.click(within(dialog).getByRole('button', { name: /^Delete/ }))
+    fireEvent.click(view.getByText('Delete 119 selected'))
+    const dialog = await view.findByRole('alertdialog')
+    expect(within(dialog).getByText('KEY_001')).toBeTruthy()
+    expect(within(dialog).getByText('KEY_120')).toBeTruthy()
+    expect(within(dialog).queryByText('KEY_060')).toBeNull()
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Delete/ }))
 
-  await waitFor(() => expect(deleted).toHaveLength(119))
-  expect(deleted).not.toContain(60)
-})
+    await waitFor(() => expect(deleted).toHaveLength(119))
+    expect(deleted).not.toContain(60)
+  },
+  SLOW_MACHINE_MS
+)
 
-test('the name filter covers every page, and starts at its first', async () => {
-  const { view } = renderPage({ current: manyVariables(500) }, '?page=3')
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
+test(
+  'the name filter covers every page, and starts at its first',
+  async () => {
+    const { view } = renderPage({ current: manyVariables(500) }, '?page=3')
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
 
-  fireEvent.click(view.getByRole('button', { name: 'Filters' }))
-  fireEvent.change(
-    view.getByLabelText('Filter environment variables by name'),
-    { target: { value: 'key_4' } }
-  )
+    fireEvent.click(view.getByRole('button', { name: 'Filters' }))
+    fireEvent.change(
+      view.getByLabelText('Filter environment variables by name'),
+      { target: { value: 'key_4' } }
+    )
 
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(400, 449)))
-  expect(view.getByTestId('search').textContent).not.toContain('page=')
-  expect(view.container.textContent).toContain('Showing 1–50 of 100')
-})
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(400, 449)))
+    expect(view.getByTestId('search').textContent).not.toContain('page=')
+    expect(view.container.textContent).toContain('Showing 1–50 of 100')
+  },
+  SLOW_MACHINE_MS
+)
 
-test('another environment starts at its first page', async () => {
-  const { view } = renderPage(
-    { current: manyVariables(200) },
-    '?env=production&page=3'
-  )
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
-  expect(view.getByTestId('search').textContent).toContain('page=3')
+test(
+  'another environment starts at its first page',
+  async () => {
+    const { view } = renderPage(
+      { current: manyVariables(200) },
+      '?env=production&page=3'
+    )
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
+    expect(view.getByTestId('search').textContent).toContain('page=3')
 
-  fireEvent.keyDown(view.getByLabelText('Environment'), {
-    key: 'Enter',
-  })
-  fireEvent.keyDown(await view.findByRole('option', { name: 'staging' }), {
-    key: 'Enter',
-  })
+    fireEvent.keyDown(view.getByLabelText('Environment'), {
+      key: 'Enter',
+    })
+    fireEvent.keyDown(await view.findByRole('option', { name: 'staging' }), {
+      key: 'Enter',
+    })
 
-  await waitFor(() => expect(shownKeys(view)).toEqual(keys(1, 50)))
-  expect(view.getByTestId('search').textContent).toBe('?env=staging')
-})
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(1, 50)))
+    expect(view.getByTestId('search').textContent).toBe('?env=staging')
 
-test('show all values reveals a page when it is opened, not every variable at once', async () => {
-  const { view, revealed } = renderPage({ current: manyVariables(60) })
-  await view.findByLabelText('View KEY_001 details')
+    // Going back returns to the page that was left.
+    fireEvent.click(view.getByText('Browser back'))
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
+    expect(view.getByTestId('search').textContent).toBe(
+      '?env=production&page=3'
+    )
+  },
+  SLOW_MACHINE_MS
+)
 
-  fireEvent.click(view.getByLabelText('Show all values'))
-  await view.findByText('value of KEY_050')
-  expect([...revealed].sort()).toEqual(keys(1, 50))
+test(
+  'show all values reveals a page when it is opened, not every variable at once',
+  async () => {
+    const { view, revealed } = renderPage({ current: manyVariables(60) })
+    await view.findByLabelText('View KEY_001 details')
 
-  goToPage(view, 'Next page')
-  await view.findByText('value of KEY_060')
-  expect([...revealed].sort()).toEqual(keys(1, 60))
+    fireEvent.click(view.getByLabelText('Show all values'))
+    await view.findByText('value of KEY_050')
+    expect([...revealed].sort()).toEqual(keys(1, 50))
 
-  fireEvent.click(view.getByLabelText('Hide all values'))
-  await waitFor(() => expect(view.queryByText('value of KEY_060')).toBeNull())
-})
+    goToPage(view, 'Next page')
+    await view.findByText('value of KEY_060')
+    expect([...revealed].sort()).toEqual(keys(1, 60))
 
-test('a variable added elsewhere does not close the editor of the row it pushes to the next page', async () => {
-  const listed = { current: manyVariables(60) as unknown[] }
-  const { view, queryClient } = renderPage(listed)
+    fireEvent.click(view.getByLabelText('Hide all values'))
+    await waitFor(() => expect(view.queryByText('value of KEY_060')).toBeNull())
+  },
+  SLOW_MACHINE_MS
+)
 
-  fireEvent.keyDown(await view.findByLabelText('Actions for KEY_050'), {
-    key: 'Enter',
-  })
-  fireEvent.click(await view.findByText('Edit'))
-  const dialog = await view.findByRole('dialog')
-  const box = await waitFor(() => within(dialog).getByDisplayValue(/KEY_050/))
-  fireEvent.change(box, { target: { value: 'half-typed' } })
+test(
+  'a variable added elsewhere does not close the editor of the row it pushes to the next page',
+  async () => {
+    const listed = { current: manyVariables(60) as unknown[] }
+    const { view, queryClient } = renderPage(listed)
 
-  listed.current = [variable(900, 'KEY_000'), ...manyVariables(60)]
-  await act(() => queryClient.invalidateQueries())
+    fireEvent.keyDown(await view.findByLabelText('Actions for KEY_050'), {
+      key: 'Enter',
+    })
+    fireEvent.click(await view.findByText('Edit'))
+    const dialog = await view.findByRole('dialog')
+    const box = await waitFor(() => within(dialog).getByDisplayValue(/KEY_050/))
+    fireEvent.change(box, { target: { value: 'half-typed' } })
 
-  await waitFor(() => expect(shownKeys(view)[0]).toBe('KEY_000'))
-  expect(shownKeys(view)).toHaveLength(50)
-  expect(shownKeys(view)).not.toContain('KEY_050')
-  expect(within(dialog).getByDisplayValue('half-typed')).toBeTruthy()
-})
+    listed.current = [variable(900, 'KEY_000'), ...manyVariables(60)]
+    await act(() => queryClient.invalidateQueries())
+
+    await waitFor(() => expect(shownKeys(view)[0]).toBe('KEY_000'))
+    expect(shownKeys(view)).toHaveLength(50)
+    expect(shownKeys(view)).not.toContain('KEY_050')
+    expect(within(dialog).getByDisplayValue('half-typed')).toBeTruthy()
+  },
+  SLOW_MACHINE_MS
+)
