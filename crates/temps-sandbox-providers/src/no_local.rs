@@ -205,6 +205,7 @@ mod tests {
 
     fn config(run_id: i32, node_id: Option<i32>) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id,
             run_id,
             container_name_override: Some("sbx".into()),

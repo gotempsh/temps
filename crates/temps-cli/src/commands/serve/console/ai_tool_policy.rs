@@ -898,6 +898,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["get_sandbox_resource_defaults"],
     ),
     (
+        "shared storage is created and deleted by a person, from the Drives page or the CLI",
+        &["create_drive", "delete_drive"],
+    ),
+    (
         "served by the dedicated sandbox tools",
         &[
             "clear_preview_password",

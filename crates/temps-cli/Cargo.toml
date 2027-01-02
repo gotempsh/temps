@@ -114,6 +114,8 @@ temps-vulnerability-scanner = { path = "../temps-vulnerability-scanner" }
 temps-webhooks = { path = "../temps-webhooks" }
 temps-wireguard = { path = "../temps-wireguard" }
 temps-network-policy = { path = "../temps-network-policy" }
+temps-agent-core = { path = "../temps-agent-core" }
+temps-workload-drives = { path = "../temps-workload-drives" }
 temps-workload-egress = { path = "../temps-workload-egress" }
 tokio-util = { workspace = true }
 
@@ -173,6 +175,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["default", "http1", "http2", "server-auto"] }
 tower = { workspace = true }
 sha2 = { workspace = true }
+zip = { workspace = true }
 x509-parser = { workspace = true }
 glob = { workspace = true }
 uuid = { workspace = true }

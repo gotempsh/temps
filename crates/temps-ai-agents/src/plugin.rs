@@ -990,6 +990,17 @@ impl TempsPlugin for AgentsPlugin {
                     // Desktop client filesystem. Other hosts remain unavailable.
                     #[cfg(target_os = "linux")]
                     let provider = with_audited_service_access(provider, context);
+                    // Drives this host's sandboxes attach are mounted under
+                    // the data directory, with files owned by the sandbox user.
+                    let provider = provider.with_drives(Arc::new(
+                        temps_sandbox_providers::drives::DriveHost::new(
+                            &temps_sandbox_providers::microsandbox::host_data_dir(),
+                            temps_sandbox_providers::drives::DriveOwner {
+                                uid: temps_agent_core::sandbox_user::SANDBOX_UID,
+                                gid: temps_agent_core::sandbox_user::SANDBOX_GID,
+                            },
+                        ),
+                    ));
                     let provider = Arc::new(provider);
                     provider
                         .quarantine_stale_sandboxes()

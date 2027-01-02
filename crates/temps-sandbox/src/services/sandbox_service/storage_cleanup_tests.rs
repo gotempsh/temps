@@ -6248,6 +6248,7 @@ async fn non_docker_provider_create_from_snapshot_default_returns_not_supported(
         workspace: None,
     };
     let config = SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         run_id: 0,
         container_name_override: None,

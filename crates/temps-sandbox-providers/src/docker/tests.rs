@@ -660,6 +660,7 @@ async fn docker_restore_rejects_snapshot_without_immutable_image_id() {
         DockerSandboxConfig::default(),
     );
     let config = SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         owner_user_id: None,
         run_id: 1,
@@ -716,6 +717,7 @@ async fn docker_workspace_verification_error_identifies_artifact_and_snapshot() 
         DockerSandboxConfig::default(),
     );
     let config = SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         owner_user_id: None,
         run_id: 2,
@@ -885,6 +887,7 @@ fn home_volume_name_does_not_collide_across_naming_schemes() {
 
 fn create_config_for(run_id: i32, override_label: Option<&str>) -> SandboxCreateConfig {
     SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         owner_user_id: None,
         run_id,
@@ -1372,6 +1375,7 @@ async fn test_docker_sandbox_e2e_lifecycle() {
 
     // 1. Create sandbox
     let create_config = SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         owner_user_id: None,
         run_id,
@@ -1534,6 +1538,7 @@ async fn test_docker_sandbox_e2e_lifecycle() {
         .create_from_snapshot(
             &artifact,
             SandboxCreateConfig {
+                drives: Vec::new(),
                 node_id: None,
                 owner_user_id: None,
                 run_id: run_id + 1,
@@ -1787,6 +1792,7 @@ async fn docker_directory_upload_and_bounded_read_stay_inside_their_limits() {
     std::fs::create_dir_all(&work_dir).unwrap();
     let handle = match provider
         .create(SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id: 0,
@@ -2273,6 +2279,7 @@ async fn test_kill_processes_term_and_kill() {
 
     let handle = create_replacing_leftover(&provider, &docker, &container_name, || {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,
@@ -2387,6 +2394,7 @@ async fn recover_by_name_preserves_stopped_containers() {
     let _ = std::fs::create_dir_all(&work_dir);
 
     let create_config = SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         owner_user_id: None,
         run_id,
@@ -2521,6 +2529,7 @@ async fn destroy_frees_the_home_volume_of_a_standalone_sandbox() {
 
     let handle = provider
         .create(SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,
@@ -5689,6 +5698,7 @@ async fn create_refuses_allow_docker_before_touching_docker() {
         DockerSandboxConfig::default(),
     );
     let refused_config = || SandboxCreateConfig {
+        drives: Vec::new(),
         allow_docker: true,
         ..create_config_for(1, Some("allow-docker-refused"))
     };

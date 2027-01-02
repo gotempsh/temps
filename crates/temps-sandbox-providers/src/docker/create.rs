@@ -69,6 +69,7 @@ impl DockerSandboxProvider {
         config: SandboxCreateConfig,
     ) -> Result<SandboxHandle, AgentError> {
         config.validate_allow_docker(super::SandboxBackend::Docker)?;
+        self.check_drives(&config).await?;
         let capacity = self.capacity().await?;
         let cpu_limit = capacity.cpu_limit(
             config.run_id,
@@ -458,7 +459,8 @@ impl DockerSandboxProvider {
         // `home_volume_name` came from `sandbox_names`, alongside the
         // container name — `destroy` re-derives it from the container name
         // via `home_volume_name`, which is what keeps the two in sync.
-        let binds = Self::container_binds(&host_work_dir, home_volume_name);
+        let mut binds = Self::container_binds(&host_work_dir, home_volume_name);
+        binds.extend(self.drive_binds(&config.drives));
 
         // tmpfs mount for secrets — in-memory only, never written to disk
         // Both secret capabilities and source-import staging use explicit
@@ -816,6 +818,47 @@ impl DockerSandboxProvider {
     /// remove — without needing a Docker daemon. The original leak lived
     /// exactly here: `create` built this bind from one name while `destroy`
     /// computed another, and only an e2e could see it.
+    /// Refuses a create whose drives this host does not hold, before
+    /// anything is made: a bind of an unmounted drive would give the sandbox
+    /// an empty directory that looks like the drive.
+    pub(super) async fn check_drives(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<(), AgentError> {
+        if config.drives.is_empty() {
+            return Ok(());
+        }
+        let refuse = |message: String| AgentError::Validation {
+            message: format!("sandbox '{}': {}", config.sandbox_label(), message),
+        };
+        temps_workload_drives::validate_attachments(&config.drives)
+            .map_err(|error| refuse(error.to_string()))?;
+        for drive in &config.drives {
+            if !self.drives.is_mounted(drive.drive_id).await {
+                return Err(refuse(format!(
+                    "drive '{}' is not mounted on this host",
+                    drive.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// One bind per drive, of the host's own mount of it. `rslave` so that
+    /// nothing mounted in the container travels back to the host. A remount
+    /// on the host (the mounter restarted, a credential rotated) does not
+    /// reach a running container through it: `hand_drives_to_running_sandboxes`
+    /// does that.
+    fn drive_binds(&self, drives: &[temps_workload::DriveMount]) -> Vec<String> {
+        drives
+            .iter()
+            .filter_map(|drive| {
+                let source = self.drives.mount_point(drive.drive_id)?;
+                Some(drive_bind(&source, &drive.mount_path, drive.read_only))
+            })
+            .collect()
+    }
+
     pub(super) fn container_binds(host_work_dir: &str, home_volume_name: &str) -> Vec<String> {
         vec![
             format!("{}:{}", host_work_dir, CONTAINER_WORK_DIR),
@@ -884,6 +927,7 @@ mod tests {
 
     fn config(run_id: i32, network_mode: Option<&str>) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,
@@ -1338,5 +1382,30 @@ mod tests {
         assert_eq!(host.pids_limit, Some(DEFAULT_PIDS_LIMIT));
         assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
         assert_eq!(host.init, Some(true));
+    }
+}
+
+/// The Docker bind of a drive's host mount at `mount_path`.
+fn drive_bind(source: &std::path::Path, mount_path: &str, read_only: bool) -> String {
+    let options = if read_only { "ro,rslave" } else { "rslave" };
+    format!("{}:{}:{}", source.display(), mount_path, options)
+}
+
+#[cfg(test)]
+mod drive_bind_tests {
+    use super::drive_bind;
+    use std::path::Path;
+
+    #[test]
+    fn a_drive_is_bound_with_live_propagation_and_its_access_mode() {
+        let source = Path::new("/data/drives/mounts/7");
+        assert_eq!(
+            drive_bind(source, "/mnt/drives/shared", false),
+            "/data/drives/mounts/7:/mnt/drives/shared:rslave"
+        );
+        assert_eq!(
+            drive_bind(source, "/mnt/drives/shared", true),
+            "/data/drives/mounts/7:/mnt/drives/shared:ro,rslave"
+        );
     }
 }

@@ -1899,7 +1899,8 @@ jobs:
         package(temps-workload-env) or
         package(temps-workload-ingress) or package(temps-workload-netpol) or
         package(temps-workload-node) or package(temps-workload-plane) or
-        package(temps-workload-volumes)) and kind(=lib)
+        package(temps-workload-volumes) or
+        package(temps-workload-drives)) and kind(=lib)
         and not (package(temps-git) and test(/_real_api$/))
         and not (package(temps-vm-agent) and test(a_cursor_whose_file_was_rotated_out))
     steps: *unit-test-steps

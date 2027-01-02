@@ -1803,6 +1803,7 @@ impl AgentCliAiService {
             }
             None => provider
                 .create(SandboxCreateConfig {
+                    drives: Vec::new(),
                     node_id: None,
                     // Container identity comes exclusively from the opaque
                     // label. The numeric id is retained for provider error
@@ -4313,6 +4314,7 @@ fn candidate_probe_create_config(
             }
         })?;
     Ok(SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         run_id: 0,
         container_name_override: Some(label),

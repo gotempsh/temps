@@ -91,6 +91,9 @@ const ERROR_BODY_CAP: usize = 16 * 1024;
 
 /// Cap for responses that carry a few fields (handles, status, `{ok}`).
 const SMALL_RESPONSE_CAP: usize = 1024 * 1024;
+/// A worker mounts each drive within 30 seconds and lets one it unmounts
+/// finish its uploads for up to a minute; a sync of a few drives fits.
+const DRIVES_SYNC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Cap for an exec response: two streams of up to
 /// [`WORKER_EXEC_OUTPUT_LIMIT`] bytes each, plus their truncation markers.
@@ -185,6 +188,24 @@ pub struct RemoteCreateRequest {
     pub env_vars: HashMap<String, String>,
     pub idle_timeout_secs: u64,
     pub backend: Option<SandboxBackend>,
+    /// Drives to mount, which the worker already holds
+    /// (`POST /agent/drives/sync`). Absent = none.
+    #[serde(default)]
+    pub drives: Vec<temps_workload::DriveMount>,
+}
+
+/// `POST /agent/drives/sync`: the drives this worker must hold, all of
+/// them. It mounts what is missing and unmounts the rest. The body carries
+/// S3 credentials, so it is always sealed to the node.
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RemoteDrivesSyncRequest {
+    pub drives: Vec<temps_workload_drives::DriveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RemoteDrivesSyncResponse {
+    /// One status per drive asked for.
+    pub drives: Vec<temps_workload_drives::DriveMountStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1863,6 +1884,7 @@ impl SandboxProvider for RemoteSandboxProvider {
             env_vars: config.env_vars,
             idle_timeout_secs: config.idle_timeout.as_secs(),
             backend: config.backend,
+            drives: config.drives,
         };
         // Only `env_vars` can hold a value in this body.
         let carries_values = !body.env_vars.is_empty();
@@ -2439,6 +2461,43 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.image_prepare_call(image, backend, false).await
     }
 
+    async fn sync_drives(
+        &self,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+        let response: RemoteDrivesSyncResponse = self
+            .call_body(
+                "/agent/drives/sync",
+                &RemoteDrivesSyncRequest {
+                    drives: drives.to_vec(),
+                },
+                // S3 credentials: sealed to the node, or not sent.
+                true,
+                DRIVES_SYNC_TIMEOUT,
+                None,
+                "drive sync",
+                SMALL_RESPONSE_CAP,
+            )
+            .await?;
+        Ok(response.drives)
+    }
+
+    async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {
+        let answer: Result<temps_workload_drives::DriveHostCapability, AgentError> = self
+            .call(
+                "/agent/drives/capability",
+                &serde_json::json!({}),
+                SHORT_TIMEOUT,
+                None,
+                "drive capability",
+                SMALL_RESPONSE_CAP,
+            )
+            .await;
+        answer.unwrap_or_else(|error| {
+            temps_workload_drives::DriveHostCapability::unavailable(error.to_string(), None)
+        })
+    }
+
     async fn remove_prepared_image(&self, image: &str) -> Result<crate::ImageRemoval, AgentError> {
         let response: Option<RemoteImageRemoveResponse> = self
             .image_call(
@@ -2824,6 +2883,7 @@ mod tests {
 
     fn create_config() -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: Some(2),
             run_id: 1,
             container_name_override: Some("abc".into()),

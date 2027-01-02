@@ -50,14 +50,15 @@ use temps_sandbox_providers::docker::SANDBOX_CONTAINER_LABEL;
 use temps_sandbox_providers::remote::{
     is_sandbox_handle, is_valid_sandbox_label, RemoteAliveResponse, RemoteByteChannel,
     RemoteByteChannelError, RemoteByteChannelQuery, RemoteCreateRequest, RemoteDestroyRequest,
-    RemoteEgressPolicyRequest, RemoteErrorBody, RemoteExecFrame, RemoteExecRequest,
-    RemoteExecResponse, RemoteFileContents, RemoteHandleRequest, RemoteImageIdentityResponse,
-    RemoteImagePrepareRequest, RemoteImageRemoveRequest, RemoteImageRemoveResponse,
-    RemoteKillRequest, RemoteOkResponse, RemoteReadFileRequest, RemoteRecoverHarnessRequest,
-    RemoteRecoverRequest, RemoteReleaseOrphanedRequest, RemoteResizeDiskRequest,
-    RemoteRuntimeCompatibility, RemoteStatusResponse, RemoteWriteDirectoryRequest,
-    RemoteWriteFileRequest, EXEC_STREAM_HEARTBEAT_INTERVAL, SANDBOX_CONTAINER_PREFIX,
-    WORKER_EXEC_OUTPUT_LIMIT, WORKER_READ_FILE_MAX_BYTES,
+    RemoteDrivesSyncRequest, RemoteDrivesSyncResponse, RemoteEgressPolicyRequest, RemoteErrorBody,
+    RemoteExecFrame, RemoteExecRequest, RemoteExecResponse, RemoteFileContents,
+    RemoteHandleRequest, RemoteImageIdentityResponse, RemoteImagePrepareRequest,
+    RemoteImageRemoveRequest, RemoteImageRemoveResponse, RemoteKillRequest, RemoteOkResponse,
+    RemoteReadFileRequest, RemoteRecoverHarnessRequest, RemoteRecoverRequest,
+    RemoteReleaseOrphanedRequest, RemoteResizeDiskRequest, RemoteRuntimeCompatibility,
+    RemoteStatusResponse, RemoteWriteDirectoryRequest, RemoteWriteFileRequest,
+    EXEC_STREAM_HEARTBEAT_INTERVAL, SANDBOX_CONTAINER_PREFIX, WORKER_EXEC_OUTPUT_LIMIT,
+    WORKER_READ_FILE_MAX_BYTES,
 };
 use temps_sandbox_providers::user::SANDBOX_WORK_DIR;
 use temps_sandbox_providers::{
@@ -672,6 +673,7 @@ pub async fn create_sandbox(
         }
     };
     let config = SandboxCreateConfig {
+        drives: req.drives,
         node_id: None,
         run_id: req.run_id,
         container_name_override: Some(req.label.clone()),
@@ -1880,6 +1882,55 @@ pub async fn sandbox_image_prepare_status(
     Ok(Json(status))
 }
 
+/// `POST /agent/drives/sync`: the drives this node must hold, all of them.
+/// It mounts what is missing, remounts what died or changed and unmounts the
+/// rest, letting a drive it drops finish its uploads first. The S3
+/// credentials in the body stay in this process and its mounters.
+#[utoipa::path(
+    tag = "Sandboxes",
+    post,
+    path = "/agent/drives/sync",
+    request_body = RemoteDrivesSyncRequest,
+    responses(
+        (status = 200, description = "One status per drive asked for", body = RemoteDrivesSyncResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 503, description = "No Docker daemon on this node", body = RemoteErrorBody)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn sync_drives(
+    State(state): HostState,
+    Json(req): Json<RemoteDrivesSyncRequest>,
+) -> ApiResult<RemoteDrivesSyncResponse> {
+    let host = host(&state)?;
+    let drives = host
+        .provider
+        .sync_drives(&req.drives)
+        .await
+        .map_err(provider_err)?;
+    Ok(Json(RemoteDrivesSyncResponse { drives }))
+}
+
+/// `POST /agent/drives/capability`: whether this node can mount drives, and
+/// what is missing when it cannot.
+#[utoipa::path(
+    tag = "Sandboxes",
+    post,
+    path = "/agent/drives/capability",
+    responses(
+        (status = 200, description = "Whether this node can mount drives", body = temps_sandbox_providers::drives::DriveHostCapability),
+        (status = 401, description = "Unauthorized"),
+        (status = 503, description = "No Docker daemon on this node", body = RemoteErrorBody)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn drive_capability(
+    State(state): HostState,
+) -> ApiResult<temps_sandbox_providers::drives::DriveHostCapability> {
+    let host = host(&state)?;
+    Ok(Json(host.provider.drive_capability().await))
+}
+
 /// `POST /agent/sandboxes/image-remove` — remove a sandbox image the control
 /// plane prepared earlier and no longer uses as the default. Never forced:
 /// an image a container still uses is left alone (`in_use`).
@@ -2895,6 +2946,7 @@ mod tests {
             env_vars: HashMap::new(),
             idle_timeout_secs: 60,
             backend: None,
+            drives: Vec::new(),
         })
     }
 
@@ -2974,6 +3026,7 @@ mod tests {
         );
         let control_plane = control_plane_for(&n).await;
         let config = SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: Some(2),
             run_id: 1,
             container_name_override: Some("new1".into()),

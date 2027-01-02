@@ -199,6 +199,7 @@ impl TempsPlugin for SandboxPlugin {
             temps_core::plugin::RequiredService::of::<
                 temps_workload_egress::local::LocalEgressRecorder,
             >(),
+            temps_core::plugin::RequiredService::of::<temps_workload_drives::DriveService>(),
         ]
     }
 
@@ -208,6 +209,7 @@ impl TempsPlugin for SandboxPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             wire_egress_recording(context).await;
+            wire_drives(context);
             if let (Some(service), Some(checker)) = (
                 context.get_service::<SandboxService>(),
                 context.get_service::<dyn temps_core::ProjectAccessChecker>(),
@@ -609,6 +611,26 @@ async fn wire_egress_recording(context: &PluginContext) {
         ));
     }
     recorder.add_source(traffic).await;
+}
+
+/// Phase two of drives: sandboxes say which of them exist and where, and
+/// their provider carries each node's drives to it. Without a sandbox
+/// provider no node runs sandboxes, and a create that asks for a drive is
+/// refused by the drive service with that reason.
+fn wire_drives(context: &PluginContext) {
+    let drives = context.require_service::<temps_workload_drives::DriveService>();
+    let db = context.require_service::<sea_orm::DatabaseConnection>();
+    drives.register_adapter(Arc::new(crate::services::drives::SandboxDriveAdapter::new(
+        db,
+    )));
+    if let Some(registry) = context.get_service::<StandaloneSandboxRegistry>() {
+        drives.set_nodes(Arc::new(crate::services::drives::SandboxDriveNodes::new(
+            registry.provider_arc(),
+        )));
+    }
+    if let Some(service) = context.get_service::<SandboxService>() {
+        service.set_drives(drives);
+    }
 }
 
 #[cfg(test)]

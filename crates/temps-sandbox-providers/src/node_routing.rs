@@ -450,6 +450,32 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
             .await
     }
 
+    async fn sync_drives(
+        &self,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+        self.local.sync_drives(drives).await
+    }
+
+    async fn sync_drives_on(
+        &self,
+        node_id: Option<i32>,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+        self.for_node(node_id).await?.sync_drives(drives).await
+    }
+
+    async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {
+        self.local.drive_capability().await
+    }
+
+    async fn drive_capability_on(
+        &self,
+        node_id: Option<i32>,
+    ) -> Result<temps_workload_drives::DriveHostCapability, AgentError> {
+        Ok(self.for_node(node_id).await?.drive_capability().await)
+    }
+
     async fn image_prepare_status_on(
         &self,
         node_id: Option<i32>,
@@ -1083,6 +1109,7 @@ mod tests {
 
     fn config(node_id: Option<i32>) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id,
             run_id: 1,
             container_name_override: Some("x".into()),

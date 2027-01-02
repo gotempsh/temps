@@ -83,6 +83,8 @@ pub struct SandboxCapabilities {
     /// Enforce a `restricted` [`SandboxEgressPolicy`]: outbound traffic
     /// limited to named hosts and CIDR blocks.
     pub egress_rules: bool,
+    /// Mount drives ([`crate::DriveMount`]) the node holds into the sandbox.
+    pub drives: bool,
 }
 
 /// One thing a sandbox can need from a driver.
@@ -105,6 +107,8 @@ pub enum SandboxFeature {
     Egress(EgressProfile),
     /// A `restricted` egress policy: an allow-list of hosts and CIDR blocks.
     EgressRules,
+    /// Drives mounted into the sandbox.
+    Drives,
     /// The `Untrusted` safety caps (§4) a process-isolated driver must be
     /// able to apply: a memory ceiling and a pids cap. A microVM bounds both
     /// by its own size and kernel.
@@ -131,6 +135,7 @@ impl fmt::Display for SandboxFeature {
             SandboxFeature::Egress(EgressProfile::Restricted) => "restricted egress",
             SandboxFeature::Egress(EgressProfile::None) => "no-network egress",
             SandboxFeature::EgressRules => "egress allow-lists (a restricted egress policy)",
+            SandboxFeature::Drives => "drives",
             SandboxFeature::SafetyCaps => "the sandbox safety caps (memory and pids)",
         })
     }
@@ -158,6 +163,7 @@ pub fn supports(
         SandboxFeature::GuestDocker => sandbox.guest_docker,
         SandboxFeature::Egress(profile) => sandbox.egress.supports(profile),
         SandboxFeature::EgressRules => sandbox.egress_rules,
+        SandboxFeature::Drives => sandbox.drives,
         SandboxFeature::SafetyCaps => match driver.isolation {
             Isolation::MicroVm => true,
             Isolation::Process | Isolation::InHost => driver.limits.memory && driver.limits.pids,
@@ -448,6 +454,8 @@ pub struct SandboxCreate {
     pub workspace_volume: Option<String>,
     pub idle_timeout: Duration,
     pub allow_docker: bool,
+    /// Drives to mount, which the node already holds.
+    pub drives: Vec<crate::DriveMount>,
 }
 
 impl fmt::Debug for SandboxCreate {
@@ -466,6 +474,7 @@ impl fmt::Debug for SandboxCreate {
             .field("workspace_volume", &self.workspace_volume)
             .field("idle_timeout", &self.idle_timeout)
             .field("allow_docker", &self.allow_docker)
+            .field("drives", &self.drives)
             .finish()
     }
 }
@@ -486,6 +495,9 @@ impl SandboxCreate {
         }
         if self.allow_docker {
             requirements = requirements.require(SandboxFeature::GuestDocker);
+        }
+        if !self.drives.is_empty() {
+            requirements = requirements.require(SandboxFeature::Drives);
         }
         requirements
     }
@@ -1145,6 +1157,7 @@ mod tests {
             workspace_volume: Some("vol".into()),
             idle_timeout: Duration::from_secs(1),
             allow_docker: true,
+            drives: Vec::new(),
         };
         let requirements = create.requirements();
         assert_eq!(
@@ -1174,6 +1187,31 @@ mod tests {
             ..caps
         }));
         assert!(requirements.limits.disk);
+        // A sandbox with a drive needs a driver that mounts drives.
+        assert!(!requirements.features.contains(&SandboxFeature::Drives));
+        let with_drive = SandboxCreate {
+            drives: vec![crate::DriveMount {
+                drive_id: 3,
+                name: "shared".into(),
+                mount_path: "/mnt/drives/shared".into(),
+                read_only: false,
+            }],
+            ..create.clone()
+        };
+        assert!(with_drive
+            .requirements()
+            .features
+            .contains(&SandboxFeature::Drives));
+        let driver = driver("docker", Isolation::Process, all_limits());
+        assert!(!supports(&driver, &caps, SandboxFeature::Drives));
+        assert!(supports(
+            &driver,
+            &SandboxCapabilities {
+                drives: true,
+                ..caps
+            },
+            SandboxFeature::Drives
+        ));
         // Environment values never reach logs.
         let debug = format!("{create:?}");
         assert!(debug.contains("TOKEN"));

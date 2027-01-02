@@ -26,7 +26,7 @@ pub(crate) mod service_definition;
 use clap::{Parser, Subcommand};
 use commands::{
     AdminGateCommand, AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand,
-    DeployCommand, DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand,
+    DeployCommand, DoctorCommand, DomainCommand, DrivesCommand, EdgeCommand, FirecrackerCommand,
     HostPolicyCommand, ImagesCommand, JoinCommand, MicrosandboxCommand, MigrateCommand,
     NetworkCommand, NodeCommand, ProxyCommand, ResetPasswordCommand, SandboxCommand, ServeCommand,
     ServicesCommand, SetupCommand, UpgradeCommand,
@@ -120,6 +120,8 @@ pub enum Commands {
     Edge(EdgeCommand),
     /// Manage standalone sandboxes via the Vercel-compatible `/v1/sandbox/*` API
     Sandbox(SandboxCommand),
+    /// Prepare this machine to mount drives (shared directories backed by S3)
+    Drives(DrivesCommand),
     /// Provision and manage the Firecracker microVM sandbox backend
     Firecracker(FirecrackerCommand),
     /// Install and verify the experimental microsandbox microVM sandbox backend
@@ -380,6 +382,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Network(network_cmd) => network_cmd.execute(),
         Commands::Edge(edge_cmd) => edge_cmd.execute(),
         Commands::Sandbox(sandbox_cmd) => sandbox_cmd.execute(),
+        Commands::Drives(drives_cmd) => drives_cmd.execute(),
         Commands::Firecracker(firecracker_cmd) => firecracker_cmd.execute(),
         Commands::Microsandbox(microsandbox_cmd) => microsandbox_cmd.execute(),
         Commands::HostPolicy(host_policy_cmd) => host_policy_cmd.execute(),
@@ -1009,6 +1012,7 @@ mod command_tree_tests {
             "domain order show",
             "domain provision",
             "domain show",
+            "drives setup",
             "edge",
             "encryption-key keep",
             "firecracker install-launcher",

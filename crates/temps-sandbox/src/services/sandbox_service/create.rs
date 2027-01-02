@@ -130,6 +130,62 @@ impl SandboxService {
         result
     }
 
+    /// The mounts a create asked for, checked: each drive exists and is the
+    /// caller's, the paths are valid and apart, and the backend can mount
+    /// them. Stores nothing.
+    async fn resolve_drives(
+        &self,
+        user_id: i32,
+        backend: Option<temps_sandbox_providers::SandboxBackend>,
+        requested: Vec<temps_workload_drives::RequestedAttachment>,
+    ) -> Result<Vec<temps_workload::DriveMount>, SandboxError> {
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(backend) = backend {
+            if backend != temps_sandbox_providers::SandboxBackend::Docker {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "drives: the {backend} backend cannot mount drives; use the docker backend"
+                    ),
+                });
+            }
+        }
+        let drives = self
+            .drives
+            .get()
+            .ok_or(temps_workload_drives::DriveError::NoNodeRuntime)?;
+        // A sandbox mounts its creator's drives, whatever their role.
+        let viewer = temps_workload_drives::DriveViewer {
+            user_id,
+            sees_all: false,
+        };
+        Ok(drives.resolve(viewer, &requested).await?)
+    }
+
+    /// Records the sandbox's drives and has its node mount them.
+    async fn attach_drives(
+        &self,
+        row: &sandboxes::Model,
+        mounts: &[temps_workload::DriveMount],
+    ) -> Result<(), SandboxError> {
+        if mounts.is_empty() {
+            return Ok(());
+        }
+        let drives = self
+            .drives
+            .get()
+            .ok_or(temps_workload_drives::DriveError::NoNodeRuntime)?;
+        drives
+            .attach(
+                crate::services::drives::workload_ref(row.id),
+                row.node_id,
+                mounts,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The steps of a sandbox create (see [`Self::create_sandbox`]), each
     /// recorded in `progress` as it starts and ends.
     async fn create_sandbox_steps(
@@ -223,6 +279,11 @@ impl SandboxService {
         // behavior change.
         let backend = parse_requested_backend(req.backend.as_deref())?;
         validate_allow_docker(req.allow_docker, backend)?;
+        // Drives: every one must exist and be the caller's, before anything
+        // is placed or created.
+        let drive_mounts = self
+            .resolve_drives(user_id, backend, std::mem::take(&mut req.drives))
+            .await?;
 
         progress.done(CreationStepKind::CheckRequest, None);
 
@@ -252,6 +313,7 @@ impl SandboxService {
             None
         } else {
             let placed = SandboxCreateConfig {
+                drives: Vec::new(),
                 node_id,
                 owner_user_id: None,
                 run_id: 0,
@@ -509,9 +571,20 @@ impl SandboxService {
             progress.start(CreationStepKind::CreateContainer);
         }
 
+        // The node holds the sandbox's drives before its container exists:
+        // a drive that cannot be mounted ends the create with the reason.
+        if let Err(error) = self.attach_drives(&row, &drive_mounts).await {
+            if !using_trusted_work_dir {
+                self.remove_work_dir(&public_id_value).await;
+            }
+            self.mark_destroyed(row.id).await.ok();
+            return Err(error);
+        }
+
         let container_label = container_label_for(&public_id_value).to_string();
 
         let mut config = SandboxCreateConfig {
+            drives: drive_mounts,
             node_id,
             owner_user_id: None,
             run_id: row.id,

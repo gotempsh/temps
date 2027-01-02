@@ -126,6 +126,9 @@ impl Permission {
             Permission::ApprovalsRead | Permission::ApprovalsWrite => {
                 PluginReadAccess::Never("Approval requests and their settings")
             }
+            Permission::DrivesRead | Permission::DrivesWrite => {
+                PluginReadAccess::Never("Drives and the files on them")
+            }
             Permission::ContainersExec
             | Permission::SandboxesRead
             | Permission::SandboxesWrite

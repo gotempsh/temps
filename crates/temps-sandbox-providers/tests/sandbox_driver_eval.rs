@@ -87,6 +87,7 @@ fn create_config(
     image: Option<String>,
 ) -> SandboxCreateConfig {
     SandboxCreateConfig {
+        drives: Vec::new(),
         node_id: None,
         owner_user_id: None,
         run_id: 0,

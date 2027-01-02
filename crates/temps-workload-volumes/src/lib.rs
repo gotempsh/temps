@@ -188,6 +188,47 @@ fn path_error(owner: WorkloadRef, index: usize, path: &str, reason: &str) -> Vol
     }
 }
 
+/// Checks one mount path and returns it without a trailing `/`. `Err` is the
+/// reason it cannot be used, for the caller's own error type.
+///
+/// A path must be absolute, free of `.`/`..` segments, `:` and NUL, and may
+/// neither sit inside a reserved path nor hide one (a mount at `/run` would
+/// cover `/run/secrets`).
+pub fn normalize_mount_path(path: &str) -> Result<String, String> {
+    if !path.starts_with('/') {
+        return Err("it must be absolute".to_string());
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return Err("it must not contain '.' or '..' segments".to_string());
+    }
+    if path.contains('\0') || path.contains(':') {
+        return Err("it must not contain ':' or NUL".to_string());
+    }
+    let normalized = path.trim_end_matches('/');
+    let normalized = if normalized.is_empty() {
+        "/"
+    } else {
+        normalized
+    };
+    let overlaps = |reserved: &str| {
+        if reserved == "/" {
+            return normalized == "/";
+        }
+        normalized == reserved
+            || normalized.starts_with(&format!("{reserved}/"))
+            || reserved.starts_with(&format!("{normalized}/"))
+    };
+    if let Some(reserved) = RESERVED_PATHS.iter().find(|r| overlaps(r)) {
+        return Err(format!(
+            "it overlaps '{reserved}', which Temps or the kernel provides"
+        ));
+    }
+    Ok(normalized.to_string())
+}
+
 /// Checks a spec's mounts against the volumes its owner has. Returns the
 /// volume each mount resolves to, in mount order.
 pub fn validate_mounts<'a>(
@@ -213,52 +254,9 @@ pub fn validate_mounts<'a>(
             }
         })?;
         let path = mount.mount_path.as_str();
-        if !path.starts_with('/') {
-            return Err(path_error(owner, index, path, "it must be absolute"));
-        }
-        if path
-            .split('/')
-            .any(|segment| segment == ".." || segment == ".")
-        {
-            return Err(path_error(
-                owner,
-                index,
-                path,
-                "it must not contain '.' or '..' segments",
-            ));
-        }
-        if path.contains('\0') || path.contains(':') {
-            return Err(path_error(
-                owner,
-                index,
-                path,
-                "it must not contain ':' or NUL",
-            ));
-        }
-        let normalized = path.trim_end_matches('/');
-        let normalized = if normalized.is_empty() {
-            "/"
-        } else {
-            normalized
-        };
-        // A mount may neither sit inside a reserved path nor hide one
-        // (a volume at `/run` would cover `/run/secrets`).
-        let overlaps = |reserved: &str| {
-            if reserved == "/" {
-                return normalized == "/";
-            }
-            normalized == reserved
-                || normalized.starts_with(&format!("{reserved}/"))
-                || reserved.starts_with(&format!("{normalized}/"))
-        };
-        if let Some(reserved) = RESERVED_PATHS.iter().find(|r| overlaps(r)) {
-            return Err(path_error(
-                owner,
-                index,
-                path,
-                &format!("it overlaps '{reserved}', which Temps or the kernel provides"),
-            ));
-        }
+        let normalized =
+            normalize_mount_path(path).map_err(|reason| path_error(owner, index, path, &reason))?;
+        let normalized = normalized.as_str();
         if !paths.insert(normalized.to_string()) {
             return Err(VolumeError::DuplicateMountPath {
                 owner,

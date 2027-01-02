@@ -440,6 +440,11 @@ export function registerSandboxCommands(program: Command): void {
       'Create sandbox from a snapshot (mutually exclusive with --image)',
     )
     .option(
+      '--drive <name[:path][:ro]>',
+      'Attach a drive (repeatable): mounted at /mnt/drives/<name>, or at the path given; `:ro` makes it read-only. See `temps drives`',
+      (val: string, prev: string[]) => (prev ? [...prev, val] : [val]),
+    )
+    .option(
       '--node <name|id>',
       "Node to run the sandbox on (name, id, or 'control-plane'). Omit to let Temps place it; see `sandbox nodes`",
     )
@@ -765,6 +770,7 @@ export function registerSandboxCommands(program: Command): void {
 
 interface CreateOptions {
   image?: string
+  drive?: string[]
   pidsLimit?: string
   creationId?: string
   name?: string
@@ -802,6 +808,27 @@ export const SANDBOX_BACKENDS = ['docker', 'firecracker', 'microsandbox'] as con
  * Validate `--backend` locally so a typo fails before any request. Whether
  * the backend is available on the host is still the server's call.
  */
+/**
+ * One `--drive` value: `name`, `name:/path`, `name:ro` or `name:/path:ro`.
+ * The server checks the name and the path; this only splits the flag.
+ */
+export function parseDriveFlag(value: string): { drive: string; mount_path?: string; read_only?: boolean } {
+  const parts = value.split(':')
+  const drive = parts.shift() ?? ''
+  const readOnly = parts.at(-1) === 'ro'
+  if (readOnly) parts.pop()
+  if (!drive || parts.length > 1 || (parts.length === 1 && !parts[0]?.startsWith('/'))) {
+    throw new ValidationError(
+      `--drive '${value}' is not name[:/path][:ro], for example --drive datasets or --drive datasets:/data:ro`,
+    )
+  }
+  return {
+    drive,
+    ...(parts.length === 1 ? { mount_path: parts[0] } : {}),
+    ...(readOnly ? { read_only: true } : {}),
+  }
+}
+
 export function parseSandboxBackend(value: string): (typeof SANDBOX_BACKENDS)[number] {
   const backend = value.trim().toLowerCase()
   const known = SANDBOX_BACKENDS.find((candidate) => candidate === backend)
@@ -908,6 +935,7 @@ async function createAction(options: CreateOptions): Promise<void> {
   if (options.cpuLimit !== undefined) body.cpu_limit = Number(options.cpuLimit)
   if (options.memoryMb !== undefined) body.memory_limit_mb = Number(options.memoryMb)
   if (options.pidsLimit !== undefined) body.pids_limit = parseIntegerFlag(options.pidsLimit, '--pids-limit', 1)
+  if (options.drive?.length) body.drives = options.drive.map(parseDriveFlag)
   if (options.creationId !== undefined) {
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(options.creationId)) {
       throw new ValidationError('--creation-id must be 8 to 64 letters, digits, - or _')

@@ -16490,6 +16490,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-workload-drives"
+version = "0.1.0-beta.71"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "hex",
+ "libc",
+ "rand 0.10.5",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "temps-authz",
+ "temps-core",
+ "temps-entities",
+ "temps-test-utils",
+ "temps-workload",
+ "temps-workload-volumes",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
+]
+
+[[package]]
 name = "temps-workload-egress"
 version = "0.1.0-beta.71"
 dependencies = [

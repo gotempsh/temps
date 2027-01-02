@@ -20,6 +20,7 @@
 pub mod attachment_guard;
 pub mod capability;
 pub mod condition;
+pub mod drive;
 pub mod driver;
 pub mod egress;
 pub mod labels;
@@ -41,6 +42,7 @@ pub use capability::{
 pub use condition::{
     Condition, ConditionKind, ConditionStatus, WorkloadEvent, WorkloadPhase, WorkloadStatus,
 };
+pub use drive::DriveMount;
 pub use driver::{
     takes_host_entries, ArtifactKinds, AttachmentKind, Attachments, DriverCapabilities,
     DriverError, ExecSpec, ExecStream, HostsSource, InstanceHandle, InstanceLimits, InstanceSpec,

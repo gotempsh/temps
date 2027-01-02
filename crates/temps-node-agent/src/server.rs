@@ -161,6 +161,16 @@ pub fn build_router(
         #[cfg(target_os = "linux")]
         let provider = provider
             .with_service_access_root(config.compose_data_dir().join("service-access-mounts"));
+        // Drives this node's sandboxes attach are mounted under its data
+        // directory, with files owned by the sandbox user.
+        let provider =
+            provider.with_drives(Arc::new(temps_sandbox_providers::drives::DriveHost::new(
+                &config.compose_data_dir(),
+                temps_sandbox_providers::drives::DriveOwner {
+                    uid: temps_agent_core::sandbox_user::SANDBOX_UID,
+                    gid: temps_agent_core::sandbox_user::SANDBOX_GID,
+                },
+            )));
         let provider = Arc::new(provider);
         spawn_sandbox_quarantine(provider.clone(), config.node_name.clone());
         SandboxHost {
@@ -612,6 +622,11 @@ pub(crate) fn sandbox_router(
         .route(
             "/agent/sandboxes/image-remove",
             post(sandbox_handlers::remove_sandbox_image),
+        )
+        .route("/agent/drives/sync", post(sandbox_handlers::sync_drives))
+        .route(
+            "/agent/drives/capability",
+            post(sandbox_handlers::drive_capability),
         )
         .route(
             "/agent/sandboxes/agent-runtime-check",
@@ -2503,7 +2518,9 @@ pub(crate) mod tests {
     }
 
     /// Every sandbox host route, as the control plane's client calls it.
-    const SANDBOX_ROUTES: [&str; 23] = [
+    const SANDBOX_ROUTES: [&str; 25] = [
+        "/agent/drives/sync",
+        "/agent/drives/capability",
         "/agent/sandboxes/service-access",
         "/agent/sandboxes",
         "/agent/sandboxes/exec",
@@ -3481,8 +3498,8 @@ pub(crate) mod tests {
         big.extend(std::iter::repeat_n(b'a', 3 * 1024 * 1024));
         big.extend_from_slice(b"\"}");
         for route in SANDBOX_ROUTES {
-            // `status` reads no body at all.
-            if route == "/agent/sandboxes/status" {
+            // `status` and the drive capability read no body at all.
+            if route == "/agent/sandboxes/status" || route == "/agent/drives/capability" {
                 continue;
             }
             let response = app

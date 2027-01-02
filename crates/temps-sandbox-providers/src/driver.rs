@@ -95,6 +95,8 @@ pub fn capabilities_for(backend: SandboxBackend) -> (DriverCapabilities, Sandbox
                 // The per-sandbox egress proxy enforces host and CIDR
                 // allow-lists.
                 egress_rules: true,
+                // Binds of the drives this host has mounted.
+                drives: true,
             },
         ),
         SandboxBackend::Firecracker => (
@@ -147,6 +149,7 @@ pub fn capabilities_for(backend: SandboxBackend) -> (DriverCapabilities, Sandbox
                 // A TAP device routes straight out; there is no proxy to
                 // hold an allow-list.
                 egress_rules: false,
+                drives: false,
             },
         ),
         SandboxBackend::Microsandbox => (
@@ -192,6 +195,7 @@ pub fn capabilities_for(backend: SandboxBackend) -> (DriverCapabilities, Sandbox
                 // The SDK's network policy is all-or-host-only; it has no
                 // per-destination allow-list.
                 egress_rules: false,
+                drives: false,
             },
         ),
         // The dev-only fork-exec fallback is not a driver: it has no
@@ -296,11 +300,13 @@ pub fn sandbox_create_from(
         workspace_volume: config.workspace_volume,
         idle_timeout: config.idle_timeout,
         allow_docker: config.allow_docker,
+        drives: config.drives,
     })
 }
 
 fn create_config_for(backend: SandboxBackend, create: SandboxCreate) -> SandboxCreateConfig {
     SandboxCreateConfig {
+        drives: create.drives,
         allow_docker: create.allow_docker,
         run_id: create.run_id,
         container_name_override: create.label,
@@ -1135,6 +1141,7 @@ mod tests {
     #[test]
     fn a_create_request_round_trips_through_the_driver_form() {
         let config = SandboxCreateConfig {
+            drives: Vec::new(),
             allow_docker: false,
             run_id: 7,
             container_name_override: Some("abc".into()),
@@ -1211,6 +1218,7 @@ mod tests {
 
     fn test_config() -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             allow_docker: false,
             run_id: 7,
             container_name_override: Some("abc".into()),

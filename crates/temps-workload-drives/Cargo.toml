@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-workload-drives"
+description = "Drives: directories backed by an S3 prefix that several workloads on several nodes mount at once - the resource, its attachments, the per-node mounter and the reconciler that keeps nodes in step"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+temps-authz = { path = "../temps-authz" }
+temps-core = { path = "../temps-core" }
+temps-entities = { path = "../temps-entities" }
+temps-workload = { path = "../temps-workload" }
+temps-workload-volumes = { path = "../temps-workload-volumes" }
+
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+rand = { workspace = true }
+sea-orm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process", "fs", "sync", "time", "macros", "rt"] }
+tracing = { workspace = true }
+utoipa = { workspace = true, features = ["chrono"] }
+
+[dev-dependencies]
+temps-test-utils = { path = "../temps-test-utils" }
+tempfile = { workspace = true }
+tower = { workspace = true }
+
+[lints]
+workspace = true

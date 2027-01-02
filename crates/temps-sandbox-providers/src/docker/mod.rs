@@ -41,6 +41,7 @@ use super::{
 
 mod create;
 mod data_network;
+mod drives;
 mod service_access;
 pub use service_access::ServiceAccessTarget;
 mod egress;
@@ -306,6 +307,9 @@ pub struct DockerSandboxProvider {
     /// One pull per image at a time, shared by creates and by an operator's
     /// "prepare sandboxes" (see [`image_pulls`]).
     image_pulls: Arc<image_pulls::ImagePulls>,
+    /// Mounts the drives sandboxes on this host attach. Mounts nothing
+    /// until [`Self::with_drives`] gives it a data directory.
+    drives: Arc<temps_workload_drives::DriveHost>,
 }
 
 /// Per-sandbox-name bookkeeping behind
@@ -429,7 +433,15 @@ impl DockerSandboxProvider {
             network_lock: tokio::sync::Mutex::new(()),
             creates_in_flight: std::sync::Mutex::new(SandboxLifecycle::default()),
             image_pulls: Arc::default(),
+            drives: Arc::new(temps_workload_drives::DriveHost::disabled()),
         }
+    }
+
+    /// Mount drives through `host`, which keeps them under this process's
+    /// data directory. The Docker daemon must share this host's filesystem.
+    pub fn with_drives(mut self, host: Arc<temps_workload_drives::DriveHost>) -> Self {
+        self.drives = host;
+        self
     }
 
     /// Enable host-owned service proxy mounts. The directory is private worker

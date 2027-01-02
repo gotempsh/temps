@@ -1211,6 +1211,7 @@ impl SandboxProvider for MicrosandboxSandboxProvider {
         // The SDK's network policy is all or host-only: it cannot hold a
         // per-destination allow-list, so a restricted policy fails closed.
         config.refuse_restricted_egress(SandboxBackend::Microsandbox)?;
+        config.refuse_drives(SandboxBackend::Microsandbox)?;
         // An explicit create on an unready host fails with the precise
         // reason — never a silent fallback to another backend.
         self.probe()
@@ -2296,6 +2297,7 @@ mod tests {
 
     fn create_config() -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id: 7,

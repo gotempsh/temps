@@ -10974,6 +10974,19 @@ export type CreateDomainRequest = {
     domain: string;
 };
 
+export type CreateDriveRequest = {
+    /**
+     * 2-64 characters of `[a-z0-9_.-]`, starting with a letter or digit.
+     * Unique among your drives; sandboxes attach the drive by this name.
+     */
+    name: string;
+    /**
+     * The S3 source whose bucket holds the files. Optional when there is
+     * one source, or one marked default.
+     */
+    s3_source_id?: number | null;
+};
+
 /**
  * Body for creating a rule.
  */
@@ -12413,6 +12426,16 @@ export type CreateSandboxBody = {
      * it). Omit for the platform default (1 GiB).
      */
     disk_size_mb?: number | null;
+    /**
+     * Drives to mount into the sandbox (temps-native): shared directories
+     * backed by S3, which other sandboxes, on this node or another, mount
+     * at the same time. Each is one of your drives (`POST /drives`), by
+     * name or id. Needs the docker backend and the `drives:write`
+     * permission (`drives:read` when every mount is `read_only`). The
+     * create fails, rather than starting the sandbox without it, when a
+     * drive cannot be mounted on the sandbox's node.
+     */
+    drives?: Array<SandboxDriveBody>;
     /**
      * Which outside destinations the sandbox may reach (temps-native).
      * Omit for `{"mode": "internet"}`: any public destination on ports 80
@@ -13914,6 +13937,16 @@ export type DeleteBlobResponse = {
      * Number of blobs deleted
      */
     deleted: number;
+};
+
+export type DeleteDriveResponse = {
+    /**
+     * The files are not deleted with the drive. They stay here until you
+     * remove them from the bucket.
+     */
+    files_kept_at: string;
+    id: string;
+    name: string;
 };
 
 export type DeleteInboundDomainResponse = {
@@ -16734,6 +16767,84 @@ export type DriveHealthRow = {
      * Percentage of rated endurance used (can exceed 100).
      */
     wear_percent?: number | null;
+};
+
+export type DriveListResponse = {
+    drives: Array<DriveResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type DriveResponse = {
+    /**
+     * How many workloads attach the drive now.
+     */
+    attachments: number;
+    bucket: string;
+    created_at: string;
+    /**
+     * `/mnt/drives/<name>`, unless the sandbox asks for another path.
+     */
+    default_mount_path: string;
+    /**
+     * `drv_...`
+     */
+    id: string;
+    name: string;
+    /**
+     * Where the files are inside the bucket. They are plain objects: what a
+     * sandbox writes to `a/b.txt` is the object `<prefix>/a/b.txt`.
+     */
+    prefix: string;
+    s3_source_id: number;
+    s3_source_name: string;
+    /**
+     * Who attaches it. Only on a single drive, not in lists.
+     */
+    used_by?: Array<DriveUseResponse> | null;
+};
+
+export type DriveUseResponse = {
+    mount_path: string;
+    /**
+     * The node it runs on; absent on the control plane.
+     */
+    node_id?: number | null;
+    read_only: boolean;
+    /**
+     * The workload's own id (`sbx_...`), when it still exists.
+     */
+    workload_id?: string | null;
+    /**
+     * `sandbox`, ...
+     */
+    workload_kind: string;
+};
+
+export type DrivesCapabilityResponse = {
+    /**
+     * Drives can be created and mounted on the node asked about.
+     */
+    configured: boolean;
+    mounter_version?: string | null;
+    /**
+     * The node's mounter can mount drives.
+     */
+    node_ready: boolean;
+    /**
+     * What is missing, when something is.
+     */
+    reason?: string | null;
+    /**
+     * Command to run on the node, when that fixes it.
+     */
+    setup_command?: string | null;
+    /**
+     * Console path that fixes it, when the console can.
+     */
+    setup_path?: string | null;
 };
 
 export type DropArchiveUpload = {
@@ -40999,6 +41110,24 @@ export type SandboxDirectory = {
 
 export type SandboxDomainResponse = {
     url: string;
+};
+
+/**
+ * One drive to mount into a new sandbox.
+ */
+export type SandboxDriveBody = {
+    /**
+     * The drive's name or id (`drv_...`).
+     */
+    drive: string;
+    /**
+     * Absolute path inside the sandbox. Omit for `/mnt/drives/<name>`.
+     */
+    mount_path?: string | null;
+    /**
+     * Mount it read-only: the sandbox can read the files but not change them.
+     */
+    read_only?: boolean;
 };
 
 /**
@@ -70787,6 +70916,209 @@ export type CheckDomainStatusResponses = {
 };
 
 export type CheckDomainStatusResponse = CheckDomainStatusResponses[keyof CheckDomainStatusResponses];
+
+export type ListDrivesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * 1-based page (default 1).
+         */
+        page?: number | null;
+        /**
+         * Drives per page (default 20, max 100).
+         */
+        page_size?: number | null;
+    };
+    url: '/drives';
+};
+
+export type ListDrivesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListDrivesResponses = {
+    /**
+     * Your drives, newest first; an administrator sees everyone's
+     */
+    200: DriveListResponse;
+};
+
+export type ListDrivesResponse = ListDrivesResponses[keyof ListDrivesResponses];
+
+export type CreateDriveData = {
+    body: CreateDriveRequest;
+    path?: never;
+    query?: never;
+    url: '/drives';
+};
+
+export type CreateDriveErrors = {
+    /**
+     * Invalid name, or no S3 source can hold a drive
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * S3 source not found
+     */
+    404: unknown;
+    /**
+     * You already have a drive with that name
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateDriveResponses = {
+    /**
+     * Drive created
+     */
+    201: DriveResponse;
+};
+
+export type CreateDriveResponse = CreateDriveResponses[keyof CreateDriveResponses];
+
+export type DrivesCapabilityData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * A worker node to ask about. Absent: the control plane.
+         */
+        node_id?: number | null;
+    };
+    url: '/drives/capability';
+};
+
+export type DrivesCapabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DrivesCapabilityResponses = {
+    /**
+     * Whether drives are set up
+     */
+    200: DrivesCapabilityResponse;
+};
+
+export type DrivesCapabilityResponse2 = DrivesCapabilityResponses[keyof DrivesCapabilityResponses];
+
+export type DeleteDriveData = {
+    body?: never;
+    path: {
+        /**
+         * The drive's id (`drv_...`) or, for your own drives, its name
+         */
+        drive: string;
+    };
+    query?: never;
+    url: '/drives/{drive}';
+};
+
+export type DeleteDriveErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such drive among those you can see
+     */
+    404: unknown;
+    /**
+     * A workload still attaches the drive
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteDriveResponses = {
+    /**
+     * Drive deleted; its files stay in the bucket
+     */
+    200: DeleteDriveResponse;
+};
+
+export type DeleteDriveResponse2 = DeleteDriveResponses[keyof DeleteDriveResponses];
+
+export type GetDriveData = {
+    body?: never;
+    path: {
+        /**
+         * The drive's id (`drv_...`) or, for your own drives, its name
+         */
+        drive: string;
+    };
+    query?: never;
+    url: '/drives/{drive}';
+};
+
+export type GetDriveErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such drive among those you can see
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetDriveResponses = {
+    /**
+     * The drive
+     */
+    200: DriveResponse;
+};
+
+export type GetDriveResponse = GetDriveResponses[keyof GetDriveResponses];
 
 export type InspectDropArchiveData = {
     body: DropArchiveUpload;

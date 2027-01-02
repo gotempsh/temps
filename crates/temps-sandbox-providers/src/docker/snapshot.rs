@@ -910,6 +910,7 @@ impl DockerSandboxProvider {
         config: SandboxCreateConfig,
     ) -> Result<SandboxHandle, AgentError> {
         config.validate_allow_docker(super::SandboxBackend::Docker)?;
+        self.check_drives(&config).await?;
         let image_ref =
             artifact
                 .image_ref

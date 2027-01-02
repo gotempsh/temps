@@ -310,6 +310,7 @@ mod tests {
 
     fn run_config(run_id: i32, image: Option<&str>) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,

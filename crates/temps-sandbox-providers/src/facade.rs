@@ -77,6 +77,9 @@ pub fn requirements_for(config: &SandboxCreateConfig) -> Result<SandboxRequireme
     if config.allow_docker {
         requirements = requirements.require(SandboxFeature::GuestDocker);
     }
+    if !config.drives.is_empty() {
+        requirements = requirements.require(SandboxFeature::Drives);
+    }
     requirements.limits = temps_workload::RequestedLimits {
         cpu: config.cpu_limit.is_some(),
         memory: config.memory_limit_mb.is_some(),
@@ -875,6 +878,17 @@ impl SandboxProvider for DriverSandboxProvider {
         self.product.remove_prepared_image(image).await
     }
 
+    async fn sync_drives(
+        &self,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+        self.product.sync_drives(drives).await
+    }
+
+    async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {
+        self.product.drive_capability().await
+    }
+
     async fn rootfs_report(&self) -> Result<RootfsReport, AgentError> {
         self.product.rootfs_report().await
     }
@@ -1128,6 +1142,7 @@ pub(crate) mod tests {
 
     pub(crate) fn config(label: &str) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             allow_docker: false,
             run_id: 1,
             container_name_override: Some(label.to_string()),

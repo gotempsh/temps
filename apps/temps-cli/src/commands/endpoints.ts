@@ -21,6 +21,7 @@ import { registerCustomDomainsEndpoints } from './custom-domains/endpoints.js'
 import { registerDeployEndpoints } from './deploy/endpoints.js'
 import { registerDnsProvidersEndpoints } from './dns-providers/endpoints.js'
 import { registerDomainsEndpoints } from './domains/endpoints.js'
+import { registerDrivesEndpoints } from './drives/endpoints.js'
 import { registerEmailProvidersEndpoints } from './email-providers/endpoints.js'
 import { registerEmailsEndpoints } from './emails/endpoints.js'
 import { registerEnvironmentsEndpoints } from './environments/endpoints.js'
@@ -65,6 +66,7 @@ export function registerEndpointCommands(program: Command): void {
   registerDeployEndpoints(program)
   registerDnsProvidersEndpoints(program)
   registerDomainsEndpoints(program)
+  registerDrivesEndpoints(program)
   registerEmailProvidersEndpoints(program)
   registerEmailsEndpoints(program)
   registerEnvironmentsEndpoints(program)

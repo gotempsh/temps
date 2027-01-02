@@ -414,6 +414,7 @@ impl From<SandboxError> for Problem {
                     .with_detail(error.to_string())
             }
             SandboxError::SourceRefused(refusal) => Problem::from(refusal),
+            SandboxError::Drive(error) => Problem::from(error),
             SandboxError::LimitSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Sandbox Limit Settings Unavailable")
@@ -680,6 +681,21 @@ pub struct ResourcesBody {
     pub vcpus: Option<f64>,
 }
 
+/// One drive to mount into a new sandbox.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct SandboxDriveBody {
+    /// The drive's name or id (`drv_...`).
+    #[schema(example = "team-datasets")]
+    pub drive: String,
+    /// Absolute path inside the sandbox. Omit for `/mnt/drives/<name>`.
+    #[serde(default)]
+    #[schema(example = "/mnt/drives/team-datasets")]
+    pub mount_path: Option<String>,
+    /// Mount it read-only: the sandbox can read the files but not change them.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Deserialize, ToSchema, Default)]
 pub struct CreateSandboxBody {
     /// Id the client gives this create, so it can read the create's steps
@@ -813,6 +829,16 @@ pub struct CreateSandboxBody {
     #[serde(default)]
     pub egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
 
+    /// Drives to mount into the sandbox (temps-native): shared directories
+    /// backed by S3, which other sandboxes, on this node or another, mount
+    /// at the same time. Each is one of your drives (`POST /drives`), by
+    /// name or id. Needs the docker backend and the `drives:write`
+    /// permission (`drives:read` when every mount is `read_only`). The
+    /// create fails, rather than starting the sandbox without it, when a
+    /// drive cannot be mounted on the sandbox's node.
+    #[serde(default)]
+    pub drives: Vec<SandboxDriveBody>,
+
     // ── `@vercel/sandbox` fields accepted for compatibility and ignored.
     // We accept them so SDK calls don't 422 on `deny_unknown_fields`; we
     // don't act on them because temps has no equivalent concept today.
@@ -856,6 +882,15 @@ impl From<CreateSandboxBody> for CreateSandboxRequest {
             node: b.node,
             egress_policy: b.egress_policy,
             creation_id: b.creation_id,
+            drives: b
+                .drives
+                .into_iter()
+                .map(|drive| temps_workload_drives::RequestedAttachment {
+                    drive: drive.drive,
+                    mount_path: drive.mount_path,
+                    read_only: drive.read_only,
+                })
+                .collect(),
         }
     }
 }
@@ -1587,6 +1622,17 @@ pub async fn create_sandbox(
     // the request so the service can call `provider.create_from_snapshot`.
     let user_id = auth.user_id();
     let from_snapshot_id = body.from_snapshot.clone();
+    // Mounting a drive read-write lets the sandbox change and delete shared
+    // files, so it needs the drive's own write permission, and an identity
+    // that owns drives.
+    if !body.drives.is_empty() {
+        temps_auth::deny_deployment_token!(auth);
+        if body.drives.iter().all(|drive| drive.read_only) {
+            temps_auth::permission_guard!(auth, DrivesRead);
+        } else {
+            temps_auth::permission_guard!(auth, DrivesWrite);
+        }
+    }
     let mut req: crate::services::sandbox_service::CreateSandboxRequest = body.into();
     validate_resource_limits(&req)?;
     // A project-attached workspace gets a deployment token of its own only

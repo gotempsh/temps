@@ -162,6 +162,8 @@ export const previewPermissions = {
     "sandboxes:write",
     "sandboxes:exec",
     "sandboxes:runtime_environment",
+    "drives:read",
+    "drives:write",
     "edge_rules:read",
     "edge_rules:write",
     "workflows:read",
@@ -214,6 +216,7 @@ export const previewPermissions = {
     "ai_gateway:read",
     "stacks:read",
     "sandboxes:read",
+    "drives:read",
     "edge_rules:read",
     "workflows:read"
   ]
