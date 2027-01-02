@@ -849,10 +849,7 @@ mod tests {
                 // None of the first batch was still open when it was closed.
                 .append_query_results([Vec::<alarms::Model>::new()])
                 .append_query_results([vec![inserted_alarm(1001 + batch)]])
-                .append_query_results([vec![std::collections::BTreeMap::from([(
-                    "id",
-                    sea_orm::Value::from(1001 + batch),
-                )])]])
+                .append_query_results([vec![inserted_alarm(1001 + batch)]])
                 // The resolved notification's project and environment
                 // lookups.
                 .append_query_results([Vec::<alarms::Model>::new()])
@@ -910,11 +907,7 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 // The environment: gone, so it serves nothing.
                 .append_query_results([Vec::<temps_entities::environments::Model>::new()])
-                .append_query_results([vec![open]])
-                .append_query_results([vec![std::collections::BTreeMap::from([(
-                    "id",
-                    sea_orm::Value::from(5),
-                )])]])
+                .append_query_results([vec![open.clone()], vec![open]])
                 // The resolved notification's project and environment
                 // lookups.
                 .append_query_results([Vec::<alarms::Model>::new()])

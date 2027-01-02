@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { extractProblemDetails } from '@/utils/errorHandling'
-import { httpStatusOf } from './http-error-status'
+import { httpStatusOf, isProxyNotFound } from './http-error-status'
 
 /**
  * Why a read failed, in the three ways a console page must tell apart.
@@ -65,6 +65,9 @@ export function readFailureExplanation(error: unknown): string {
   // is an answer: Temps, or whatever sits in front of it, was reached and
   // declined the request. "Could not contact Temps" would be wrong.
   const status = httpStatusOf(error)
+  if (isProxyNotFound(error)) {
+    return 'A proxy in front of Temps answered HTTP 404. It does that while Temps restarts: wait a moment, then retry.'
+  }
   // A timeout or a rate limit is a passing condition: the retry policy treats
   // it as retryable, so telling the user a retry cannot help would be wrong.
   if (status === 408 || status === 429) {

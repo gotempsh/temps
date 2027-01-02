@@ -2,121 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { Command } from 'commander'
-import { registerPluginCommands } from './commands/plugin/index.js'
+import { COMMAND_MODULES, modulesFor, type CommandModule } from './commands/catalog.js'
+import { addListedCommands, TOP_LEVEL_COMMANDS } from './commands/top-level.js'
 import chalk from 'chalk'
 import { colors, icons } from './ui/output.js'
 import { setQuietMode } from './ui/spinner.js'
-import { handleError } from './utils/errors.js'
+import { CliError, handleError } from './utils/errors.js'
 import { EXIT_FAILURE, markFailed } from './utils/exit-status.js'
-import { createRequire } from 'module'
 import { listContexts, contextExists } from './config/contexts.js'
-import { announceCommandMaturity } from './lib/feature-maturity.js'
+import pkg from '../package.json' with { type: 'json' }
 
-// Import command modules
-import { registerAuthCommands } from './commands/auth/index.js'
-import { registerContextCommands } from './commands/context/index.js'
-import { registerConfigureCommand } from './commands/configure.js'
-import { registerSetupCommand } from './commands/setup/index.js'
-import { registerStartCommands } from './commands/start/index.js'
-import { registerEndpointCommands } from './commands/endpoints.js'
-import { registerProjectsCommands } from './commands/projects/index.js'
-import { registerDeployCommands } from './commands/deploy/index.js'
-import { registerDomainsCommands } from './commands/domains/index.js'
-import { registerEnvironmentsCommands } from './commands/environments/index.js'
-import { registerProvidersCommands } from './commands/providers/index.js'
-import { registerBackupsCommands } from './commands/backups/index.js'
-import { registerRuntimeLogsCommand } from './commands/runtime-logs.js'
-import { registerNotificationsCommands } from './commands/notifications/index.js'
-import { registerDnsCommands } from './commands/dns/index.js'
-import { registerServicesCommands } from './commands/services/index.js'
-import { registerSettingsCommands } from './commands/settings/index.js'
-import { registerUsersCommands } from './commands/users/index.js'
-import { registerApiKeysCommands } from './commands/apikeys/index.js'
-import { registerTeamsCommands } from './commands/teams/index.js'
-import { registerProjectGroupsCommands } from './commands/project-groups/index.js'
-import { registerInstantiationsCommands } from './commands/instantiations/index.js'
-import { registerMonitorsCommands } from './commands/monitors/index.js'
-import { registerWebhooksCommands } from './commands/webhooks/index.js'
-import { registerContainersCommands } from './commands/containers/index.js'
-import { registerClusterCommands } from './commands/cluster/index.js'
-import { registerNodesCommands } from './commands/nodes/index.js'
-import { registerTunnelsCommands } from './commands/tunnels/index.js'
-import { registerDocsCommand } from './commands/docs.js'
-import { registerTokensCommands } from './commands/tokens/index.js'
-import { registerErrorsCommands } from './commands/errors/index.js'
-import { registerMetricsCommands } from './commands/metrics/index.js'
-import { registerServerCommands } from './commands/server/index.js'
-import { registerTracesCommands } from './commands/traces/index.js'
-import { registerFacetsCommands } from './commands/facets/index.js'
-import { registerIngressCommands } from './commands/ingress/index.js'
-import { registerOtelForwardCommands } from './commands/otel-forward/index.js'
-import { registerVaultRunCommand } from './commands/vault/run.js'
-import { registerOtelCommands } from './commands/otel/index.js'
-import { registerKvCommands } from './commands/kv/index.js'
-import { registerFlagsCommands } from './commands/flags/index.js'
-import { registerSurveysCommands } from './commands/surveys/index.js'
-import { registerDataCommands } from './commands/data/index.js'
-import { registerBlobCommands } from './commands/blob/index.js'
-import { registerDsnCommands } from './commands/dsn/index.js'
-import { registerScansCommands } from './commands/scans/index.js'
-import { registerCustomDomainsCommands } from './commands/custom-domains/index.js'
-import { registerDnsProvidersCommands } from './commands/dns-providers/index.js'
-import { registerRegistryLoginsCommands } from './commands/registry-logins/index.js'
-import { registerDeliveryProfilesCommands } from './commands/delivery-profiles/index.js'
-import { registerDeliveryCommands } from './commands/delivery/index.js'
-import { registerIpAccessCommands } from './commands/ip-access/index.js'
-import { registerPreviewGatewayCommands } from './commands/preview-gateway/index.js'
-import { registerEdgeRulesCommands } from './commands/edge-rules/index.js'
-import { registerNetworkPolicyCommands } from './commands/network-policy/index.js'
-import { registerAuditCommands } from './commands/audit/index.js'
-import { registerApprovalsCommands } from './commands/approvals/index.js'
-import { registerProxyLogsCommands } from './commands/proxy-logs/index.js'
-import { registerGlobalLogsCommands } from './commands/global-logs/index.js'
-import { registerEmailDomainsCommands } from './commands/email-domains/index.js'
-import { registerEmailInboundCommands } from './commands/email-inbound/index.js'
-import { registerEmailProvidersCommands } from './commands/email-providers/index.js'
-import { registerIncidentsCommands } from './commands/incidents/index.js'
-import { registerStatusPagesCommands } from './commands/status-pages/index.js'
-import { registerAlarmsCommands } from './commands/alarms/index.js'
-import { registerEmailsCommands } from './commands/emails/index.js'
-import { registerLoadBalancerCommands } from './commands/load-balancer/index.js'
-import { registerImportsCommands } from './commands/imports/index.js'
-import { registerTemplatesCommands } from './commands/templates/index.js'
-import { registerPlatformCommands } from './commands/platform/index.js'
-import { registerPresetsCommands } from './commands/presets/index.js'
-import { registerAnalyticsCommands } from './commands/analytics/index.js'
-import { registerFunnelsCommands } from './commands/funnels/index.js'
-import { registerNotificationPreferencesCommands } from './commands/notification-preferences/index.js'
-import { registerSecurityNotificationsCommands } from './commands/security-notifications/index.js'
-import { registerSkillsCommands } from './commands/skills/index.js'
-import { registerMcpServersCommands } from './commands/mcp-servers/index.js'
-import { registerMcpCommands } from './commands/mcp/index.js'
-import { registerSecretsCommands } from './commands/secrets/index.js'
-import { registerSandboxCommands } from './commands/sandbox/index.js'
-import { registerRunCommand } from './commands/run/index.js'
-import { registerDurableWorkflowCommands } from './commands/workflows/index.js'
-import { registerWorkflowCommands } from './commands/workflow/index.js'
-import { registerRevenueCommands } from './commands/revenue/index.js'
-import { registerSessionReplayCommands } from './commands/session-replay/index.js'
-import { registerTraefikDiscoveryCommands } from './commands/traefik-discovery/index.js'
-
-// Developer workflow commands
-import { registerInitCommand } from './commands/init/index.js'
-import { registerLinkCommand } from './commands/link/index.js'
-import { registerUpCommand } from './commands/up/index.js'
-import { registerStatusCommand } from './commands/status/index.js'
-import { registerAiCommands } from './commands/ai/index.js'
-import { registerInstancesCommands } from './commands/instances/index.js'
-import { registerEnvSyncCommands } from './commands/env-sync/index.js'
-import { registerRollbackCommand } from './commands/rollback/index.js'
-import { registerOpenCommand } from './commands/open/index.js'
-import { registerExecCommands } from './commands/exec/index.js'
-import { registerDevCommand } from './commands/dev/index.js'
-import { registerCloudCommands } from './commands/cloud/index.js'
-
-// Read version from package.json
-const require = createRequire(import.meta.url)
-const pkg = require('../package.json')
 const VERSION = pkg.version
 
 const LOGO = `
@@ -126,7 +21,8 @@ ${chalk.cyan('║')}  ${chalk.gray('Deployment Platform for Modern Apps')}   ${c
 ${chalk.cyan('╚════════════════════════════════════════╝')}
 `
 
-export function createProgram(): Command {
+/** `temps` with its global options and no commands. */
+function createRoot(): Command {
   const program = new Command()
 
   program
@@ -187,115 +83,12 @@ export function createProgram(): Command {
         setQuietMode(true)
       }
       if (actionCommand) {
+        // Loaded here, before the command starts, so that help and --version do
+        // not load the API client it needs.
+        const { announceCommandMaturity } = await import('./lib/feature-maturity.js')
         await announceCommandMaturity(actionCommand, thisCommand)
       }
     })
-
-  // Register all command modules
-  registerAuthCommands(program)
-  registerContextCommands(program)
-  registerConfigureCommand(program)
-  registerProjectsCommands(program)
-  registerDeployCommands(program)
-  registerDomainsCommands(program)
-  registerEnvironmentsCommands(program)
-  registerProvidersCommands(program)
-  registerBackupsCommands(program)
-  registerRuntimeLogsCommand(program)
-  registerNotificationsCommands(program)
-  registerDnsCommands(program)
-  registerServicesCommands(program)
-  registerSettingsCommands(program)
-  registerUsersCommands(program)
-  registerTeamsCommands(program)
-  registerProjectGroupsCommands(program)
-  registerInstantiationsCommands(program)
-  registerApiKeysCommands(program)
-  registerMonitorsCommands(program)
-  registerWebhooksCommands(program)
-  registerContainersCommands(program)
-  registerClusterCommands(program)
-  registerNodesCommands(program)
-  registerTunnelsCommands(program)
-  registerTokensCommands(program)
-  registerErrorsCommands(program)
-  registerMetricsCommands(program)
-  registerServerCommands(program)
-  registerTracesCommands(program)
-  registerFacetsCommands(program)
-  registerIngressCommands(program)
-  registerOtelForwardCommands(program)
-  registerVaultRunCommand(program)
-  registerOtelCommands(program)
-  registerKvCommands(program)
-  registerFlagsCommands(program)
-  registerSurveysCommands(program)
-  registerDataCommands(program)
-  registerBlobCommands(program)
-  registerDsnCommands(program)
-  registerScansCommands(program)
-  registerCustomDomainsCommands(program)
-  registerDnsProvidersCommands(program)
-  registerRegistryLoginsCommands(program)
-  registerDeliveryProfilesCommands(program)
-  registerDeliveryCommands(program)
-  registerIpAccessCommands(program)
-  registerPreviewGatewayCommands(program)
-  registerEdgeRulesCommands(program)
-  registerNetworkPolicyCommands(program)
-  registerAuditCommands(program)
-  registerApprovalsCommands(program)
-  registerProxyLogsCommands(program)
-  registerGlobalLogsCommands(program)
-  registerEmailDomainsCommands(program)
-  registerEmailInboundCommands(program)
-  registerEmailProvidersCommands(program)
-  registerIncidentsCommands(program)
-  registerStatusPagesCommands(program)
-  registerAlarmsCommands(program)
-  registerEmailsCommands(program)
-  registerLoadBalancerCommands(program)
-  registerImportsCommands(program)
-  registerTemplatesCommands(program)
-  registerPlatformCommands(program)
-  registerPresetsCommands(program)
-  registerAnalyticsCommands(program)
-  registerFunnelsCommands(program)
-  registerNotificationPreferencesCommands(program)
-  registerSecurityNotificationsCommands(program)
-  registerSkillsCommands(program)
-  registerMcpServersCommands(program)
-  registerMcpCommands(program)
-  registerSecretsCommands(program)
-  registerSandboxCommands(program)
-  registerRunCommand(program)
-  registerWorkflowCommands(program)
-  registerDurableWorkflowCommands(program)
-  registerRevenueCommands(program)
-  registerSessionReplayCommands(program)
-  registerTraefikDiscoveryCommands(program)
-
-  // Developer workflow commands
-  registerInitCommand(program)
-  registerLinkCommand(program)
-  registerUpCommand(program)
-  registerStatusCommand(program)
-  registerAiCommands(program)
-  registerInstancesCommands(program)
-  registerEnvSyncCommands(program)
-  registerRollbackCommand(program)
-  registerOpenCommand(program)
-  registerExecCommands(program)
-  registerDevCommand(program)
-  registerCloudCommands(program)
-  registerPluginCommands(program)
-
-  registerDocsCommand(program)
-  registerSetupCommand(program)
-  registerStartCommands(program)
-
-  // Last: these add commands to the groups registered above.
-  registerEndpointCommands(program)
 
   // Custom help
   program.addHelpText('beforeAll', LOGO)
@@ -329,6 +122,50 @@ ${colors.bold('Support:')}
   return program
 }
 
+async function loadModules(modules: readonly CommandModule[]): Promise<Command> {
+  let register: Array<(program: Command) => void>
+  try {
+    register = await Promise.all(modules.map((module) => module.load()))
+  } catch (error) {
+    // The entry file of one version looking for the files of another.
+    if (error instanceof Error && (error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') {
+      throw new CliError(
+        'Some files of the Temps CLI are missing. If it was being updated while this command started, run the command again; otherwise install it again.\n' +
+          error.message,
+      )
+    }
+    throw error
+  }
+  const program = createRoot()
+  // In the order of the catalog, whichever module loaded first.
+  for (const add of register) add(program)
+  return program
+}
+
+/** The whole CLI, with every command. */
+export function createProgram(): Promise<Command> {
+  return loadModules(COMMAND_MODULES)
+}
+
+/**
+ * The CLI with only the top-level command that `args` (without the executable
+ * and the script) name, which answers exactly as the whole CLI would. Without
+ * one, or with a name that does not exist, all there is to print is the list of
+ * commands or the nearest name, which needs none of them loaded.
+ */
+export async function loadProgram(args: string[]): Promise<Command> {
+  // Commander finds the command with this same call, so global options before
+  // the name are skipped as it does. --version prints and exits here.
+  const { operands } = createRoot().parseOptions(args)
+  const name = operands[0] === 'help' ? operands[1] : operands[0]
+  const modules = name === undefined ? [] : modulesFor(name)
+  if (modules.length > 0) return loadModules(modules)
+  if (!TOP_LEVEL_COMMANDS) return createProgram()
+  const program = createRoot()
+  addListedCommands(program, TOP_LEVEL_COMMANDS)
+  return program
+}
+
 /** Printed when the process is about to exit while the command is still running. */
 export const UNFINISHED_COMMAND_MESSAGE =
   'The command stopped before it finished: it was waiting for something that can no longer arrive ' +
@@ -343,7 +180,7 @@ export const UNFINISHED_COMMAND_MESSAGE =
  * never settle — the event loop emptied while it was still waiting, which is
  * what an unanswerable prompt does under Bun — exits 1 instead of 0.
  */
-export async function run(argv: string[] = process.argv, program: Command = createProgram()): Promise<void> {
+export async function run(argv: string[] = process.argv, program?: Command): Promise<void> {
   let finished = false
   const onBeforeExit = (): void => {
     process.removeListener('beforeExit', onBeforeExit)
@@ -354,7 +191,8 @@ export async function run(argv: string[] = process.argv, program: Command = crea
   process.on('beforeExit', onBeforeExit)
 
   try {
-    await program.parseAsync(argv)
+    const cli = program ?? (await loadProgram(argv.slice(2)))
+    await cli.parseAsync(argv)
   } catch (error) {
     handleError(error)
   } finally {

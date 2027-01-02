@@ -335,7 +335,7 @@ Use \`bunx @temps-sdk/cli@${channel} configure show\` to view current configurat
 
 export async function generateDocs(options: DocsOptions): Promise<void> {
   // Create a fresh program to extract command structure (excluding docs command)
-  const program = createProgram()
+  const program = await createProgram()
 
   // Extract command information (excluding docs command itself)
   const commands: CommandInfo[] = program.commands

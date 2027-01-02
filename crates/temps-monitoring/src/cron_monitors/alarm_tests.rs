@@ -122,73 +122,74 @@ fn mock() -> MockDatabase {
 
 /// What one sweep did.
 struct Swept {
+    /// What it sent itself: nothing, since it holds locks.
     sent: Vec<(String, Option<String>)>,
-    /// The statements the alarm service ran, with their values.
+    /// The alarms it raised or resolved, each in one statement with the
+    /// notification it owes.
     alarms: Vec<String>,
-    /// How many reads the sweep made of the monitors' database.
+    /// How many reads it made of the monitors and their runs.
     reads: usize,
     /// The alarm link and pending flag it left on the monitor.
     left: String,
 }
-/// Run one sweep, whose monitor reads come from `monitors` and whose alarm
-/// reads and writes come from `alarms`.
-async fn sweep(monitors: MockDatabase, alarms: MockDatabase) -> Swept {
+/// Run one sweep, whose reads and writes come from `database`.
+async fn sweep(database: MockDatabase) -> Swept {
     let updated = MockExecResult {
         last_insert_id: 0,
         rows_affected: 1,
     };
-    let monitors = Arc::new(monitors.append_exec_results([updated]).into_connection());
-    let alarms = Arc::new(alarms.into_connection());
+    let database = Arc::new(database.append_exec_results([updated]).into_connection());
     let sent = Arc::new(Recorded::default());
-    let service = CronMonitorService::new(monitors.clone());
-    let alarm_service = crate::AlarmService::new(alarms.clone(), sent.clone(), Arc::new(Queue));
+    let service = CronMonitorService::new(database.clone());
+    let alarm_service = crate::AlarmService::new(database.clone(), sent.clone(), Arc::new(Queue));
     service.sync_alarms(&alarm_service).await.unwrap();
     drop((service, alarm_service));
-    let statements = |db: Arc<DatabaseConnection>| -> Vec<String> {
-        Arc::try_unwrap(db)
-            .expect("the services released their handles")
-            .into_transaction_log()
-            .iter()
-            .flat_map(|transaction| transaction.statements())
-            .map(|statement| format!("{} {:?}", statement.sql, statement.values))
-            .collect()
+    let statements: Vec<String> = Arc::try_unwrap(database)
+        .expect("the services released their handles")
+        .into_transaction_log()
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .map(|statement| format!("{} {:?}", statement.sql, statement.values))
+        .collect();
+    let starting = |with: &str| {
+        let found = statements.iter().filter(|sql| sql.starts_with(with));
+        found.cloned().collect::<Vec<_>>()
     };
-    let monitors = statements(monitors);
     Swept {
         sent: sent.all(),
-        alarms: statements(alarms),
-        reads: monitors
+        alarms: starting("WITH changed AS ("),
+        reads: starting("SELECT")
             .iter()
-            .filter(|sql| sql.starts_with("SELECT"))
+            .filter(|sql| !sql.contains("FROM \"alarms\""))
             .count(),
-        left: monitors
-            .into_iter()
-            .find(|statement| statement.starts_with("UPDATE cron_monitors"))
-            .expect("the monitor was updated"),
+        left: starting("UPDATE cron_monitors").remove(0),
     }
 }
-fn page(severity: &str) -> (String, Option<String>) {
-    (
-        "Cron monitor synthetic-sweep is failing".into(),
-        Some(severity.into()),
-    )
+/// Assert that the sweep raised one alarm at `severity` and owes its page.
+fn assert_raised(swept: &Swept, severity: &str) {
+    assert!(swept.sent.is_empty(), "{:?}", swept.sent);
+    let [alarm] = swept.alarms.as_slice() else {
+        panic!("one alarm: {:?}", swept.alarms);
+    };
+    assert!(
+        alarm.starts_with("WITH changed AS (INSERT INTO \"alarms\""),
+        "{alarm}"
+    );
+    assert!(alarm.contains(&format!("\"{severity}\"")), "{alarm}");
+    assert!(alarm.contains("INSERT INTO alarm_notifications"), "{alarm}");
+    assert!(alarm.contains("String(Some(\"fired\"))"), "{alarm}");
 }
 
 #[tokio::test]
 async fn a_failing_monitor_fires_and_pages_at_its_severity() {
-    // No lost link and no run; then no cooldown.
-    let monitors =
-        mock().append_query_results([pending("failing", true, None, false), none(), none()]);
-    let alarms = mock()
+    // No lost link, no run and no cooldown.
+    let database = mock()
+        .append_query_results([pending("failing", true, None, false), none(), none()])
         .append_query_results([row("num_items", 0_i64)])
-        .append_query_results([[alarm(7, "critical", "firing")]])
-        .append_query_results([none()]);
-    let swept = sweep(monitors, alarms).await;
-    assert_eq!(swept.sent, vec![page("critical")]);
+        .append_query_results([[alarm(7, "critical", "firing")]]);
+    let swept = sweep(database).await;
+    assert_raised(&swept, "critical");
     assert_eq!(swept.reads, 3, "the batch, a lost link and the latest run");
-    let insert = &swept.alarms[1];
-    assert!(insert.starts_with("INSERT INTO \"alarms\""), "{insert}");
-    assert!(insert.contains("\"critical\""), "{insert}");
     assert!(
         swept.left.contains("Int(Some(7)), Bool(Some(false))"),
         "{}",
@@ -206,26 +207,20 @@ async fn a_failure_is_raised_at_the_severity_it_was_recorded_at() {
         ("warning", "warning"),
         ("unheard-of", "critical"),
     ] {
-        let monitors = mock().append_query_results([
-            with(
-                pending("failing", true, None, false),
-                "pending_alarm_severity",
-                recorded,
-            ),
-            none(),
-            none(),
-        ]);
-        let alarms = mock()
+        let database = mock()
+            .append_query_results([
+                with(
+                    pending("failing", true, None, false),
+                    "pending_alarm_severity",
+                    recorded,
+                ),
+                none(),
+                none(),
+            ])
             .append_query_results([row("num_items", 0_i64)])
-            .append_query_results([[alarm(7, raised, "firing")]])
-            .append_query_results([none()]);
-        let swept = sweep(monitors, alarms).await;
-        assert_eq!(swept.sent, vec![page(raised)], "recorded as {recorded}");
-        assert!(
-            swept.alarms[1].contains(&format!("\"{raised}\"")),
-            "{}",
-            swept.alarms[1]
-        );
+            .append_query_results([[alarm(7, raised, "firing")]]);
+        let swept = sweep(database).await;
+        assert_raised(&swept, raised);
         assert!(
             swept.left.contains(
                 "pending_alarm_severity=CASE WHEN $3 THEN pending_alarm_severity END WHERE"
@@ -344,7 +339,7 @@ async fn the_first_failure_since_a_recovery_decides_the_severity() {
 #[tokio::test]
 async fn an_open_alarm_is_left_as_it_was_paged() {
     let monitors = mock().append_query_results([pending("failing", true, Some(7), true)]);
-    let swept = sweep(monitors, mock()).await;
+    let swept = sweep(monitors).await;
     assert!(swept.sent.is_empty(), "{:?}", swept.sent);
     assert!(swept.alarms.is_empty(), "{:?}", swept.alarms);
     assert!(
@@ -361,7 +356,7 @@ async fn a_monitor_of_a_deleted_scope_raises_no_alarm() {
         with(pending("failing", true, None, false), "scope_live", false),
         none(),
     ]);
-    let swept = sweep(monitors, mock()).await;
+    let swept = sweep(monitors).await;
     assert!(swept.sent.is_empty() && swept.alarms.is_empty());
     assert!(
         swept.left.contains("Int(None), Bool(Some(false))"),
@@ -375,7 +370,7 @@ async fn a_monitor_of_a_deleted_scope_raises_no_alarm() {
 async fn a_failure_resolved_by_hand_is_not_raised_again() {
     // Its linked alarm is resolved, and it has no other.
     let monitors = mock().append_query_results([pending("failing", true, Some(7), false), none()]);
-    let swept = sweep(monitors, mock()).await;
+    let swept = sweep(monitors).await;
     assert!(swept.sent.is_empty() && swept.alarms.is_empty());
     assert!(
         swept.left.contains("Int(Some(7)), Bool(Some(false))"),
@@ -386,16 +381,21 @@ async fn a_failure_resolved_by_hand_is_not_raised_again() {
 /// A paused monitor's alarm is closed and unlinked in the same sweep.
 #[tokio::test]
 async fn a_paused_monitors_alarm_is_closed_and_unlinked() {
-    let monitors = mock().append_query_results([pending("failing", false, Some(7), true)]);
-    let alarms = mock()
+    let database = mock()
+        .append_query_results([pending("failing", false, Some(7), true)])
         .append_query_results([
             [alarm(7, "critical", "firing")],
             [alarm(7, "critical", "resolved")],
-        ])
-        .append_query_results([none()]);
-    let swept = sweep(monitors, alarms).await;
-    assert_eq!(swept.sent.len(), 1);
-    assert!(swept.sent[0].0.starts_with("Resolved: "));
+        ]);
+    let swept = sweep(database).await;
+    assert!(swept.sent.is_empty(), "{:?}", swept.sent);
+    let [resolution] = swept.alarms.as_slice() else {
+        panic!("one resolution: {:?}", swept.alarms);
+    };
+    assert!(
+        resolution.contains("String(Some(\"resolved\"))"),
+        "{resolution}"
+    );
     assert!(
         swept.left.contains("Int(None), Bool(Some(false))"),
         "{}",
@@ -523,8 +523,10 @@ impl Real {
             .await
             .unwrap();
     }
+    /// Sweep, and deliver what it owes as the worker does.
     async fn sync(&self) {
         self.service.sync_alarms(&self.alarms).await.unwrap();
+        self.alarms.deliver_due().await.unwrap();
     }
     async fn monitor(&self, slug: &str) -> CronMonitor {
         self.service
@@ -570,11 +572,11 @@ fn epoch() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// A severity an SDK check-in changes, whether the check-in fails or only
-/// starts a run, applies from the next failure: the open alarm keeps the one
-/// it was paged at, and nothing is sent for it.
+/// A higher severity an SDK check-in brings, whether the check-in fails or
+/// only starts a run, raises the open alarm, which pages once more. A lower
+/// one applies from the next failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_sdk_severity_change_applies_from_the_next_failure() {
+async fn a_severity_an_sdk_raises_pages_the_open_alarm_again() {
     let Some(real) = Real::new("Synthetic SDK severity").await else {
         return;
     };
@@ -590,23 +592,29 @@ async fn an_sdk_severity_change_applies_from_the_next_failure() {
     ] {
         real.check_in(slug, id, status, Some(severity)).await;
         real.sync().await;
-        assert_eq!(real.alarms().await, vec![paged.clone()], "{severity}");
-        assert_eq!(real.sent.counts(), (1, 0), "{severity}");
+        let alarms = real.alarms().await;
+        assert_eq!(alarms.len(), 1, "{severity}");
+        assert_eq!(
+            (alarms[0].id, alarms[0].severity.as_str()),
+            (paged.id, "critical")
+        );
+        assert_eq!(real.sent.counts(), (2, 0), "{severity}");
     }
 
-    real.check_in(slug, 'e', "ok", Some("critical")).await;
+    real.check_in(slug, 'e', "ok", Some("info")).await;
     real.sync().await;
-    real.check_in(slug, 'f', "error", Some("critical")).await;
+    real.check_in(slug, 'f', "error", Some("info")).await;
     real.sync().await;
     let sent: Vec<_> = real.sent.all().into_iter().map(|sent| sent.1).collect();
-    let severities = ["warning", "warning", "critical"].map(|severity| Some(severity.into()));
-    assert_eq!(sent, severities, "page, its all-clear, next page");
+    let severities =
+        ["warning", "critical", "critical", "info"].map(|severity| Some(severity.into()));
+    assert_eq!(sent, severities, "page, raised, all-clear, next page");
 }
-/// Changing only the severity of a failing monitor from the console or the
-/// API sends nothing, keeps the monitor failing and leaves its open alarm as
-/// it is. Changing its schedule still resets it.
+/// Raising only the severity of a failing monitor from the console or the API
+/// keeps the monitor failing and pages its open alarm again. Lowering it
+/// leaves the alarm as it is. Changing its schedule still resets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_managed_severity_change_leaves_the_open_alarm_alone() {
+async fn a_severity_raised_by_an_edit_pages_the_open_alarm_again() {
     let Some(real) = Real::new("Synthetic managed severity").await else {
         return;
     };
@@ -615,15 +623,22 @@ async fn a_managed_severity_change_leaves_the_open_alarm_alone() {
     real.sync().await;
     let paged = real.alarms().await;
     assert_eq!(paged.len(), 1);
-    for severity in ["critical", "info"] {
+    for (severity, alarm, pages) in [
+        ("info", "warning", 1),
+        ("critical", "critical", 2),
+        ("warning", "critical", 2),
+    ] {
         let updated = real
             .edit(slug, serde_json::json!({"config": {"severity": severity}}))
             .await;
         assert_eq!(updated.status, "failing", "it keeps its health");
         assert_eq!(updated.consecutive_failures, 1);
         real.sync().await;
-        assert_eq!(real.alarms().await, paged, "{severity}");
-        assert_eq!(real.sent.counts(), (1, 0), "{severity}");
+        let alarms = real.alarms().await;
+        assert_eq!(alarms.len(), 1, "{severity}");
+        assert_eq!(alarms[0].id, paged[0].id);
+        assert_eq!(alarms[0].severity, alarm, "{severity}");
+        assert_eq!(real.sent.counts(), (pages, 0), "{severity}");
     }
 
     let schedule = serde_json::json!({"type": "interval", "value": 10, "unit": "minute"});
@@ -631,6 +646,36 @@ async fn a_managed_severity_change_leaves_the_open_alarm_alone() {
         .edit(slug, serde_json::json!({"config": {"schedule": schedule}}))
         .await;
     assert_eq!(rescheduled.status, "unknown");
+}
+/// An error about one monitor leaves that one for the next sweep, and the
+/// others are still raised and linked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_monitors_error_does_not_undo_the_others() {
+    let Some(real) = Real::new("Synthetic isolated error").await else {
+        return;
+    };
+    for (slug, id) in [("synthetic-broken", 'a'), ("synthetic-fine", 'b')] {
+        real.check_in(slug, id, "error", None).await;
+    }
+    let broken = real.monitor("synthetic-broken").await.id;
+    let forbid = format!(
+        "ALTER TABLE alarms ADD CONSTRAINT synthetic_refusal \
+         CHECK (metadata->>'cron_monitor_id' <> '{broken}')"
+    );
+    real.db.execute_unprepared(&forbid).await.unwrap();
+    let error = real.service.sync_alarms(&real.alarms).await.unwrap_err();
+    assert!(error.to_string().contains(&broken.to_string()), "{error}");
+    let fine = real.monitor("synthetic-fine").await;
+    assert_eq!(
+        fine.alarm_id,
+        Some(real.alarm_of("synthetic-fine").await.id)
+    );
+    assert_eq!(real.monitor("synthetic-broken").await.alarm_id, None);
+
+    let allow = "ALTER TABLE alarms DROP CONSTRAINT synthetic_refusal";
+    real.db.execute_unprepared(allow).await.unwrap();
+    real.sync().await;
+    assert_eq!(real.sent.counts(), (2, 0), "each paged once");
 }
 /// A severity changed between a failure and the sweep that raises its alarm,
 /// by an SDK check-in or an edit, applies from the next failure: the alarm

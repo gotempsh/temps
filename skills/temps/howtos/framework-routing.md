@@ -1,5 +1,8 @@
 # Framework routing
 
+Defaults, limits and console screens:
+<https://temps.sh/docs/supported-platforms.md>.
+
 Temps error ingestion is Sentry-compatible and server telemetry uses standard
 OpenTelemetry. Prefer official SDK documentation and installed first-party
 skills for the detected platform; substitute the Temps DSN or OTLP destination

@@ -130,6 +130,37 @@ pub fn build_storage_key_v2(
 /// with the suffix `c-<manifest id>`.
 pub const MERGED_KEY_TAG: &str = "c";
 
+/// The id a chunk keeps for as long as its object exists, read from its
+/// storage key: the content hash the writer names an object by, or
+/// `c-<manifest id>` for a merged chunk. A row's own id does not last: a
+/// chunk adopted again after a restore gets a new one. A key that carries
+/// neither (legacy chunks) is its own id.
+pub fn chunk_id(key: &str) -> &str {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let ext = format!(".{}", crate::chunk::V2_EXTENSION);
+    let stem = name.strip_suffix(ext.as_str()).unwrap_or(name);
+    let hex =
+        |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some((head, last)) = stem.rsplit_once('-') else {
+        return key;
+    };
+    if hex(last, 64) {
+        return last;
+    }
+    if hex(last, 32) && is_merged_chunk_key(key) {
+        // The tag and the dash before the id.
+        return &stem[head.len() - MERGED_KEY_TAG.len()..];
+    }
+    key
+}
+
+/// Whether `id` ([`chunk_id`]) is a merged chunk's.
+pub fn is_merged_chunk_id(id: &str) -> bool {
+    id.strip_prefix(MERGED_KEY_TAG)
+        .is_some_and(|rest| rest.starts_with('-'))
+        || is_merged_chunk_key(id)
+}
+
 /// Whether `key` names a compaction's merged chunk (`…-<first ts>-c-<id>.zst`,
 /// or a bare `…-<first ts>-c.zst`) rather than a chunk the writer stored,
 /// whose suffix is a content hash with no dash in it.

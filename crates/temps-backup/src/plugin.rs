@@ -1272,10 +1272,7 @@ mod tests {
                 .append_query_results([
                     Vec::<temps_entities::external_service_backups::Model>::new(),
                 ])
-                .append_query_results([[std::collections::BTreeMap::from([(
-                    "id",
-                    sea_orm::Value::Int(Some(1)),
-                )])]]);
+                .append_query_results([vec![alarm.clone()]]);
         }
         let db = Arc::new(db.into_connection());
         let notifications = Arc::new(HangingNotifications::default());
@@ -1284,7 +1281,8 @@ mod tests {
             notifications.clone(),
             Arc::new(NoQueue),
         ));
-        let every = std::time::Duration::from_secs(300);
+        // Five passes end well before a send is given up.
+        let every = std::time::Duration::from_secs(30);
         let task = super::spawn_backup_alarm_recovery(db, alarms, every);
 
         tokio::time::sleep(every * 5).await;

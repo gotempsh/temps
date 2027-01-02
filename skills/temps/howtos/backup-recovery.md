@@ -1,5 +1,8 @@
 # Backup and recovery
 
+Defaults, limits and console screens: <https://temps.sh/docs/backups.md>,
+<https://temps.sh/docs/restore-and-recovery.md>.
+
 Read [the backups reference](../references/commands/backups.md) and, for a
 specific managed service, [the services reference](../references/commands/services.md).
 

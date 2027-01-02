@@ -115,6 +115,9 @@ export function ProjectEnvironmentProvider({
       setSearchParams((current) => {
         const next = new URLSearchParams(current)
         next.set(ENVIRONMENT_PARAM, value)
+        // Another environment's list starts at its first page. Dropped in this
+        // same navigation, so Back returns to the page that was left.
+        next.delete('page')
         return next
       })
     },

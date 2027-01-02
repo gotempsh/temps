@@ -17,8 +17,9 @@ import { cn } from '@/lib/utils'
 import { ButtonProps } from '@/components/ui/button'
 import { writeToClipboard } from '@/lib/clipboard'
 
-interface CopyButtonProps extends ButtonProps {
-  value: string
+interface CopyButtonProps extends Omit<ButtonProps, 'value'> {
+  /** The text, or a function that builds it when the button is pressed. */
+  value: string | (() => string)
   icon?: LucideIcon
   children?: React.ReactNode
   minimal?: boolean
@@ -60,7 +61,7 @@ export function CopyButton({
 
   const handleCopy = async () => {
     try {
-      await writeToClipboard(value)
+      await writeToClipboard(typeof value === 'function' ? value() : value)
       setState('copied')
       if (copiedToast) {
         toast.success(copiedToast.title, {

@@ -20,7 +20,7 @@ afterEach(async () => {
 async function cliChannel(): Promise<string> {
   const { createProgram } = await import('../cli.js')
   const { npmChannel } = await import('./docs.js')
-  return npmChannel(createProgram().version() ?? '')
+  return npmChannel((await createProgram()).version() ?? '')
 }
 
 describe('generateDocs', () => {
@@ -59,7 +59,7 @@ describe('generateDocs', () => {
     )
     const { createProgram } = await import('../cli.js')
     const { commandArguments } = await import('./docs.js')
-    const program = createProgram()
+    const program = await createProgram()
     const errors = program.commands.find((command) => command.name() === 'errors')
     const release = errors?.commands.find((command) => command.name() === 'release')
     expect(release && commandArguments(release)).toBe('<release>')
@@ -69,7 +69,7 @@ describe('generateDocs', () => {
 
   test('hides unimplemented commands from help but keeps them runnable', async () => {
     const { createProgram } = await import('../cli.js')
-    const program = createProgram()
+    const program = await createProgram()
     const help = program.helpInformation()
     for (const available of ['kv', 'blob']) {
       expect(help).toMatch(new RegExp(`^\\s+${available}\\b`, 'm'))

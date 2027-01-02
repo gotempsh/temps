@@ -99,8 +99,8 @@ describe('errors commands take a group short ID', () => {
 })
 
 describe('errors help', () => {
-  test('every flag a command description names is one of its own options', () => {
-    const errors = createProgram().commands.find((c) => c.name() === 'errors') as Command
+  test('every flag a command description names is one of its own options', async () => {
+    const errors = (await createProgram()).commands.find((c) => c.name() === 'errors') as Command
     const walk = (command: Command): Command[] => command.commands.flatMap((c) => [c, ...walk(c)])
     const wrong: string[] = []
     for (const leaf of walk(errors).filter((c) => c.commands.length === 0)) {

@@ -5,6 +5,7 @@
 //! phases it runs in order, each reading one source of routes into the
 //! shared [`RouteLoadState`].
 
+use super::route_rows::RouteRows;
 use super::*;
 use sea_orm::{ColumnTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
 use temps_config::deployment_config::EnvironmentDeploymentConfigExt;
@@ -61,6 +62,8 @@ struct RouteLoadState {
     projects_cache: HashMap<i32, Arc<projects::Model>>,
     environments_cache: HashMap<i32, Arc<environments::Model>>,
     deployments_cache: HashMap<i32, Arc<deployments::Model>>,
+    /// The rows the phases look up by id, read a set at a time.
+    rows: RouteRows,
     /// node_id -> private address, for multi-node routing.
     nodes_cache: HashMap<i32, String>,
     /// ADR 065 D6: who each `tailnet_users` address admits, read once.
@@ -289,6 +292,7 @@ impl CachedPeerTable {
             projects_cache,
             environments_cache,
             deployments_cache,
+            rows: self.route_rows(),
             nodes_cache,
             principals,
             tunnel_environment_hosts: HashMap::new(),
@@ -328,6 +332,18 @@ impl CachedPeerTable {
         self.load_discovered_routes(&mut state).await?;
         self.load_status_page_host_routes(&mut state).await?;
         self.load_preview_cert_hosts(&mut state).await;
+
+        let per_row_reads = state.rows.per_row_reads();
+        if per_row_reads > 0 {
+            debug!(
+                per_row_reads,
+                "Route rows no set read covered were read one at a time"
+            );
+        }
+        #[cfg(test)]
+        self.route_rows_probe
+            .per_row_reads
+            .store(per_row_reads, std::sync::atomic::Ordering::Release);
 
         let AssembledRoutes {
             snapshot: new_snapshot,
@@ -489,6 +505,19 @@ impl CachedPeerTable {
         }
     }
 
+    /// The row store of one rebuild.
+    fn route_rows(&self) -> RouteRows {
+        #[cfg(test)]
+        if self
+            .route_rows_probe
+            .per_row_only
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return RouteRows::per_row_only();
+        }
+        RouteRows::default()
+    }
+
     /// Phase 1: `environment_domains` rows (e.g. `preview-123.temps.dev`).
     async fn load_environment_domain_routes(
         &self,
@@ -504,6 +533,7 @@ impl CachedPeerTable {
             projects_cache,
             environments_cache,
             deployments_cache,
+            rows,
             nodes_cache,
             principals,
             tunnel_environment_hosts,
@@ -554,6 +584,26 @@ impl CachedPeerTable {
             }
         }
 
+        // What the loop below looks up by id, a table at a time.
+        rows.read_environments(
+            self.db.as_ref(),
+            env_domains.iter().map(|row| row.environment_id),
+        )
+        .await?;
+        let serving: Vec<(i32, i32)> = env_domains
+            .iter()
+            .filter_map(|row| {
+                let environment = environments_cache
+                    .get(&row.environment_id)
+                    .or_else(|| rows.known_environment(row.environment_id))?;
+                let deployment_id = environment
+                    .current_deployment_id
+                    .filter(|_| !environment.sleeping)?;
+                Some((deployment_id, environment.project_id))
+            })
+            .collect();
+        rows.read_serving(self.db.as_ref(), serving).await?;
+
         for env_domain in env_domains {
             if env_domain.audience == temps_entities::audience::SIGNED_IN {
                 gated_meta.insert(
@@ -588,12 +638,11 @@ impl CachedPeerTable {
             }
             // Fetch environment if not cached (skip soft-deleted)
             if !environments_cache.contains_key(&env_domain.environment_id) {
-                if let Ok(Some(env)) = environments::Entity::find_by_id(env_domain.environment_id)
-                    .filter(environments::Column::DeletedAt.is_null())
-                    .one(self.db.as_ref())
+                if let Some(env) = rows
+                    .environment(self.db.as_ref(), env_domain.environment_id)
                     .await
                 {
-                    environments_cache.insert(env.id, Arc::new(env));
+                    environments_cache.insert(env.id, env);
                 }
             }
 
@@ -622,26 +671,21 @@ impl CachedPeerTable {
 
                     // Fetch deployment if not cached
                     if !deployments_cache.contains_key(&deployment_id) {
-                        if let Ok(Some(dep)) = deployments::Entity::find_by_id(deployment_id)
-                            .one(self.db.as_ref())
-                            .await
-                        {
-                            deployments_cache.insert(dep.id, Arc::new(dep));
+                        if let Some(dep) = rows.deployment(self.db.as_ref(), deployment_id).await {
+                            deployments_cache.insert(dep.id, dep);
                         }
                     }
 
                     if let Some(deployment) = deployments_cache.get(&deployment_id) {
                         // Load all active containers for this deployment
-                        let containers = self.load_deployment_containers(deployment).await?;
+                        let containers = rows.containers(self.db.as_ref(), deployment).await?;
 
                         // Fetch project if not cached
                         if !projects_cache.contains_key(&environment.project_id) {
-                            if let Ok(Some(proj)) =
-                                projects::Entity::find_by_id(environment.project_id)
-                                    .one(self.db.as_ref())
-                                    .await
+                            if let Some(proj) =
+                                rows.project(self.db.as_ref(), environment.project_id).await
                             {
-                                projects_cache.insert(proj.id, Arc::new(proj));
+                                projects_cache.insert(proj.id, proj);
                             }
                         }
 
@@ -1008,6 +1052,7 @@ impl CachedPeerTable {
             projects_cache,
             environments_cache,
             deployments_cache,
+            rows,
             nodes_cache,
             principals,
             generated_hosts,
@@ -1040,6 +1085,27 @@ impl CachedPeerTable {
             .await?
             .into_keys(),
         );
+
+        // What the loop below looks up by id, a table at a time. A custom
+        // domain names its project itself.
+        rows.read_environments(
+            self.db.as_ref(),
+            custom_domains.iter().map(|row| row.environment_id),
+        )
+        .await?;
+        let serving: Vec<(i32, i32)> = custom_domains
+            .iter()
+            .filter_map(|row| {
+                let environment = environments_cache
+                    .get(&row.environment_id)
+                    .or_else(|| rows.known_environment(row.environment_id))?;
+                let deployment_id = environment
+                    .current_deployment_id
+                    .filter(|_| !environment.sleeping)?;
+                Some((deployment_id, row.project_id))
+            })
+            .collect();
+        rows.read_serving(self.db.as_ref(), serving).await?;
 
         for custom_domain in custom_domains {
             let host = custom_domain
@@ -1090,13 +1156,11 @@ impl CachedPeerTable {
             }
             // Fetch environment if not cached (skip soft-deleted)
             if !environments_cache.contains_key(&custom_domain.environment_id) {
-                if let Ok(Some(env)) =
-                    environments::Entity::find_by_id(custom_domain.environment_id)
-                        .filter(environments::Column::DeletedAt.is_null())
-                        .one(self.db.as_ref())
-                        .await
+                if let Some(env) = rows
+                    .environment(self.db.as_ref(), custom_domain.environment_id)
+                    .await
                 {
-                    environments_cache.insert(env.id, Arc::new(env));
+                    environments_cache.insert(env.id, env);
                 }
             }
 
@@ -1128,26 +1192,22 @@ impl CachedPeerTable {
 
                     // Fetch deployment if not cached
                     if !deployments_cache.contains_key(&deployment_id) {
-                        if let Ok(Some(dep)) = deployments::Entity::find_by_id(deployment_id)
-                            .one(self.db.as_ref())
-                            .await
-                        {
-                            deployments_cache.insert(dep.id, Arc::new(dep));
+                        if let Some(dep) = rows.deployment(self.db.as_ref(), deployment_id).await {
+                            deployments_cache.insert(dep.id, dep);
                         }
                     }
 
                     if let Some(deployment) = deployments_cache.get(&deployment_id) {
                         // Load all active containers for this deployment
-                        let containers = self.load_deployment_containers(deployment).await?;
+                        let containers = rows.containers(self.db.as_ref(), deployment).await?;
 
                         // Fetch project if not cached
                         if !projects_cache.contains_key(&custom_domain.project_id) {
-                            if let Ok(Some(proj)) =
-                                projects::Entity::find_by_id(custom_domain.project_id)
-                                    .one(self.db.as_ref())
-                                    .await
+                            if let Some(proj) = rows
+                                .project(self.db.as_ref(), custom_domain.project_id)
+                                .await
                             {
-                                projects_cache.insert(proj.id, Arc::new(proj));
+                                projects_cache.insert(proj.id, proj);
                             }
                         }
 
@@ -1309,6 +1369,7 @@ impl CachedPeerTable {
             projects_cache,
             environments_cache,
             deployments_cache,
+            rows,
             nodes_cache,
             tunnel_environment_hosts,
             taken_aliases,
@@ -1335,6 +1396,25 @@ impl CachedPeerTable {
             "Section 4: Loading {} environments with main_url",
             all_envs.len()
         );
+
+        // What the loop below looks up by id, a table at a time. A sleeping
+        // environment needs only its project, for its Compose service hosts.
+        rows.read_projects(
+            self.db.as_ref(),
+            all_envs
+                .iter()
+                .filter(|env| env.sleeping && env.current_deployment_id.is_some())
+                .map(|env| env.project_id),
+        )
+        .await?;
+        rows.read_serving(
+            self.db.as_ref(),
+            all_envs
+                .iter()
+                .filter(|env| !env.sleeping)
+                .filter_map(|env| Some((env.current_deployment_id?, env.project_id))),
+        )
+        .await?;
 
         for env in all_envs {
             if let Some(deployment_id) = env.current_deployment_id {
@@ -1368,11 +1448,8 @@ impl CachedPeerTable {
                     // `<service>-<port>--<env>` for extra ports) must wake the
                     // environment too, not only its main hostname.
                     if !projects_cache.contains_key(&env.project_id) {
-                        if let Ok(Some(proj)) = projects::Entity::find_by_id(env.project_id)
-                            .one(self.db.as_ref())
-                            .await
-                        {
-                            projects_cache.insert(proj.id, Arc::new(proj));
+                        if let Some(proj) = rows.project(self.db.as_ref(), env.project_id).await {
+                            projects_cache.insert(proj.id, proj);
                         }
                     }
                     if let Some(project) = projects_cache.get(&env.project_id) {
@@ -1419,26 +1496,20 @@ impl CachedPeerTable {
                 // current_deployment_id (fires PG NOTIFY) BEFORE setting state="completed",
                 // so the route table reload would skip the deployment and never confirm.
                 if !deployments_cache.contains_key(&deployment_id) {
-                    if let Ok(Some(dep)) = deployments::Entity::find_by_id(deployment_id)
-                        .one(self.db.as_ref())
-                        .await
-                    {
-                        deployments_cache.insert(dep.id, Arc::new(dep));
+                    if let Some(dep) = rows.deployment(self.db.as_ref(), deployment_id).await {
+                        deployments_cache.insert(dep.id, dep);
                     }
                 }
 
                 if let Some(deployment) = deployments_cache.get(&deployment_id) {
                     // Load all active containers for this deployment
                     use temps_entities::deployment_containers;
-                    let containers = self.load_deployment_containers(deployment).await?;
+                    let containers = rows.containers(self.db.as_ref(), deployment).await?;
 
                     // Fetch project if not cached
                     if !projects_cache.contains_key(&env.project_id) {
-                        if let Ok(Some(proj)) = projects::Entity::find_by_id(env.project_id)
-                            .one(self.db.as_ref())
-                            .await
-                        {
-                            projects_cache.insert(proj.id, Arc::new(proj));
+                        if let Some(proj) = rows.project(self.db.as_ref(), env.project_id).await {
+                            projects_cache.insert(proj.id, proj);
                         }
                     }
 
@@ -1736,7 +1807,7 @@ impl CachedPeerTable {
                             // Group containers by service_name
                             let mut services: HashMap<String, Vec<&deployment_containers::Model>> =
                                 HashMap::new();
-                            for c in &containers {
+                            for c in containers.iter() {
                                 if let Some(ref svc) = c.service_name {
                                     services.entry(svc.clone()).or_default().push(c);
                                 }
@@ -1881,6 +1952,7 @@ impl CachedPeerTable {
             projects_cache,
             environments_cache,
             deployments_cache,
+            rows,
             nodes_cache,
             ..
         } = state;
@@ -1896,6 +1968,16 @@ impl CachedPeerTable {
             .all(self.db.as_ref())
             .await?;
 
+        // What the loop below looks up by id, a table at a time.
+        rows.read_serving(
+            self.db.as_ref(),
+            all_active_envs
+                .iter()
+                .filter(|env| !env.sleeping)
+                .filter_map(|env| Some((env.current_deployment_id?, env.project_id))),
+        )
+        .await?;
+
         for env in all_active_envs {
             // Skip sleeping on-demand environments — they are already recorded
             if env.sleeping {
@@ -1910,21 +1992,15 @@ impl CachedPeerTable {
             if let Some(deployment_id) = env.current_deployment_id {
                 // Fetch deployment if not cached (accept any state — same rationale as section 4)
                 if !deployments_cache.contains_key(&deployment_id) {
-                    if let Ok(Some(dep)) = deployments::Entity::find_by_id(deployment_id)
-                        .one(self.db.as_ref())
-                        .await
-                    {
-                        deployments_cache.insert(dep.id, Arc::new(dep));
+                    if let Some(dep) = rows.deployment(self.db.as_ref(), deployment_id).await {
+                        deployments_cache.insert(dep.id, dep);
                     }
                 }
 
                 // Fetch project if not cached
                 if !projects_cache.contains_key(&env.project_id) {
-                    if let Ok(Some(proj)) = projects::Entity::find_by_id(env.project_id)
-                        .one(self.db.as_ref())
-                        .await
-                    {
-                        projects_cache.insert(proj.id, Arc::new(proj));
+                    if let Some(proj) = rows.project(self.db.as_ref(), env.project_id).await {
+                        projects_cache.insert(proj.id, proj);
                     }
                 }
 
@@ -1935,7 +2011,7 @@ impl CachedPeerTable {
                     environments_cache.get(&env.id),
                 ) {
                     // Load all active containers for this deployment
-                    let containers = self.load_deployment_containers(deployment).await?;
+                    let containers = rows.containers(self.db.as_ref(), deployment).await?;
 
                     // Determine backend type: static directory or upstream containers
                     let portless = !containers.is_empty()

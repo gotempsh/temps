@@ -341,6 +341,23 @@ fn route_for(
     }
 }
 
+/// A proxy serving an app at `app.example.test` from `address`. Any other host
+/// has no route and is answered by the console, also at `address`.
+pub(in crate::proxy) fn load_balancer_for_upstream(address: &str) -> LoadBalancer {
+    let fixture = fixture_with(ProxyConfig {
+        console_address: address.to_string(),
+        ..ProxyConfig::default()
+    });
+    let mut route = route_for(ENVIRONMENT, |_, _| {});
+    if let BackendType::Upstream { backends, .. } = &mut route.backend {
+        for backend in backends {
+            backend.address = address.to_string();
+        }
+    }
+    fixture.routes.insert_route_for_test(HOST, route);
+    fixture.lb
+}
+
 impl Fixture {
     /// `HOST` is served by the test project, as `configure` sets it up.
     fn route_host(&self, configure: impl FnOnce(&mut projects::Model, &mut environments::Model)) {

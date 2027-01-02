@@ -33,7 +33,12 @@ import {
   X,
 } from 'lucide-react'
 import { memo, useEffect, useMemo, useState } from 'react'
-import { LiveLogLevel, LiveLogLine, useLogStream } from '@/hooks/useLogStream'
+import {
+  LiveLogLevel,
+  LiveLogLine,
+  useLogStream,
+  type UseLogStreamOptions,
+} from '@/hooks/useLogStream'
 
 const ansiConverter = new AnsiToHtml({
   fg: 'var(--foreground)',
@@ -179,11 +184,13 @@ interface ContainerLogsViewerProps {
   // than derived from the WS payload) because Docker stdout has no service
   // metadata — the parent already knows what container this is.
   serviceName?: string | null
+  checkAccess?: UseLogStreamOptions['checkAccess']
 }
 
 export function ContainerLogsViewer({
   fetchUrl,
   serviceName,
+  checkAccess,
 }: ContainerLogsViewerProps) {
   const wsUrl = (() => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -215,7 +222,7 @@ export function ContainerLogsViewer({
     handleScroll,
     handleNextMatch,
     handlePrevMatch,
-  } = useLogStream({ wsUrl })
+  } = useLogStream({ wsUrl, checkAccess })
 
   const [columns, setColumns] = useState<ColumnVisibility>(loadColumns)
   useEffect(() => {
@@ -265,7 +272,9 @@ export function ContainerLogsViewer({
                   ? 'text-muted-foreground'
                   : connectionStatus === 'connecting'
                     ? 'text-muted-foreground'
-                    : 'text-red-700 dark:text-red-400'
+                    : connectionStatus === 'reconnecting'
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-red-700 dark:text-red-400'
             )}
           >
             <span
@@ -279,13 +288,16 @@ export function ContainerLogsViewer({
                     ? 'bg-muted-foreground'
                     : connectionStatus === 'connecting'
                       ? 'bg-muted-foreground'
-                      : 'bg-red-500'
+                      : connectionStatus === 'reconnecting'
+                        ? 'bg-amber-500'
+                        : 'bg-red-500'
               )}
             />
             <span>
               {connectionStatus === 'connected' && (paused ? 'Paused' : 'Live')}
               {connectionStatus === 'complete' && 'Complete'}
               {connectionStatus === 'connecting' && 'Connecting…'}
+              {connectionStatus === 'reconnecting' && 'Reconnecting…'}
               {connectionStatus === 'error' && 'Disconnected'}
             </span>
           </div>
@@ -529,7 +541,9 @@ export function ContainerLogsViewer({
 
               {logs.length === 0 && connectionStatus !== 'connecting' && (
                 <div className="p-4 text-xs text-muted-foreground font-mono">
-                  No logs available
+                  {connectionStatus === 'reconnecting'
+                    ? 'Connection lost. Reconnecting…'
+                    : 'No logs available'}
                 </div>
               )}
 
