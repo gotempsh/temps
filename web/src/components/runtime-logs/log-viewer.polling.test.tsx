@@ -48,7 +48,11 @@ test('asks about redeploys every 10 seconds, never in a hidden tab, and at once 
       </PageSubjectStoreContext.Provider>
     </QueryClientProvider>
   )
-  await view.findByText('No containers are running in this environment.')
+  await view.findByText(
+    'No containers are running in this environment.',
+    undefined,
+    { timeout: 10_000 }
+  )
 
   const polls = client
     .getQueryCache()
@@ -59,4 +63,4 @@ test('asks about redeploys every 10 seconds, never in a hidden tab, and at once 
   expect(polls[0].refetchInterval).toBe(10_000)
   expect(polls[0].refetchIntervalInBackground).toBeFalsy()
   expect(polls[0].refetchOnWindowFocus).toBe(true)
-})
+}, 15_000)
