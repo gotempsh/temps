@@ -151,13 +151,16 @@ describe.each([
 
   run('sends nothing of an archive over the limit, and says what the limit is', async () => {
     const archive = join(dir, 'over.zip')
-    writeFileSync(archive, '')
-    truncateSync(archive, 500 * MIB + 1)
-    const drop = await dropWith(cli(), archive)
-    const { code, output } = await drop.finished()
-    expect(code).toBe(1)
-    expect(output).toContain('The archive is 500.01 MiB and Temps accepts at most 500 MiB. Nothing was uploaded')
-    expect(drop.sent).toEqual([])
+    // The second is 20 MiB when its size is cut to 32 bits.
+    for (const [bytes, shown] of [[500 * MIB + 1, '500.01'], [4116 * MIB, '4116.00']] as const) {
+      writeFileSync(archive, '')
+      truncateSync(archive, bytes)
+      const drop = await dropWith(cli(), archive)
+      const { code, output } = await drop.finished()
+      expect(output).toContain(`The archive is ${shown} MiB and Temps accepts at most 500 MiB. Nothing was uploaded`)
+      expect(code).toBe(1)
+      expect(drop.sent).toEqual([])
+    }
   }, 30_000)
 
   run('removes its temporary archive when it is interrupted', async () => {
@@ -169,9 +172,9 @@ describe.each([
         await drop.child.exited
       },
     })
-    const { signal, code } = await drop.finished()
+    const { signal } = await drop.finished()
     expect(archives).toHaveLength(1)
-    expect(signal ?? code).not.toBe(0)
+    expect(signal).toBe('SIGINT')
     expect(drop.sent).toHaveLength(1)
     expect(left()).toEqual([])
   }, 30_000)
@@ -192,6 +195,20 @@ test.skipIf(!node)('a .zip that changes before it is sent fails clearly and leav
   expect(drop.sent.some((entry) => entry.request.includes('/deploy/source/'))).toBe(false)
   expect(drop.sent.at(-1)!.request).toBe('DELETE /projects/9')
 }, 30_000)
+
+test.skipIf(!node || process.platform === 'win32' || process.getuid?.() === 0)(
+  'says why a .zip cannot be read, and sends nothing',
+  async () => {
+    const archive = join(dir, 'unreadable.zip')
+    writeFileSync(archive, 'x', { mode: 0o000 })
+    const drop = await dropWith(published, archive)
+    const { code, output } = await drop.finished()
+    expect(output).toContain('permission denied')
+    expect(code).toBe(1)
+    expect(drop.sent).toEqual([])
+  },
+  30_000
+)
 
 test.skipIf(!node || process.platform === 'win32')('does not hold the archive in memory', async () => {
   const archive = join(dir, 'large.zip')

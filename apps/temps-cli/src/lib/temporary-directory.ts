@@ -18,20 +18,24 @@ export async function makeTemporaryDirectory(
   const path = await mkdtemp(join(tmpdir(), prefix))
   const remove = (): void => {
     process.removeListener('exit', remove)
-    for (const signal of SIGNALS) process.removeListener(signal, onSignal)
+    for (const [signal, listener] of onSignals) process.removeListener(signal, listener)
     try {
       rmSync(path, { recursive: true, force: true })
     } catch {
       // A leftover in the temporary directory must not fail what was done with it.
     }
   }
-  const onSignal = (signal: NodeJS.Signals): void => {
-    remove()
-    // No longer handled here, so the signal now ends the process as it would
-    // have, unless someone else handles it.
-    process.kill(process.pid, signal)
-  }
+  // One listener each: a spinner reports Ctrl+C without saying which signal it is.
+  const onSignals = SIGNALS.map((signal) => {
+    const listener = (): void => {
+      remove()
+      // No longer handled here, so the signal now ends the process as it would
+      // have, unless someone else handles it.
+      process.kill(process.pid, signal)
+    }
+    return [signal, listener] as const
+  })
   process.once('exit', remove)
-  for (const signal of SIGNALS) process.once(signal, onSignal)
+  for (const [signal, listener] of onSignals) process.once(signal, listener)
   return { path, remove }
 }

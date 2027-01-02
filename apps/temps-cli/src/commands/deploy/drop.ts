@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { lstat, readFile, readdir, stat } from 'node:fs/promises'
+import { lstat, open, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import {
   createProject,
@@ -156,10 +156,14 @@ export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
 }
 
 /** An archive on disk, read while it is sent: it is never held in memory. */
-async function openArchive(path: string): Promise<Blob> {
+async function openArchive(path: string): Promise<{ archive: Blob; size: number }> {
+  // Say now why it cannot be read. And ask the file for its size: that of the
+  // Blob is modulo 4 GiB on Node.
+  const handle = await open(path)
+  const { size } = await handle.stat().finally(() => handle.close())
   const archive = await openFile(path)
   if (!archive) throw new Error(`Could not read the archive ${path}: it is no longer there`)
-  return archive
+  return { archive, size }
 }
 
 function archiveForm(archive: Blob, filename = 'source.zip'): FormData | Blob {
@@ -172,7 +176,7 @@ function archiveForm(archive: Blob, filename = 'source.zip'): FormData | Blob {
  */
 export async function zipDirectory(
   directory: string
-): Promise<{ archive: Blob; inspection: Blob; skipped: string[]; cleanup: () => void }> {
+): Promise<{ archive: Blob; size: number; inspection: Blob; skipped: string[]; cleanup: () => void }> {
   const { files, skipped } = await collectDropFiles(directory)
   if (files.length === 0) {
     throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
@@ -190,8 +194,8 @@ export async function zipDirectory(
     }
     const archivePath = join(temporary.path, 'source.zip')
     await writeZipFile(archivePath, entries)
-    const archive = await openArchive(archivePath)
-    return { archive, inspection: inspection.build() ?? archive, skipped, cleanup: temporary.remove }
+    const { archive, size } = await openArchive(archivePath)
+    return { archive, size, inspection: inspection.build() ?? archive, skipped, cleanup: temporary.remove }
   } catch (error) {
     temporary.remove()
     throw error
@@ -388,16 +392,18 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   startSpinner('Preparing source archive...')
   let cleanup = () => {}
   let archive: Blob
+  let size: number
   let inspectionArchive: Blob
   let skipped: string[] = []
   if (isDirectory) {
     const prepared = await zipDirectory(sourcePath)
     archive = prepared.archive
+    size = prepared.size
     inspectionArchive = prepared.inspection
     cleanup = prepared.cleanup
     skipped = prepared.skipped
   } else {
-    archive = await openArchive(sourcePath)
+    ;({ archive, size } = await openArchive(sourcePath))
     inspectionArchive = archive
   }
 
@@ -407,8 +413,8 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
 
   let projectId: number | undefined
   try {
-    assertArchiveSize(archive.size, isDirectory)
-    succeedSpinner(`Prepared ${(archive.size / 1024 / 1024).toFixed(2)} MiB ZIP`)
+    assertArchiveSize(size, isDirectory)
+    succeedSpinner(`Prepared ${(size / 1024 / 1024).toFixed(2)} MiB ZIP`)
     if (skipped.length > 0) info(describeSkipped(skipped))
     startSpinner('Detecting project preset...')
     const inspected = await inspectDropArchive({
