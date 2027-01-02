@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import * as React from 'react'
-import { getProjects } from '@/api/client/sdk.gen'
+import type { ProjectResponse } from '@/api/client'
+import { getProjectOptions } from '@/api/client/@tanstack/react-query.gen'
 import { ServiceIcon } from '@/components/project/ServiceIcon'
 import { Button } from '@/components/ui/button'
 import {
@@ -22,6 +23,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { cn } from '@/lib/utils'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronsUpDown, RefreshCw } from 'lucide-react'
+import { PROJECT_OPTIONS_KEY, useProjectOptions } from './use-project-options'
 
 interface ProjectSelectProps {
   /** Accessible name for the picker in its specific context. */
@@ -46,11 +48,13 @@ interface ProjectSelectProps {
 }
 
 /**
- * Searchable, refreshable project picker. Filters against both project name
- * and slug (cmdk matches the item's `value`, which we set to `"name slug"`),
+ * Searchable, refreshable project picker. Matches the project's name and slug,
  * and exposes an explicit refresh action rather than relying solely on
  * React Query's staleTime — a project created in another tab should be
  * findable here without a timed wait.
+ *
+ * It asks for the list when someone reaches for it, not when the page opens:
+ * most visits never open it. The selected project is read on its own.
  */
 export function ProjectSelect({
   ariaLabel,
@@ -70,6 +74,7 @@ export function ProjectSelect({
   const open = openProp ?? uncontrolledOpen
   const setOpen = (next: boolean) => {
     if (openProp === undefined) setUncontrolledOpen(next)
+    if (!next) setSearch('')
     onOpenChange?.(next)
   }
   const queryClient = useQueryClient()
@@ -78,42 +83,29 @@ export function ProjectSelect({
   // visible value (e.g. "All projects") by reference.
   const valueId = React.useId()
 
-  const projectsQuery = useQuery({
-    queryKey: ['project-selector-catalog'],
-    queryFn: async ({ signal }) => {
-      const projects = []
-      let page = 1
-      while (true) {
-        const { data } = await getProjects({
-          query: { page, per_page: 100 },
-          signal,
-          throwOnError: true,
-        })
-        projects.push(...data.projects)
-        if (projects.length >= data.total || data.projects.length === 0) break
-        page += 1
-      }
-      return { projects }
-    },
-    staleTime: 5 * 60_000,
-    gcTime: 30 * 60_000,
+  const [wanted, setWanted] = React.useState(false)
+  const [search, setSearch] = React.useState('')
+  const options = useProjectOptions({
+    search,
+    onlyIds,
+    enabled: open || wanted,
   })
 
-  const projects = React.useMemo(() => {
-    const excluded = excludeIds ? new Set(excludeIds) : null
-    const only = onlyIds ? new Set(onlyIds) : null
-    return (projectsQuery.data?.projects ?? [])
-      .filter((p) => !excluded?.has(p.id) && (!only || only.has(p.id)))
-      .slice()
-      .sort((a, b) =>
-        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-      )
-  }, [projectsQuery.data?.projects, excludeIds, onlyIds])
+  const offered = (id: number) =>
+    !excludeIds?.includes(id) && (!onlyIds || onlyIds.includes(id))
+  const projects = options.projects.filter((p) => offered(p.id))
 
-  const selected = React.useMemo(
-    () => projects.find((p) => p.id === value) ?? null,
-    [projects, value]
-  )
+  const [picked, setPicked] = React.useState<ProjectResponse | null>(null)
+  const known =
+    picked?.id === value ? picked : projects.find((p) => p.id === value)
+  const selectedQuery = useQuery({
+    ...getProjectOptions({ path: { id: value ?? 0 } }),
+    enabled: value != null && !known && offered(value),
+  })
+  const selected =
+    value != null && offered(value)
+      ? (known ?? selectedQuery.data ?? null)
+      : null
 
   const projectImage = (project: NonNullable<typeof selected>) => (
     <ServiceIcon service={project} size="xs" className="mr-2" />
@@ -121,10 +113,17 @@ export function ProjectSelect({
   const handleRefresh = (e: React.MouseEvent) => {
     e.stopPropagation()
     void queryClient.invalidateQueries({
-      queryKey: ['project-selector-catalog'],
+      queryKey: [PROJECT_OPTIONS_KEY],
     })
     void queryClient.invalidateQueries({ queryKey: ['service-media'] })
   }
+
+  // The browser's filter decides this row itself; the server knows only
+  // projects.
+  const showAll =
+    allowAll &&
+    (options.filterInBrowser ||
+      allLabel.toLowerCase().includes(search.trim().toLowerCase()))
 
   const triggerLabel =
     value == null
@@ -144,6 +143,9 @@ export function ProjectSelect({
           aria-labelledby={ariaLabel ? undefined : valueId}
           aria-expanded={open}
           disabled={disabled}
+          // A moment before the click, so the list is often there to meet it.
+          onPointerEnter={() => setWanted(true)}
+          onFocus={() => setWanted(true)}
           className={cn(
             'h-10 w-full justify-between font-normal sm:w-[220px]',
             value == null && !allowAll && 'text-muted-foreground',
@@ -163,11 +165,13 @@ export function ProjectSelect({
         className="w-[min(calc(100vw-2rem),300px)] min-w-[var(--radix-popover-trigger-width)] p-0"
         align="start"
       >
-        <Command>
+        <Command shouldFilter={options.filterInBrowser}>
           <div className="flex items-center border-b">
             <div className="flex-1">
               <CommandInput
                 placeholder="Filter by name or slug…"
+                value={search}
+                onValueChange={setSearch}
                 className="border-0"
               />
             </div>
@@ -177,25 +181,29 @@ export function ProjectSelect({
               size="icon"
               className="mr-1 h-7 w-7 shrink-0"
               onClick={handleRefresh}
-              disabled={projectsQuery.isFetching}
+              disabled={options.isFetching}
               title="Refresh services"
             >
               <RefreshCw
                 className={cn(
                   'h-3.5 w-3.5',
-                  projectsQuery.isFetching && 'animate-spin'
+                  options.isFetching && 'animate-spin'
                 )}
               />
             </Button>
           </div>
-          <CommandList className="max-h-[320px]">
-            {projectsQuery.isPending ? (
+          <CommandList
+            className="max-h-[320px]"
+            aria-busy={options.isUpdating || undefined}
+          >
+            {options.isPending ||
+            (options.isUpdating && projects.length === 0) ? (
               <div className="space-y-1 p-1">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Skeleton key={i} className="h-8 w-full" />
                 ))}
               </div>
-            ) : projectsQuery.isError ? (
+            ) : options.isError ? (
               <div className="flex flex-col items-center gap-2 p-4 text-center text-sm text-muted-foreground">
                 Failed to load services
                 <Button
@@ -209,8 +217,10 @@ export function ProjectSelect({
               </div>
             ) : (
               <>
-                <CommandEmpty>No services found.</CommandEmpty>
-                {allowAll && (
+                {!options.isUpdating && (
+                  <CommandEmpty>No services found.</CommandEmpty>
+                )}
+                {showAll && (
                   <CommandGroup>
                     <CommandItem
                       value="all-projects"
@@ -235,6 +245,7 @@ export function ProjectSelect({
                       key={p.id}
                       value={`${p.name} ${p.slug}`}
                       onSelect={() => {
+                        setPicked(p)
                         onValueChange(p.id)
                         setOpen(false)
                       }}
@@ -253,6 +264,23 @@ export function ProjectSelect({
                     </CommandItem>
                   ))}
                 </CommandGroup>
+                {options.hasMore && !options.isUpdating && (
+                  <CommandGroup forceMount>
+                    <CommandItem
+                      forceMount
+                      value="show-more"
+                      onSelect={options.loadMore}
+                      disabled={options.isLoadingMore}
+                    >
+                      <span className="flex-1">
+                        {options.isLoadingMore ? 'Loading…' : 'Show more'}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        {options.loaded} of {options.total}
+                      </span>
+                    </CommandItem>
+                  </CommandGroup>
+                )}
               </>
             )}
           </CommandList>
