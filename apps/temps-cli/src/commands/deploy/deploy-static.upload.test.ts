@@ -4,7 +4,7 @@
 /** What `temps deploy:static` sends, from source on Bun and as the published CLI on Node. */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildPublishedCli, node, sourceCli, startCli } from '../../lib/published-cli.js'
@@ -30,8 +30,11 @@ beforeEach(() => {
 })
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
-/** Start `temps deploy:static`; `onUpload` is called when the first bytes of the upload have arrived. */
-function deploy(cli: string[], path: string, onUpload?: () => void | Promise<void>) {
+/**
+ * Start `temps deploy:static`; `onUpload` is called when the first bytes of the
+ * upload have arrived, and what it returns is the answer to the upload.
+ */
+function deploy(cli: string[], path: string, onUpload?: () => void | Response | Promise<void>) {
   const sent: string[] = []
   const upload: { bytes: number; form?: FormData } = { bytes: 0 }
   const server = Bun.serve({
@@ -45,11 +48,13 @@ function deploy(cli: string[], path: string, onUpload?: () => void | Promise<voi
       if (request.method === 'POST') sent.push(name)
       if (name.endsWith('/upload/static')) {
         if (Number(request.headers.get('content-length')) < MIB) upload.form = await request.clone().formData()
+        let answer: void | Response = undefined
         const reader = request.body!.getReader()
         for (let read = await reader.read(); !read.done; read = await reader.read()) {
-          if (upload.bytes === 0) await onUpload?.()
+          if (upload.bytes === 0) answer = await onUpload?.()
           upload.bytes += read.value.byteLength
         }
+        if (answer) return answer
       }
       if (name.endsWith('/environments')) return Response.json([{ id: 12, name: 'production' }])
       return Response.json({ id: 9, slug: 'shop', name: 'shop' })
@@ -132,6 +137,36 @@ describe.each([
     expect(during).toHaveLength(1)
     expect(left()).toEqual([])
   }, 30_000)
+
+  run('leaves no archive of a folder behind when the server refuses it', async () => {
+    let during: string[] = []
+    const { finished, sent } = deploy(cli(), site, () => {
+      during = left()
+      return Response.json({ title: 'Upload Failed' }, { status: 500 })
+    })
+    const { code, output } = await finished()
+    expect(output).toContain('Upload failed: 500')
+    expect(code).toBe(1)
+    expect(sent).toEqual(['POST /projects/9/upload/static'])
+    expect(during).toHaveLength(1)
+    expect(left()).toEqual([])
+  }, 30_000)
+
+  test.skipIf(missing || process.platform === 'win32' || process.getuid?.() === 0)(
+    'leaves no archive of a folder behind when it cannot be packed',
+    async () => {
+      const locked = mkdtempSync(join(dir, 'locked-'))
+      writeFileSync(join(locked, 'index.html'), 'x')
+      chmodSync(join(locked, 'index.html'), 0o000)
+      const { finished, sent } = deploy(cli(), locked)
+      const { code, output } = await finished()
+      expect(output).toContain('tar command failed')
+      expect(code).toBe(1)
+      expect(sent).toEqual([])
+      expect(left()).toEqual([])
+    },
+    30_000
+  )
 
   run('sends nothing of an archive over the limit, and says what the limit is', async () => {
     const { finished, sent } = deploy(cli(), sparse('over.tar.gz', 500 * MIB + 1))
