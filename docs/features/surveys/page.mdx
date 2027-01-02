@@ -99,7 +99,7 @@ npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
 
 ### React
 
-Place `<TempsSurveys />` once inside the analytics provider:
+Place `<TempsSurveys />` once inside the analytics provider. In a [cookieless](/docs/analytics#cookieless) project, which every new project is, write `<TempsAnalyticsProvider cookieless>`, or the tracker stores a visitor id and a session id on the device:
 
 ```tsx
 import { TempsAnalyticsProvider, TempsSurveys } from '@temps-sdk/react-analytics'
@@ -126,7 +126,7 @@ import { createAnalytics } from '@temps-sdk/analytics-core'
 const analytics = createAnalytics({ surveys: { enabled: true } })
 ```
 
-The built-in widget opens on load, on navigation and after a matching `trackEvent`. To draw your own UI instead, set `autoShow: false` and use `analytics.surveys`:
+In a cookieless project, add `cookieless: true` to these options. The built-in widget opens on load, on navigation and after a matching `trackEvent`. To draw your own UI instead, set `autoShow: false` and use `analytics.surveys`:
 
 ```js
 const analytics = createAnalytics({ surveys: { enabled: true, autoShow: false } })

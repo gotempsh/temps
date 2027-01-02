@@ -772,7 +772,7 @@ These commands install the release npm tags `latest`. It sends page views, custo
 - [outbound links, downloads and 404s](#automatic-events)
 - [surveys](/docs/surveys) and [feature flags](/docs/feature-flags) in the browser
 
-For any of these, and for every cookieless project (new projects are), install `0.1.0-beta.68` by its exact version:
+For any of these, and for every cookieless project (new projects are), install `0.1.0-beta.68` by its exact version. In a cookieless project, also set the [cookieless option](#cookieless) in each example on this page: it is off by default.
 
 ```bash
 npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
@@ -1508,7 +1508,7 @@ init({ cookieless: true })
 </CodeGroup>
 
 <Note>
-  **Keep the exact version and `defer`.** The release npm tags `latest`, which a script address without a version also loads, ignores the cookieless option and stores a visitor id and a session id on the first page view. Releases up to `0.1.0-beta.70` read `data-cookieless` reliably only from a tag with `defer`: without it, or with `async`, they can store both ids too.
+  **Keep the exact version and `defer`.** The release npm tags `latest`, which a script address without a version also loads, ignores the cookieless option and stores a visitor id and a session id on the first page view. Releases up to `0.1.0-beta.71` read `data-cookieless` reliably only from a tag with `defer`: without it, or with `async`, they can store both ids too.
 </Note>
 
 The tracker option also deletes the ids an earlier visit stored. The server ignores any id a browser sends for a cookieless project, so a tracker you forgot to update cannot bring stored ids back into the reports.

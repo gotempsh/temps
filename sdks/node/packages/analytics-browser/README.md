@@ -101,7 +101,7 @@ built into the first one. The tag's `nonce` and `crossorigin` are passed on too.
 | `data-excluded-paths` | csv | e.g. `/admin/*,/settings/*` |
 
 The attributes are read from the script's own tag, with or without `defer` or
-`async`. Releases up to `0.1.0-beta.70` can miss them, `data-cookieless`
+`async`. Releases up to `0.1.0-beta.71` can miss them, `data-cookieless`
 included, unless the tag has `defer`. A `type="module"` script cannot know its own tag: add `data-temps` to
 it so its attributes are found.
 

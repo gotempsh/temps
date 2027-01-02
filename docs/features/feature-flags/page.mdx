@@ -283,7 +283,7 @@ function Checkout() {
 }
 ```
 
-Without React, `analytics.flags.get('checkout.v2', false)` from `@temps-sdk/analytics-core@0.1.0-beta.68` does the same.
+Without React, `analytics.flags.get('checkout.v2', false)` from `@temps-sdk/analytics-core@0.1.0-beta.68` does the same. In a [cookieless](/docs/analytics#cookieless) project, which every new project is, also set the tracker's cookieless option, as with any use of the analytics SDK.
 
 - **Nothing is fetched until you read a flag**, so pages that never use flags pay nothing.
 - Requests go to `POST /api/_temps/flags` on **your own domain**, the same path as Temps analytics: no CORS, no key, no ad-blocker list.

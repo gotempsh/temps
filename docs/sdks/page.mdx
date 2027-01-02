@@ -337,7 +337,9 @@ Drop-in for static sites — no bundler required. `temps.min.js` is one complete
 ></script>
 ```
 
-Keep `defer`: releases up to `0.1.0-beta.70` can miss the attributes of a tag without it. Keep the version too: an address without one loads the release npm tags `latest`, which ignores `data-cookieless`. The `/auto` entrypoint (`dist/auto.js`) is an ES module for bundlers and does not run from a script tag.
+Keep `defer`: releases up to `0.1.0-beta.71` can miss the attributes of a tag without it. Keep the version too: an address without one loads the release npm tags `latest`, which ignores `data-cookieless`. The `/auto` entrypoint (`dist/auto.js`) is an ES module for bundlers and does not run from a script tag.
+
+In a [cookieless project](/docs/analytics#cookieless), which every new project is, replace `data-session-recording="true"` with `data-cookieless="true"`. Without it the tracker stores a visitor id and a session id on the device.
 
 Supported `data-*` attributes:
 
@@ -345,7 +347,7 @@ Supported `data-*` attributes:
 |-----------|------|-------------|
 | `data-domain` | string | Override `window.location.hostname` |
 | `data-base-path` | string | Endpoint path (default `/api/_temps`) |
-| `data-cookieless` | `true` / `false` | Store nothing on the visitor's device (default `false`). Set it for a [cookieless project](/docs/analytics#cookieless), and leave out `data-session-recording`: replay is off there |
+| `data-cookieless` | `true` / `false` | Store nothing on the visitor's device (default `false`). Set it for a [cookieless project](/docs/analytics#cookieless): replay is off there, so leave out `data-session-recording` |
 | `data-disabled` | `true` / `false` | Disable entirely |
 | `data-ignore-localhost` | `true` / `false` | Skip localhost (default `true`) |
 | `data-auto-track-pageviews` | `true` / `false` | Auto-track route changes |
