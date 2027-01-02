@@ -29,6 +29,8 @@ struct TestArchive {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     chunks: Mutex<BTreeMap<(String, u64), Vec<u8>>>,
     unreachable: AtomicBool,
+    /// Accepts a download and never answers it.
+    stalled: AtomicBool,
     object_gets: AtomicUsize,
     object_puts: AtomicUsize,
     chunk_reads: AtomicUsize,
@@ -122,6 +124,9 @@ impl LogArchiveStorage for TestArchive {
     }
 
     async fn download_log(&self, key: &str) -> Result<Vec<u8>, LogArchiveStorageError> {
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.get(key)
     }
 
@@ -397,6 +402,26 @@ async fn a_log_that_may_have_been_split_says_so_while_the_archive_is_unreachable
     let first = fixture.archived().unwrap();
     assert!(fixture.service.archive_log(LOG_ID).await.is_err());
     assert_eq!(fixture.archived().unwrap(), first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_read_does_not_wait_for_a_stalled_archive_forever() {
+    let mut fixture = Fixture::with_late_lines().await;
+    fixture.archive.stalled.store(true, Ordering::SeqCst);
+    let error = fixture.service.get_log_content(LOG_ID).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+    // Without a marker the local lines are shown, with the notice.
+    fixture.forget_marker();
+    fixture.restart();
+    assert_eq!(
+        fixture.read().await[0],
+        (0, ARCHIVE_UNCHECKED_NOTICE.to_string())
+    );
+
+    std::fs::remove_file(fixture.service.get_log_path(LOG_ID)).unwrap();
+    let error = fixture.service.get_log_content(LOG_ID).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[tokio::test]

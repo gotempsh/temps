@@ -64,10 +64,16 @@ const ARCHIVE_UPLOAD_RETRIES: u32 = 3;
 const ARCHIVE_MAX_CONCURRENT_UPLOADS: usize = 4;
 const MAX_DURABLE_LOG_LINE_BYTES: usize = 1024 * 1024;
 
-/// How often `archive_log` uploads a log that keeps growing while it is being
-/// uploaded, and how long it waits in between. Together they outlast the 15
-/// seconds for which a container's start-up output is copied into the log of
-/// a deploy job that has ended.
+/// Bound on reading all of an archived log. The same log was uploaded within
+/// `ARCHIVE_UPLOAD_TIMEOUT`, so a download that takes longer is stalled.
+const ARCHIVE_DOWNLOAD_TIMEOUT: Duration = ARCHIVE_UPLOAD_TIMEOUT;
+
+/// How often `archive_log` uploads a log that grew while it was being
+/// uploaded, and how long it waits in between. A container's start-up output
+/// is copied into the log of a finished deploy job for up to 15 seconds, so a
+/// log that grew once has normally stopped growing by the last round. A log
+/// that did not grow during its upload is done at once; what is written to it
+/// later stays in a local file.
 const ARCHIVE_GROWTH_ROUNDS: u32 = 4;
 const ARCHIVE_GROWTH_DELAY: Duration = Duration::from_secs(10);
 
@@ -651,7 +657,18 @@ impl LogService {
                 format!("log '{log_id}' not found"),
             ));
         };
-        match archive.download_log(&self.archive_key(log_id)).await {
+        let download = tokio::time::timeout(
+            ARCHIVE_DOWNLOAD_TIMEOUT,
+            archive.download_log(&self.archive_key(log_id)),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("archived log '{log_id}' timed out after {ARCHIVE_DOWNLOAD_TIMEOUT:?}"),
+            )
+        })?;
+        match download {
             Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
             Err(LogArchiveStorageError::NotFound { .. }) => Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
