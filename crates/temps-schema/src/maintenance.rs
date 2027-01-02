@@ -16,6 +16,7 @@ mod access_consumer_backfill;
 mod access_foundation_backfill;
 mod access_vault_indexes;
 mod audit_scope_indexes;
+mod operations_feed_indexes;
 mod vault_audit_backfill;
 
 pub use access_consumer_backfill::{
@@ -1375,10 +1376,12 @@ where
     let foreign_keys = build_project_foreign_key_indexes(&mut *connection, on_progress).await;
     let vaults = access_vault_indexes::build(connection, on_progress).await;
     let audit_scopes = audit_scope_indexes::build(connection, on_progress).await;
+    let operations_feed = operations_feed_indexes::build(connection, on_progress).await;
     reference?;
     foreign_keys?;
     vaults?;
     audit_scopes?;
+    operations_feed?;
 
     Ok(())
 }
