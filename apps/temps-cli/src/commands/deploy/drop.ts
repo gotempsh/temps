@@ -142,8 +142,15 @@ export async function collectDropFiles(
 /** What the server accepts in every endpoint an archive is sent to. */
 export const MAX_ARCHIVE_BYTES = 500 * 1024 * 1024
 
-/** Refuse what the server would refuse, before sending it. `bytes` is `Infinity` when only that it is over is known. */
-export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
+/**
+ * Refuse what the server would refuse, before sending it. `bytes` is `Infinity` when only that it is over is known.
+ * `leaveOut` says how to keep files of a directory out of the archive.
+ */
+export function assertArchiveSize(
+  bytes: number,
+  isDirectory: boolean,
+  leaveOut = 'Leave large files out with a .tempsignore file (same syntax as .gitignore)'
+): void {
   if (bytes <= MAX_ARCHIVE_BYTES) return
   const limit = `${MAX_ARCHIVE_BYTES / 1024 / 1024} MiB`
   throw new Error(
@@ -153,7 +160,7 @@ export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
       : `The archive is larger than the ${limit} Temps accepts`) +
       '. Nothing was uploaded. ' +
       (isDirectory
-        ? 'Leave large files out with a .tempsignore file (same syntax as .gitignore)'
+        ? leaveOut
         : 'Make it again without its large files')
   )
 }

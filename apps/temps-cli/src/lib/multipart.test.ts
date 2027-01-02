@@ -32,6 +32,7 @@ describe.skipIf(!node)('uploads on Node', () => {
   /** Run one command; `onUpload` is called once, when the first bytes of the upload have arrived. */
   async function run(argv: string[], onUpload?: () => void) {
     const sent: string[] = []
+    const forms: Record<string, unknown>[] = []
     let uploads = onUpload
     const server = Bun.serve({
       port: 0,
@@ -40,6 +41,15 @@ describe.skipIf(!node)('uploads on Node', () => {
         const { pathname, search } = new URL(request.url)
         if (pathname.endsWith('/feature-maturity')) return Response.json({})
         sent.push(`${request.method} ${pathname.replace('/api', '')}${search}`)
+        if (Number(request.headers.get('content-length')) < MIB && request.headers.get('content-type')?.startsWith('multipart/')) {
+          const entries: [string, string | File][] = []
+          ;(await request.clone().formData()).forEach((value, name) => entries.push([name, value]))
+          const fields = entries.map(async ([name, value]) => [
+            name,
+            typeof value === 'string' ? value : [value.name, value.type.split(';')[0], await value.text()],
+          ])
+          forms.push(Object.fromEntries(await Promise.all(fields)))
+        }
         let received = 0
         const reader = request.headers.get('content-type')?.startsWith('application/json') ? undefined : request.body?.getReader()
         for (let read = await reader?.read(); read && !read.done; read = await reader?.read()) {
@@ -47,6 +57,7 @@ describe.skipIf(!node)('uploads on Node', () => {
           uploads?.()
           uploads = undefined
         }
+        if (pathname.endsWith('/revenue/integrations')) return Response.json([{ id: 9, provider: 'stripe' }])
         return Response.json({ id: 'file-1', upload_id: 'up_1', chunk_bytes: 1000, received_bytes: 1000, received })
       },
     })
@@ -57,7 +68,7 @@ describe.skipIf(!node)('uploads on Node', () => {
         new Response(child.stderr).text(),
         child.exited,
       ])
-      return { code, output: stdout + stderr, sent }
+      return { code, output: stdout + stderr, sent, forms }
     } finally {
       await server.stop(true)
     }
@@ -107,6 +118,33 @@ describe.skipIf(!node)('uploads on Node', () => {
       expect(output).not.toContain('Node.js v')
       expect(code).toBe(1)
       expect(sent).toEqual(['POST /ai/v1/files'])
+    }, 30_000)
+  }
+
+  test('a source map and a revenue CSV are sent under their name, with their fields', async () => {
+    const map = join(dir, 'small.js.map')
+    writeFileSync(map, '{"version":3}')
+    const argv = ['errors', 'sourcemaps', 'upload', '--project-id', '9', '--release', 'r', '--file', map]
+    expect((await run(argv)).forms).toEqual([{ file: ['small.js.map', 'application/json', '{"version":3}'] }])
+    expect((await run([...argv, '--file-path', '~/small.js', '--dist', 'd'])).forms).toEqual([
+      { file: ['small.js.map', 'application/json', '{"version":3}'], file_path: '~/small.js', dist: 'd' },
+    ])
+
+    const csv = join(dir, 'small.csv')
+    writeFileSync(csv, 'id\n1\n')
+    const { forms } = await run(['revenue', 'import', 'invoices', csv, '-p', '9', '--integration-id', '9'])
+    expect(forms).toEqual([{ file: ['small.csv', 'text/csv', 'id\n1\n'] }])
+  }, 60_000)
+
+  for (const [what, name, argv] of [
+    ['a source map', 'app.js.map', ['errors', 'sourcemaps', 'upload', '--project-id', '9', '--release', 'r', '--file']],
+    ['a revenue CSV', 'invoices.csv', ['revenue', 'import', 'invoices', '-p', '9', '--integration-id', '9']],
+  ] as const) {
+    test(`${what} is read while it is sent, and reported when it changes`, async () => {
+      const path = file(name, 24 * MIB)
+      const { code, output } = await run([...argv, path], () => truncateSync(path, 1000))
+      expect(output).toContain(`${path} changed or could no longer be read while it was uploaded`)
+      expect(code).toBe(1)
     }, 30_000)
   }
 

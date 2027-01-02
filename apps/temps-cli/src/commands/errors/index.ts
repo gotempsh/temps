@@ -37,6 +37,8 @@ import { registerAttachmentCommands } from './attachments.js'
 import { registerSourceControlCommands } from './source-control.js'
 import { applySavedSearch, loadSavedSearch, registerSavedSearchCommands } from './saved-searches.js'
 import { fieldFlags } from '../../lib/endpoint.js'
+import { openFile } from '../../lib/files.js'
+import { fileForm, isUnreadable } from '../../lib/multipart.js'
 import { resolveProjectFlag } from '../../lib/project-id.js'
 import { ValidationError } from '../../utils/errors.js'
 import type { ListErrorEventsData } from '../../api/types.gen.js'
@@ -1634,24 +1636,18 @@ async function uploadSourceMap(options: SourceMapUploadOptions): Promise<void> {
   const uploadUrl = `${apiUrl}/projects/${projectId}/releases/${encodeURIComponent(options.release)}/source-maps`
 
   try {
-    const fileData = await readFile(resolvedPath)
-    const uint8Data = new Uint8Array(fileData.buffer, fileData.byteOffset, fileData.byteLength)
-
-    const formData = new FormData()
-    formData.append('file', new Blob([uint8Data], { type: 'application/json' }), filename)
-    if (options.filePath) {
-      formData.append('file_path', options.filePath)
-    }
-    if (options.dist) {
-      formData.append('dist', options.dist)
-    }
+    const sourceMap = await openFile(resolvedPath)
+    if (!sourceMap) throw new Error(`Not a file: ${resolvedPath}`)
 
     const response = await fetch(uploadUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
       },
-      body: formData,
+      body: fileForm(sourceMap, filename, 'application/json', {
+        ...(options.filePath && { file_path: options.filePath }),
+        ...(options.dist && { dist: options.dist }),
+      }),
     })
 
     if (!response.ok) {
@@ -1673,6 +1669,7 @@ async function uploadSourceMap(options: SourceMapUploadOptions): Promise<void> {
     newline()
   } catch (err) {
     failSpinner('Upload failed')
+    if (isUnreadable(err)) throw new Error(`${resolvedPath} changed or could no longer be read while it was uploaded; upload it again`, { cause: err })
     throw err
   }
 }

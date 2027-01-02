@@ -40,10 +40,11 @@ export function formBody(form: FormData): FormData | Blob {
   return new Blob(parts, { type: `multipart/form-data; boundary=${boundary}` })
 }
 
-/** A form with one field `file`, as the body of a request (see `formBody`). */
-export function fileForm(content: Blob, filename: string, type: string): FormData | Blob {
+/** A form with a field `file`, and then `fields`, as the body of a request (see `formBody`). */
+export function fileForm(content: Blob, filename: string, type: string, fields: Record<string, string> = {}): FormData | Blob {
   const form = new FormData()
   form.append('file', new File([content], filename, { type }))
+  for (const [name, value] of Object.entries(fields)) form.append(name, value)
   return formBody(form)
 }
 
