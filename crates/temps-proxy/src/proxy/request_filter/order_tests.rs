@@ -1646,11 +1646,9 @@ async fn sandbox_login(f: &Fixture, preview: &str, password: &str) -> (String, S
 }
 
 /// A sandbox preview login whose password cannot be checked in time is
-/// refused as busy and is not a failed guess: after more refusals than the
-/// limiter allows failures, the address is not blocked and the right
-/// password still gets in.
+/// refused as busy, and the same post is accepted once a check can run.
 #[tokio::test]
-async fn a_sandbox_login_refused_as_busy_is_not_counted_as_a_failed_guess() {
+async fn a_sandbox_login_is_refused_as_busy_while_no_check_can_start() {
     use argon2::PasswordHasher;
     let hash = argon2::Argon2::default()
         .hash_password(b"right")
@@ -1665,22 +1663,18 @@ async fn a_sandbox_login_refused_as_busy_is_not_counted_as_a_failed_guess() {
 
     let slots = Arc::new(crate::password_check::CheckSlots::new(
         1,
-        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(40),
     ));
     let _own = crate::password_check::test_support::use_slots(Arc::clone(&slots));
     let in_flight = slots.occupy();
 
-    for _ in 0..=crate::preview_auth::MAX_FAILURES {
-        let (status, response) = sandbox_login(&f, preview, "right").await;
-        assert_eq!(status, "preview_check_busy");
-        let head = response.to_ascii_lowercase();
-        assert!(head.starts_with("http/1.1 503 "), "{response}");
-        assert!(head.contains("retry-after: 5"), "{response}");
-        assert!(head.contains("cache-control: no-store"), "{response}");
-        assert!(!head.contains("set-cookie"), "{response}");
-    }
-    let client: IpAddr = CLEAN_IP.parse().expect("ip");
-    assert!(!f.lb.preview_auth_limiter.is_blocked(client, &host.hex));
+    let (status, response) = sandbox_login(&f, preview, "right").await;
+    assert_eq!(status, "preview_check_busy");
+    let head = response.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 503 "), "{response}");
+    assert!(head.contains("retry-after: 5"), "{response}");
+    assert!(head.contains("cache-control: no-store"), "{response}");
+    assert!(!head.contains("set-cookie"), "{response}");
 
     drop(in_flight);
     let (status, response) = sandbox_login(&f, preview, "right").await;
@@ -1690,6 +1684,49 @@ async fn a_sandbox_login_refused_as_busy_is_not_counted_as_a_failed_guess() {
         response.to_ascii_lowercase().contains("set-cookie"),
         "{response}"
     );
+}
+
+/// Sandbox login guesses are counted before the password is checked. A
+/// burst of posts from one address that are all still waiting for a check
+/// cannot outrun the limit: only the window's allowance is let through to a
+/// check, the rest are refused at once, and so is the right password until
+/// the window has passed.
+#[tokio::test]
+async fn a_burst_of_sandbox_logins_cannot_outrun_the_guess_limit() {
+    use argon2::PasswordHasher;
+    let hash = argon2::Argon2::default()
+        .hash_password(b"right")
+        .expect("hash")
+        .to_string();
+    let f = fixture();
+    let preview = "ws-7702c56bfb804b49-3000.localho.st";
+    let host = crate::preview_auth::parse_preview_host(preview, "localho.st").unwrap();
+    f.lb.sandbox_lookup_cache
+        .seed_password_local(&host.hex, &hash)
+        .await;
+
+    // No check can start, so every admitted post is still waiting for one
+    // while the others arrive.
+    let slots = Arc::new(crate::password_check::CheckSlots::new(
+        1,
+        std::time::Duration::from_millis(200),
+    ));
+    let _own = crate::password_check::test_support::use_slots(Arc::clone(&slots));
+    let in_flight = slots.occupy();
+
+    let allowance = crate::preview_auth::MAX_FAILURES as usize;
+    let burst = futures::future::join_all(
+        (0..allowance * 3).map(|_| sandbox_login(&f, preview, "a-guess")),
+    )
+    .await;
+    let count = |wanted: &str| burst.iter().filter(|(status, _)| status == wanted).count();
+    assert_eq!(count("preview_check_busy"), allowance, "{burst:#?}");
+    assert_eq!(count("preview_rate_limited"), allowance * 2, "{burst:#?}");
+
+    drop(in_flight);
+    let (status, response) = sandbox_login(&f, preview, "right").await;
+    assert_eq!(status, "preview_rate_limited", "{response}");
+    assert!(response.starts_with("HTTP/1.1 429 "), "{response}");
 }
 
 /// The wall decides first; a cookie opens it for the HTTPS redirect after it.

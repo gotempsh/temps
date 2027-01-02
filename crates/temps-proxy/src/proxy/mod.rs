@@ -3716,7 +3716,15 @@ impl LoadBalancer {
         // A valid platform-session grant is not a password guess and must
         // remain usable even if this IP previously hit the manual-login
         // limiter.
-        if !valid_session_grant && self.preview_auth_limiter.is_blocked(limiter_ip, hex) {
+        //
+        // A password guess is counted here, before it is checked. The check
+        // below waits for a slot, so a limit that only counted failures
+        // afterwards would let a burst of simultaneous guesses through.
+        if !valid_session_grant
+            && !self
+                .preview_auth_limiter
+                .try_admit_sandbox_login(limiter_ip, hex)
+        {
             warn!(
                 sandbox = %hex,
                 client_ip = ?client_ip,
@@ -3749,8 +3757,7 @@ impl LoadBalancer {
         // Each check costs tens of milliseconds of CPU, so it runs off this
         // proxy thread and only a few at a time
         // (`crate::password_check`). When none can start in time the post
-        // is refused as busy and is not counted as a failed guess: nothing
-        // about the password was learned.
+        // is refused as busy; the attempt taken above stays counted.
         let verified_hash = if let Some(password_hash) = grant_password_hash {
             Ok(Some(password_hash))
         } else {
@@ -3758,7 +3765,8 @@ impl LoadBalancer {
                 Ok(true) => Ok(Some(stored_hash)),
                 Ok(false) => {
                     let fresh = self.sandbox_lookup_cache.lookup_fresh(hex).await;
-                    match fresh.password_hash() {
+                    match crate::preview_auth::hash_to_recheck(&stored_hash, fresh.password_hash())
+                    {
                         Some(fresh_hash) => {
                             crate::password_check::check(password, fresh_hash)
                                 .await
@@ -3802,7 +3810,7 @@ impl LoadBalancer {
         };
 
         let Some(stored_hash) = verified_hash else {
-            self.preview_auth_limiter.record_failure(limiter_ip, hex);
+            // Already counted when the attempt was admitted.
             debug!(sandbox = %hex, "preview-auth: sandbox login failed (bad password)");
             let label = format!("sandbox sbx_{}", hex);
             let html = generate_preview_form_with_identity(
