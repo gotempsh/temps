@@ -374,6 +374,8 @@ impl DeploymentService {
 }
 
 #[cfg(test)]
+mod deployments_list_tests;
+#[cfg(test)]
 mod recorded_image_tests;
 #[cfg(test)]
 pub(crate) mod tests;

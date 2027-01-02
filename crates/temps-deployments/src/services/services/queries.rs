@@ -280,16 +280,25 @@ impl DeploymentService {
         // Fetch all environments with their domains in a single query
         let environments_with_domains = self.get_environments_with_domains(&env_ids, false).await?;
 
-        // For each deployment, check if it's the current deployment for any environment
-        let mut deployments_with_info = Vec::new();
+        // The deployments of this page that are the current one of any
+        // environment of the project, read in one statement for the whole page.
+        let deployment_ids: Vec<i32> = results.iter().map(|d| d.id).collect();
+        let current_deployment_ids: std::collections::HashSet<i32> = environments::Entity::find()
+            .select_only()
+            .column(environments::Column::CurrentDeploymentId)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::CurrentDeploymentId.is_in(deployment_ids))
+            .into_tuple::<Option<i32>>()
+            .all(self.db.as_ref())
+            .await
+            .map_err(|e| DeploymentError::Other(e.to_string()))?
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let mut deployments_with_info = Vec::with_capacity(results.len());
         for deployment in results {
-            let is_current = environments::Entity::find()
-                .filter(environments::Column::ProjectId.eq(project_id))
-                .filter(environments::Column::CurrentDeploymentId.eq(deployment.id))
-                .one(self.db.as_ref())
-                .await
-                .map_err(|e| DeploymentError::Other(e.to_string()))?
-                .is_some();
+            let is_current = current_deployment_ids.contains(&deployment.id);
 
             let environment = environments_with_domains
                 .get(&deployment.environment_id)
