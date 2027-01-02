@@ -91,23 +91,20 @@ The server never sends a survey's sample rate or flag condition to the browser, 
 
 Surveys are delivered by the analytics SDK from your own origin (`POST /api/_temps/surveys`), with no key and no CORS. They record answers as analytics events, so they appear only where analytics is enabled — not on `localhost` unless you set `ignoreLocalhost={false}`.
 
-Surveys need a newer SDK than the release npm tags `latest`. Install the exact version, here for React:
-
-```bash
-npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
-```
+Surveys need a newer SDK than the release npm tags `latest`: install the exact version in the examples. The examples are for a [cookieless](/docs/analytics#cookieless) project, which every new project is. Without the `cookieless` option the tracker stores a visitor id and a session id on the device, so leave it out only in a persistent project.
 
 ### React
 
-Place `<TempsSurveys />` once inside the analytics provider. In a [cookieless](/docs/analytics#cookieless) project, which every new project is, write `<TempsAnalyticsProvider cookieless>`, or the tracker stores a visitor id and a session id on the device:
+Place `<TempsSurveys />` once inside the analytics provider:
 
 ```tsx
+// npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
 import { TempsAnalyticsProvider, TempsSurveys } from '@temps-sdk/react-analytics'
 import { usePathname } from 'next/navigation'
 
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
-    <TempsAnalyticsProvider>
+    <TempsAnalyticsProvider cookieless>
       {children}
       <TempsSurveys pathname={usePathname()} />
     </TempsAnalyticsProvider>
@@ -123,13 +120,17 @@ Pass your router's path so a survey for `/checkout/*` appears on client-side nav
 // npm install --save-exact @temps-sdk/analytics-core@0.1.0-beta.68
 import { createAnalytics } from '@temps-sdk/analytics-core'
 
-const analytics = createAnalytics({ surveys: { enabled: true } })
+const analytics = createAnalytics({ cookieless: true, surveys: { enabled: true } })
 ```
 
-In a cookieless project, add `cookieless: true` to these options. The built-in widget opens on load, on navigation and after a matching `trackEvent`. To draw your own UI instead, set `autoShow: false` and use `analytics.surveys`:
+The built-in widget opens on load, on navigation and after a matching `trackEvent`. To draw your own UI instead, set `autoShow: false` and use `analytics.surveys`:
 
 ```js
-const analytics = createAnalytics({ surveys: { enabled: true, autoShow: false } })
+// npm install --save-exact @temps-sdk/analytics-core@0.1.0-beta.68
+const analytics = createAnalytics({
+  cookieless: true,
+  surveys: { enabled: true, autoShow: false },
+})
 
 await analytics.surveys.load()
 const [survey] = analytics.surveys.eligible(location.pathname)

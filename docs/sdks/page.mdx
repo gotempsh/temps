@@ -331,15 +331,14 @@ Drop-in for static sites — no bundler required. `temps.min.js` is one complete
   src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@0.1.0-beta.68/dist/temps.min.js"
   data-domain="mysite.com"
   data-base-path="/api/_temps"
-  data-session-recording="true"
-  data-excluded-paths="/admin/*,/internal/*"
+  data-cookieless="true"
   defer
 ></script>
 ```
 
 Keep `defer`: releases up to `0.1.0-beta.71` can miss the attributes of a tag without it. Keep the version too: an address without one loads the release npm tags `latest`, which ignores `data-cookieless`. The `/auto` entrypoint (`dist/auto.js`) is an ES module for bundlers and does not run from a script tag.
 
-In a [cookieless project](/docs/analytics#cookieless), which every new project is, replace `data-session-recording="true"` with `data-cookieless="true"`. Without it the tracker stores a visitor id and a session id on the device.
+The example is for a [cookieless project](/docs/analytics#cookieless), which every new project is: without `data-cookieless="true"` the tracker stores a visitor id and a session id on the device. In a persistent project leave that attribute out, and add `data-session-recording="true"` to record sessions, with `data-excluded-paths="/admin/*,/internal/*"` for the pages to skip.
 
 Supported `data-*` attributes:
 
