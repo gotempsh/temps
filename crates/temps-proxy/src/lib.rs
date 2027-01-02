@@ -28,6 +28,7 @@ pub mod ip_access;
 pub mod metrics;
 pub mod on_demand;
 pub mod on_demand_cert;
+mod password_check;
 pub mod plugin;
 pub mod preview_auth;
 pub mod proxy;

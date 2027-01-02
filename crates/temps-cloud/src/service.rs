@@ -1242,7 +1242,11 @@ impl CloudService {
         let clearance = if console_access == Some(true) && !self.feature_switches().console_access {
             console_clearance.ok_or(CloudServiceError::ConsoleAccessTurnedOff)?
         } else {
-            &Clearance::Settled
+            // On already, or not asked for. An approved request may still
+            // change other switches, and only in the time it has.
+            console_clearance
+                .filter(|clearance| matches!(clearance, Clearance::Approved { .. }))
+                .unwrap_or(&Clearance::Settled)
         };
         if notifications == Some(false) {
             before_notifications_off.await;
@@ -3100,6 +3104,49 @@ mod tests {
         assert!(!service.feature_switches().telemetry);
     }
 
+    /// Somebody else turned console access on first, so this approval has
+    /// nothing left to let in. The request still changes another switch, and
+    /// must not once it is recorded as interrupted.
+    #[tokio::test]
+    async fn an_approved_request_changes_no_other_switch_once_its_time_is_over() {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::settings::Model>::new()]);
+        let (_dir, service) = linked_cloud_service(Arc::new(db.into_connection()));
+        service
+            .link
+            .set_feature_switches(CloudFeatureSwitches {
+                console_access: true,
+                telemetry: true,
+                ..service.feature_switches()
+            })
+            .expect("the switch is stored");
+        let approved = temps_core::ApprovedChange::new(41, "enable_cloud_console_access")
+            .with_precondition(Some(temps_core::state_fingerprint(
+                &service.linked_organization(),
+            )));
+        approved.run().end();
+        let changed = service
+            .patch_feature_switches(
+                Some(false),
+                None,
+                None,
+                Some(true),
+                BackupScheduleAuthority::InstanceAdmin,
+                Some(&Clearance::approved(&approved)),
+            )
+            .await;
+        assert!(
+            matches!(
+                changed,
+                Err(CloudServiceError::Clearance(
+                    temps_core::ClearanceRefused::RunEnded { request_id: 41, .. }
+                ))
+            ),
+            "{changed:?}"
+        );
+        assert!(service.feature_switches().telemetry);
+    }
+
     #[tokio::test]
     async fn letting_an_organization_in_is_confirmed_where_it_is_written() {
         let asked_nobody = Clearance::NotAsked {
@@ -3109,6 +3156,7 @@ mod tests {
             request_id: 41,
             action: "enable_cloud_console_access".to_string(),
             held_state: Some("another organization".to_string()),
+            run: Default::default(),
         };
         for clearance in [&asked_nobody, &approved_for_another] {
             let mock = || {

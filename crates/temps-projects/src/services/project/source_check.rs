@@ -20,6 +20,7 @@
 //! about to leave ([`ensure_nobody_to_ask`]).
 
 use sea_orm::DatabaseTransaction;
+use temps_core::Clearance;
 use temps_entities::projects;
 use temps_entities::source_type::SourceType;
 
@@ -42,6 +43,8 @@ pub struct CheckedSource {
     pub build_state: Option<String>,
     /// For a replayed approval, the [`project_state`] it was held against.
     pub held_state: Option<String>,
+    /// For a replayed approval, its clearance: the write starts its run.
+    pub approved: Option<Box<Clearance>>,
 }
 
 /// What the approval gate leaves a write of a project's source to check.
@@ -169,6 +172,7 @@ impl CheckedSource {
             main_branch: project.main_branch.clone(),
             build_state: None,
             held_state: None,
+            approved: None,
         }
     }
 
@@ -183,11 +187,13 @@ impl CheckedSource {
             main_branch: row.main_branch.clone(),
             build_state: None,
             held_state: None,
+            approved: None,
         }
     }
 
     /// Refuse when the locked row's source differs from this one, or, for
-    /// [`SourceParts::All`], its state differs from the held one.
+    /// [`SourceParts::All`], its state differs from the held one; and when the
+    /// time of the approval behind the write is over.
     pub(super) fn ensure_unchanged(
         &self,
         locked: &projects::Model,
@@ -196,6 +202,7 @@ impl CheckedSource {
         let mut now = Self::of_row(locked);
         now.held_state = self.held_state.clone();
         now.build_state = self.build_state.clone();
+        now.approved = self.approved.clone();
         let source_unchanged = &now == self;
         let current = || super::ProjectService::map_db_project_to_project(locked.clone());
         // Compared by every step: a save writes these in its last step only,
@@ -208,13 +215,15 @@ impl CheckedSource {
             (Some(held), SourceParts::All) => &project_state(&current()) == held,
             _ => true,
         };
-        if source_unchanged && build_unchanged && state_unchanged {
-            Ok(())
-        } else {
-            Err(ProjectError::SourceChangedWhileSaving {
+        if !(source_unchanged && build_unchanged && state_unchanged) {
+            return Err(ProjectError::SourceChangedWhileSaving {
                 project_id: locked.id,
-            })
+            });
         }
+        if let Some(approved) = &self.approved {
+            approved.start()?;
+        }
+        Ok(())
     }
 }
 
@@ -368,6 +377,34 @@ mod tests {
         assert!(checked
             .ensure_unchanged(&deployed, SourceParts::All)
             .is_ok());
+    }
+
+    /// Its request has been recorded as interrupted by then. A save that had
+    /// started in time makes its later steps all the same.
+    #[test]
+    fn an_approved_save_is_refused_once_its_time_is_over() {
+        let checked = |approved: &temps_core::ApprovedChange| {
+            SourceCheck::Against(CheckedSource {
+                approved: Some(Box::new(Clearance::approved(approved))),
+                ..CheckedSource::of_row(&row())
+            })
+        };
+        let change = || temps_core::ApprovedChange::new(41, "change_project_source");
+
+        let late = change();
+        late.run().end();
+        assert!(matches!(
+            ensure_source_unchanged(&checked(&late), &row(), SourceParts::All),
+            Err(ProjectError::Clearance(
+                temps_core::ClearanceRefused::RunEnded { request_id: 41, .. }
+            ))
+        ));
+
+        let in_time = change();
+        let check = checked(&in_time);
+        assert!(ensure_source_unchanged(&check, &row(), SourceParts::All).is_ok());
+        assert!(!in_time.run().end(), "the save has started");
+        assert!(ensure_source_unchanged(&check, &row(), SourceParts::SourceOnly).is_ok());
     }
 
     #[test]

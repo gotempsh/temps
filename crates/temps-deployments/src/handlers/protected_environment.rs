@@ -1411,6 +1411,28 @@ mod tests {
         }
     }
 
+    /// An approved deployment starts its run before its row is created: once
+    /// its request is recorded as interrupted, none is (ADR-136). A rollback
+    /// and a promotion do so where they compare what was approved.
+    #[test]
+    fn an_approved_deployment_is_not_created_once_its_time_is_over() {
+        let remote = include_str!("remote_deployments.rs");
+        for handler in [
+            "pub async fn deploy_from_image(",
+            "pub async fn deploy_from_static(",
+        ] {
+            let start = remote.find(handler).unwrap_or_else(|| panic!("{handler}"));
+            let body = &remote[start..];
+            let inserted = body
+                .find("insert_deployment_with_generation_lock(")
+                .unwrap_or_else(|| panic!("{handler} inserts"));
+            assert!(
+                body[..inserted].contains("    clearance.start()?;\n"),
+                "{handler} creates a deployment without starting its run"
+            );
+        }
+    }
+
     /// Nobody is asked to approve an image or a source that a plugin refuses.
     #[test]
     fn a_deployment_is_checked_for_its_sources_before_it_is_held() {
