@@ -12,7 +12,6 @@ import {
   followDeploymentLogs,
   formatLogMessage,
   parseLogEntries,
-  tailForLines,
   type FollowDeps,
 } from './logs.js'
 
@@ -102,6 +101,8 @@ class World {
   printed: string[] = []
   sleeps: number[] = []
   retries: string[] = []
+  leftOut: string[] = []
+  incomplete: string[][] = []
   recovered = 0
   /** Run after each wait, with the number of waits so far: what happens meanwhile. */
   meanwhile: (waits: number) => void = () => {}
@@ -135,6 +136,8 @@ class World {
       onRecovered: () => {
         this.recovered++
       },
+      onLeftOut: (of, reason) => this.leftOut.push(`${of.name}: ${reason}`),
+      onIncomplete: (jobNames) => this.incomplete.push(jobNames),
       sleep: async (ms) => {
         this.sleeps.push(ms)
         if (this.sleeps.length > 500) throw new Error('the follow never ended')
@@ -234,8 +237,40 @@ describe('following the logs of a deployment that is going', () => {
 
     const reads = world.logRequests('build')
     expect(reads[0]).toBe('log build all')
-    expect(reads.slice(1).every((request) => Number(request.split(' ')[2]) <= 8)).toBe(true)
+    expect(reads.slice(1, -1).length).toBeGreaterThan(5)
+    expect(reads.slice(1, -1).every((request) => Number(request.split(' ')[2]) <= 8)).toBe(true)
     expect(world.printed.filter((line) => line.startsWith('BUILD'))).toHaveLength(5004)
+  })
+
+  test('the read that closes the log of a job that ended takes all of it', async () => {
+    // With logs kept as chunks in object storage, the server cuts a window
+    // out of a copy made when the job ended: what the container wrote
+    // after that is only in a read of the whole log.
+    const world = going()
+    finishing(world, 2, 3)
+    const deploy = () => world.logs.get('deploy')!
+    const ends = world.meanwhile
+    world.meanwhile = (waits) => {
+      ends(waits)
+      if (waits === 3 + 5) deploy().push(entry(2, 'Listening on port 3000'), entry(3, 'Log streaming complete'))
+    }
+    const deps = world.deps()
+    const readLog = deps.jobLog
+    // A window of the deploy log never holds more than its first line.
+    deps.jobLog = async (jobId, tail) => {
+      const read = await readLog(jobId, tail)
+      return jobId === 'deploy' && tail !== undefined && read.data !== undefined ? { ...read, data: `${deploy()[0]}\n` } : read
+    }
+    await followDeploymentLogs(deps)
+
+    expect(world.printed.filter((line) => line.startsWith('DEPLOY'))).toEqual([
+      'DEPLOY: Starting container',
+      'DEPLOY: Listening on port 3000',
+      'DEPLOY: Log streaming complete',
+    ])
+    expect(world.logRequests('deploy').at(-1)).toBe('log deploy all')
+    expect(world.logRequests('build').at(-1)).toBe('log build all')
+    expect(world.incomplete).toEqual([])
   })
 
   test('does not ask for the log of a job that has not begun', async () => {
@@ -379,9 +414,22 @@ describe('following through failures', () => {
     await followDeploymentLogs(world.deps())
 
     expect(world.logRequests('build')).toHaveLength(5)
-    expect(world.retries).toHaveLength(5)
-    expect(world.retries.at(-1)).toContain('Its logs are left out')
+    // Four waits, then it is given up on without another one, and the end
+    // says that what was printed is not all there was.
+    expect(world.retries).toHaveLength(4)
+    expect(world.leftOut).toEqual(['BUILD: Could not read the logs of BUILD: HTTP 500: unreadable'])
+    expect(world.incomplete).toEqual([['BUILD']])
     expect(world.printed).toEqual(['DEPLOY: Cancelled'])
+  })
+
+  test('a follow that read every log to its end does not say it is incomplete', async () => {
+    const world = going()
+    world.meanwhile = (waits) => {
+      if (waits === 2) world.jobs = [job(1, 'build', 'success', world.at(60_000))]
+    }
+    await followDeploymentLogs(world.deps())
+    expect(world.incomplete).toEqual([])
+    expect(world.leftOut).toEqual([])
   })
 
   test('a log that cannot be read does not hold back the logs of the other jobs', async () => {
@@ -414,7 +462,8 @@ describe('following through failures', () => {
     await followDeploymentLogs(world.deps())
 
     expect(world.logRequests('build')).toHaveLength(5)
-    expect(world.retries.at(-1)).toBe('Could not read the logs of BUILD: The operation timed out. Its logs are left out (10000)')
+    expect(world.leftOut).toEqual(['BUILD: Could not read the logs of BUILD: The operation timed out'])
+    expect(world.incomplete).toEqual([['BUILD']])
     expect(world.printed).toEqual(['DEPLOY: Deployed'])
   })
 
@@ -472,72 +521,26 @@ describe('deployments logs', () => {
     'GET /projects/7/deployments/42/jobs/deploy_container/logs': () => new Response('gone', { status: 404 }),
   }
 
-  test('asks the server for the last lines of each job, by its job_id', async () => {
+  test('reads the log of each job by its job_id', async () => {
     const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42'], routes)
     expect(run.exitCode).toBe(0)
+    // The whole log: the server's own cut of it (`tail`) can lack what was
+    // written after the job ended.
     expect(run.requests).toEqual([
       'GET /projects/by-slug/web',
       'GET /projects/7/deployments/42/jobs',
-      'GET /projects/7/deployments/42/jobs/build_image/logs?tail=100',
-      'GET /projects/7/deployments/42/jobs/deploy_container/logs?tail=100',
+      'GET /projects/7/deployments/42/jobs/build_image/logs',
+      'GET /projects/7/deployments/42/jobs/deploy_container/logs',
     ])
     expect(run.stdout).toContain('=== Build ===')
     expect(run.stdout).toContain('Building')
     expect(run.stdout).toContain('No logs available for this job')
   })
 
-  test('--lines is what it asks for', async () => {
+  test('--lines cuts each log to its last lines', async () => {
     const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42', '--lines', '1'], routes)
-    expect(run.requests).toContain('GET /projects/7/deployments/42/jobs/build_image/logs?tail=1')
-    // A server too old to cut the log sent all of it: the cut is still made here.
     expect(run.stdout).toContain('Built')
     expect(run.stdout).not.toContain('Building')
-  })
-
-  test('a count the server would refuse reads the whole log, as before', async () => {
-    for (const lines of ['0', '200000', 'many']) {
-      const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42', '--lines', lines], routes)
-      expect(run.requests).toContain('GET /projects/7/deployments/42/jobs/build_image/logs')
-      expect(run.stdout).toContain('Building')
-    }
-    expect([1, 100, 100_000].map(tailForLines)).toEqual([1, 100, 100_000])
-    expect([0, -5, 100_001, 1.5, NaN].map(tailForLines)).toEqual([undefined, undefined, undefined, undefined, undefined])
-  })
-
-  test('lines the server left out of a cut answer are read from the whole log', async () => {
-    // The server reads a bounded number of bytes for the last lines: on a
-    // very large log, fewer lines come back than were asked for.
-    const whole = Array.from({ length: 300 }, (_, index) => entry(index + 1, `step ${index + 1}`))
-    const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42', '--lines', '200'], {
-      ...routes,
-      'GET /projects/7/deployments/42/jobs/build_image/logs': (url: URL) =>
-        text(`${(url.searchParams.has('tail') ? whole.slice(-50) : whole).join('\n')}\n`),
-    })
-    expect(run.requests.filter((request) => request.includes('build_image'))).toEqual([
-      'GET /projects/7/deployments/42/jobs/build_image/logs?tail=200',
-      'GET /projects/7/deployments/42/jobs/build_image/logs',
-    ])
-    const printed = run.stdout.split('\n').filter((line) => /step \d+$/.test(line))
-    expect(printed).toHaveLength(200)
-    expect(printed[0]).toContain('step 101')
-    expect(printed.at(-1)).toContain('step 300')
-  })
-
-  test('a failed read of the last lines is tried once more for the whole log', async () => {
-    const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42'], {
-      ...routes,
-      'GET /projects/7/deployments/42/jobs/build_image/logs': (url: URL) =>
-        url.searchParams.has('tail')
-          ? Response.json({ title: 'Internal Server Error', detail: 'no line boundary in the last bytes' }, { status: 500 })
-          : text(`${entry(1, 'Building')}\n`),
-    })
-    expect(run.requests.filter((request) => request.includes('/logs'))).toEqual([
-      'GET /projects/7/deployments/42/jobs/build_image/logs?tail=100',
-      'GET /projects/7/deployments/42/jobs/build_image/logs',
-      // A job without a log has none to read whole either.
-      'GET /projects/7/deployments/42/jobs/deploy_container/logs?tail=100',
-    ])
-    expect(run.stdout).toContain('Building')
   })
 
   test('--follow on a deployment that ended prints its logs and ends', async () => {

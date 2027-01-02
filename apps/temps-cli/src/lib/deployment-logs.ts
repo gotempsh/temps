@@ -173,24 +173,6 @@ function lineNumber(line: string | undefined): number | undefined {
   }
 }
 
-/** From this size on, a short answer without line numbers is taken for a cut one. */
-const UNNUMBERED_CUT_BYTES = 1024 * 1024
-
-/**
- * Whether `text`, the answer to a request for the last `tail` lines of a log,
- * holds fewer lines than the log has to give. The server reads a bounded
- * number of bytes for a tail, whatever the count: an answer that is shorter
- * than asked and does not begin at the log's first line was cut by that
- * bound, and the lines asked for are only in the whole log. Without line
- * numbers only the size of the answer can say so.
- */
-export function logTailWasCut(text: string, tail: number): boolean {
-  const lines = splitLogLines(text)
-  if (lines.length === 0 || lines.length >= tail) return false
-  const first = lineNumber(lines[0])
-  return first === undefined ? text.length >= UNNUMBERED_CUT_BYTES : first > 1
-}
-
 /**
  * The index in `lines` of the first line not handed out yet, or `undefined`
  * when `lines` do not show where that is.

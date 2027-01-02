@@ -4,13 +4,11 @@
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import {
-  MAX_LOG_TAIL,
   deploymentLogsAreOver,
   isTerminalDeploymentStatus,
   jobHasStarted,
   jobIsFinal,
   jobLogCanGrow,
-  logTailWasCut,
   newJobLogCursor,
   readNewJobLogLines,
   serverTimeMs,
@@ -167,44 +165,27 @@ export async function logs(options: LogsOptions): Promise<void> {
   }
 }
 
-/** What `--lines` asks the server for: its `tail`, when the server accepts it. */
-export function tailForLines(limit: number): number | undefined {
-  return Number.isInteger(limit) && limit >= 1 && limit <= MAX_LOG_TAIL ? limit : undefined
-}
-
 async function fetchLogs(
   projectId: number,
   deploymentId: number,
   jobs: DeploymentJobResponse[],
   limit: number
 ): Promise<void> {
-  // The server cuts the log to its last lines; a count it would refuse reads
-  // the whole log, as does a server too old to know `tail`.
-  const tail = tailForLines(limit)
-
   for (const job of jobs) {
     console.log(colors.bold(`\n=== ${job.name} ===\n`))
 
-    const read = (lines: number | undefined) =>
-      getDeploymentJobLogs({
-        client,
-        path: {
-          project_id: projectId,
-          deployment_id: deploymentId,
-          job_id: job.job_id,
-        },
-        ...(lines === undefined ? {} : { query: { tail: lines } }),
-      })
-
-    let { data, error, response } = await read(tail)
-    // The server reads a bounded number of bytes for a tail. When that left
-    // out lines that were asked for, or the read failed where one of the
-    // whole log may not (a last entry larger than the bound), the whole log
-    // is read, as it was before the server could cut it.
-    const refused = isRefusedStatus(response?.status)
-    if (tail !== undefined && (error ? !refused : typeof data === 'string' && logTailWasCut(data, tail))) {
-      ;({ data, error } = await read(undefined))
-    }
+    // The whole log, cut here to its last lines. The server can cut it
+    // itself (`tail`), but for a job that has ended it may answer from a
+    // copy made when the job ended, without what was written to the log
+    // after that (a container's start-up output).
+    const { data, error } = await getDeploymentJobLogs({
+      client,
+      path: {
+        project_id: projectId,
+        deployment_id: deploymentId,
+        job_id: job.job_id,
+      },
+    })
 
     if (error || !data) {
       console.log(colors.muted('No logs available for this job'))
@@ -241,6 +222,10 @@ export interface FollowDeps {
   /** Said once per failed poll, with the wait before the next one. */
   onRetry: (reason: string, waitMs: number) => void
   onRecovered: () => void
+  /** Said once for a log that could not be read and is not tried any more. */
+  onLeftOut: (job: DeploymentJobResponse, reason: string) => void
+  /** Said at the end when what was printed is not all there was: the jobs whose log was left out. */
+  onIncomplete: (jobNames: string[]) => void
   sleep: (ms: number) => Promise<void>
 }
 
@@ -282,6 +267,8 @@ function answerOf<T>(read: FollowRead<T> | undefined, what: string): T {
  *
  * A poll that fails is retried with a growing wait and a message, so a server
  * that is down is neither hammered nor followed in silence.
+ * A log that keeps failing while the rest is answered is left out, and the
+ * follow says so when it ends (`onIncomplete`).
  */
 export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
   const logs = new Map<string, FollowedLog>()
@@ -301,7 +288,7 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
       for (const job of jobs) {
         let log = logs.get(job.job_id)
         if (!log) {
-          log = { cursor: newJobLogCursor(), done: false, failures: 0, windowFailures: 0, quietReads: 0, nextPoll: 0 }
+          log = { cursor: newJobLogCursor(), done: false, leftOut: false, failures: 0, windowFailures: 0, quietReads: 0, nextPoll: 0 }
           logs.set(job.job_id, log)
         }
         if (log.done || !jobHasStarted(job.status)) continue
@@ -313,7 +300,10 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
 
         let lines: string[]
         try {
-          lines = await readJobLog(deps, job, log)
+          // The read that closes a log takes all of it: for a job that has
+          // ended, the server may cut a window out of a copy made when the
+          // job ended, which lacks what was written after that.
+          lines = await readJobLog(deps, job, log, !canGrow)
         } catch (err) {
           if (!(err instanceof FollowRetry)) throw err
           // One log that cannot be read does not hold back the others: they
@@ -333,7 +323,11 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
       if (failures > 0) deps.onRecovered()
       failures = 0
       const unread = jobs.some((job) => jobHasStarted(job.status) && !logs.get(job.job_id)?.done)
-      if (!unread && deploymentLogsAreOver(deployment, jobs, serverNowMs)) return
+      if (!unread && deploymentLogsAreOver(deployment, jobs, serverNowMs)) {
+        const leftOut = jobs.filter((job) => logs.get(job.job_id)?.leftOut).map((job) => job.name)
+        if (leftOut.length > 0) deps.onIncomplete(leftOut)
+        return
+      }
       await deps.sleep(FOLLOW_INTERVAL_MS)
     } catch (err) {
       if (!(err instanceof FollowRetry)) throw err
@@ -348,8 +342,10 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
 /** Where the follow is with one job's log. */
 interface FollowedLog {
   cursor: JobLogCursor
-  /** Read to its end: never asked for again. */
+  /** Read to its end, or given up on: never asked for again. */
   done: boolean
+  /** Given up on after too many failed reads: what was printed of it is not all of it. */
+  leftOut: boolean
   /** Reads in a row that failed while the server answered the poll's other reads. */
   failures: number
   /** Reads of a window at the log's end that the server answered with an error. */
@@ -363,10 +359,15 @@ interface FollowedLog {
 /** What {@link readJobLog} returns for a job that ended without a log. */
 const NO_LOG: string[] = []
 
-/** The lines appended to a job's log since its last read. */
-async function readJobLog(deps: FollowDeps, job: DeploymentJobResponse, log: FollowedLog): Promise<string[]> {
+/**
+ * The lines appended to a job's log since its last read. With `whole`, they
+ * are looked for in a read of the whole log instead of a window at its end.
+ */
+async function readJobLog(deps: FollowDeps, job: DeploymentJobResponse, log: FollowedLog, whole: boolean): Promise<string[]> {
   let missing = false
+  let gaveUp = false
   const lines = await readNewJobLogLines(async (tail) => {
+    if (gaveUp) return ''
     const read = await deps.jobLog(job.job_id, tail)
     if (read.data !== undefined) return read.data
     // A job that ended without writing anything has no log.
@@ -381,12 +382,16 @@ async function readJobLog(deps: FollowDeps, job: DeploymentJobResponse, log: Fol
     // tries the other jobs are followed without this one.
     if (++log.failures >= JOB_LOG_ATTEMPTS) {
       log.done = true
-      throw new FollowRetry(`${reason}. Its logs are left out`)
+      log.leftOut = true
+      gaveUp = true
+      deps.onLeftOut(job, reason)
+      return ''
     }
     throw new FollowRetry(reason)
     // A server can fail to cut a window out of a log it can still send
     // whole: after two such answers this log is read whole from then on.
-  }, log.cursor, { whole: log.windowFailures >= WINDOW_FAILURES_BEFORE_WHOLE })
+  }, log.cursor, { whole: whole || log.windowFailures >= WINDOW_FAILURES_BEFORE_WHOLE })
+  if (gaveUp) return NO_LOG
   log.failures = 0
   return missing ? NO_LOG : lines
 }
@@ -440,6 +445,9 @@ async function streamLogs(projectId: number, deploymentId: number): Promise<void
       print: (job, entry) => console.log(colors.muted(`[${job.name}]`), formatLogMessage(entry)),
       onRetry: (reason, waitMs) => warning(`${reason}. Retrying in ${Math.round(waitMs / 1000)}s...`),
       onRecovered: () => console.warn(`${icons.info} ${colors.info('Reading the logs again')}`),
+      onLeftOut: (job, reason) => warning(`${reason}. The rest of its logs is left out`),
+      // What was printed is not the whole of it: the exit code says so too.
+      onIncomplete: (jobNames) => failure(`The logs above are incomplete: those of ${jobNames.join(', ')} could not be read`),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     })
   } catch (err) {
