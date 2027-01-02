@@ -124,6 +124,31 @@ test('leaving a page that failed and coming back asks for it again', async () =>
   expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
 })
 
+test('a download that fails after the page was left is forgotten too', async () => {
+  let fail = (_error: unknown) => {}
+  let loads = 0
+  const Page = lazyPage<typeof Deployments>(
+    () => {
+      loads++
+      return loads === 1
+        ? new Promise((_, reject) => {
+            fail = reject
+          })
+        : Promise.resolve({ default: Deployments })
+    },
+    { fallback: <p>Loading page</p> }
+  )
+  const first = render(<Page project="storefront" />)
+  expect(screen.getByText('Loading page')).toBeTruthy()
+  first.unmount()
+  fail(Object.assign(new Error('Loading chunk 27 failed'), { type: 'missing' }))
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+
+  render(<Page project="storefront" />)
+  expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
+  expect(loads).toBe(2)
+})
+
 test('a failed preload is silent and does not spend the page', async () => {
   let fails = true
   const Page = lazyPage<typeof Deployments>(() =>

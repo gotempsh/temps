@@ -28,6 +28,14 @@ export type LazyPage<C extends AnyComponent> = ComponentType<
 }
 
 /**
+ * When a failure nobody saw is forgotten. A page on screen reports its failure
+ * at once and its boundary replaces the failed `React.lazy`; a page left while
+ * it was downloading has no boundary to do it. Not replaced right away: a page
+ * about to report the failure would start another download instead.
+ */
+const FORGET_FAILURE_MS = 1000
+
+/**
  * `React.lazy` for a part of the console that is downloaded when it is shown.
  *
  * The difference is what happens when the download fails. `React.lazy`
@@ -54,6 +62,10 @@ export function lazyPage<C extends AnyComponent>(
       },
       (error: unknown) => {
         pending = undefined
+        const failed = view
+        setTimeout(() => {
+          if (view === failed) view = lazy(start)
+        }, FORGET_FAILURE_MS)
         throw error
       }
     )
