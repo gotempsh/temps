@@ -41,7 +41,7 @@
 //! by hand), and those that started in the same instant: one statement per
 //! event when they run one after another, not one per connection.
 //!
-//! Two limits of what the pool can see:
+//! Three limits of what the pool can see:
 //!
 //! - the ORM reports how a statement ended for `execute`, `query_one` and
 //!   `query_all`. `BEGIN`, `COMMIT`, unprepared statements and statements
@@ -52,6 +52,13 @@
 //!   dropped and always as answered, whether it finished, failed or was
 //!   cancelled, so one that ends on a silent link lets a few more
 //!   connections out unchecked;
+//! - an answer does not say which connection it came from, so the count of
+//!   unconfirmed hand-outs is one for the whole pool and any answer clears
+//!   it. That bounds a link on which every connection goes silent together.
+//!   When only some go silent while the others keep answering, each silent
+//!   one that was used within [`IDLE_CHECK_THRESHOLD`] can still be handed
+//!   out unchecked, one between two answers, and its statement waits as one
+//!   already in flight on it would have;
 //! - sqlx's maintenance task goes over the idle connections once per
 //!   connection lifetime and puts each one back without checking it, which
 //!   restarts its idle time. For [`IDLE_CHECK_THRESHOLD`] after such a pass a
@@ -87,9 +94,9 @@ const NOTHING_FAILED: u64 = 0;
 
 /// How many connections a pool of `max_connections` may hand out unchecked
 /// before the database has to answer again: an eighth of the pool, at least
-/// one. It is what a link that went silent can hold on to through statements
-/// that never return, so it has to leave most of the pool to be pinged and
-/// reopened. One is enough for statements that run one after another (each
+/// one. It is what a link on which every connection went silent together can
+/// hold on to through statements that never return, so it has to leave most
+/// of the pool to be pinged and reopened. One is enough for statements that run one after another (each
 /// starts after the previous answer); more only spares pings when several
 /// callers start in the same instant.
 pub(super) fn unconfirmed_hand_out_limit(max_connections: u32) -> u32 {
