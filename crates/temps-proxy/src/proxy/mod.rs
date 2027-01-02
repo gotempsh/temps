@@ -29,7 +29,7 @@ use crate::on_demand::OnDemandManager;
 use crate::preview_auth::{
     build_set_cookie_sandbox, check_preview_auth, combine_cookie_header_values,
     encode_preview_cookie_subject, extract_cookie_values, parse_preview_host,
-    preview_cookie_needs_refresh, preview_request_group_key, verify_argon2, PreviewAuthLimiter,
+    preview_cookie_needs_refresh, preview_request_group_key, PreviewAuthLimiter,
     PreviewAuthOutcome, PreviewHost, PreviewRequest, SandboxLookupCache,
 };
 use crate::service::acme_challenge_cache::AcmeChallengeCache;
@@ -3706,7 +3706,15 @@ impl LoadBalancer {
         // A valid platform-session grant is not a password guess and must
         // remain usable even if this IP previously hit the manual-login
         // limiter.
-        if !valid_session_grant && self.preview_auth_limiter.is_blocked(limiter_ip, hex) {
+        //
+        // A password guess is counted here, before it is checked. The check
+        // below waits for a slot, so a limit that only counted failures
+        // afterwards would let a burst of simultaneous guesses through.
+        if !valid_session_grant
+            && !self
+                .preview_auth_limiter
+                .try_admit_sandbox_login(limiter_ip, hex)
+        {
             warn!(
                 sandbox = %hex,
                 client_ip = ?client_ip,
@@ -3735,27 +3743,65 @@ impl LoadBalancer {
         // while this worker still has the previous hash in its short-lived
         // lookup cache. The owner bridge already has the new password, so
         // retry against a fresh row before showing a manual password wall.
+        //
+        // Each check costs tens of milliseconds of CPU, so it runs off this
+        // proxy thread and only a few at a time
+        // (`crate::password_check`). When none can start in time the post
+        // is refused as busy; the attempt taken above stays counted.
         let verified_hash = if let Some(password_hash) = grant_password_hash {
-            Some(password_hash)
-        } else if verify_argon2(password, &stored_hash) {
-            Some(stored_hash)
+            Ok(Some(password_hash))
         } else {
-            let fresh = self.sandbox_lookup_cache.lookup_fresh(hex).await;
-            let refreshed = fresh
-                .password_hash()
-                .filter(|password_hash| verify_argon2(password, password_hash))
-                .map(str::to_string);
-            if refreshed.is_some() {
-                debug!(
-                    sandbox = %hex,
-                    "preview-auth: login succeeded after refreshing stale password hash"
-                );
+            let owner = crate::password_check::Owner::Sandbox(hex);
+            match crate::password_check::check(password, &stored_hash, owner).await {
+                Ok(true) => Ok(Some(stored_hash)),
+                Ok(false) => {
+                    let fresh = self.sandbox_lookup_cache.lookup_fresh(hex).await;
+                    match crate::preview_auth::hash_to_recheck(&stored_hash, fresh.password_hash())
+                    {
+                        Some(fresh_hash) => {
+                            crate::password_check::check(password, fresh_hash, owner)
+                                .await
+                                .map(|matches| {
+                                    matches.then(|| {
+                                        debug!(
+                                            sandbox = %hex,
+                                            "preview-auth: login succeeded after refreshing stale password hash"
+                                        );
+                                        fresh_hash.to_string()
+                                    })
+                                })
+                        }
+                        None => Ok(None),
+                    }
+                }
+                Err(not_checked) => Err(not_checked),
             }
-            refreshed
+        };
+        let verified_hash = match verified_hash {
+            Ok(verified_hash) => verified_hash,
+            Err(not_checked) => {
+                warn!(
+                    sandbox = %hex,
+                    error = %not_checked,
+                    "preview-auth: sandbox login POST not checked"
+                );
+                let response = crate::password_check::busy_response(&ctx.request_id)?;
+                session
+                    .write_response_header(Box::new(response), false)
+                    .await?;
+                session
+                    .write_response_body(
+                        Some(Bytes::from_static(crate::password_check::BUSY_BODY)),
+                        true,
+                    )
+                    .await?;
+                ctx.routing_status = "preview_check_busy".to_string();
+                return Ok(true);
+            }
         };
 
         let Some(stored_hash) = verified_hash else {
-            self.preview_auth_limiter.record_failure(limiter_ip, hex);
+            // Already counted when the attempt was admitted.
             debug!(sandbox = %hex, "preview-auth: sandbox login failed (bad password)");
             let label = format!("sandbox sbx_{}", hex);
             let html = generate_preview_form_with_identity(

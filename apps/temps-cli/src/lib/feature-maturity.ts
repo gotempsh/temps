@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { credentials } from '../config/store.js'
+import { config, credentials } from '../config/store.js'
 import { getFeatureMaturity } from '../api/sdk.gen.js'
 import type { FeatureMaturity } from '../api/types.gen.js'
-import { setupClient } from './api-client.js'
+import { normalizeApiUrl, setupClient } from './api-client.js'
+import { recallMaturity, rememberMaturity } from './feature-maturity-cache.js'
 
 export type { FeatureMaturity } from '../api/types.gen.js'
 
@@ -103,6 +104,10 @@ async function loadFeatureMaturity(commandName: string): Promise<FeatureMaturity
     // Most commands belong to no listed feature. Nothing the server answers
     // could show a notice for them, so they do not wait for it.
     if (!featureKeyOf(commandName)) return undefined
+    const server = normalizeApiUrl(config.get('apiUrl'))
+    const remembered = await recallMaturity(server)
+    if (remembered) return remembered
+    const askedAt = Date.now()
     const { data, error } = await getFeatureMaturity({
       signal: AbortSignal.timeout(1_500),
     })
@@ -110,6 +115,7 @@ async function loadFeatureMaturity(commandName: string): Promise<FeatureMaturity
     // other than the registry array must read as "no notice", not crash the
     // target command later in `maturityNotice`.
     if (error || !Array.isArray(data)) return undefined
+    await rememberMaturity(server, data, askedAt)
     return data
   } catch {
     // Older servers do not expose maturity metadata. Never make the target

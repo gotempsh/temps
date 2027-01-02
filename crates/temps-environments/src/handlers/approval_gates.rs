@@ -249,7 +249,7 @@ pub(super) async fn environment_restore(
         .await?;
     let state = restored.as_ref().map(settings_fingerprint);
     if restored.is_none() && call.approved.is_none() {
-        return Ok(RestoreOnBranch::Checked(None));
+        return Ok(RestoreOnBranch::Unasked);
     }
     let project = environments.get_project(project_id).await?;
     let clearance = call
@@ -284,14 +284,17 @@ pub(super) async fn environment_restore(
                     ]
                 }),
                 request: call.held,
-                precondition: state.clone(),
+                precondition: state,
             }
         })
         .await?;
     Ok(match clearance {
-        // Approvals were turned off between the two questions.
-        Clearance::NotAsked { .. } | Clearance::Settled => RestoreOnBranch::Cleared(clearance),
-        Clearance::Approved { .. } => RestoreOnBranch::Checked(state),
+        // Approved without an environment to restore, so none may appear.
+        Clearance::Approved {
+            held_state: None, ..
+        } => RestoreOnBranch::Unasked,
+        // Approved, or approvals were turned off between the two questions.
+        clearance => RestoreOnBranch::Cleared(clearance),
     })
 }
 
@@ -977,7 +980,7 @@ mod tests {
         .await;
         assert_eq!(
             result.expect("approved"),
-            RestoreOnBranch::Checked(precondition.clone())
+            RestoreOnBranch::Cleared(temps_core::Clearance::approved(&approved))
         );
 
         // Not one that was deleted on yet another branch meanwhile.
@@ -993,6 +996,16 @@ mod tests {
             result.expect_err("stale").body["error_code"],
             "APPROVED_CHANGE_STALE"
         );
+
+        // An approval that names no environment lets none be restored.
+        let approved = ApprovedChange::new(1, "change_project_source");
+        let (result, _) = ask_restore(
+            SensitiveActionDecision::RequireApproval,
+            vec![deleted_environment("main")],
+            Some(&approved),
+        )
+        .await;
+        assert_eq!(result.expect("none named"), RestoreOnBranch::Unasked);
     }
 
     #[tokio::test]
@@ -1005,7 +1018,7 @@ mod tests {
         .await;
         assert_eq!(
             result.expect("what was there before"),
-            RestoreOnBranch::Checked(None)
+            RestoreOnBranch::Unasked
         );
         assert!(recorded.is_empty());
 

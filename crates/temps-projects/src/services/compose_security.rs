@@ -710,6 +710,7 @@ mod tests {
                 request_id: 41,
                 action: "change_compose_security".to_string(),
                 held_state: None,
+                run: Default::default(),
             },
         )
         .await

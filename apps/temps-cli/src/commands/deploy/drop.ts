@@ -3,8 +3,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { lstat, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import {
   createProject,
@@ -23,7 +22,11 @@ import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
+import { openFile } from '../../lib/files.js'
+import { fileForm, isUnreadable } from '../../lib/multipart.js'
+import { makeTemporaryDirectory } from '../../lib/temporary-directory.js'
 import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
+import { InspectionArchive } from './drop-inspection.js'
 import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
 
 interface DropOptions {
@@ -136,28 +139,69 @@ export async function collectDropFiles(
   return { files, skipped }
 }
 
+/** What the server accepts in every endpoint an archive is sent to. */
+export const MAX_ARCHIVE_BYTES = 500 * 1024 * 1024
+
+/** Refuse what the server would refuse, before sending it. `bytes` is `Infinity` when only that it is over is known. */
+export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
+  if (bytes <= MAX_ARCHIVE_BYTES) return
+  const limit = `${MAX_ARCHIVE_BYTES / 1024 / 1024} MiB`
+  throw new Error(
+    (Number.isFinite(bytes)
+      ? // Two decimals, rounded up: just over the limit must not read as the limit.
+        `The archive is ${(Math.ceil((bytes / 1024 / 1024) * 100) / 100).toFixed(2)} MiB and Temps accepts at most ${limit}`
+      : `The archive is larger than the ${limit} Temps accepts`) +
+      '. Nothing was uploaded. ' +
+      (isDirectory
+        ? 'Leave large files out with a .tempsignore file (same syntax as .gitignore)'
+        : 'Make it again without its large files')
+  )
+}
+
+/** An archive on disk, read while it is sent: it is never held in memory, unless it comes from a pipe. */
+export async function openArchive(path: string, limit = MAX_ARCHIVE_BYTES): Promise<{ archive: Blob; size: number }> {
+  const file = await stat(path)
+  // Over the limit nothing is sent: only the size is needed, to say so.
+  if (file.isFile() && file.size > limit) return { archive: new Blob(), size: file.size }
+  const archive = await openFile(path, limit)
+  if (!archive) throw new Error(`Could not read the archive ${path}: it is no longer there`)
+  if (file.isFile()) return { archive, size: file.size }
+  // Of a pipe, nothing is read past the limit.
+  return { archive, size: archive.size > limit ? Infinity : archive.size }
+}
+
+function archiveForm(archive: Blob, filename = 'source.zip'): FormData | Blob {
+  return fileForm(archive, filename, 'application/zip')
+}
+
+/**
+ * Package `directory` into an archive file. `inspection` is what the server
+ * needs of it to detect the preset (see `InspectionArchive`).
+ */
 export async function zipDirectory(
   directory: string
-): Promise<{ data: Buffer; skipped: string[]; cleanup: () => Promise<void> }> {
+): Promise<{ archive: Blob; size: number; inspection: Blob; skipped: string[]; cleanup: () => void }> {
   const { files, skipped } = await collectDropFiles(directory)
   if (files.length === 0) {
     throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
   }
-  // Stream each file through deflate into an archive file: only the
-  // compressed archive is read back, never the raw tree.
-  const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
-  const cleanup = () => rm(temporaryDirectory, { recursive: true, force: true })
+  // Stream each file through deflate into an archive file, and send that file:
+  // neither the raw tree nor the archive is held in memory.
+  const temporary = await makeTemporaryDirectory('temps-drop-')
   try {
+    const inspection = new InspectionArchive()
     const entries: ZipFileEntry[] = []
     for (const file of files) {
       const metadata = await stat(join(directory, file))
-      entries.push({ name: file, path: join(directory, file), mode: metadata.mode, modified: metadata.mtime })
+      const entry = { name: file, mode: metadata.mode, modified: metadata.mtime }
+      entries.push({ ...entry, path: join(directory, file), onChunk: inspection.add(entry) })
     }
-    const archivePath = join(temporaryDirectory, 'source.zip')
+    const archivePath = join(temporary.path, 'source.zip')
     await writeZipFile(archivePath, entries)
-    return { data: await readFile(archivePath), skipped, cleanup }
+    const { archive, size } = await openArchive(archivePath)
+    return { archive, size, inspection: inspection.build() ?? archive, skipped, cleanup: temporary.remove }
   } catch (error) {
-    await cleanup()
+    temporary.remove()
     throw error
   }
 }
@@ -350,40 +394,43 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   }
 
   startSpinner('Preparing source archive...')
-  let cleanup = async () => {}
-  let data: Buffer
+  let cleanup = () => {}
+  let archive: Blob
+  let size: number
+  let inspectionArchive: Blob
   let skipped: string[] = []
   if (isDirectory) {
     const prepared = await zipDirectory(sourcePath)
-    data = prepared.data
+    archive = prepared.archive
+    size = prepared.size
+    inspectionArchive = prepared.inspection
     cleanup = prepared.cleanup
     skipped = prepared.skipped
   } else {
-    data = await readFile(sourcePath)
+    ;({ archive, size } = await openArchive(sourcePath))
+    inspectionArchive = archive
   }
 
   const apiUrl = normalizeApiUrl(config.get('apiUrl'))
   const apiKey = await credentials.getApiKey()
   const headers = { Authorization: `Bearer ${apiKey}` }
-  const archive = new Blob([new Uint8Array(data)], { type: 'application/zip' })
 
   let projectId: number | undefined
   try {
-    succeedSpinner(`Prepared ${(data.length / 1024 / 1024).toFixed(2)} MiB ZIP`)
+    assertArchiveSize(size, isDirectory)
+    succeedSpinner(`Prepared ${(size / 1024 / 1024).toFixed(2)} MiB ZIP`)
     if (skipped.length > 0) info(describeSkipped(skipped))
     startSpinner('Detecting project preset...')
     const inspected = await inspectDropArchive({
       client,
-      body: {
-        file: new File(
-          [archive],
-          isDirectory ? `${basename(sourcePath)}.zip` : basename(sourcePath),
-          { type: 'application/zip' },
-        ),
-      },
+      body: { file: inspectionArchive },
+      bodySerializer: () =>
+        archiveForm(inspectionArchive, isDirectory ? `${basename(sourcePath)}.zip` : basename(sourcePath)),
     })
     if (inspected.error || !inspected.data) {
-      throw new Error(JSON.stringify(inspected.error || 'Preset inspection returned no data'))
+      throw new Error(JSON.stringify(inspected.error || 'Preset inspection returned no data'), {
+        cause: inspected.error,
+      })
     }
     const inspection = inspected.data as Inspection
 
@@ -444,12 +491,10 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     }
 
     startSpinner(candidate.isStatic ? 'Uploading static site...' : 'Uploading source and starting deployment...')
-    const deployForm = new FormData()
-    deployForm.append('file', archive, 'source.zip')
     let deployment: StartedDeployment
     if (candidate.isStatic) {
       const upload = await fetch(`${apiUrl}/projects/${target.id}/upload/static`, {
-        method: 'POST', headers, body: deployForm,
+        method: 'POST', headers, body: archiveForm(archive),
       })
       if (!upload.ok) throw new Error(await upload.text())
       const bundle = (await upload.json()) as { id: number }
@@ -471,6 +516,8 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
         uploadRequestId: randomUUID(),
       })
     }
+    // Following the deployment can take minutes: free the disk space first.
+    cleanup()
     const dashboard = `${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`
     if (deploymentEndedUnsuccessfully(deployment)) {
       // A lost answer recovered by lookup can find the upload's deployment
@@ -499,9 +546,15 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   } catch (error) {
     failSpinner('Drop failed')
     if (projectId) await removeIncompleteProject(projectId, error)
+    if (isUnreadable(error)) {
+      throw new Error(
+        'The archive changed or could no longer be read while it was uploaded. Nothing was deployed; drop it again',
+        { cause: error }
+      )
+    }
     throw error
   } finally {
-    await cleanup()
+    cleanup()
   }
 }
 
@@ -659,7 +712,8 @@ export async function deployUploadedSource(
         client,
         path: { project_id: projectId, environment_id: environmentId },
         query: { upload_request_id: uploadRequestId },
-        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+        body: { file: archive },
+        bodySerializer: () => archiveForm(archive),
       }))
   const lookup =
     options.lookup ??
@@ -685,6 +739,8 @@ export async function deployUploadedSource(
     // The server answered and refused: nothing was started.
     throw new Error(JSON.stringify(result?.error ?? `Deployment failed with HTTP ${status}`))
   }
+  // The archive could not be read to its end, so the server never had all of it.
+  if (isUnreadable(failure ?? result?.error)) throw failure ?? result?.error
   failure ??= new Error(JSON.stringify(result?.error ?? 'Deployment returned no data'))
 
   const attempts = options.attempts ?? 4

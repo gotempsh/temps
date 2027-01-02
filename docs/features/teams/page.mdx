@@ -33,10 +33,10 @@ Access is decided at two levels:
 
 1. **Instance role.** Every account is either an **Admin** or a **User**.
    - Admins can do everything, including managing users, teams, settings and backups.
-   - Users can create, deploy and operate projects, but cannot manage users or platform settings, and cannot delete projects, deployments or domains.
+   - Users can create, deploy and operate projects, but cannot manage users or platform settings, and cannot delete projects, deployments, domains, environments, environment variables or project secrets.
 2. **Project access.** A project that has no team grants is open to every User account. Once you grant a project to one or more teams, only members of those teams can work on it, with the permissions of their [team role](#team-roles).
 
-The two levels only ever narrow each other. A team role cannot give a User account a permission its instance role does not have, and team roles do not apply to Admins.
+The two levels only ever narrow each other. A team role cannot give a User account a permission its instance role does not have, and team roles do not apply to Admins. For example, a User who is **Admin** of a project still cannot delete its environment variables or project secrets; an instance Admin can.
 
 API keys have their own roles, described in [Manage team access](/docs/manage-team-access) and [API](/docs/api-overview).
 

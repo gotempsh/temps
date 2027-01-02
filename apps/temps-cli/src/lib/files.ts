@@ -7,7 +7,7 @@
  */
 
 import fs from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname } from 'node:path'
 
 function isMissing(error: unknown): boolean {
@@ -37,12 +37,23 @@ export async function readStdinText(): Promise<string> {
 
 /**
  * A file to send, or `undefined` when there is no such file. A regular file is
- * read while it is sent, so it does not have to fit in memory. Anything else is
- * read now: up to `limit` bytes, plus one that tells the caller there are more.
+ * read while it is sent, so it does not have to fit in memory; one that cannot
+ * be sent whole is refused. Anything else is read now: up to `limit` bytes,
+ * plus one that tells the caller there are more.
  */
 export async function openFile(path: string, limit = Infinity): Promise<Blob | undefined> {
   try {
-    if ((await stat(path)).isFile() && fs.openAsBlob) return await fs.openAsBlob(path)
+    const file = await stat(path)
+    if (file.isFile() && fs.openAsBlob) {
+      // Say now why it cannot be read: sending it would fail without the reason.
+      await (await open(path)).close()
+      const content = await fs.openAsBlob(path)
+      // Node counts the size of such a Blob modulo 4 GiB, and would send only that much.
+      if (file.size >= 2 ** 32 && content.size !== file.size) {
+        throw new Error(`${path} is ${(file.size / 2 ** 30).toFixed(2)} GiB, and only files under 4 GiB can be uploaded`)
+      }
+      return content
+    }
     // Of a pipe, such as `<(command)`, the size is only known at the end.
     const chunks: Buffer<ArrayBuffer>[] = []
     let size = 0

@@ -38,10 +38,10 @@ async function fixtureDirectory(): Promise<string> {
   return directory
 }
 
-async function archiveEntries(data: Buffer): Promise<string[]> {
+async function archiveEntries(archive: Blob): Promise<string[]> {
   const directory = await fixtureDirectory()
   const path = join(directory, 'archive.zip')
-  await writeFile(path, data)
+  await writeFile(path, new Uint8Array(await archive.arrayBuffer()))
   const listing = spawnSync('unzip', ['-Z1', path], { encoding: 'utf8' })
   return listing.stdout.split('\n').filter(Boolean).sort()
 }
@@ -74,14 +74,14 @@ describe('drop archive preparation', () => {
 
     const archive = await zipDirectory(directory)
     try {
-      const archiveText = archive.data.toString('latin1')
+      const archiveText = Buffer.from(await archive.archive.arrayBuffer()).toString('latin1')
       expect(archiveText).toContain('index.html')
       expect(archiveText).not.toContain('.env')
       expect(archiveText).not.toContain('server.key')
       expect(archiveText).not.toContain('.git/config')
       expect(archiveText).not.toContain('node_modules')
     } finally {
-      await archive.cleanup()
+      archive.cleanup()
     }
   })
 
@@ -106,14 +106,14 @@ describe('drop archive preparation', () => {
 
     const archive = await zipDirectory(directory)
     try {
-      expect(await archiveEntries(archive.data)).toEqual([
+      expect(await archiveEntries(archive.archive)).toEqual([
         '.gitignore', '.tempsignore', 'index.html', 'keep.log', 'src/app.js',
         'web/.gitignore', 'web/page.html',
       ])
       expect(archive.skipped).toEqual(['debug.log', 'evidence.txt', 'local-data/', 'web/tmp/'])
       expect(describeSkipped(archive.skipped)).toContain('local-data/')
     } finally {
-      await archive.cleanup()
+      archive.cleanup()
     }
   })
 

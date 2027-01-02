@@ -11246,6 +11246,7 @@ async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved()
         request_id: 41,
         action: "deploy_to_protected_environment".to_string(),
         held_state: Some(deploy_state(&project, &environment)),
+        run: Default::default(),
     };
     let trigger = || {
         service.trigger_pipeline_as(

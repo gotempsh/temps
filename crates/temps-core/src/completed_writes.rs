@@ -34,15 +34,23 @@ pub async fn run_writes_to_completion(request: Request, next: Next) -> Response 
 /// For routes whose handlers finish on their own. A handler that waits for
 /// the client must not be behind it.
 ///
-/// An approved change being run stays with its caller. No client can drop it:
-/// the approval runs to completion itself. Only the approval's deadline does,
-/// and a change that went on after it would be made once the approval had
-/// already been recorded as interrupted, and its target checked.
+/// An approved change is stopped when its time is over before its write has
+/// started, which also gives back the locks it held while it waited. One whose
+/// write has started goes on like any other, so that it is also recorded: see
+/// [`ApprovalRun`](crate::ApprovalRun).
 pub async fn run_to_completion(request: Request, next: Next) -> Response {
-    if request.extensions().get::<ApprovedChange>().is_some() {
-        return next.run(request).await;
-    }
-    let running = crate::saves::note_for_caller(next.run(request));
+    let approved = request.extensions().get::<ApprovedChange>().cloned();
+    let running = next.run(request);
+    let running = crate::saves::note_for_caller(async move {
+        let Some(approved) = approved else {
+            return running.await;
+        };
+        tokio::select! {
+            biased;
+            response = running => response,
+            () = approved.run().ended() => stopped(&approved),
+        }
+    });
     let running = tracing::Instrument::in_current_span(running);
     match tokio::spawn(running).await {
         Ok(response) => response,
@@ -59,6 +67,17 @@ pub async fn run_to_completion(request: Request, next: Next) -> Response {
             )
         }
     }
+}
+
+/// Nobody waits for this answer any more; building it leaves the reason in the
+/// log.
+fn stopped(approved: &ApprovedChange) -> Response {
+    axum::response::IntoResponse::into_response(crate::problemdetails::Problem::from(
+        crate::ClearanceRefused::RunEnded {
+            request_id: approved.request_id(),
+            action: approved.action().to_string(),
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -79,6 +98,7 @@ mod tests {
     }
 
     /// A router whose handler saves, waits for `release` and then records.
+    /// Everything it is given is dropped with it.
     fn router(
         layer: Layer,
         saved: Arc<Notify>,
@@ -105,6 +125,7 @@ mod tests {
         records_after_drop(layer, method, None).await
     }
 
+    /// The same, for an approved change whose time is over by then.
     async fn records_after_drop(
         layer: Layer,
         method: Method,
@@ -120,7 +141,7 @@ mod tests {
             .uri("/change")
             .body(Body::empty())
             .unwrap();
-        if let Some(approved) = approved {
+        if let Some(approved) = approved.clone() {
             request.extensions_mut().insert(approved);
         }
         let mut response = Box::pin(
@@ -131,6 +152,11 @@ mod tests {
             _ = saved.notified() => {}
         }
         drop(response);
+        if let Some(approved) = approved {
+            approved.run().end();
+            // Let the stopped handler go before it is released.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         release.notify_one();
         tokio::time::timeout(Duration::from_millis(500), recorded.notified())
             .await
@@ -142,13 +168,49 @@ mod tests {
         assert!(records_after_disconnect(Layer::Writes, Method::POST).await);
     }
 
-    /// Its approval has been recorded as interrupted by then.
+    /// Its write had started in time, so it is not left without its record.
     #[tokio::test]
-    async fn an_approved_change_stops_at_the_deadline_of_its_approval() {
+    async fn an_approved_change_that_started_is_recorded_after_its_time_is_over() {
+        for layer in [Layer::Writes, Layer::Everything] {
+            let approved = ApprovedChange::new(7, "environment.restore");
+            assert!(approved.run().start());
+            assert!(records_after_drop(layer, Method::POST, Some(approved)).await);
+        }
+    }
+
+    /// One that still waited is dropped, with whatever it held: a lock it kept
+    /// would hold up everybody else for a change that cannot be made.
+    #[tokio::test]
+    async fn an_approved_change_that_had_not_started_stops_when_its_time_is_over() {
         for layer in [Layer::Writes, Layer::Everything] {
             let approved = ApprovedChange::new(7, "environment.restore");
             assert!(!records_after_drop(layer, Method::POST, Some(approved)).await);
         }
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let held = Arc::new(Notify::new());
+        let (handler_lock, handler_held) = (lock.clone(), held.clone());
+        let app = Router::new()
+            .route(
+                "/change",
+                get(|| async {}).post(move || async move {
+                    let _guard = handler_lock.lock().await;
+                    handler_held.notify_one();
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .layer(axum::middleware::from_fn(run_writes_to_completion));
+        let approved = ApprovedChange::new(7, "enable_cloud_console_access");
+        let mut request = Request::post("/change").body(Body::empty()).unwrap();
+        request.extensions_mut().insert(approved.clone());
+        let response = tokio::spawn(app.oneshot(request));
+        held.notified().await;
+        assert!(lock.try_lock().is_err(), "the change holds it");
+        assert!(approved.run().end());
+        let given_back = tokio::time::timeout(Duration::from_secs(5), lock.lock()).await;
+        assert!(given_back.is_ok(), "its time is over");
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
     }
 
     /// A read holds nothing worth finishing, and stops with its client.
