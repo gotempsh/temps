@@ -109,6 +109,10 @@ async fn changing_fallback_providers_needs_credentials_and_permission() {
     );
 }
 
+fn ends_with_z(date: &Value) -> bool {
+    date.as_str().is_some_and(|date| date.ends_with('Z'))
+}
+
 #[tokio::test]
 async fn a_provider_is_added_with_the_records_it_needs_and_sends_nothing_yet() {
     let Some(setup) = Setup::new().await else {
@@ -120,7 +124,7 @@ async fn a_provider_is_added_with_the_records_it_needs_and_sends_nothing_yet() {
     assert_eq!(added["provider_type"], "ses");
     assert_eq!(added["status"], "pending");
     assert_eq!(added["provider_is_active"], true);
-    assert!(added["created_at"].is_string());
+    assert!(ends_with_z(&added["created_at"]), "{added}");
     let records = added["dns_records"].as_array().unwrap();
     assert!(
         records
@@ -237,6 +241,7 @@ async fn only_an_administrator_verifies_a_fallback_on_an_smtp_relay() {
     let (status, verified) = setup.call(Role::Admin, "POST", &verify, None).await;
     assert_eq!(status, StatusCode::OK, "{verified}");
     assert_eq!(verified["status"], "verified");
+    assert!(ends_with_z(&verified["last_verified_at"]), "{verified}");
     let stored = setup.stored().await;
     assert!(stored[0].trust_confirmed_at.is_some());
     let audit = setup.env.audit.last("EMAIL_DOMAIN_FALLBACK_VERIFIED");

@@ -12,6 +12,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use temps_authz::{permission_guard, AuthContext, RequireAuth};
 use temps_core::{
@@ -138,11 +139,16 @@ impl TryFrom<FallbackProvider> for FallbackProviderResponse {
             provider_is_active: provider.is_active,
             status: fallback.status,
             verification_error: fallback.verification_error,
-            last_verified_at: fallback.last_verified_at.map(|at| at.to_rfc3339()),
+            last_verified_at: fallback.last_verified_at.map(iso_8601),
             dns_records: dns_records.into_iter().map(Into::into).collect(),
-            created_at: fallback.created_at.to_rfc3339(),
+            created_at: iso_8601(fallback.created_at),
         })
     }
+}
+
+/// `at` with the `Z` suffix every response uses.
+fn iso_8601(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn responses(found: Vec<FallbackProvider>) -> Result<Vec<FallbackProviderResponse>, EmailError> {

@@ -454,9 +454,8 @@ export function EmailFallbackProviders({
       <CardHeader>
         <CardTitle>Fallback providers</CardTitle>
         <CardDescription>
-          When {primary?.name ?? 'the domain’s provider'} refuses an email, the
-          next one sends it. An email that may have been sent is never sent by
-          another.
+          Tried in order when {primary?.name ?? 'the domain’s provider'} refuses
+          an email.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
