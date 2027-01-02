@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod image_admission;
+mod readiness_polling;
 
 use super::*;
 use async_trait::async_trait;
@@ -125,6 +126,7 @@ struct ScriptedDeployer {
     /// Paths whose file capabilities were read.
     capability_reads: Mutex<Vec<String>>,
     created: Arc<AtomicBool>,
+    inspected: std::sync::atomic::AtomicUsize,
     requests: Mutex<Vec<DeployRequest>>,
     removed: Mutex<Vec<String>>,
 }
@@ -147,6 +149,11 @@ impl ScriptedDeployer {
 
     fn creations(&self) -> usize {
         self.requests.lock().unwrap().len()
+    }
+
+    /// How often the container was inspected.
+    fn inspected(&self) -> usize {
+        self.inspected.load(Ordering::SeqCst)
     }
 }
 
@@ -212,6 +219,7 @@ impl ContainerDeployer for ScriptedDeployer {
     }
 
     async fn get_container_info(&self, _: &str) -> Result<ContainerInfo, DeployerError> {
+        self.inspected.fetch_add(1, Ordering::SeqCst);
         let next = {
             let mut inspections = self.inspections.lock().unwrap();
             if self.stall_after_inspections || inspections.len() > 1 {

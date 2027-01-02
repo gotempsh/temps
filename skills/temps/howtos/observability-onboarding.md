@@ -1,5 +1,10 @@
 # Observability onboarding
 
+Defaults, limits and console screens:
+<https://temps.sh/docs/add-observability.md>,
+<https://temps.sh/docs/opentelemetry.md>,
+<https://temps.sh/docs/error-tracking.md>.
+
 Use this workflow after the capability detector reports one or more missing
 pillars, or when the user explicitly asks to add Temps observability.
 

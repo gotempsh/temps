@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Script } from 'node:vm';
 
-for (const name of ['temps.js', 'temps.min.js']) {
+for (const name of ['temps.js', 'temps.min.js', 'temps.light.min.js']) {
   const source = await readFile(new URL(`../dist/${name}`, import.meta.url), 'utf8');
   assert.ok(source.length > 0, `${name} is empty`);
   // A CDN script must parse as a classic script, without a module loader or
@@ -24,4 +24,4 @@ for (const name of ['temps.js', 'temps.min.js']) {
   }, { timeout: 1000 });
   assert.equal(typeof listener, 'function', `${name} did not register auto-init`);
 }
-console.log('Both CDN bundles load as standalone classic scripts');
+console.log('The CDN bundles load as standalone classic scripts');

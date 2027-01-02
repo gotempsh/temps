@@ -65,13 +65,13 @@ Temps injects `HOST=0.0.0.0` and `PORT`. The application must:
 
 ## Graceful shutdown
 
-Temps stops containers with the normal termination signal and a 10-second grace period. On `SIGTERM`:
+Temps sends the image's stop signal (`SIGTERM` unless the image sets `STOPSIGNAL`), waits for the stop timeout, then kills the container. The stop timeout is 10 seconds by default. A project or environment can set 1 to 3600 seconds ([details](https://temps.sh/docs/deployments.md#stop-timeout)); raise it when work such as uploads, exports or streams needs longer. On `SIGTERM`:
 
 1. Stop accepting new requests and jobs; do not assume a health-response change removes the container from routing.
 2. Let in-flight requests finish within a bounded deadline.
 3. Close database, queue, and cache clients.
 4. Flush and shut down OpenTelemetry processors/exporters.
-5. Exit successfully before the 10-second deadline.
+5. Exit successfully before the stop timeout ends.
 
 Use an exec-form container command, or `exec` from an entrypoint script, so the application receives signals directly.
 
@@ -110,6 +110,6 @@ Before considering the app deployable:
 1. Confirm the server listens on the injected `PORT` on `0.0.0.0`.
 2. Confirm a repository build reads `.temps.yaml` from the effective application root, or an image/static deployment receives the intended health-path override; verify the deploy log uses that path.
 3. Confirm the health route returns `200`, returns no sensitive details, and produces no routine trace/log/metric noise.
-4. Send `SIGTERM`; confirm the process drains, flushes telemetry, and exits within 10 seconds.
+4. Send `SIGTERM`; confirm the process drains, flushes telemetry, and exits within the stop timeout.
 5. Exercise two replicas or reason explicitly about every mutable in-memory/local-file dependency.
 6. Confirm migrations cannot race and a rollback remains schema-compatible.

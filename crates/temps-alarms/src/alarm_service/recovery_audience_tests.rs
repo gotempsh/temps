@@ -209,13 +209,8 @@ async fn a_batch_asks_the_raiser_once_for_all_its_alarms() {
         alarm(2, None),
         alarm(3, Some("without_slack")),
     ];
-    let closed_row = |id: i32| maplit::btreemap! { "id" => sea_orm::Value::from(id) };
     let fixture = fixture(
-        MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![
-            closed_row(1),
-            closed_row(2),
-            closed_row(3),
-        ]]),
+        MockDatabase::new(DatabaseBackend::Postgres).append_query_results([alarms.clone()]),
     );
 
     let closed = fixture
@@ -242,11 +237,10 @@ async fn a_batch_asks_the_raiser_once_for_all_its_alarms() {
 /// raiser's own recoveries already follow its settings.
 #[tokio::test]
 async fn a_caller_that_names_the_recipients_does_not_ask_the_raiser() {
-    let closed_row = |id: i32| maplit::btreemap! { "id" => sea_orm::Value::from(id) };
     let fixture = fixture(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![closed_row(1)]])
-            .append_query_results([vec![closed_row(2)]]),
+            .append_query_results([[alarm(1, Some("nobody"))]])
+            .append_query_results([[alarm(2, None)]]),
     );
 
     fixture

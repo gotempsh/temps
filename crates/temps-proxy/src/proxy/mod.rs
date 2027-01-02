@@ -208,6 +208,8 @@ fn enable_http1_pipelining(session: &mut PingoraSession) {
 }
 
 #[cfg(test)]
+mod api_compression_tests;
+#[cfg(test)]
 mod static_compression_tests;
 #[cfg(test)]
 mod tests;
@@ -575,6 +577,9 @@ pub struct ProxyContext {
     /// The response is a small body sent uncompressed to a client that
     /// accepts an encoding: `response_filter` marks it `Vary: Accept-Encoding`.
     pub vary_on_accept_encoding: bool,
+    /// The path suggests a stream (`/api/`, `/logs`, ...): only a response that
+    /// is one complete text document is compressed.
+    pub path_may_stream: bool,
     /// Number of upstream connection attempts (for retry logic)
     pub upstream_connect_tries: usize,
     /// Backends this request failed to connect to, so a retry goes elsewhere.
@@ -3041,13 +3046,9 @@ impl LoadBalancer {
             .map(|upgrade| upgrade.to_lowercase().contains("websocket"))
             .unwrap_or(false);
 
-        // Check if the request path suggests it might return streaming data
-        let req_path = session.req_header().uri.path().to_string();
-        let is_streaming_path = req_path.starts_with("/api/")
-            || req_path.contains("/stream")
-            || req_path.contains("/events")
-            || req_path.contains("/logs")
-            || req_path.contains("/webhook");
+        // The path alone does not say that the response is a stream: it only
+        // makes `adjust_upstream_modules` look at the response more closely.
+        ctx.path_may_stream = compression::path_may_stream(session.req_header().uri.path());
 
         // Compressed bodies are streamed with chunked transfer encoding, which
         // an HTTP/1.0 client cannot parse.
@@ -3055,18 +3056,14 @@ impl LoadBalancer {
             session.req_header().version,
             pingora_http::Version::HTTP_09 | pingora_http::Version::HTTP_10
         );
-        let compression_disabled = accepts_sse
-            || is_websocket_upgrade
-            || is_chunked
-            || is_streaming_path
-            || is_http10_client;
+        let compression_disabled =
+            accepts_sse || is_websocket_upgrade || is_chunked || is_http10_client;
         if compression_disabled {
-            // Disable compression for SSE/WebSocket/streaming paths
-            // compression requires buffering which breaks streaming responses
+            // Compression requires buffering, which breaks streaming responses.
             session.upstream_compression.adjust_level(0);
             debug!(
-                "Disabling compression for: sse={}, ws={}, chunked={}, path={}",
-                accepts_sse, is_websocket_upgrade, is_chunked, req_path
+                "Disabling compression for: sse={}, ws={}, chunked={}",
+                accepts_sse, is_websocket_upgrade, is_chunked
             );
 
             if accepts_sse {
@@ -3077,13 +3074,6 @@ impl LoadBalancer {
             if is_websocket_upgrade {
                 ctx.is_websocket = true;
                 debug!("WebSocket upgrade detected, disabling compression for streaming");
-            }
-
-            if is_streaming_path {
-                debug!(
-                    "Streaming path detected: {}, disabling compression",
-                    req_path
-                );
             }
         } else {
             // Enable compression for normal requests
@@ -3114,7 +3104,7 @@ impl LoadBalancer {
             // SSE or WebSocket we must not buffer.
             if !ctx.is_sse && !ctx.is_websocket {
                 ctx.wants_markdown = true;
-                if !compression_disabled {
+                if !compression_disabled && !ctx.path_may_stream {
                     ctx.markdown_fallback_accept_encoding =
                         compression::accept_encoding(session.req_header())
                             .and_then(|value| String::from_utf8(value.into_owned()).ok());
@@ -4227,6 +4217,15 @@ fn is_event_stream_content_type(value: &str) -> bool {
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
+/// Whether the upstream answered with an event stream.
+fn is_event_stream(response: &ResponseHeader) -> bool {
+    response
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(is_event_stream_content_type)
+}
+
 /// Whether a request looks like a browser navigating to a top-level document,
 /// as opposed to a data fetch, an embedded subresource, or a generic HTTP
 /// client that happens to accept HTML.
@@ -4393,6 +4392,7 @@ impl ProxyHttp for LoadBalancer {
             markdown_buffer: Vec::new(),
             markdown_fallback_accept_encoding: None,
             vary_on_accept_encoding: false,
+            path_may_stream: false,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
             dead_peer_replayed: false,
@@ -4469,13 +4469,26 @@ impl ProxyHttp for LoadBalancer {
             upstream_response,
             accept_encoding.as_deref(),
         );
-        let client = compression::client_encodings(accept_encoding.as_deref());
+        let mut client = compression::client_encodings(accept_encoding.as_deref());
         drop(accept_encoding);
+        compression::skip_compression_for_stream(
+            &mut session.upstream_compression,
+            upstream_response,
+            ctx.path_may_stream,
+        );
         ctx.vary_on_accept_encoding = compression::skip_compression_for_small_body(
             &mut session.upstream_compression,
             upstream_response,
             send_uncompressed,
         );
+        if ctx.path_may_stream
+            && !upstream_response.status.is_informational()
+            && session.upstream_compression.is_enabled()
+        {
+            client = compression::client_encodings_without_brotli(client);
+            // Also when this client accepts no usable encoding: the next one may.
+            ctx.vary_on_accept_encoding = true;
+        }
         compression::choose_client_encoding(
             &mut session.upstream_compression,
             client,
@@ -4542,12 +4555,7 @@ impl ProxyHttp for LoadBalancer {
         );
 
         // Detect SSE by content-type header from upstream
-        let is_sse = upstream_response
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(is_event_stream_content_type)
-            .unwrap_or(false);
+        let is_sse = is_event_stream(upstream_response);
 
         if is_sse {
             ctx.is_sse = true;
@@ -5322,8 +5330,18 @@ impl ProxyHttp for LoadBalancer {
     where
         Self::CTX: Send + Sync,
     {
-        if let Some(result) = self.serve_console_status_page(session, e, ctx).await {
-            return result;
+        // Once the client has a response header, anything written here becomes
+        // part of that response: an error page in the middle of the body, and an
+        // end that makes the broken body look whole. The connection is closed
+        // instead, which is how the client learns that the body was cut short.
+        let response_started = session.response_written().is_some_and(|response| {
+            !response.status.is_informational()
+                || response.status == StatusCode::SWITCHING_PROTOCOLS
+        });
+        if !response_started {
+            if let Some(result) = self.serve_console_status_page(session, e, ctx).await {
+                return result;
+            }
         }
 
         let failure = ProxyFailureKind::of(e);
@@ -5377,6 +5395,15 @@ impl ProxyHttp for LoadBalancer {
             self.log_failed_request(ctx, CLIENT_CLOSED_REQUEST, None);
             return FailToProxy {
                 error_code: 0,
+                can_reuse_downstream,
+            };
+        }
+
+        if response_started {
+            let sent = i64::try_from(ctx.upstream_body_bytes_received).ok();
+            self.log_failed_request(ctx, 503, sent);
+            return FailToProxy {
+                error_code: 503,
                 can_reuse_downstream,
             };
         }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { attachHttpStatus } from './http-error-status'
 import {
   isVerifiedNotFound,
   readFailureExplanation,
@@ -67,6 +68,17 @@ describe('readFailureExplanation', () => {
     })
     expect(text).toContain('HTTP 413')
     expect(text).not.toContain('Could not contact Temps')
+  })
+
+  test('a 404 page from a proxy is temporary too', () => {
+    const text = readFailureExplanation(
+      attachHttpStatus<unknown>('404 page not found', {
+        ok: false,
+        status: 404,
+      })
+    )
+    expect(text).toContain('while Temps restarts')
+    expect(text).not.toContain('will not help')
   })
 
   test('a timeout or a rate limit is temporary, so it never says retrying is useless', () => {

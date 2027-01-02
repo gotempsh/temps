@@ -144,25 +144,19 @@ async fn search_global_with_attrs(
             .await;
     }
 
-    let pointers = state.line_index.search_pointers(&query, attrs).await?;
-    let full_page = pointers.len() as u32 >= query.limit;
-    let positions: Vec<(i64, u32)> = pointers
-        .iter()
-        .map(|p| (p.chunk_seq, p.line_index))
-        .collect();
-    let records = state
-        .search_service
-        .store
-        .lines_by_position(scope, &positions)
-        .await?;
-    let next_cursor = if full_page {
-        records
-            .last()
-            .map(|r| encode_cursor(&r.key(), &scope_hash))
-            .transpose()?
-    } else {
-        None
-    };
+    let page = crate::services::global_search::attribute_page(
+        state.line_index.as_ref(),
+        state.search_service.store.as_ref(),
+        query,
+        attrs,
+        scope,
+    )
+    .await?;
+    let records = page.records;
+    let next_cursor = page
+        .next
+        .map(|key| encode_cursor(&key, &scope_hash))
+        .transpose()?;
 
     let owners = state.search_service.resolve_owner_names(&records).await?;
     let lines = records
@@ -179,10 +173,10 @@ async fn search_global_with_attrs(
     Ok(GlobalLogSearchResponse {
         lines,
         next_cursor,
-        // Every pointer the index returned was resolved (or belongs to a
-        // chunk that is gone); there is no store budget to run out of.
-        partial: false,
-        scanned_back_to: None,
+        // There is no store budget to run out of, only the index pages that
+        // may be read past chunks that are not live.
+        partial: page.stopped_at.is_some(),
+        scanned_back_to: page.stopped_at,
     })
 }
 

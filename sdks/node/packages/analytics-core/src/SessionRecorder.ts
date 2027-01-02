@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { record, type eventWithTime } from "rrweb";
-import { pack } from "@rrweb/packer";
+import type { eventWithTime } from "rrweb";
+import { loadReplayLibrary, type ReplayLibrary } from "./loadReplayLibrary";
 import { SESSION_RECORDER_ENDPOINT, DEFAULT_BASE_PATH, DEFAULT_EXCLUDED_PATHS } from "./constants";
 import { getOrCreateVisitorId, isIdentityResetPending } from "./identity";
 import { beaconBlob, ingestKeyHeaders, withIngestKey } from "./utils";
 import type { SessionRecordingConfig } from "./types";
 
 /** A session-replay request that can fail. */
-type FailureKind = "init" | "upload";
+type FailureKind = "init" | "upload" | "library load";
 
 export interface SessionRecorderOptions extends SessionRecordingConfig {
   basePath?: string;
@@ -149,6 +149,10 @@ export class SessionRecorder {
   /** Failure kinds already reported, so a failing endpoint warns once. */
   private readonly reportedFailures = new Set<FailureKind>();
 
+  /** Set once loaded, so sending on unload never has to wait for it. */
+  private library: ReplayLibrary | null = null;
+  private libraryLoadFailures: number = 0;
+  private readonly maxLibraryLoads: number = 3;
   private stopFn: (() => void) | null = null;
   private takeSnapshot: (() => void) | null = null;
   private pending: eventWithTime[] = [];
@@ -165,11 +169,14 @@ export class SessionRecorder {
   private lastSendAttempt: number = 0;
   private isSending: boolean = false;
   private starting: boolean = false;
+  /** The tab was hidden, and not shown again, since the pending start began. */
+  private hiddenWhileStarting: boolean = false;
   /**
    * Bumped by every `stopRecording`. `startRecording` captures it before
-   * awaiting session init and re-checks afterwards: a stop that lands while
-   * init is in flight cannot clean up state that does not exist yet, so the
-   * starter has to notice it was superseded and release the session itself.
+   * awaiting the replay library and session init, and re-checks after each: a
+   * stop that lands meanwhile cannot clean up state that does not exist yet,
+   * so the starter has to notice it was superseded and release the session
+   * itself.
    */
   private stopGeneration: number = 0;
   private paused: boolean = false;
@@ -351,6 +358,22 @@ export class SessionRecorder {
   }
 
   /**
+   * Load the replay library, or return null. Never rejects: analytics carries
+   * on without a replay when the library is blocked (a content security
+   * policy) or unreachable, and that is reported once.
+   */
+  private async ensureLibrary(): Promise<ReplayLibrary | null> {
+    try {
+      this.library = await loadReplayLibrary();
+      this.libraryLoadFailures = 0;
+    } catch (error) {
+      this.libraryLoadFailures++;
+      this.reportFailure("library load", error);
+    }
+    return this.library;
+  }
+
+  /**
    * Claim the batch to transmit. A batch still in flight is returned unchanged
    * so a retry is byte-identical to the attempt that failed; otherwise the
    * pending buffer is drained into a new, immutable batch.
@@ -366,7 +389,8 @@ export class SessionRecorder {
   }
 
   private async sendEvents(isReliable = false): Promise<void> {
-    if (!this.sessionInitialized) return;
+    // Events only exist once the library recorded them, so it is loaded.
+    if (!this.sessionInitialized || !this.library) return;
     if (this.isSending && !isReliable) return;
 
     const now = Date.now();
@@ -382,7 +406,9 @@ export class SessionRecorder {
     this.lastSendAttempt = now;
 
     try {
-      const packed = pack(batch.events as unknown as Parameters<typeof pack>[0]);
+      const packed = this.library.pack(
+        batch.events as unknown as Parameters<ReplayLibrary["pack"]>[0],
+      );
       const encodedEvents = btoa(packed);
       const payload = {
         sessionId: this.sessionId,
@@ -500,24 +526,43 @@ export class SessionRecorder {
     // `replaceState`, say — attaches a second rrweb recorder to the same page
     // and every event is captured twice.
     if (this.stopFn || this.initFailed || this.starting) return;
+    if (this.libraryLoadFailures >= this.maxLibraryLoads) return;
     if (!this.shouldRecord()) return;
 
     this.starting = true;
     const generation = this.stopGeneration;
+    this.hiddenWhileStarting = false;
+    const superseded = (): boolean =>
+      this.stopGeneration !== generation || this.stopFn !== null || !this.enabled;
     try {
+      // Before the session, not alongside it: a library that is blocked, or
+      // that a visitor did not wait for, would otherwise leave an empty replay
+      // on the server.
+      const library = this.library ?? (await this.ensureLibrary());
+      // The download can take many seconds on a bad network: the visitor may
+      // have opted out or moved to an excluded path since it started.
+      if (!library || superseded() || !this.shouldRecord()) return;
+      // Hidden while it waited: there was no recorder to pause yet, so start
+      // paused. Coming back to the tab resumes it.
+      if (this.hiddenWhileStarting) {
+        this.paused = true;
+        return;
+      }
+
       const ok = await this.initializeSession();
       if (!ok) return;
 
       // A stop()/destroy() during init — a StrictMode double-mount, or the
       // React binding's effect cleanup — returned before this session existed,
       // so it could not tear it down. Release it here instead of leaving a
-      // server-side session that never receives an event.
-      if (this.stopGeneration !== generation || this.stopFn || !this.enabled) {
+      // server-side session that never receives an event. The same goes for a
+      // visitor who has reached an excluded path by now.
+      if (superseded() || !this.shouldRecord()) {
         this.clearSession();
         return;
       }
 
-      const stopFn = record({
+      const stopFn = library.record({
         emit: (event: eventWithTime) => {
           this.pending.push(event);
           if (this.pending.length > this.maxBufferedEvents) {
@@ -555,6 +600,10 @@ export class SessionRecorder {
       this.startIdleTimer();
     } finally {
       this.starting = false;
+      // Recording was stopped and switched on again while this start was
+      // waiting. That second start found `starting` set and did nothing, so
+      // run it now.
+      if (this.stopGeneration !== generation && this.enabled) void this.startRecording();
     }
   }
 
@@ -626,6 +675,7 @@ export class SessionRecorder {
 
   private handleVisibilityChange = (): void => {
     if (!this.pauseOnHidden) return;
+    this.hiddenWhileStarting = this.starting && document.visibilityState === "hidden";
     if (document.visibilityState === "hidden") {
       this.pauseRecording();
     } else {
@@ -731,6 +781,7 @@ export class SessionRecorder {
       return;
     }
     this.enabled = true;
+    this.libraryLoadFailures = 0;
     if (typeof window === "undefined") return;
     this.attachGlobalListeners();
     void this.startRecording();

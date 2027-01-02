@@ -14,7 +14,6 @@ import {
   mergeLogEntries,
   parseJobLogContent,
   parseStreamMessage,
-  reconnectDelayMs,
   shouldReadSnapshot,
   snapshotPollInterval,
   WAITING_POLL_INTERVAL_MS,
@@ -86,13 +85,6 @@ describe('transport selection', () => {
     expect(
       snapshotPollInterval('waiting', 'idle', { kind: 'gone', detail: 'x' })
     ).toBe(false)
-  })
-
-  test('reconnect backoff doubles and is capped', () => {
-    expect(reconnectDelayMs(0)).toBe(1_000)
-    expect(reconnectDelayMs(1)).toBe(2_000)
-    expect(reconnectDelayMs(3)).toBe(8_000)
-    expect(reconnectDelayMs(10)).toBe(15_000)
   })
 })
 

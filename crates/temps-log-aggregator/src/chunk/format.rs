@@ -14,14 +14,15 @@
 //!   [`EncodedChunk`] on [`ChunkEncoder::finish`].
 //! * [`decode_trailer`] / [`decode_footer`] / [`decode_block`] — the reader
 //!   side, each taking exactly the byte range the planner would range-GET.
+//! * [`decode_sources`] — which chunks a merged chunk was merged from.
 //! * [`decode_v1`] — whole-object decode of the legacy NDJSON+zstd format.
 
 use chrono::{DateTime, TimeZone, Utc};
 
 use crate::chunk::{
     bloom::{Bloom, BloomBuilder},
-    level_from_u8, level_to_u8, BlockMeta, ChunkFooter, ChunkLabels, DecodedLine, Trailer, MAGIC,
-    TARGET_BLOCK_BYTES, TRAILER_LEN,
+    level_from_u8, level_to_u8, BlockMeta, ChunkFooter, ChunkLabels, ChunkSource, DecodedLine,
+    Trailer, MAGIC, TARGET_BLOCK_BYTES, TRAILER_LEN,
 };
 use crate::error::LogAggregatorError;
 use crate::types::{LogLevel, LogLine, LogStream};
@@ -40,6 +41,23 @@ pub struct ChunkIdentity {
     pub node_name: Option<String>,
 }
 
+/// The labels section of a merged chunk's footer: its labels, and the chunks
+/// it was merged from in one more field. A reader that does not know the
+/// field ignores it, as every release reads the section into [`ChunkLabels`].
+#[derive(serde::Serialize)]
+struct MergedLabels<'a> {
+    #[serde(flatten)]
+    labels: &'a ChunkLabels,
+    merged_from: &'a [ChunkSource],
+}
+
+/// The one field of the labels section [`decode_sources`] reads.
+#[derive(serde::Deserialize)]
+struct RecordedSources {
+    #[serde(default)]
+    merged_from: Option<Vec<ChunkSource>>,
+}
+
 /// Output of [`ChunkEncoder::finish`]: the encoded object bytes plus the
 /// structured footer/trailer the caller needs for the manifest row.
 #[derive(Debug)]
@@ -55,6 +73,7 @@ pub struct EncodedChunk {
 /// complete v2 chunk object on [`ChunkEncoder::finish`].
 pub struct ChunkEncoder {
     identity: ChunkIdentity,
+    sources: Option<Vec<ChunkSource>>,
     body: Vec<u8>,
     block_metas: Vec<BlockMeta>,
     bloom_builder: BloomBuilder,
@@ -255,6 +274,7 @@ impl ChunkEncoder {
     pub fn new(identity: ChunkIdentity) -> Self {
         Self {
             identity,
+            sources: None,
             body: Vec::new(),
             block_metas: Vec::new(),
             bloom_builder: BloomBuilder::new(),
@@ -265,6 +285,15 @@ impl ChunkEncoder {
             level_mask: 0,
             level_counts: [0; crate::chunk::LEVEL_COUNT],
         }
+    }
+
+    /// Record in the footer the chunks this one is merged from, every chunk
+    /// whose lines it holds, so that the object says by itself which chunks
+    /// it replaces. A chunk encoded without them is the same, byte for byte,
+    /// as one encoded before they existed.
+    pub fn with_sources(mut self, sources: Vec<ChunkSource>) -> Self {
+        self.sources = Some(sources);
+        self
     }
 
     /// Appends one line to the current block. Lines are expected in time
@@ -366,7 +395,13 @@ impl ChunkEncoder {
             level_counts: self.level_counts,
         };
 
-        let labels_bytes = serde_json::to_vec(&labels)?;
+        let labels_bytes = match &self.sources {
+            Some(merged_from) => serde_json::to_vec(&MergedLabels {
+                labels: &labels,
+                merged_from,
+            })?,
+            None => serde_json::to_vec(&labels)?,
+        };
         let index_bytes = serde_json::to_vec(&self.block_metas)?;
         let bloom = if with_bloom {
             Some(self.bloom_builder.build())
@@ -550,6 +585,27 @@ pub fn decode_footer(
         blocks,
         bloom,
     })
+}
+
+/// The chunks a merged chunk was merged from, as its footer records them, or
+/// `None` when it does not: a chunk the writer stored, or one merged by a
+/// release that did not record them. Takes the bytes [`decode_footer`] takes,
+/// which checks their crc32. Read apart from the footer, since only
+/// compaction and reconciliation want it and every search reads footers.
+pub fn decode_sources(
+    footer_bytes: &[u8],
+    trailer: &Trailer,
+) -> Result<Option<Vec<ChunkSource>>, LogAggregatorError> {
+    let labels_bytes = footer_bytes
+        .get(..trailer.labels_len as usize)
+        .ok_or_else(|| LogAggregatorError::ChunkFormat {
+            reason: format!(
+                "footer buffer too short for its labels: got {} bytes, need {}",
+                footer_bytes.len(),
+                trailer.labels_len
+            ),
+        })?;
+    Ok(serde_json::from_slice::<RecordedSources>(labels_bytes)?.merged_from)
 }
 
 /// Time/level predicate applied while scanning a decompressed block, before
@@ -1202,6 +1258,203 @@ mod tests {
         assert!(
             msg.contains("line 3"),
             "error should name the line number: {msg}"
+        );
+    }
+
+    /// Three lines of one chunk, always the same.
+    fn fixed_lines() -> Vec<LogLine> {
+        let at = |ms: i64| DateTime::from_timestamp_millis(1_780_000_000_000 + ms).unwrap();
+        vec![
+            line(at(0), LogLevel::Info, "started"),
+            line(at(5), LogLevel::Error, "failed"),
+            line(at(9), LogLevel::Info, "stopped"),
+        ]
+    }
+
+    fn encode(lines: &[LogLine], sources: Option<Vec<ChunkSource>>) -> EncodedChunk {
+        let mut encoder = ChunkEncoder::new(identity());
+        if let Some(sources) = sources {
+            encoder = encoder.with_sources(sources);
+        }
+        for line in lines {
+            encoder.push(line).unwrap();
+        }
+        encoder.finish(true).unwrap()
+    }
+
+    fn footer_bytes(bytes: &[u8]) -> (Trailer, &[u8]) {
+        let trailer = decode_trailer(bytes).unwrap();
+        let start = trailer.footer_offset() as usize;
+        let end = start + trailer.footer_len() as usize;
+        (trailer, &bytes[start..end])
+    }
+
+    fn messages(bytes: &[u8]) -> Vec<String> {
+        let (trailer, footer) = footer_bytes(bytes);
+        let footer = decode_footer(footer, &trailer).unwrap();
+        footer
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                let start = block.offset as usize;
+                let bytes = &bytes[start..start + block.len as usize];
+                decode_block(bytes, block, &BlockFilter::default()).unwrap()
+            })
+            .map(|line| line.message)
+            .collect()
+    }
+
+    /// A chunk file written by the release before merged chunks recorded
+    /// their sources, holding [`fixed_lines`]. Never regenerate it: it stands
+    /// for every chunk already in a log store.
+    const CHUNK_OF_AN_OLDER_RELEASE: &str =
+        "28b52ffd2035a9010003000000808090c3b6a4eab33180ade20480a4e803020402000000\
+         070607737461727465646661696c656473746f70706564000000502a4d185b0200007b22\
+         70726f6a6563745f6964223a312c22656e76223a2231222c2273657276696365223a2277\
+         6562222c22636f6e7461696e65725f6964223a22636f6e7461696e65722d616263222c22\
+         6465706c6f795f6964223a34322c22737461727465645f6174223a22323032362d30352d\
+         32385432303a32363a34305a222c22656e6465645f6174223a22323032362d30352d3238\
+         5432303a32363a34302e3030395a222c226c696e655f636f756e74223a332c226c657665\
+         6c5f6d61736b223a32302c226c6576656c5f636f756e7473223a5b302c302c322c302c31\
+         5d7d5b7b226f6666736574223a302c226c656e223a36322c22756e636f6d707265737365\
+         645f6c656e223a35332c2266697273745f7473223a22323032362d30352d32385432303a\
+         32363a34305a222c226c6173745f7473223a22323032362d30352d32385432303a32363a\
+         34302e3030395a222c226c696e655f636f756e74223a332c2266697273745f6c696e655f\
+         696e646578223a302c226c6576656c5f6d61736b223a32302c226c6576656c5f636f756e\
+         7473223a5b302c302c322c302c315d7d5d010700000004000000000000500000b8404001\
+         000000020000932000000004000880000000100006000040140002420000005100410008\
+         0020000000828008020000604030000100000814100940a410080801402c102000800012\
+         004840001040000408540018019100800109801482000800204021001001040400088820\
+         1100004000a0004000004000084600000000000000dc0000002201000000000000c30000\
+         00e5010000000000008c0000001614525802000000544c4332";
+
+    /// New code reads old files: every line, and no sources, which is how a
+    /// merge of an older release says that it does not know them.
+    #[test]
+    fn a_chunk_of_an_older_release_is_read() {
+        let bytes = hex::decode(CHUNK_OF_AN_OLDER_RELEASE).unwrap();
+        assert_eq!(messages(&bytes), ["started", "failed", "stopped"]);
+        let (trailer, footer) = footer_bytes(&bytes);
+        assert_eq!(decode_sources(footer, &trailer).unwrap(), None);
+        let labels = decode_footer(footer, &trailer).unwrap().labels;
+        assert_eq!(labels, encode(&fixed_lines(), None).footer.labels);
+    }
+
+    /// The labels of a footer exactly as the release before recorded sources
+    /// declares them. Frozen: it stands for the servers that will read files
+    /// written by this one.
+    #[derive(Debug, serde::Deserialize)]
+    struct LabelsOfAnOlderRelease {
+        project_id: i32,
+        #[serde(default)]
+        external_service_id: Option<i32>,
+        env: String,
+        service: String,
+        container_id: String,
+        #[serde(default)]
+        deploy_id: Option<i32>,
+        #[serde(default)]
+        node_id: Option<i32>,
+        #[serde(default)]
+        node_name: Option<String>,
+        started_at: DateTime<Utc>,
+        ended_at: DateTime<Utc>,
+        line_count: u32,
+        level_mask: u16,
+        level_counts: [u32; 5],
+    }
+
+    /// Older releases read new files. A merged chunk that records its sources
+    /// differs from one that does not only in the labels section of its
+    /// footer, where there is one more field, and an older release's labels
+    /// come out of that section unchanged. Every other byte an older release
+    /// reads is the same: the lines, the block index, the bloom filter and
+    /// the trailer's layout.
+    #[test]
+    fn a_merged_chunk_that_records_its_sources_is_read_by_an_older_release() {
+        let lines = fixed_lines();
+        let sources = vec![ChunkSource {
+            id: "ab".repeat(32),
+            ended_at: lines[1].ts,
+        }];
+        let plain = encode(&lines, None);
+        let merged = encode(&lines, Some(sources.clone()));
+        let (plain_trailer, plain_footer) = footer_bytes(&plain.bytes);
+        let (trailer, footer) = footer_bytes(&merged.bytes);
+
+        let labels: LabelsOfAnOlderRelease =
+            serde_json::from_slice(&footer[..trailer.labels_len as usize]).unwrap();
+        let expected = plain.footer.labels;
+        assert_eq!(
+            (
+                labels.project_id,
+                labels.external_service_id,
+                labels.env,
+                labels.service,
+                labels.container_id,
+                labels.deploy_id,
+                labels.node_id,
+                labels.node_name,
+            ),
+            (
+                expected.project_id,
+                expected.external_service_id,
+                expected.env,
+                expected.service,
+                expected.container_id,
+                expected.deploy_id,
+                expected.node_id,
+                expected.node_name,
+            )
+        );
+        assert_eq!(
+            (labels.started_at, labels.ended_at),
+            (expected.started_at, expected.ended_at)
+        );
+        assert_eq!(
+            (labels.line_count, labels.level_mask, labels.level_counts),
+            (
+                expected.line_count,
+                expected.level_mask,
+                expected.level_counts
+            )
+        );
+
+        // Up to the labels section's own length, in the frame header before
+        // the footer, the files are the same.
+        let body = plain
+            .footer
+            .blocks
+            .iter()
+            .map(|b| b.offset + u64::from(b.len))
+            .max();
+        let body = body.unwrap() as usize;
+        assert_eq!(merged.bytes[..body], plain.bytes[..body]);
+        assert_eq!(
+            footer[trailer.labels_len as usize..footer.len() - TRAILER_LEN],
+            plain_footer[plain_trailer.labels_len as usize..plain_footer.len() - TRAILER_LEN],
+            "the block index and the bloom filter"
+        );
+        assert_eq!(
+            (trailer.version, trailer.index_len, trailer.bloom_len),
+            (
+                plain_trailer.version,
+                plain_trailer.index_len,
+                plain_trailer.bloom_len
+            )
+        );
+        assert_eq!(messages(&merged.bytes), ["started", "failed", "stopped"]);
+        assert_eq!(decode_sources(footer, &trailer).unwrap(), Some(sources));
+    }
+
+    /// A chunk with no sources to record is the file it always was: the
+    /// writer names an object by its content, so the same lines must keep
+    /// giving the same bytes across an upgrade or a rollback.
+    #[test]
+    fn a_chunk_without_sources_is_byte_for_byte_an_older_releases() {
+        assert_eq!(
+            hex::encode(encode(&fixed_lines(), None).bytes),
+            CHUNK_OF_AN_OLDER_RELEASE
         );
     }
 }

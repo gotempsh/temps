@@ -6158,6 +6158,73 @@ async fn test_project_groups_migration_up_down_up() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// m20270101_000001 — alarm_notifications
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn test_alarm_notifications_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_alarm_notifications_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20270101_000001_alarm_notifications";
+    let before = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    assert!(!table_exists_in_db(&db, "alarm_notifications").await?);
+    // An alarm from before the migration.
+    db.execute_unprepared(
+        "INSERT INTO alarms (id, alarm_type, severity, status, title, fired_at) \
+         VALUES (41, 'disk_space_low', 'warning', 'firing', 'Disk is filling up', now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let store = |id: &str, kind: &str| {
+        format!(
+            "INSERT INTO alarm_notifications \
+             (alarm_id, alarm_ids, kind, order_key, notification_id, severity) \
+             VALUES (41, ARRAY[41], '{kind}', 'alarm:41', '{id}', 'warning')"
+        )
+    };
+    db.execute_unprepared(&store("one", "fired")).await?;
+    assert!(
+        db.execute_unprepared(&store("one", "fired")).await.is_err(),
+        "an id is stored once"
+    );
+    assert!(
+        db.execute_unprepared(&store("two", "other")).await.is_err(),
+        "only known kinds"
+    );
+    let pending = "SELECT count(*) AS n FROM alarm_notifications \
+                   WHERE status = 'pending' AND attempts = 0 AND next_attempt_at <= now()";
+    let count = |rows: Option<sea_orm::QueryResult>| -> anyhow::Result<i64> {
+        Ok(rows.expect("a count").try_get("", "n")?)
+    };
+    let query = || {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            pending,
+        ))
+    };
+    assert_eq!(count(query().await?)?, 1, "due as soon as it is stored");
+    // Deleting an alarm deletes what it owed.
+    db.execute_unprepared("DELETE FROM alarms WHERE id = 41")
+        .await?;
+    assert_eq!(count(query().await?)?, 0);
+
+    roll_back_through(&db, target).await?;
+    assert!(!table_exists_in_db(&db, "alarm_notifications").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "alarm_notifications").await?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // m20260928_000002 — project_group_env_vars
 // ---------------------------------------------------------------------------
 #[tokio::test]
@@ -15438,6 +15505,167 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
         .expect("a count");
     assert_eq!(chunks.try_get::<i64>("", "n")?, 2, "every chunk is kept");
     Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+/// A rollback destroys nothing: recorded cutoffs survive it and the next
+/// upgrade, a pending merge becomes an unfinished one of the previous release,
+/// and one whose row reconciliation made loses only that row. A live chunk, a
+/// finished merge and an already tombstoned one stay exactly as they were. An
+/// empty table is dropped.
+#[tokio::test]
+async fn test_log_purge_cutoffs_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20270101_000001_log_purge_cutoffs";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping log purge cutoffs migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    sql.to_string(),
+                ))
+                .await?
+                .expect("a count");
+            row.try_get::<i64>("", "n")
+        }
+    };
+    const TABLE: &str =
+        "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'log_purge_cutoffs'";
+    const INDEXES: &str = "SELECT count(*) AS n FROM pg_indexes WHERE indexname IN \
+         ('idx_log_chunks_merging', 'idx_log_chunks_unfinished_merges')";
+    assert_eq!(count(TABLE).await?, 0);
+    // As the previous release builds it after boot.
+    db.execute_unprepared(
+        "CREATE INDEX idx_log_chunks_unfinished_merges ON log_chunks (container_id) \
+         WHERE deleted_at IS NULL AND merged_from IS NOT NULL",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(count(TABLE).await?, 1);
+    assert_eq!(count(INDEXES).await?, 0, "the old index is dropped");
+    db.execute_unprepared(
+        "CREATE INDEX idx_log_chunks_merging ON log_chunks (container_id) \
+         WHERE merged_from IS NOT NULL",
+    )
+    .await?;
+    db.execute_unprepared(
+        "INSERT INTO log_purge_cutoffs (project_id, purged_before) VALUES (1, now())",
+    )
+    .await?;
+    let id = |n: i32| format!("00000000-0000-0000-0000-00000000000{n}");
+    let own_key = |n: i32| format!("logs/merged-{}.zst", id(n).replace('-', ""));
+    const SOURCE: &str = "ARRAY[gen_random_uuid()]";
+    for (n, key, deleted_at, merged_from) in [
+        (1, "live".to_string(), "NULL", "NULL"),
+        (2, own_key(2), "NULL", "NULL"),
+        (3, own_key(3), "'2026-01-01T00:00:00Z'", SOURCE),
+        (4, own_key(4), "'9999-01-01T00:00:00Z'", SOURCE),
+        (
+            5,
+            "logs/merged-adopted.zst".to_string(),
+            "'9999-01-01T00:00:00Z'",
+            SOURCE,
+        ),
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO log_chunks (id, project_id, env, service, container_id, started_at, \
+             ended_at, storage_key, line_count, compressed_size_bytes, has_errors, line_offsets, \
+             format_version, deleted_at, merged_from) VALUES \
+             ('{}', 1, 'prod', 'api', 'c1', now(), now(), \
+             '{key}', 1, 1, false, '{{}}', 2, {deleted_at}, {merged_from})",
+            id(n)
+        ))
+        .await?;
+    }
+    let adopted_seq =
+        count("SELECT seq AS n FROM log_chunks WHERE id = '00000000-0000-0000-0000-000000000005'")
+            .await?;
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(count(TABLE).await?, 1, "a recorded cutoff is kept");
+    assert_eq!(count(INDEXES).await?, 0, "the new index is dropped");
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT right(id::text, 1) AS n, deleted_at IS NULL AS live, \
+                    merged_from IS NOT NULL AS unfinished \
+             FROM log_chunks ORDER BY id"
+                .to_string(),
+        ))
+        .await?;
+    let rows: Vec<(String, bool, bool)> = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get("", "n")?,
+                row.try_get("", "live")?,
+                row.try_get("", "unfinished")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("1".to_string(), true, false),
+            ("2".to_string(), true, false),
+            ("3".to_string(), false, true),
+            ("4".to_string(), true, true),
+        ],
+        "the pending merge is handed over and the adopted one's row is gone"
+    );
+    assert_eq!(
+        count("SELECT chunk_seq AS n FROM log_line_forget_backlog").await?,
+        adopted_seq,
+        "the index forgets the row that is gone, and no other"
+    );
+    Migrator::up(&db, None).await?;
+    assert_eq!(
+        count("SELECT count(*) AS n FROM log_purge_cutoffs").await?,
+        1,
+        "the cutoff outlives a rollback and an upgrade"
+    );
+    db.execute_unprepared("DELETE FROM log_purge_cutoffs")
+        .await?;
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(count(TABLE).await?, 0, "an empty table is dropped");
+    Migrator::up(&db, None).await?;
+    assert_eq!(count(TABLE).await?, 1);
     Ok(())
 }
 

@@ -4514,6 +4514,88 @@ mod spa_fallback_tests {
             .as_str()
             .is_some_and(|detail| detail.contains("PUT /api/status-pages/7/password")));
     }
+
+    const FONT_PATH: &str = "static/font/geist-latin.0a1b2c3d.woff2";
+    const FONT_BYTES: &[u8] = b"wOF2 stand-in for a font file";
+    const FONT_LICENCE_PATH: &str = "static/font/geist-OFL.txt";
+    const FONT_LICENCE: &[u8] = b"SIL Open Font License";
+    const FONT_FILES: &[include_dir::DirEntry<'static>] = &[
+        include_dir::DirEntry::File(include_dir::File::new(FONT_PATH, FONT_BYTES)),
+        include_dir::DirEntry::File(include_dir::File::new(FONT_LICENCE_PATH, FONT_LICENCE)),
+    ];
+    const STATIC_DIRS: &[include_dir::DirEntry<'static>] = &[include_dir::DirEntry::Dir(Dir::new(
+        "static/font",
+        FONT_FILES,
+    ))];
+    const SITE_ENTRIES: &[include_dir::DirEntry<'static>] = &[
+        include_dir::DirEntry::Dir(Dir::new("static", STATIC_DIRS)),
+        include_dir::DirEntry::File(include_dir::File::new("index.html", b"<!doctype html>")),
+    ];
+    /// A site laid out like the built console, which emits its fonts and their
+    /// licence under `static/font/`. `WEBSITE` cannot stand in for it: a test
+    /// build embeds a placeholder `dist/` with no fonts.
+    static SITE_WITH_FONTS: Dir<'static> = Dir::new("", SITE_ENTRIES);
+
+    async fn served_from_the_font_site(path: &str) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+        let request = axum::http::Request::builder()
+            .uri(format!("/{path}"))
+            .body(Body::empty())
+            .expect("request builds");
+        let response = with_console_security_headers(serve_static_from(&SITE_WITH_FONTS, request));
+        let status = response.status();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        (status, headers, body.to_vec())
+    }
+
+    fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(header_name, _)| header_name == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The console loads its typefaces from its own origin. Every console
+    /// response carries `nosniff`, so a font has to be named as one, and a
+    /// font that revalidated would cost a request on every page: it is a
+    /// hashed build output and is cached as one.
+    #[tokio::test]
+    async fn an_embedded_font_is_served_as_a_font_and_cached_as_a_hashed_asset() {
+        let (status, headers, body) = served_from_the_font_site(FONT_PATH).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "content-type"), Some("font/woff2"));
+        assert_eq!(
+            header_of(&headers, "cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(
+            header_of(&headers, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(body, FONT_BYTES);
+    }
+
+    /// The fonts' licence travels with them, and is readable as text.
+    #[tokio::test]
+    async fn the_font_licence_next_to_the_fonts_is_served_as_text() {
+        let (status, headers, body) = served_from_the_font_site(FONT_LICENCE_PATH).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "content-type"), Some("text/plain"));
+        assert_eq!(body, FONT_LICENCE);
+    }
 }
 
 #[cfg(test)]

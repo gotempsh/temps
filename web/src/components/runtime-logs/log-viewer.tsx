@@ -62,13 +62,20 @@ import {
 } from 'react'
 import { FilterBar } from './filter-bar'
 import {
+  connectLogStream,
+  type LogStreamStatus,
+} from '@/hooks/logStreamConnection'
+import { checkContainerStreamAccess } from '@/lib/container-stream-access'
+import {
   logPaneEmptyMessage,
-  MAX_STREAM_ATTEMPTS,
   mergedStreamStatus,
-  streamGaveUp,
-  type MergedStream,
-  type LogConnectionStatus,
+  streamLabel,
 } from './log-stream-status'
+import {
+  createReplayFilter,
+  REPLAY_GAP_LINE,
+  type ReplayFilter,
+} from './replay-filter'
 import { RuntimeLogRowLayout } from './runtime-log-row-layout'
 
 // History-viewer-style row primitives. Duplicated locally (rather than
@@ -89,7 +96,9 @@ const LEVEL_OPTIONS: LiveLogLevel[] = [
 
 // Leading ISO timestamp the server prepends when ?timestamps=true is on.
 // Docker emits RFC 3339 with nano precision (`2025-05-30T10:40:00.123456789Z`).
-const TIMESTAMP_PREFIX = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+/
+// Only the separating space belongs to it: the line's own indentation stays.
+const TIMESTAMP_PREFIX =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)(?: |$)/
 
 // Severity inference — see useLogStream.ts for the matching version. Scans
 // only the first ~120 chars so a stack trace containing the word "warning"
@@ -362,10 +371,24 @@ function extractTsMs(raw: string): number | undefined {
   return Number.isNaN(t) ? undefined : t
 }
 
+/**
+ * How often the live log asks whether its environment was redeployed. A
+ * redeploy reaches the page within this time.
+ */
+const ENVIRONMENTS_POLL_MS = 10_000
+
 // Short per-line source label for the merged "All containers" view —
 // "<node>/<container>" so replicas across nodes are distinguishable.
 function containerSourceLabel(c: ContainerInfoResponse): string {
   return c.node_name ? `${c.node_name}/${c.container_name}` : c.container_name
+}
+
+function containerLogsUrl(
+  path: { projectId: number; environmentId: number; containerId: string },
+  params: URLSearchParams
+): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}/api/projects/${path.projectId}/environments/${path.environmentId}/containers/${path.containerId}/logs?${params.toString()}`
 }
 
 export default function LogViewer({
@@ -379,12 +402,12 @@ export default function LogViewer({
   'use no memo'
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [connectionStatus, setConnectionStatus] =
-    useState<LogConnectionStatus>('connecting')
+    useState<LogStreamStatus>('connecting')
   // Bumped by Retry to reopen the "All containers" streams.
   const [streamAttempt, setStreamAttempt] = useState(0)
-  // In all-containers mode: sources that stopped retrying while others stream.
+  // In all-containers mode: sources not streaming while others are.
   const [failedSources, setFailedSources] = useState<string[]>([])
-  const [retryCount, setRetryCount] = useState(0)
+  const [reconnectingSources, setReconnectingSources] = useState<string[]>([])
   const [errorMessage, setErrorMessage] = useState('')
   const [searchTerm, setSearchTerm] = useUrlSearchText('q')
   const [currentMatchIndex, setCurrentMatchIndex] = useState(-1)
@@ -447,9 +470,9 @@ export default function LogViewer({
   const [nextTickAt, setNextTickAt] = useState<number | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const parentRef = useRef<HTMLDivElement>(null)
-  const wsRef = useRef<WebSocket | null>(null)
-  const isConnectingRef = useRef(false)
-  const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // What the single-container stream already showed, so that reopening it
+  // (after an outage, a pause or Retry) does not repeat the replayed tail.
+  const replayFilterRef = useRef(createReplayFilter())
   // Buffered lines awaiting flush. Drained at different cadences depending on
   // mode (rAF for live, setInterval for interval, never for pause).
   const pendingLogsRef = useRef<LogEntry[]>([])
@@ -519,7 +542,7 @@ export default function LogViewer({
     ...getEnvironmentsOptions({
       path: { project_id: project.id },
     }),
-    refetchInterval: 3000,
+    refetchInterval: ENVIRONMENTS_POLL_MS,
     refetchOnWindowFocus: true,
   })
 
@@ -797,6 +820,58 @@ export default function LogViewer({
     [flushPending]
   )
 
+  // One line of a log stream. Timestamps are always requested, because they
+  // are what tells a replayed line from a new one; they are dropped here when
+  // the row should not carry them.
+  const enqueueLine = useCallback(
+    (
+      data: string,
+      replay: ReplayFilter,
+      keepTimestamp: boolean,
+      source?: string
+    ) => {
+      const verdict = replay.verdict(data)
+      if (verdict === 'repeated') return
+      if (verdict === 'after-gap') {
+        const at = data.match(TIMESTAMP_PREFIX)?.[1]
+        enqueueLog(
+          keepTimestamp && at ? `${at} ${REPLAY_GAP_LINE}` : REPLAY_GAP_LINE,
+          source
+        )
+      }
+      const line = keepTimestamp ? data : data.replace(TIMESTAMP_PREFIX, '')
+      try {
+        const parsed = JSON.parse(line)
+        if (parsed.error && parsed.stack) {
+          enqueueLog(`ERROR: ${parsed.error}\n${parsed.stack}`, source)
+        } else if (parsed.message) {
+          enqueueLog(parsed.message, source)
+        } else if (parsed.log) {
+          enqueueLog(parsed.log, source)
+        } else {
+          enqueueLog(JSON.stringify(parsed, null, 2), source)
+        }
+      } catch {
+        enqueueLog(line, source)
+      }
+    },
+    [enqueueLog]
+  )
+
+  const enqueueFrame = useCallback(
+    (
+      data: string,
+      replay: ReplayFilter,
+      keepTimestamp: boolean,
+      source?: string
+    ) => {
+      for (const line of replay.linesOf(data)) {
+        enqueueLine(line, replay, keepTimestamp, source)
+      }
+    },
+    [enqueueLine]
+  )
+
   // Drive the Interval mode poll + countdown. Also drives the 1Hz "now" tick
   // so the "Next refresh in 0:03" / lps UIs stay live.
   //
@@ -941,32 +1016,33 @@ export default function LogViewer({
       t: tail,
       ts: showTimestamps,
     })
-    const sourceUnchanged = sourceSigRef.current === sourceSig
-    sourceSigRef.current = sourceSig
-
     // Pause mode: don't open the WS at all. The cleanup from the previous
     // effect run (if any) has already closed any existing socket. We keep the
-    // visible logs intact so the user can read what's on screen.
+    // visible logs intact so the user can read what's on screen, and the
+    // signature with them: a container picked meanwhile is a new source when
+    // the stream resumes.
     if (mode.kind === 'pause') {
       return
     }
+    const sourceUnchanged = sourceSigRef.current === sourceSig
+    sourceSigRef.current = sourceSig
 
     // Interval mode: don't open the WS either. A separate polling effect
     // calls /api/logs/search every N seconds and replaces the visible buffer
     // with a fresh snapshot. Streaming + interval-replace is a worse UX
     // (duplicate bursts on every interval reconnect) and wastes a connection.
     if (mode.kind === 'interval') {
+      // Its snapshots replace the buffer the filter describes.
+      replayFilterRef.current.reset()
       return
     }
 
-    // Capture the container this effect-instance is tailing. Used by the
-    // socket handlers below to reject any late frames from a previous
-    // socket whose handlers may still fire while React is unwinding.
-    const targetContainer = selectedContainer
     // Only wipe state when it's a genuine source change. Mode toggles
     // (Live → Interval, Pause → Live, etc.) keep the visible buffer so the
     // user doesn't stare at a blank pane while waiting for the next tick.
+    const replay = replayFilterRef.current
     if (!sourceUnchanged) {
+      replay.reset()
       setLogs([])
       pendingLogsRef.current = []
       setBufferedCount(0)
@@ -981,28 +1057,15 @@ export default function LogViewer({
       clearTimeout(flushTimeoutRef.current)
       flushTimeoutRef.current = null
     }
-    setRetryCount(0)
     setErrorMessage('')
-    isConnectingRef.current = false
 
-    let isCleaningUp = false
-    let currentRetryCount = 0
-    // Guards against an infinite reconnect loop when the server accepts the
-    // WS upgrade but then immediately closes it (e.g. the container behind
-    // this id no longer exists in Docker, or its log stream has nothing left
-    // to follow). `onopen` firing doesn't mean the connection is actually
-    // useful -- only reset the retry counter once it's stayed open long
-    // enough to plausibly be delivering logs. Otherwise a fast open/close
-    // cycle keeps resetting the counter back to 0 before it ever reaches the
-    // retry cap, and the client reconnects forever.
-    let stableOpenTimeoutId: ReturnType<typeof setTimeout> | null = null
-
-    const connectWS = () => {
-      if (isCleaningUp) {
-        return
-      }
-
-      isConnectingRef.current = true
+    const streamPath = {
+      projectId: project.id,
+      environmentId: selectedTarget,
+      containerId: selectedContainer,
+    }
+    let firstSocket = true
+    const openSocket = () => {
       const params = new URLSearchParams()
       if (startDate) {
         params.append(
@@ -1019,158 +1082,34 @@ export default function LogViewer({
       // When the source params didn't change (we're just toggling modes),
       // ask for a small backlog so the user sees a smooth catch-up rather
       // than a wall of history dumped on top of what's already on screen.
-      // On a genuine source change use the full tail.
-      const effectiveTail = sourceUnchanged ? Math.min(tail, 200) : tail
+      // On a genuine source change, and after an outage, use the full tail.
+      const effectiveTail =
+        firstSocket && sourceUnchanged ? Math.min(tail, 200) : tail
+      firstSocket = false
       if (effectiveTail) {
         params.append('tail', effectiveTail.toString())
       }
-      // Add timestamps parameter
-      params.append('timestamps', showTimestamps.toString())
-
-      // Use container-specific endpoint (selectedContainer is guaranteed by the guard above)
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const wsUrl = `${protocol}//${window.location.host}/api/projects/${project.id}/environments/${selectedTarget}/containers/${targetContainer}/logs?${params.toString()}`
-
-      // Close any prior socket and detach its handlers so its in-flight
-      // frames or close events can't bleed into this connection's state.
-      if (wsRef.current) {
-        const prev = wsRef.current
-        prev.onopen = null
-        prev.onmessage = null
-        prev.onerror = null
-        prev.onclose = null
-        try {
-          prev.close(1000, 'Reconnecting')
-        } catch {
-          // best-effort
-        }
-        wsRef.current = null
-      }
-
-      try {
-        const ws = new WebSocket(wsUrl)
-        wsRef.current = ws
-        setConnectionStatus('connecting')
-
-        ws.onopen = () => {
-          // Stale-socket guard: if React already swapped us out before the
-          // open event fired, do nothing.
-          if (ws !== wsRef.current || isCleaningUp) return
-          setConnectionStatus('connected')
-          setErrorMessage('')
-          isConnectingRef.current = false
-
-          // Clear any pending retry timeouts
-          if (retryTimeoutRef.current) {
-            clearTimeout(retryTimeoutRef.current)
-            retryTimeoutRef.current = null
-          }
-
-          // Only clear the retry counter once the socket has proven it's a
-          // real, useful connection (stayed open past a short grace period).
-          // See the comment on `stableOpenTimeoutId` above.
-          if (stableOpenTimeoutId) clearTimeout(stableOpenTimeoutId)
-          stableOpenTimeoutId = setTimeout(() => {
-            stableOpenTimeoutId = null
-            if (ws !== wsRef.current || isCleaningUp) return
-            currentRetryCount = 0
-            setRetryCount(0)
-          }, 2000)
-        }
-
-        ws.onmessage = (event) => {
-          // Drop frames from any socket that's no longer the active one —
-          // prevents old-deployment "Deployment not found" frames from
-          // bleeding into the freshly-connected container's log buffer.
-          if (ws !== wsRef.current || isCleaningUp) return
-          try {
-            // Try to parse as JSON first
-            const parsed = JSON.parse(event.data)
-
-            if (parsed.error && parsed.stack) {
-              enqueueLog(`ERROR: ${parsed.error}\n${parsed.stack}`)
-            } else if (parsed.message) {
-              enqueueLog(parsed.message)
-            } else if (parsed.log) {
-              enqueueLog(parsed.log)
-            } else {
-              enqueueLog(JSON.stringify(parsed, null, 2))
-            }
-          } catch {
-            // If it's not JSON, just use it as-is
-            enqueueLog(event.data)
-          }
-        }
-
-        ws.onerror = (error) => {
-          if (ws !== wsRef.current || isCleaningUp) return
-          console.error('WebSocket error:', error)
-          setErrorMessage('Connection failed')
-          isConnectingRef.current = false
-        }
-
-        ws.onclose = (event) => {
-          // Late close from a replaced socket — ignore.
-          if (ws !== wsRef.current) return
-          isConnectingRef.current = false
-
-          // The connection closed before it proved itself useful — don't let
-          // the pending stable-open reset fire and wipe out the retry count
-          // we're about to increment.
-          if (stableOpenTimeoutId) {
-            clearTimeout(stableOpenTimeoutId)
-            stableOpenTimeoutId = null
-          }
-
-          // Don't reconnect if cleaning up or normal closure
-          if (isCleaningUp) return
-          if (event.code === 1000) {
-            setConnectionStatus('ended')
-            return
-          }
-
-          // Increment retry count
-          currentRetryCount++
-          setRetryCount(currentRetryCount)
-
-          if (currentRetryCount >= 3) {
-            setConnectionStatus('permanent_error')
-            setErrorMessage('Connection failed after multiple attempts')
-            return
-          }
-
-          // Temporary error - attempt to reconnect
-          setConnectionStatus('error')
-          const delay = Math.pow(2, currentRetryCount) * 1000
-
-          // Clear any existing retry timeout
-          if (retryTimeoutRef.current) {
-            clearTimeout(retryTimeoutRef.current)
-          }
-
-          retryTimeoutRef.current = setTimeout(() => {
-            retryTimeoutRef.current = null
-            connectWS()
-          }, delay)
-        }
-      } catch (error) {
-        console.error('Failed to create WebSocket:', error)
-        setConnectionStatus('permanent_error')
-        setErrorMessage('Failed to establish connection')
-        isConnectingRef.current = false
-      }
+      params.append('timestamps', 'true')
+      // No tail means the whole log.
+      replay.replayStarts(effectiveTail || Infinity)
+      return new WebSocket(containerLogsUrl(streamPath, params))
     }
 
-    connectWS()
+    const disconnect = connectLogStream(
+      openSocket,
+      (status, message = '') => {
+        setConnectionStatus(status)
+        setErrorMessage(message)
+      },
+      (event) => enqueueFrame(event.data, replay, showTimestamps),
+      {
+        emptyEndIsFinal: true,
+        checkAccess: (signal) => checkContainerStreamAccess(streamPath, signal),
+      }
+    )
 
     return () => {
-      isCleaningUp = true
-      isConnectingRef.current = false
-
-      if (stableOpenTimeoutId) {
-        clearTimeout(stableOpenTimeoutId)
-        stableOpenTimeoutId = null
-      }
+      disconnect()
 
       // Cancel any pending log flush so it can't fire after unmount.
       if (rafHandleRef.current != null) {
@@ -1181,29 +1120,9 @@ export default function LogViewer({
         clearTimeout(flushTimeoutRef.current)
         flushTimeoutRef.current = null
       }
-      pendingLogsRef.current = []
-
-      // Clear any pending retry timeout
-      if (retryTimeoutRef.current) {
-        clearTimeout(retryTimeoutRef.current)
-        retryTimeoutRef.current = null
-      }
-
-      // Detach handlers before closing so any late events from the closing
-      // socket can't write to React state on the next mounted instance.
-      const ws = wsRef.current
-      if (ws) {
-        ws.onopen = null
-        ws.onmessage = null
-        ws.onerror = null
-        ws.onclose = null
-        try {
-          ws.close(1000, 'Component unmounting')
-        } catch {
-          // best-effort
-        }
-        wsRef.current = null
-      }
+      // The replay filter already counts these lines as shown, so a stream
+      // reopened on the same source will not send them again.
+      flushPending()
     }
     // `containersData` is intentionally NOT in this dep array. The polling
     // refetch (every 3s) updates that object on every tick; if it were a
@@ -1247,14 +1166,13 @@ export default function LogViewer({
     if (containers.length > MAX_LIVE_ALL_CONTAINERS) return
 
     // Fresh buffer whenever we (re)enter all-mode or the container set changes.
+    // It no longer holds what the single-container stream last showed.
+    sourceSigRef.current = ''
     setLogs([])
     pendingLogsRef.current = []
     setBufferedCount(0)
     setDroppedSinceFlush(0)
     droppedSinceFlushRef.current = 0
-    setRetryCount(0)
-    setErrorMessage('')
-    setConnectionStatus('connecting')
     if (rafHandleRef.current != null) {
       cancelAnimationFrame(rafHandleRef.current)
       rafHandleRef.current = null
@@ -1264,32 +1182,29 @@ export default function LogViewer({
       flushTimeoutRef.current = null
     }
 
-    let cleaning = false
-    const sockets: WebSocket[] = []
-    const reconnectTimers: Array<ReturnType<typeof setTimeout>> = []
-    const streams = new Map<ContainerInfoResponse, MergedStream>(
-      containers.map((c) => [c, { open: false, failures: 0, ended: false }])
+    const streams = new Map<ContainerInfoResponse, LogStreamStatus>(
+      containers.map((c) => [c, 'connecting'])
     )
+    // Why a stream is not back yet, where that is known.
+    const hints = new Map<ContainerInfoResponse, string>()
     const reportStatus = () => {
-      const { status, attempt } = mergedStreamStatus([...streams.values()])
-      setConnectionStatus(status)
-      setRetryCount(attempt)
-      setErrorMessage(
-        status === 'permanent_error'
-          ? 'Could not connect to the log streams'
-          : ''
-      )
-      setFailedSources(
+      const status = mergedStreamStatus([...streams.values()])
+      const sourcesIn = (wanted: LogStreamStatus) =>
         containers
-          .filter((c) => {
-            const stream = streams.get(c)
-            return stream != null && streamGaveUp(stream)
-          })
+          .filter((c) => streams.get(c) === wanted)
           .map(containerSourceLabel)
+      setConnectionStatus(status)
+      setErrorMessage(
+        status === 'error'
+          ? 'Could not connect to the log streams'
+          : status === 'reconnecting'
+            ? ([...hints.values()].find(Boolean) ?? '')
+            : ''
       )
+      setFailedSources(sourcesIn('error'))
+      setReconnectingSources(sourcesIn('reconnecting'))
     }
     reportStatus()
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     // Split the tail budget across containers so entering all-mode doesn't dump
     // N×tail lines of backlog at once.
     const perTail = Math.max(
@@ -1298,94 +1213,41 @@ export default function LogViewer({
     )
 
     const openOne = (c: ContainerInfoResponse) => {
-      if (cleaning) return
+      const streamPath = {
+        projectId: project.id,
+        environmentId: selectedTarget,
+        containerId: c.container_id,
+      }
+      const source = containerSourceLabel(c)
+      const replay = createReplayFilter()
       const params = new URLSearchParams()
       params.append('tail', String(perTail))
-      // Always request timestamps in all-mode — needed to interleave streams
-      // chronologically (and to populate the timestamp column if shown).
+      // Timestamps also interleave the streams chronologically here (and
+      // populate the timestamp column if shown).
       params.append('timestamps', 'true')
-      const wsUrl = `${protocol}//${window.location.host}/api/projects/${project.id}/environments/${selectedTarget}/containers/${c.container_id}/logs?${params.toString()}`
-      const source = containerSourceLabel(c)
-      const stream = streams.get(c)
-      if (!stream) return
-      let ws: WebSocket
-      try {
-        ws = new WebSocket(wsUrl)
-      } catch {
-        stream.failures = MAX_STREAM_ATTEMPTS
-        reportStatus()
-        return
-      }
-      sockets.push(ws)
-      let stableTimer: ReturnType<typeof setTimeout> | null = null
-      ws.onopen = () => {
-        if (cleaning) return
-        stream.open = true
-        reportStatus()
-        // Like the single stream: only an open that lasts clears the failures,
-        // so a server that accepts and immediately closes still hits the cap.
-        stableTimer = setTimeout(() => {
-          stream.failures = 0
+      return connectLogStream(
+        () => {
+          replay.replayStarts(perTail)
+          return new WebSocket(containerLogsUrl(streamPath, params))
+        },
+        (status, message = '') => {
+          streams.set(c, status)
+          hints.set(c, status === 'reconnecting' ? message : '')
           reportStatus()
-        }, 2000)
-        reconnectTimers.push(stableTimer)
-      }
-      ws.onmessage = (event) => {
-        if (cleaning) return
-        try {
-          const parsed = JSON.parse(event.data)
-          if (parsed.error && parsed.stack) {
-            enqueueLog(`ERROR: ${parsed.error}\n${parsed.stack}`, source)
-          } else if (parsed.message) {
-            enqueueLog(parsed.message, source)
-          } else if (parsed.log) {
-            enqueueLog(parsed.log, source)
-          } else {
-            enqueueLog(JSON.stringify(parsed, null, 2), source)
-          }
-        } catch {
-          enqueueLog(event.data, source)
+        },
+        (event) => enqueueFrame(event.data, replay, true, source),
+        {
+          emptyEndIsFinal: true,
+          checkAccess: (signal) =>
+            checkContainerStreamAccess(streamPath, signal),
         }
-      }
-      ws.onclose = (event) => {
-        if (cleaning) return
-        stream.open = false
-        if (stableTimer) clearTimeout(stableTimer)
-        if (event.code === 1000) {
-          stream.ended = true
-          reportStatus()
-          return
-        }
-        stream.failures++
-        reportStatus()
-        if (streamGaveUp(stream)) return
-        // Best-effort reconnect of just this one stream after a short delay.
-        const t = setTimeout(() => {
-          if (!cleaning) openOne(c)
-        }, 2000)
-        reconnectTimers.push(t)
-      }
-      ws.onerror = () => {
-        // onclose follows and owns the reconnect.
-      }
+      )
     }
 
-    for (const c of containers) openOne(c)
+    const disconnects = containers.map(openOne)
 
     return () => {
-      cleaning = true
-      for (const t of reconnectTimers) clearTimeout(t)
-      for (const ws of sockets) {
-        ws.onopen = null
-        ws.onmessage = null
-        ws.onerror = null
-        ws.onclose = null
-        try {
-          ws.close(1000, 'Switching source')
-        } catch {
-          // best-effort
-        }
-      }
+      for (const disconnect of disconnects) disconnect()
       if (rafHandleRef.current != null) {
         cancelAnimationFrame(rafHandleRef.current)
         rafHandleRef.current = null
@@ -1495,24 +1357,23 @@ export default function LogViewer({
             actually hold a WebSocket. Pause has no socket; Interval polls
             HTTP and surfaces errors silently (the next tick retries). */}
         {isConnecting && (
-          <Alert className="m-4">
+          <Alert className="m-4 w-auto">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription>Connecting to log stream...</AlertDescription>
           </Alert>
         )}
 
-        {mode.kind === 'live' && connectionStatus === 'error' && (
-          <Alert variant="destructive" className="m-4">
+        {mode.kind === 'live' && connectionStatus === 'reconnecting' && (
+          <Alert variant="destructive" className="m-4 w-auto">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription>
-              Connection lost. Attempting to reconnect... (Attempt {retryCount}
-              /3)
+              {errorMessage || 'Connection lost. Reconnecting…'}
             </AlertDescription>
           </Alert>
         )}
 
-        {mode.kind === 'live' && connectionStatus === 'ended' && (
-          <Alert className="m-4">
+        {mode.kind === 'live' && connectionStatus === 'complete' && (
+          <Alert className="m-4 w-auto">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription className="flex items-center justify-between">
               <span>The log stream ended. No more lines are coming.</span>
@@ -1532,7 +1393,7 @@ export default function LogViewer({
           isAllContainers &&
           connectionStatus === 'connected' &&
           failedSources.length > 0 && (
-            <Alert variant="destructive" className="m-4">
+            <Alert variant="destructive" className="m-4 w-auto">
               <AlertCircle className="h-4 w-4" />
               <AlertDescription className="flex items-center justify-between">
                 <span>
@@ -1551,8 +1412,21 @@ export default function LogViewer({
             </Alert>
           )}
 
-        {mode.kind === 'live' && connectionStatus === 'permanent_error' && (
-          <Alert variant="destructive" className="m-4">
+        {mode.kind === 'live' &&
+          isAllContainers &&
+          connectionStatus === 'connected' &&
+          reconnectingSources.length > 0 && (
+            <Alert className="m-4 w-auto">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>
+                Lost the stream from {reconnectingSources.join(', ')}.
+                Reconnecting; other containers keep streaming.
+              </AlertDescription>
+            </Alert>
+          )}
+
+        {mode.kind === 'live' && connectionStatus === 'error' && (
+          <Alert variant="destructive" className="m-4 w-auto">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription className="flex items-center justify-between">
               <span>{errorMessage || 'Connection failed permanently'}</span>
@@ -1835,7 +1709,10 @@ export default function LogViewer({
               {mode.kind === 'live' && (
                 <span className="flex items-center gap-2">
                   <span>
-                    Live
+                    {streamLabel(
+                      connectionStatus,
+                      noContainers || tooManyForAll
+                    )}
                     {isAllContainers &&
                       ` · ${allContainersList.length} containers`}{' '}
                     · {logs.length.toLocaleString()} lines

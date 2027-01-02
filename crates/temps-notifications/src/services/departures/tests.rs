@@ -272,6 +272,18 @@ impl ManagedNotificationSender for HeldCloud {
         Ok(())
     }
 
+    fn account(&self) -> Option<String> {
+        None
+    }
+
+    async fn send_managed_notification_to(
+        &self,
+        _account: &str,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError> {
+        self.send_managed_notification(request).await
+    }
+
     async fn send_managed_notification_once(
         &self,
         _notification_id: &str,

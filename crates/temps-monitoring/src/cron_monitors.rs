@@ -186,7 +186,19 @@ pub struct MonitorConfig {
 
 /// Severity of a failing cron monitor's alarm, which notification routes
 /// filter on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorSeverity {
     Info,
@@ -850,11 +862,27 @@ impl CronMonitorService {
         now: DateTime<Utc>,
     ) -> Result<(), CronMonitorError> {
         monitor.config = config.stored_json()?;
+        let raised = config.severity > monitor.configured_severity();
         monitor.alarm_severity = Some(config.severity.as_str().into());
         monitor.next_expected_at = config.next_after(now)?;
         // Failures that arrived before the configuration fail the monitor now,
         // at the severity it is configured with here.
         tx.execute(sql("UPDATE cron_monitors SET config=$2,alarm_severity=$6,pending_alarm_severity=CASE WHEN status='unconfigured' AND consecutive_failures >= $4 THEN $6 ELSE pending_alarm_severity END,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured',status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),config.severity.as_str().into()])).await?;
+        if let Some(alarm) = monitor.alarm_id.filter(|_| raised) {
+            Self::raise_open_alarm(tx, monitor.project_id, alarm, config.severity).await?;
+        }
+        Ok(())
+    }
+    /// Raise the monitor's open alarm to a `severity` configured since, and
+    /// announce it again at that severity. A lower one applies from the next
+    /// failure.
+    async fn raise_open_alarm(
+        tx: &DatabaseTransaction,
+        project: i32,
+        alarm: i32,
+        severity: MonitorSeverity,
+    ) -> Result<(), CronMonitorError> {
+        crate::AlarmService::raise_severity_in(tx, alarm, project, severity.into()).await?;
         Ok(())
     }
     async fn initialize_deadlines(
@@ -1144,51 +1172,95 @@ impl CronMonitorService {
     /// Durable pending flags retry alarm publication after process/storage failures.
     /// Native alarms expose failures in the existing console and notification routes.
     pub async fn sync_alarms(&self, alarms: &crate::AlarmService) -> Result<(), CronMonitorError> {
-        async {
-        let tx = self.db.begin().await?;
-        // Everything a monitor's alarm depends on is read with the batch, so
-        // its locks are not held for further reads of each monitor.
-        let pending=tx.query_all(sql(&format!("SELECT m.*,a.id AS active_alarm_id,({}) AS scope_live,EXISTS(SELECT 1 FROM alarms r WHERE r.id=m.alarm_id AND r.status='resolved') AS alarm_resolved FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",live_scope("m.project_id","m.environment_id")),vec![])).await?;
-        for row in pending {
-            let monitor = CronMonitor::from_query_result(&row, "")?;
-            let project_id = monitor.project_id;
-            let monitor_id = monitor.id;
-            async {
-            // The bounded batch joins active alarms. A manually resolved
-            // historical link cannot suppress the next failing run.
-            let mut alarm_id: Option<i32> = row.try_get("", "active_alarm_id")?;
-            // A failure an operator resolved, or whose project or environment
-            // is deleted: it raises nothing until a later run fails.
-            let mut settled = false;
-            // The severity the failure was recorded at; the configured one
-            // for a failure recorded before it was kept, or by an older build.
-            let recorded: Option<String> = row.try_get("", "pending_alarm_severity")?;
-            let severity = match recorded.as_deref() {
-                Some(stored) => MonitorSeverity::recorded(stored).unwrap_or_else(|| {
-                    tracing::warn!(project_id = monitor.project_id, monitor_id = monitor.id, severity = stored, "Unknown recorded cron failure severity; raising at the configured one");
-                    monitor.configured_severity()
-                }),
-                None => monitor.configured_severity(),
-            };
-            if monitor.enabled && monitor.status == "failing" {
-                if alarm_id.is_none() {
-                    // Recover the link if the process stopped after AlarmService
-                    // committed but before this transaction committed its pointer.
-                    alarm_id=tx.query_one(sql("SELECT id FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?.map(|r|r.try_get("","id")).transpose()?;
+        let sync = async {
+            let tx = self.db.begin().await?;
+            // Everything a monitor's alarm depends on is read with the batch, so
+            // its locks are not held for further reads of each monitor.
+            let pending = tx.query_all(sql(&format!("SELECT m.*,a.id AS active_alarm_id,({}) AS scope_live,EXISTS(SELECT 1 FROM alarms r WHERE r.id=m.alarm_id AND r.status='resolved') AS alarm_resolved FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",live_scope("m.project_id","m.environment_id")),vec![])).await?;
+            let mut changes = Vec::new();
+            let mut first_error = None;
+            for row in pending {
+                let monitor = CronMonitor::from_query_result(&row, "")?;
+                let (project_id, monitor_id) = (monitor.project_id, monitor.id);
+                // One monitor's error leaves it for the next sweep, and does
+                // not undo what was done for the others.
+                let savepoint = tx.begin().await?;
+                match self.sync_alarm(&savepoint, alarms, &row, monitor).await {
+                    Ok(change) => {
+                        savepoint.commit().await?;
+                        changes.extend(change);
+                    }
+                    Err(error) => {
+                        savepoint.rollback().await?;
+                        let error = error.with_context(
+                            "synchronize monitor alarm",
+                            Some(project_id),
+                            Some(monitor_id),
+                        );
+                        tracing::error!(project_id, monitor_id, %error, "Failed to synchronize a cron monitor's alarm");
+                        first_error.get_or_insert(error);
+                    }
                 }
-                // An open alarm keeps the severity it was paged at: a changed
-                // one applies from the next failure.
-                if alarm_id.is_none() {
-                    // Recording a failure unlinks an alarm that was already
-                    // resolved (`unlink_resolved_alarms`): one still linked
-                    // was resolved knowing of this failure.
-                    settled = !row.try_get::<bool>("", "scope_live")?
-                        || row.try_get::<bool>("", "alarm_resolved")?;
-                    if settled {
-                        alarm_id = monitor.alarm_id;
-                    } else {
-                        let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
-                        alarm_id=alarms.fire_alarm(crate::FireAlarmRequest {
+            }
+            tx.commit().await?;
+            // Nobody is told of a change before it is stored, and no lock is
+            // held while they are.
+            alarms.announce_committed(changes).await;
+            first_error.map_or(Ok(()), Err)
+        };
+        sync.await
+            .map_err(|error: CronMonitorError| error.with_context("sync_alarms", None, None))
+    }
+    /// Raise or resolve the alarm of one monitor of the batch and link it, in
+    /// the caller's transaction. Returns what to announce once it committed.
+    async fn sync_alarm(
+        &self,
+        tx: &DatabaseTransaction,
+        alarms: &crate::AlarmService,
+        row: &sea_orm::QueryResult,
+        monitor: CronMonitor,
+    ) -> Result<Option<crate::CommittedChange>, CronMonitorError> {
+        let mut change = None;
+        // The bounded batch joins active alarms. A manually resolved
+        // historical link cannot suppress the next failing run.
+        let mut alarm_id: Option<i32> = row.try_get("", "active_alarm_id")?;
+        // A failure an operator resolved, or whose project or environment
+        // is deleted: it raises nothing until a later run fails.
+        let mut settled = false;
+        // The severity the failure was recorded at; the configured one
+        // for a failure recorded before it was kept, or by an older build.
+        let recorded: Option<String> = row.try_get("", "pending_alarm_severity")?;
+        let severity = match recorded.as_deref() {
+            Some(stored) => MonitorSeverity::recorded(stored).unwrap_or_else(|| {
+                tracing::warn!(
+                    project_id = monitor.project_id,
+                    monitor_id = monitor.id,
+                    severity = stored,
+                    "Unknown recorded cron failure severity; raising at the configured one"
+                );
+                monitor.configured_severity()
+            }),
+            None => monitor.configured_severity(),
+        };
+        if monitor.enabled && monitor.status == "failing" {
+            if alarm_id.is_none() {
+                // Recover the link if the process stopped after AlarmService
+                // committed but before this transaction committed its pointer.
+                alarm_id=tx.query_one(sql("SELECT id FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?.map(|r|r.try_get("","id")).transpose()?;
+            }
+            // An open alarm keeps its severity here. Configuring a higher
+            // one raises it (`raise_open_alarm`).
+            if alarm_id.is_none() {
+                // Recording a failure unlinks an alarm that was already
+                // resolved (`unlink_resolved_alarms`): one still linked
+                // was resolved knowing of this failure.
+                settled = !row.try_get::<bool>("", "scope_live")?
+                    || row.try_get::<bool>("", "alarm_resolved")?;
+                if settled {
+                    alarm_id = monitor.alarm_id;
+                } else {
+                    let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
+                    change=alarms.fire_alarm_in(tx, &crate::FireAlarmRequest {
                             project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
                             deployment_id:None,container_id:None,service_id:None,
                             alarm_type:crate::AlarmType::CronJobFailed,severity:severity.into(),
@@ -1196,28 +1268,32 @@ impl CronMonitorService {
                             message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
                             metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
                         }).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
-                    }
+                    alarm_id = change.as_ref().map(crate::CommittedChange::alarm_id);
                 }
-            } else if monitor.status == "ok" || monitor.status == "unknown" || !monitor.enabled {
-                if let Some(id) = alarm_id {
-                    alarms.resolve_alarm(id, Some(monitor.project_id)).await.map_err(|source| CronMonitorError::from(source).with_context("resolve cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
-                }
-                alarm_id = None;
             }
-            let retry = monitor.enabled && monitor.status == "failing" && alarm_id.is_none() && !settled;
-            tx.execute(sql(
+        } else if monitor.status == "ok" || monitor.status == "unknown" || !monitor.enabled {
+            if let Some(id) = alarm_id {
+                change = alarms
+                    .resolve_alarm_in(tx, id, Some(monitor.project_id))
+                    .await
+                    .map_err(|source| {
+                        CronMonitorError::from(source).with_context(
+                            "resolve cron failure alarm",
+                            Some(monitor.project_id),
+                            Some(monitor.id),
+                        )
+                    })?;
+            }
+            alarm_id = None;
+        }
+        let retry =
+            monitor.enabled && monitor.status == "failing" && alarm_id.is_none() && !settled;
+        tx.execute(sql(
                 "UPDATE cron_monitors SET alarm_id=$2,alarm_pending=$3,pending_alarm_severity=CASE WHEN $3 THEN pending_alarm_severity END WHERE id=$1",
                 vec![monitor.id.into(), alarm_id.into(), retry.into()],
             ))
             .await?;
-                Ok::<(), CronMonitorError>(())
-            }.await.map_err(|error| error.with_context("synchronize monitor alarm", Some(project_id), Some(monitor_id)))?;
-
-        }
-        tx.commit().await?;
-        Ok(())
-
-        }.await.map_err(|error: CronMonitorError| error.with_context("sync_alarms", None, None))
+        Ok(change)
     }
     pub fn start(self: &Arc<Self>, alarms: Arc<crate::AlarmService>) {
         let service = self.clone();
