@@ -295,7 +295,13 @@ async fn a_probe_that_answers_in_time_never_takes_a_slow_slot() {
     let slow = Arc::new(Semaphore::new(1));
     let slot = running.clone().try_acquire_owned().expect("slot");
 
-    let answer = in_a_probe_slot(async { 7 }, slot, slow.clone(), Duration::from_secs(30)).await;
+    let answer = in_a_probe_slot(
+        async { 7 },
+        slot,
+        Some(slow.clone()),
+        Duration::from_secs(30),
+    )
+    .await;
 
     assert_eq!(answer, 7);
     assert_eq!(running.available_permits(), 1, "the slot is given back");
@@ -312,7 +318,7 @@ async fn a_slow_probe_gives_its_slot_back_while_slow_slots_remain() {
     let probe = tokio::spawn(in_a_probe_slot(
         async move { answered.await.unwrap_or_default() },
         slot,
-        slow.clone(),
+        Some(slow.clone()),
         Duration::from_millis(20),
     ));
 
@@ -338,7 +344,7 @@ async fn a_slow_probe_keeps_its_slot_when_every_slow_slot_is_taken() {
     let probe = tokio::spawn(in_a_probe_slot(
         async move { answered.await.unwrap_or_default() },
         slot,
-        slow.clone(),
+        Some(slow.clone()),
         Duration::from_millis(20),
     ));
 
@@ -348,6 +354,27 @@ async fn a_slow_probe_keeps_its_slot_when_every_slow_slot_is_taken() {
         0,
         "with no slow slot left the probe must keep its own, or nothing bounds the probes in flight"
     );
+
+    answer.send(7).expect("probe is waiting");
+    assert_eq!(probe.await.expect("probe"), 7);
+    assert_eq!(running.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_slow_probe_with_no_slow_slots_to_move_to_keeps_its_slot() {
+    let running = Arc::new(Semaphore::new(1));
+    let slot = running.clone().try_acquire_owned().expect("slot");
+    let (answer, answered) = tokio::sync::oneshot::channel::<u8>();
+
+    let probe = tokio::spawn(in_a_probe_slot(
+        async move { answered.await.unwrap_or_default() },
+        slot,
+        None,
+        Duration::from_millis(20),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(running.available_permits(), 0, "the probe keeps its slot");
 
     answer.send(7).expect("probe is waiting");
     assert_eq!(probe.await.expect("probe"), 7);
@@ -1083,42 +1110,68 @@ async fn no_more_node_probed_monitors_are_checked_at_once_than_there_are_running
     assert_eq!(prober.started().len(), MONITORS);
 }
 
-/// Node-probed monitors that wait for their turn do not hold the running
-/// slots: the monitors claimed after them are probed meanwhile.
+/// Slow node-probed monitors are not parked beside the running slots, where
+/// they could still be waiting when they come due again. While they hold the
+/// running slots the sweep claims nothing beyond the batch it has in hand:
+/// the monitors after that stay due in the database, and every monitor is
+/// probed once.
 #[tokio::test]
-async fn node_probed_monitors_waiting_for_their_turn_do_not_hold_back_the_others() {
-    let Some(fx) = fixture("sweep-node-probes-beside", false).await else {
+async fn monitors_behind_slow_node_probed_ones_stay_unclaimed_until_a_slot_is_free() {
+    let Some(fx) = fixture("sweep-node-probes-behind", false).await else {
         return;
     };
     let limits = SweepLimits {
         interval: Duration::from_millis(100),
-        claim_batch: 10,
+        claim_batch: 2,
         probes: 2,
-        slow_after: Duration::from_millis(100),
+        slow_after: Duration::from_millis(50),
         slow_probes: 10,
     };
-    // Claimed in this order: six checked from the nodes, then two that are not.
-    for n in 0..6 {
+    // Claimed in this order: two checked from the nodes, then four that are not.
+    for n in 0..2 {
         let monitor = target_monitor(&fx, n, None).await;
         probed_from_nodes(&fx, monitor).await;
     }
-    for n in 6..8 {
-        target_monitor(&fx, n, None).await;
+    let mut behind = Vec::new();
+    for n in 2..6 {
+        behind.push(target_monitor(&fx, n, None).await.id);
     }
-    let prober = TestProber::answering_after(Duration::from_millis(1000));
-    let service = service(&fx, fx.db.clone(), prober.clone(), limits);
+    let (prober, gate) = TestProber::gated();
+    let service = Arc::new(service(&fx, fx.db.clone(), prober.clone(), limits));
 
-    service
-        .run_checks_due_at(sweep_instant())
-        .await
-        .expect("sweep");
+    let sweeping = {
+        let service = service.clone();
+        tokio::spawn(async move { service.run_checks_due_at(sweep_instant()).await })
+    };
+    eventually("both node-probed monitors are being checked", || {
+        prober.started().len() == 2
+    })
+    .await;
+    // Long past the point where a probe counts as slow.
+    tokio::time::sleep(limits.slow_after * 10).await;
 
     assert_eq!(
-        prober.peak(),
-        limits.probes + 2,
-        "two node-probed monitors at a time, and the two others beside them"
+        prober.started().len(),
+        2,
+        "no monitor is probed while the node-probed ones hold the running slots"
     );
-    assert_eq!(prober.started().len(), 8);
+    // The next batch of two is claimed and waits for a slot; the two after
+    // it are not claimed.
+    for id in &behind[2..] {
+        let monitor = reload(fx.db.as_ref(), *id).await.expect("monitor");
+        assert_eq!(
+            monitor.next_check_at, None,
+            "a monitor past the batch in hand must stay unclaimed"
+        );
+    }
+
+    gate.add_permits(6);
+    sweeping.await.expect("sweep task").expect("sweep");
+    let mut started = prober.started();
+    assert_eq!(started.len(), 6, "every monitor is probed once");
+    started.sort();
+    started.dedup();
+    assert_eq!(started.len(), 6);
 }
 
 /// Handing out the last of what was due can take longer than a tick without

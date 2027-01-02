@@ -90,10 +90,11 @@ const SWEEP_CLAIM_BATCH: usize = 200;
 /// Probes that run at once. Each sweep used to have ten slots of its own;
 /// these ten are the only ones.
 ///
-/// It is also how many monitors probed from worker nodes are checked at
-/// once (see [`ProbeSlots`]): such a monitor asks every one of its nodes
-/// while its check runs, and a node refuses checks beyond the sixteen it runs
-/// at once.
+/// It is also the most checks one process asks of a worker node at a time:
+/// a monitor probed from worker nodes asks every one of its nodes while its
+/// check runs, a node refuses checks beyond the sixteen it runs at once, and
+/// such a monitor never leaves these slots (see
+/// [`HealthCheckService::start_probe`]).
 const PROBE_CONCURRENCY: usize = 10;
 
 /// How long a probe runs before it counts as waiting on an endpoint that is
@@ -105,7 +106,8 @@ const SLOW_PROBE_AFTER: Duration = Duration::from_secs(5);
 /// [`PROBE_CONCURRENCY`] that run. A probe of an endpoint that never answers
 /// takes four timeouts (about 41s); without this allowance ten of them would
 /// hold every slot and delay the checks of every healthy application. The two
-/// limits together are the most probes in flight, whatever is due.
+/// limits together are the most probes in flight, whatever is due. Monitors
+/// probed from worker nodes do not use these slots.
 const SLOW_PROBE_LIMIT: usize = 100;
 
 /// Whole-sweep failures (the claim statement itself failed).
@@ -191,13 +193,6 @@ pub(super) struct ProbeSlots {
     limits: SweepLimits,
     running: Arc<Semaphore>,
     slow: Arc<Semaphore>,
-    /// One per check that asks the worker nodes, as many as there are running
-    /// slots. A worker node refuses checks beyond the few it runs at once and
-    /// a refused node drops out of the monitor's verdict, so these checks are
-    /// counted on their own, wherever their probe slot is. One that waits for
-    /// its turn here is a slow probe like any other and does not hold a
-    /// running slot for long.
-    node_checks: Arc<Semaphore>,
     /// Monitors have been due for a whole sweep period and are still
     /// unclaimed.
     lag: FailureLatch,
@@ -209,7 +204,6 @@ impl ProbeSlots {
             limits,
             running: Arc::new(Semaphore::new(limits.probes)),
             slow: Arc::new(Semaphore::new(limits.slow_probes)),
-            node_checks: Arc::new(Semaphore::new(limits.probes)),
             lag: FailureLatch::new(SWEEP_LAG_REMINDER),
         }
     }
@@ -259,22 +253,24 @@ pub(super) struct Backlog {
 /// that is slow to answer. It moves to a slot for slow probes and gives
 /// `slot` back, so healthy monitors are not held up behind it. When every slow
 /// slot is taken it keeps `slot`: that is what bounds the probes in flight.
+/// With no `slow_slots` at all the check keeps `slot` however long it takes.
 async fn in_a_probe_slot<F: Future>(
     check: F,
     slot: OwnedSemaphorePermit,
-    slow_slots: Arc<Semaphore>,
+    slow_slots: Option<Arc<Semaphore>>,
     slow_after: Duration,
 ) -> F::Output {
     tokio::pin!(check);
     match tokio::time::timeout(slow_after, &mut check).await {
         Ok(output) => output,
         Err(_) => {
-            let _held = match slow_slots.try_acquire_owned() {
-                Ok(slow_slot) => {
+            let slow_slot = slow_slots.and_then(|slots| slots.try_acquire_owned().ok());
+            let _held = match slow_slot {
+                Some(slow_slot) => {
                     drop(slot);
                     slow_slot
                 }
-                Err(_) => slot,
+                None => slot,
             };
             check.await
         }
@@ -485,9 +481,18 @@ impl HealthCheckService {
         }
 
         let monitor_id = monitor.id;
-        let node_checks = monitor
-            .probe_from_nodes
-            .then(|| self.probe_slots.node_checks.clone());
+        // A monitor probed from worker nodes asks each of its nodes while its
+        // check runs, and a node refuses checks beyond the few it runs at
+        // once; a refused node drops out of the monitor's verdict. Such a
+        // monitor keeps its running slot however long it takes, so a node is
+        // never asked by more of them than there are running slots. It is
+        // not parked anywhere else either: a check that waited outside the
+        // running slots could still be waiting when its monitor comes due
+        // again, and would then be claimed and queued a second time. While
+        // the running slots are held the sweep claims nothing beyond the
+        // batch it has in hand, so what does not fit stays due in the
+        // database and counts as backlog.
+        let slow_slots = (!monitor.probe_from_nodes).then(|| self.probe_slots.slow.clone());
         let slot = match self.probe_slots.running.clone().acquire_owned().await {
             Ok(slot) => slot,
             Err(error) => {
@@ -507,20 +512,8 @@ impl HealthCheckService {
             self.lookups(),
             self.target_checks.clone(),
         );
-        let slow_slots = self.probe_slots.slow.clone();
         let slow_after = self.probe_slots.limits.slow_after;
         probes.spawn(async move {
-            let check = async move {
-                // Held until the check has its answer from every node. The
-                // wait for it counts as part of the probe, so it is the slow
-                // slots that fill up behind hung node checks, not the running
-                // ones.
-                let _node_check = match node_checks {
-                    Some(node_checks) => node_checks.acquire_owned().await.ok(),
-                    None => None,
-                };
-                check.await
-            };
             match in_a_probe_slot(check, slot, slow_slots, slow_after).await {
                 Ok(()) => {
                     if MONITOR_CHECK_ERRORS.record_success(&monitor_id).is_some() {
