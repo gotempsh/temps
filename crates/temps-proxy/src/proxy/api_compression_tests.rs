@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use pingora_core::apps::ServerApp;
 use pingora_core::protocols::http::compression::Algorithm;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -140,7 +140,7 @@ impl Client {
             }
         })
         .await
-        .context("the proxy held the bytes back")?
+        .expect("the proxy held the bytes back")
     }
 
     async fn read_head(&mut self) -> Result<Head> {
@@ -205,7 +205,7 @@ impl Reply {
             Some("zstd") => Ok(zstd::decode_all(self.body.as_slice())?),
             Some("gzip") => Ok(Algorithm::Gzip
                 .decompressor(true)
-                .context("a gzip decoder")?
+                .expect("a gzip decoder")
                 .encode(&self.body, true)
                 .map_err(|error| anyhow::anyhow!("{error}"))?
                 .to_vec()),
@@ -250,7 +250,7 @@ async fn exchange(
     let raw = client.read_to_end().await?;
     upstream.await??;
     let body = match head.header("transfer-encoding").as_deref() {
-        Some("chunked") if method != "HEAD" => dechunk(&raw).context("an unfinished body")?,
+        Some("chunked") if method != "HEAD" => dechunk(&raw).expect("an unfinished body"),
         _ => raw,
     };
     Ok(Reply { head, body })
@@ -267,7 +267,7 @@ async fn a_complete_json_document_is_compressed_on_every_path() -> Result<()> {
                 let case = format!("{host}{path} {encoding}");
                 let reply = exchange("GET", host, path, accepts, complete(JSON, &body))
                     .await
-                    .with_context(|| case.clone())?;
+                    .map_err(|error| anyhow::anyhow!("{case}: {error}"))?;
                 let head = &reply.head;
                 assert_eq!(
                     head.header("content-encoding").as_deref(),
@@ -329,7 +329,7 @@ async fn a_response_that_must_not_change_is_sent_as_it_is() -> Result<()> {
     let body = json();
     let gzipped = Algorithm::Gzip
         .compressor(6)
-        .context("a gzip encoder")?
+        .expect("a gzip encoder")
         .encode(&body, true)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let small = br#"{"status":"ok"}"#.repeat(60);
@@ -392,7 +392,7 @@ async fn a_response_that_must_not_change_is_sent_as_it_is() -> Result<()> {
         for host in [APP, CONSOLE] {
             let reply = exchange("GET", host, "/api/items", accepts, complete(headers, sent))
                 .await
-                .with_context(|| case.to_string())?;
+                .map_err(|error| anyhow::anyhow!("{case}: {error}"))?;
             let encoding = (case == "already encoded").then(|| "gzip".to_string());
             assert_eq!(
                 reply.head.header("content-encoding"),
@@ -494,7 +494,10 @@ async fn assert_delivered_in_lockstep(
                 .into_bytes(),
         )
         .await?;
-    let head = client.read_head().await.with_context(|| case.clone())?;
+    let head = client
+        .read_head()
+        .await
+        .map_err(|error| anyhow::anyhow!("{case}: {error}"))?;
     assert_eq!(head.header("content-encoding"), None, "{case}: {}", head.0);
     assert_eq!(
         head.header("transfer-encoding").as_deref(),
@@ -506,13 +509,13 @@ async fn assert_delivered_in_lockstep(
         client
             .read_through(data.as_bytes())
             .await
-            .with_context(|| format!("{case} chunk {n}"))?;
+            .map_err(|error| anyhow::anyhow!("{case} chunk {n}: {error}"))?;
     }
     sender.send(b"0\r\n\r\n".to_vec()).await?;
     client
         .read_through(b"0\r\n\r\n")
         .await
-        .with_context(|| format!("{case} end"))?;
+        .map_err(|error| anyhow::anyhow!("{case} end: {error}"))?;
     drop(sender);
     upstream.await??;
     Ok(())
@@ -676,9 +679,9 @@ async fn a_client_that_leaves_halfway_frees_the_connection() -> Result<()> {
     drop(connection);
     tokio::time::timeout(PATIENCE, proxy)
         .await
-        .context("the proxy kept serving a client that left")??;
+        .expect("the proxy kept serving a client that left")?;
     tokio::time::timeout(PATIENCE, upstream)
         .await
-        .context("the proxy kept reading from the upstream")???;
+        .expect("the proxy kept reading from the upstream")??;
     Ok(())
 }
