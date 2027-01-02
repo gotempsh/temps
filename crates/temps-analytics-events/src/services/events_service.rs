@@ -32,6 +32,8 @@ pub enum EventsError {
 use super::visitor_creation_cap::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE;
 use super::visitor_creation_cap::{VisitorBudget, VisitorCreationCap};
 
+mod returning_visitors;
+
 /// `crawler_name` recorded on events excluded because their IP belongs to a
 /// hosting/cloud/VPS network. A fixed value (never the ASN organization) so the
 /// column keeps a small, bounded set of values.
@@ -1049,57 +1051,15 @@ WHERE project_id = $1
         metric: String,
     ) -> Result<UniqueCountsResponse, EventsError> {
         if metric == "returning_visitors" {
-            let query = r#"
-                WITH current_visitors AS (
-                    SELECT DISTINCT visitor_id
-                    FROM events
-                    WHERE project_id = $1
-                      AND timestamp >= $2::timestamp
-                      AND timestamp <= $3::timestamp
-                      AND visitor_id IS NOT NULL
-                      AND event_type = 'page_view'
-                      AND is_crawler = false
-                      AND ($4::int IS NULL OR environment_id = $4)
-                      AND ($5::int IS NULL OR deployment_id = $5)
+            return self
+                .count_returning_visitors(
+                    start_date,
+                    end_date,
+                    project_id,
+                    environment_id,
+                    deployment_id,
                 )
-                SELECT COUNT(*)::bigint AS count
-                FROM current_visitors cv
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM events previous
-                    WHERE previous.project_id = $1
-                      AND previous.visitor_id = cv.visitor_id
-                      AND previous.timestamp < $2::timestamp
-                      AND previous.event_type = 'page_view'
-                      AND previous.is_crawler = false
-                      AND ($4::int IS NULL OR previous.environment_id = $4)
-                      AND ($5::int IS NULL OR previous.deployment_id = $5)
-                )
-            "#;
-
-            #[derive(FromQueryResult)]
-            struct ReturningVisitorsResult {
-                count: i64,
-            }
-
-            let params = vec![
-                project_id.into(),
-                start_date.into(),
-                end_date.into(),
-                environment_id.into(),
-                deployment_id.into(),
-            ];
-
-            let result = ReturningVisitorsResult::find_by_statement(
-                Statement::from_sql_and_values(DatabaseBackend::Postgres, query, params),
-            )
-            .one(self.db.as_ref())
-            .await?
-            .unwrap_or(ReturningVisitorsResult { count: 0 });
-
-            return Ok(UniqueCountsResponse {
-                count: result.count,
-            });
+                .await;
         }
 
         // Determine what to count based on metric
