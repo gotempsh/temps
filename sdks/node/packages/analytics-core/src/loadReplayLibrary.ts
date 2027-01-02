@@ -7,7 +7,7 @@ export type ReplayLibrary = Pick<typeof import("./replayLibrary"), "record" | "p
  * Load the session-replay library when a recording really starts. Bundlers
  * turn the dynamic import into a separate chunk. The light CDN script replaces
  * this whole module, because a classic script has no bundler to do it
- * (`analytics-browser/scripts/build-cdn.mjs`).
+ * (`analytics-browser/scripts/build-light.mjs`).
  */
 export function loadReplayLibrary(): Promise<ReplayLibrary> {
   return import("./replayLibrary");

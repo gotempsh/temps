@@ -128,8 +128,8 @@ test('an opt-out while the library is downloading records nothing', async () => 
   arrive();
   await until(() => page.window.__TEMPS_REPLAY__, 'the download to end');
   await pause();
+  assert.equal(count(page, '/session-replay/init'), 0);
   assert.equal(replayUploads(page), 0);
-  assert.equal(page.window.localStorage.currentRecordingSessionId, undefined);
 });
 
 test('a blocked library leaves analytics working and says once what to do', async () => {
@@ -139,6 +139,7 @@ test('a blocked library leaves analytics working and says once what to do', asyn
   await until(() => page.files.filter((file) => file === RECORDER).length === 2, 'another attempt');
   await pause();
   assert.equal(page.warnings.length, 1);
+  assert.equal(count(page, '/session-replay/init'), 0, 'no empty replay is left on the server');
   assert.match(page.warnings[0], new RegExp(RECORDER.replaceAll('.', '\\.')));
   assert.match(page.warnings[0], /script-src.*temps\.min\.js/);
   const before = count(page, '/event');

@@ -118,11 +118,14 @@ describe("when the library is downloaded", () => {
     await vi.waitFor(() => expect(uploads()).toHaveLength(1));
   });
 
-  it("alongside the session, not after it, so the first snapshot is not later", async () => {
-    holdLibrary();
-    fetchMock.mockImplementation(() => new Promise(() => {}));
+  it("before the session is created, so none is left without events", async () => {
+    const held = holdLibrary();
     newRecorder();
+    await settle();
     expect(loadReplayLibrary).toHaveBeenCalledTimes(1);
+    expect(inits()).toHaveLength(0);
+    held.resolve();
+    await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
     expect(inits()).toHaveLength(1);
   });
 
@@ -137,21 +140,29 @@ describe("when the library is downloaded", () => {
 });
 
 describe("while the library is downloading", () => {
-  it("an opt-out wins: nothing is recorded and no session is left", async () => {
+  it("an opt-out wins: nothing is recorded and no session is created", async () => {
     const held = holdLibrary();
     const api = newAnalytics({ enableSessionRecording: true });
-    await vi.waitFor(() =>
-      expect(localStorage.getItem("currentRecordingSessionId")).not.toBeNull(),
-    );
-
+    await settle();
     api.disableSessionRecording();
-    expect(localStorage.getItem("currentRecordingSessionId")).toBeNull();
-
     held.resolve();
     await settle();
     expect(recordCalls).toHaveLength(0);
-    expect(uploads()).toHaveLength(0);
+    expect(inits()).toHaveLength(0);
     expect(localStorage.getItem("currentRecordingSessionId")).toBeNull();
+  });
+
+  it("a recorder replaced meanwhile leaves the new one's session alone", async () => {
+    const held = holdLibrary();
+    const replaced = newRecorder();
+    await settle();
+    replaced.destroy();
+    const current = newRecorder();
+    await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
+    held.resolve();
+    await settle();
+    expect(recordCalls).toHaveLength(1);
+    expect(localStorage.getItem("currentRecordingSessionId")).toBe(current.getSessionId());
   });
 
   it.each(["destroy", "discard"] as const)("%s() wins", async (method) => {
@@ -179,55 +190,49 @@ describe("while the library is downloading", () => {
     await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
   });
 
-  it("hiding the tab wins, and coming back records in the same session", async () => {
+  it("hiding the tab wins, and coming back records", async () => {
     const held = holdLibrary();
     const recorder = newRecorder();
     await settle();
-    const session = recorder.getSessionId();
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
     held.resolve();
     await settle();
     expect(recordCalls).toHaveLength(0);
     expect(recorder.isPaused()).toBe(true);
+    expect(inits()).toHaveLength(0);
 
     visibility.mockReturnValue("visible");
     document.dispatchEvent(new Event("visibilitychange"));
     await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
-    expect(recorder.getSessionId()).toBe(session);
     expect(inits()).toHaveLength(1);
   });
 
-  it("stopping and starting again still records, in one new session", async () => {
+  it("stopping and starting again still records, in one session", async () => {
     const held = holdLibrary();
     const recorder = newRecorder();
     await settle();
-    const first = recorder.getSessionId();
     recorder.stop();
     recorder.start();
     held.resolve();
     await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
     await settle();
     expect(recordCalls).toHaveLength(1);
-    expect(recorder.getSessionId()).not.toBeNull();
-    expect(recorder.getSessionId()).not.toBe(first);
-    expect(inits()).toHaveLength(2);
+    expect(inits()).toHaveLength(1);
   });
 
-  it("an identity reset records only under the new visitor's session", async () => {
+  it("an identity reset records only once the server confirmed it", async () => {
     const held = holdLibrary();
     const recorder = newRecorder();
     await settle();
-    const first = recorder.getSessionId();
-
     recorder.endForReset();
     held.resolve();
     await settle();
     expect(recordCalls).toHaveLength(0);
+    expect(inits()).toHaveLength(0);
 
     recorder.resumeAfterReset();
     await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
-    expect(recorder.getSessionId()).not.toBe(first);
   });
 
   it("an identity reset confirmed before the download ends still records", async () => {
@@ -246,7 +251,7 @@ describe("when the library cannot be downloaded", () => {
     loadReplayLibrary.mockImplementation(() => Promise.reject(new Error("blocked by policy")));
   });
 
-  it("keeps analytics working and reports it once, with the reason", async () => {
+  it("keeps analytics working, creates no session and reports it once", async () => {
     const api = newAnalytics({ enableSessionRecording: true });
     await settle();
     await api.trackEvent("signup");
@@ -259,7 +264,7 @@ describe("when the library cannot be downloaded", () => {
     expect(String(warn.mock.calls[0][1])).toContain("blocked by policy");
     const names = posts("/event").map((body) => body.event_name);
     expect(names).toEqual(expect.arrayContaining(["page_view", "signup"]));
-    expect(localStorage.getItem("currentRecordingSessionId")).toBeNull();
+    expect(inits()).toHaveLength(0);
   });
 
   it("gives up after three attempts on a page", async () => {
@@ -270,7 +275,6 @@ describe("when the library cannot be downloaded", () => {
     }
     await settle();
     expect(loadReplayLibrary).toHaveBeenCalledTimes(3);
-    expect(inits()).toHaveLength(3);
   });
 
   it("records after a failed attempt once the library is reachable", async () => {

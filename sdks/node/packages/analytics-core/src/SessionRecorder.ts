@@ -171,7 +171,7 @@ export class SessionRecorder {
   private starting: boolean = false;
   /**
    * Bumped by every `stopRecording`. `startRecording` captures it before
-   * awaiting session init and the replay library, and re-checks after each: a
+   * awaiting the replay library and session init, and re-checks after each: a
    * stop that lands meanwhile cannot clean up state that does not exist yet,
    * so the starter has to notice it was superseded and release the session
    * itself.
@@ -361,7 +361,6 @@ export class SessionRecorder {
    * policy) or unreachable, and that is reported once.
    */
   private async ensureLibrary(): Promise<ReplayLibrary | null> {
-    if (this.library) return this.library;
     try {
       this.library = await loadReplayLibrary();
       this.libraryLoadFailures = 0;
@@ -534,9 +533,20 @@ export class SessionRecorder {
     const superseded = (): boolean =>
       this.stopGeneration !== generation || this.stopFn !== null || !this.enabled;
     try {
-      // Fetched while the session is created, so the download does not add to
-      // the wait before the first snapshot.
-      const loading = this.ensureLibrary();
+      // Before the session, not alongside it: a library that is blocked, or
+      // that a visitor did not wait for, would otherwise leave an empty replay
+      // on the server.
+      const library = this.library ?? (await this.ensureLibrary());
+      // The download can take many seconds on a bad network: the visitor may
+      // have opted out or moved to an excluded path since it started.
+      if (!library || superseded() || !this.shouldRecord()) return;
+      // Hidden while it waited: there was no recorder to pause yet, so start
+      // paused. Coming back to the tab resumes it.
+      if (this.pauseOnHidden && !startedHidden && document.visibilityState === "hidden") {
+        this.paused = true;
+        return;
+      }
+
       const ok = await this.initializeSession();
       if (!ok) return;
 
@@ -546,20 +556,6 @@ export class SessionRecorder {
       // server-side session that never receives an event.
       if (superseded()) {
         this.clearSession();
-        return;
-      }
-
-      // The download can take many seconds on a bad network: the visitor may
-      // have opted out or moved to an excluded path since it started.
-      const library = await loading;
-      if (superseded() || !library || !this.shouldRecord()) {
-        this.clearSession();
-        return;
-      }
-      // Hidden while it waited: there was no recorder to pause yet, so start
-      // paused. Coming back to the tab resumes it.
-      if (this.pauseOnHidden && !startedHidden && document.visibilityState === "hidden") {
-        this.paused = true;
         return;
       }
 
