@@ -315,11 +315,13 @@ mod tests {
         assert!(log.contains("ROLLBACK"), "{log}");
     }
 
-    /// The number comes from a row every deployment of the project writes.
-    /// Waiting for it has the same limit as waiting for the environment, and
-    /// comes after that.
+    /// The number comes from a row every deployment of the project writes, so
+    /// it is not held while this one waits for its environment. The mock
+    /// cannot tell the transaction from its pool: that the number is given
+    /// back with a refused deployment is checked against PostgreSQL in
+    /// `job_processor`.
     #[tokio::test]
-    async fn a_deployment_is_numbered_in_the_transaction_that_inserts_it() {
+    async fn a_deployment_is_numbered_once_it_holds_its_environment() {
         let limited = sea_orm::MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,
@@ -342,9 +344,7 @@ mod tests {
         )
         .await
         .expect_err("the insert fails");
-        let log = db.into_transaction_log();
-        assert_eq!(log.len(), 1, "one transaction: {log:?}");
-        let log = format!("{log:?}");
+        let log = format!("{:?}", db.into_transaction_log());
         let mut before = 0;
         for next in [
             "set_config('lock_timeout'",
