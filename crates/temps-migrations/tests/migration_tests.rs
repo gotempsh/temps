@@ -17342,6 +17342,86 @@ async fn test_email_replies_and_attachments_are_additive() -> anyhow::Result<()>
     Ok(())
 }
 
+/// A domain has no fallback providers until one is added, and they go with the
+/// domain or with the provider, whichever is deleted.
+#[tokio::test]
+async fn test_email_fallback_providers_start_empty_and_reverse() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_email_fallback_providers_start_empty_and_reverse");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20270102_000001_email_fallback_providers";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(target);
+    Migrator::up(&db, Some(before)).await?;
+    let email = "00000000-0000-4000-8000-000000000001";
+    for sql in [
+        "INSERT INTO email_providers (id, name, provider_type, region, credentials) \
+         VALUES (901, 'one', 'ses', 'r', 'x'), (902, 'two', 'ses', 'r', 'x'), \
+                (903, 'three', 'ses', 'r', 'x')"
+            .to_string(),
+        "INSERT INTO email_domains (id, provider_id, domain, status) \
+         VALUES (901, 901, 'example.test', 'verified')"
+            .to_string(),
+        format!(
+            "INSERT INTO emails (id, from_address, to_addresses, subject, status) \
+             VALUES ('{email}', 'a@example.test', '[\"b@example.net\"]', 's', 'captured')"
+        ),
+    ] {
+        db.execute_unprepared(&sql).await?;
+    }
+
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql.to_string(),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no count row"))?
+            .try_get::<i64>("", "n")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    let add = "INSERT INTO email_domain_fallbacks (domain_id, provider_id, position) \
+               VALUES (901, 902, 0), (901, 903, 1)";
+    for _ in 0..2 {
+        Migrator::up(&db, Some(1)).await?;
+        let fallbacks = "SELECT count(*) AS n FROM email_domain_fallbacks";
+        assert_eq!(count(fallbacks).await?, 0);
+        assert_eq!(
+            count("SELECT count(*) AS n FROM emails WHERE delivery_attempts IS NULL").await?,
+            1,
+            "nothing is claimed about an email sent before the upgrade"
+        );
+        db.execute_unprepared(add).await?;
+        assert_eq!(
+            count("SELECT count(*) AS n FROM email_domain_fallbacks WHERE status = 'pending'")
+                .await?,
+            2,
+            "a fallback sends nothing until it is verified"
+        );
+        assert!(db.execute_unprepared(add).await.is_err(), "added twice");
+
+        roll_back_through(&db, target).await?;
+        assert!(!table_exists_in_db(&db, "email_domain_fallbacks").await?);
+        assert_eq!(count("SELECT count(*) AS n FROM emails").await?, 1);
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    db.execute_unprepared(add).await?;
+    db.execute_unprepared("DELETE FROM email_providers WHERE id = 903")
+        .await?;
+    let fallbacks = "SELECT count(*) AS n FROM email_domain_fallbacks";
+    assert_eq!(count(fallbacks).await?, 1);
+    db.execute_unprepared("DELETE FROM email_domains WHERE id = 901")
+        .await?;
+    assert_eq!(count(fallbacks).await?, 0);
+    Ok(())
+}
+
 /// The upgrade keeps every sender domain as it is, a verified one included,
 /// and confirms none. One step back from there removes this change and nothing
 /// that was released before it, and upgrading again starts unconfirmed. While

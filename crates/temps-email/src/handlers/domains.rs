@@ -38,7 +38,7 @@ use crate::services::{set_up_dns_records, CreateDomainRequest, ImportDomainReque
 /// Turn a domain-service failure into its Problem Details, logging a caller
 /// mistake (a missing provider or domain, rejected credentials) as a warning
 /// and only a real server fault as an error.
-fn domain_operation_problem(operation: &str, error: EmailError) -> Problem {
+pub(super) fn domain_operation_problem(operation: &str, error: EmailError) -> Problem {
     let message = error.to_string();
     let problem = Problem::from(error);
     if problem.status_code.is_server_error() {
@@ -65,7 +65,8 @@ impl From<EmailError> for Problem {
             EmailError::DomainNotFound(_)
             | EmailError::ProviderNotFound(_)
             | EmailError::EmailNotFound(_)
-            | EmailError::ProjectNotFound(_) => problemdetails::new(StatusCode::NOT_FOUND)
+            | EmailError::ProjectNotFound(_)
+            | EmailError::FallbackNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Resource Not Found")
                 .with_detail(error.to_string()),
 
@@ -175,6 +176,7 @@ impl From<EmailError> for Problem {
             | EmailError::ResendInterrupted { .. }
             | EmailError::DeliveryOutcomeNotRecorded { .. }
             | EmailError::DeliveryRejectionNotRecorded { .. }
+            | EmailError::NoProviderAccepted { .. }
             | EmailError::SendFailed { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
@@ -922,7 +924,7 @@ pub async fn delete_email_domain(
 /// gone; every other error (receiving still set up, a database error, a
 /// provider failure before the row was touched) changed nothing, so nothing
 /// is audited for it.
-fn local_record_deleted(error: &EmailError) -> bool {
+pub(super) fn local_record_deleted(error: &EmailError) -> bool {
     matches!(error, EmailError::ProviderCleanupFailed { .. })
 }
 

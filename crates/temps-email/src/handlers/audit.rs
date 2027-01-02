@@ -672,3 +672,63 @@ mod tests {
         assert!(!serialized.contains("Status update"));
     }
 }
+
+// ========================================
+// Fallback Provider Audit Types
+// ========================================
+
+/// What changed about the fallback providers of an email domain.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum EmailDomainFallbackChange {
+    Added {
+        provider_id: i32,
+    },
+    Ordered {
+        provider_ids: Vec<i32>,
+    },
+    Verified {
+        provider_id: i32,
+        status: String,
+    },
+    Removed {
+        provider_id: i32,
+        delete_from_provider: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmailDomainFallbackAudit {
+    pub context: AuditContext,
+    pub domain_id: i32,
+    #[serde(flatten)]
+    pub change: EmailDomainFallbackChange,
+}
+
+impl AuditOperation for EmailDomainFallbackAudit {
+    fn operation_type(&self) -> String {
+        match self.change {
+            EmailDomainFallbackChange::Added { .. } => "EMAIL_DOMAIN_FALLBACK_ADDED",
+            EmailDomainFallbackChange::Ordered { .. } => "EMAIL_DOMAIN_FALLBACKS_ORDERED",
+            EmailDomainFallbackChange::Verified { .. } => "EMAIL_DOMAIN_FALLBACK_VERIFIED",
+            EmailDomainFallbackChange::Removed { .. } => "EMAIL_DOMAIN_FALLBACK_REMOVED",
+        }
+        .to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}

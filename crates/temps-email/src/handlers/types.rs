@@ -6,8 +6,9 @@
 use crate::providers::{EmailProviderType, SmtpEncryption};
 use crate::services::attachment_store::{self, StoredAttachment};
 use crate::services::{
-    DnsSetup, DomainService, EmailService, ListProviderDomainsResult, ProviderService, RecordSetup,
-    SetupOutcome, TrackingService, TrackingSetupService, ValidationService,
+    recorded_attempts, DeliveryAttempt, DnsSetup, DomainService, EmailService,
+    ListProviderDomainsResult, ProviderService, RecordSetup, SetupOutcome, TrackingService,
+    TrackingSetupService, ValidationService,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
@@ -769,6 +770,11 @@ pub struct EmailResponse {
     pub first_opened_at: Option<String>,
     /// When a link was first clicked
     pub first_clicked_at: Option<String>,
+    /// The provider asked last to send it
+    pub provider_id: Option<i32>,
+    /// What each provider asked to send it answered, oldest first. Empty when
+    /// none was asked, or it was sent before this was kept
+    pub delivery_attempts: Vec<DeliveryAttempt>,
 }
 
 impl From<temps_entities::emails::Model> for EmailResponse {
@@ -777,7 +783,10 @@ impl From<temps_entities::emails::Model> for EmailResponse {
             tracing::warn!(email_id = %email.id, %error, "Unreadable attachment list of an email");
             Vec::new()
         });
+        let delivery_attempts = recorded_attempts(&email);
         Self {
+            provider_id: email.provider_id,
+            delivery_attempts,
             id: email.id.to_string(),
             domain_id: email.domain_id,
             project_id: email.project_id,

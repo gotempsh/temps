@@ -872,6 +872,23 @@ export type AddEventsResponse = {
     message: string;
 };
 
+export type AddFallbackProviderRequest = {
+    /**
+     * The domain is already set up at this provider: look it up there instead
+     * of registering it
+     */
+    existing?: boolean;
+    /**
+     * Email provider to try after the ones the domain already has
+     */
+    provider_id: number;
+    /**
+     * The provider's id of that domain. Needed for Scaleway when `existing`
+     * is true
+     */
+    provider_identity_id?: string | null;
+};
+
 /**
  * Request to add a managed domain
  */
@@ -13944,6 +13961,36 @@ export type DeletedEnvironmentVolumeResponse = {
     volume: EnvironmentVolumeResponse;
 };
 
+/**
+ * One provider's part in sending an email.
+ */
+export type DeliveryAttempt = {
+    at: string;
+    /**
+     * Calls made to the provider, counting the immediate retry
+     */
+    calls: number;
+    /**
+     * What the provider answered, or why it was skipped
+     */
+    error?: string | null;
+    outcome: DeliveryAttemptOutcome;
+    provider_id: number;
+    /**
+     * Name of the provider at the time
+     */
+    provider_name: string;
+    /**
+     * `ses`, `scaleway` or `smtp`
+     */
+    provider_type: string;
+};
+
+/**
+ * What came of handing an email to one provider.
+ */
+export type DeliveryAttemptOutcome = 'started' | 'accepted' | 'refused' | 'unclear' | 'skipped';
+
 export type DeliveryCapabilityResponse = {
     configured: boolean;
     name: string;
@@ -17618,6 +17665,11 @@ export type EmailResponse = {
      */
     click_count: number;
     created_at: string;
+    /**
+     * What each provider asked to send it answered, oldest first. Empty when
+     * none was asked, or it was sent before this was kept
+     */
+    delivery_attempts: Array<DeliveryAttempt>;
     domain_id?: number | null;
     error_message?: string | null;
     /**
@@ -17644,6 +17696,10 @@ export type EmailResponse = {
      */
     open_count: number;
     project_id?: number | null;
+    /**
+     * The provider asked last to send it
+     */
+    provider_id?: number | null;
     provider_message_id?: string | null;
     /**
      * Message ids of the conversation, oldest first
@@ -20534,6 +20590,52 @@ export type FailureReportPreviewResponse = {
  * a deep link; the API stays independent of console routes.
  */
 export type FailureSettingsSection = 'source' | 'build' | 'deploy' | 'environment_variables' | 'git' | 'docker_registry' | 'build_limits' | 'container_security';
+
+/**
+ * A DNS record a fallback provider asks for.
+ */
+export type FallbackDnsRecordResponse = {
+    /**
+     * The value to publish instead of `value`, covering both providers
+     */
+    combined_value?: string | null;
+    name: string;
+    /**
+     * What to do when another provider of the domain needs a different record
+     * at the same name
+     */
+    note?: string | null;
+    priority?: number | null;
+    record_type: string;
+    status: DnsRecordStatusResponse;
+    value: string;
+};
+
+/**
+ * A provider that sends a domain's email when the ones before it did not.
+ */
+export type FallbackProviderResponse = {
+    created_at: string;
+    /**
+     * The DNS records this provider asks for, besides those of the others
+     */
+    dns_records: Array<FallbackDnsRecordResponse>;
+    domain_id: number;
+    last_verified_at?: string | null;
+    provider_id: number;
+    /**
+     * An inactive provider is skipped
+     */
+    provider_is_active: boolean;
+    provider_name: string;
+    provider_type: EmailProviderTypeRoute;
+    /**
+     * Whether the domain is verified at this provider. It sends only when
+     * `verified`
+     */
+    status: string;
+    verification_error?: string | null;
+};
 
 /**
  * Whether one feature works for this project now.
@@ -31468,6 +31570,13 @@ export type OperationsListResponse = {
      * Operations matching every filter.
      */
     total: number;
+};
+
+export type OrderFallbackProvidersRequest = {
+    /**
+     * Every fallback provider of the domain once, in the order to try them
+     */
+    provider_ids: Array<number>;
 };
 
 export type OriginTlsPolicy = 'existing_certificate';
@@ -71119,6 +71228,265 @@ export type GetDomainDnsRecordsResponses = {
 };
 
 export type GetDomainDnsRecordsResponse = GetDomainDnsRecordsResponses[keyof GetDomainDnsRecordsResponses];
+
+export type ListFallbackProvidersData = {
+    body?: never;
+    path: {
+        /**
+         * Domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-domains/{id}/fallback-providers';
+};
+
+export type ListFallbackProvidersErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Domain not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListFallbackProvidersResponses = {
+    /**
+     * Fallback providers, in order
+     */
+    200: Array<FallbackProviderResponse>;
+};
+
+export type ListFallbackProvidersResponse = ListFallbackProvidersResponses[keyof ListFallbackProvidersResponses];
+
+export type AddFallbackProviderData = {
+    body: AddFallbackProviderRequest;
+    path: {
+        /**
+         * Domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-domains/{id}/fallback-providers';
+};
+
+export type AddFallbackProviderErrors = {
+    /**
+     * The domain already has as many fallback providers as it can
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or the provider cannot check who controls an existing domain and the caller is not an instance administrator
+     */
+    403: unknown;
+    /**
+     * Domain or provider not found
+     */
+    404: unknown;
+    /**
+     * The domain already uses this provider
+     */
+    409: unknown;
+    /**
+     * The email provider rejected its credentials
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+    /**
+     * Email provider unreachable
+     */
+    502: unknown;
+    /**
+     * Email provider timed out
+     */
+    504: unknown;
+};
+
+export type AddFallbackProviderResponses = {
+    /**
+     * Fallback provider added
+     */
+    201: FallbackProviderResponse;
+};
+
+export type AddFallbackProviderResponse = AddFallbackProviderResponses[keyof AddFallbackProviderResponses];
+
+export type OrderFallbackProvidersData = {
+    body: OrderFallbackProvidersRequest;
+    path: {
+        /**
+         * Domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-domains/{id}/fallback-providers';
+};
+
+export type OrderFallbackProvidersErrors = {
+    /**
+     * The list does not name each fallback provider once
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Domain not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type OrderFallbackProvidersResponses = {
+    /**
+     * Fallback providers, in the new order
+     */
+    200: Array<FallbackProviderResponse>;
+};
+
+export type OrderFallbackProvidersResponse = OrderFallbackProvidersResponses[keyof OrderFallbackProvidersResponses];
+
+export type RemoveFallbackProviderData = {
+    body?: never;
+    path: {
+        /**
+         * Domain ID
+         */
+        id: number;
+        /**
+         * Fallback email provider ID
+         */
+        provider_id: number;
+    };
+    query?: {
+        /**
+         * Also remove the domain identity on the provider's side (Scaleway/SES),
+         * not just the local Temps record. Defaults to `false`: the same domain
+         * may be shared with other tools against that provider account, so
+         * deleting it from Temps must not silently un-register it elsewhere
+         * unless explicitly requested. If the provider-side deletion fails
+         * (network error, revoked credentials), the local record is still
+         * deleted -- an unreachable provider never blocks removing it from Temps.
+         */
+        delete_from_provider?: boolean;
+    };
+    url: '/email-domains/{id}/fallback-providers/{provider_id}';
+};
+
+export type RemoveFallbackProviderErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Domain not found, or it does not use this provider as a fallback
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+    /**
+     * Removed from Temps, but the domain could not be deleted at the provider
+     */
+    502: unknown;
+};
+
+export type RemoveFallbackProviderResponses = {
+    /**
+     * Fallback provider removed
+     */
+    204: void;
+};
+
+export type RemoveFallbackProviderResponse = RemoveFallbackProviderResponses[keyof RemoveFallbackProviderResponses];
+
+export type VerifyFallbackProviderData = {
+    body?: never;
+    path: {
+        /**
+         * Domain ID
+         */
+        id: number;
+        /**
+         * Fallback email provider ID
+         */
+        provider_id: number;
+    };
+    query?: never;
+    url: '/email-domains/{id}/fallback-providers/{provider_id}/verify';
+};
+
+export type VerifyFallbackProviderErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator
+     */
+    403: unknown;
+    /**
+     * Domain not found, or it does not use this provider as a fallback
+     */
+    404: unknown;
+    /**
+     * The email provider rejected its credentials
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+    /**
+     * Email provider unreachable
+     */
+    502: unknown;
+    /**
+     * Email provider timed out
+     */
+    504: unknown;
+};
+
+export type VerifyFallbackProviderResponses = {
+    /**
+     * What the provider found
+     */
+    200: FallbackProviderResponse;
+};
+
+export type VerifyFallbackProviderResponse = VerifyFallbackProviderResponses[keyof VerifyFallbackProviderResponses];
 
 export type ListEmailDomainProjectsData = {
     body?: never;

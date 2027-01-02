@@ -27,6 +27,7 @@ import {
   DnsRecordsTable,
   DnsVerificationSummary,
 } from '@/components/email/EmailDomainsManagement'
+import { EmailFallbackProviders } from '@/components/email/EmailFallbackProviders'
 import { isAdvisoryDnsRecord } from '@/lib/email-dns-records'
 import { isSmtpProvider, smtpVerifyToast } from '@/lib/email-smtp-domains'
 import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
@@ -965,6 +966,13 @@ export function EmailDomainDetail() {
                 )}
               </>
             )}
+
+            <EmailFallbackProviders
+              domainId={domain.id}
+              domain={domain.domain}
+              primary={provider}
+              providers={providers ?? []}
+            />
 
             {!isVerified && <EmailsSentList domainId={domain.id} />}
           </>

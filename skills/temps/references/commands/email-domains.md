@@ -23,6 +23,11 @@ Manage email domains for transactional email
 - `projects` - List projects authorized to send through an email domain
 - `authorize-project` - Authorize a project to send through an email domain
 - `revoke-project` - Revoke a project's permission to send through an email domain
+- `fallbacks` - List the providers that send a domain's email when its own refuses it, in order
+- `add-fallback` - Add a fallback provider to an email domain; it sends nothing until verified
+- `verify-fallback` - Verify an email domain at a fallback provider
+- `order-fallbacks` - Set the order the fallback providers of an email domain are tried in
+- `remove-fallback` - Remove a fallback provider from an email domain
 
 ### `email-domains list` (alias: `ls`)
 
@@ -175,5 +180,67 @@ Revoke a project's permission to send through an email domain
 |------|-------------|---------|----------|
 | `--id <id>` | Email domain ID | - | Yes |
 | `--project-id <id>` | Project ID | - | Yes |
+| `-f, --force` | Skip confirmation | - | No |
+| `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+### `email-domains fallbacks`
+
+List the providers that send a domain's email when its own refuses it, in order
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Email domain ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+### `email-domains add-fallback`
+
+Add a fallback provider to an email domain; it sends nothing until verified
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Email domain ID | - | Yes |
+| `--provider-id <id>` | Email provider ID | - | Yes |
+| `--existing` | The domain is already set up at this provider | - | No |
+| `--provider-identity-id <id>` | The provider's ID of that domain (required for Scaleway with --existing) | - | No |
+
+### `email-domains verify-fallback`
+
+Verify an email domain at a fallback provider
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Email domain ID | - | Yes |
+| `--provider-id <id>` | Email provider ID | - | Yes |
+
+### `email-domains order-fallbacks`
+
+Set the order the fallback providers of an email domain are tried in
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Email domain ID | - | Yes |
+| `--provider-ids <ids>` | Every fallback provider ID, first to last (e.g., 4,7) | - | Yes |
+
+### `email-domains remove-fallback`
+
+Remove a fallback provider from an email domain
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Email domain ID | - | Yes |
+| `--provider-id <id>` | Email provider ID | - | Yes |
+| `--delete-from-provider` | Also delete the domain at that provider (SES, etc.) | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |

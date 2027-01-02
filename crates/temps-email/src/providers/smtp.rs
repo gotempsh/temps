@@ -186,12 +186,14 @@ fn classify_smtp_send_error(error: &SmtpError) -> EmailError {
         EmailError::SendFailed {
             provider: "smtp".to_string(),
             retryable: false,
+            may_have_accepted: false,
             message: format!("SMTP server permanently rejected: {error}"),
         }
     } else if error.is_transient() {
         EmailError::SendFailed {
             provider: "smtp".to_string(),
             retryable: true,
+            may_have_accepted: false,
             message: format!("SMTP transient error (4xx): {error}"),
         }
     } else {

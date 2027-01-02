@@ -6,8 +6,11 @@
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_sesv2::{
-    config::{Credentials, Region},
-    error::ProvideErrorMetadata,
+    config::{
+        interceptors::FinalizerInterceptorContextRef, ConfigBag, Credentials, Intercept, Region,
+        RuntimeComponents,
+    },
+    error::{BoxError, ProvideErrorMetadata},
     primitives::Blob,
     types::{
         Attachment, AttachmentContentDisposition, AttachmentContentTransferEncoding, Body, Content,
@@ -19,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
 
 use super::traits::{
-    DnsRecord, DnsRecordStatus, DomainIdentity, DomainIdentityDetails, EmailProvider,
-    EmailProviderType, ProviderDomainIdentity, SendEmailRequest, SendEmailResponse,
-    VerificationStatus, DEFAULT_MAIL_FROM_SUBDOMAIN,
+    answer_leaves_acceptance_open, DnsRecord, DnsRecordStatus, DomainIdentity,
+    DomainIdentityDetails, EmailProvider, EmailProviderType, ProviderDomainIdentity,
+    SendEmailRequest, SendEmailResponse, VerificationStatus, DEFAULT_MAIL_FROM_SUBDOMAIN,
 };
 use crate::attachments::EmailAttachment;
 use crate::dns::DnsVerifier;
@@ -102,6 +105,7 @@ fn ses_header_refusal(message: String) -> EmailError {
     EmailError::SendFailed {
         provider: "ses".to_string(),
         retryable: false,
+        may_have_accepted: false,
         message,
     }
 }
@@ -269,8 +273,12 @@ fn extract_ses_error_details<E: std::fmt::Display + std::fmt::Debug>(
 ///
 /// The retryability classification uses typed enum variant matching, never
 /// string-matching on error message text.
+///
+/// The SDK repeats a failed call by itself, and the error is the one of its last
+/// try. `an_answer_was_open` says that one of them may have been accepted.
 fn classify_ses_send_retryability(
     error: aws_sdk_sesv2::error::SdkError<aws_sdk_sesv2::operation::send_email::SendEmailError>,
+    an_answer_was_open: bool,
 ) -> EmailError {
     use aws_sdk_sesv2::error::SdkError;
 
@@ -286,6 +294,7 @@ fn classify_ses_send_retryability(
             EmailError::SendFailed {
                 provider: "ses".to_string(),
                 retryable: false,
+                may_have_accepted: an_answer_was_open,
                 message: details,
             }
         }
@@ -297,12 +306,50 @@ fn classify_ses_send_retryability(
             EmailError::SendFailed {
                 provider: "ses".to_string(),
                 retryable,
+                may_have_accepted: an_answer_was_open
+                    || answer_leaves_acceptance_open(service_err.raw().status().as_u16()),
                 message: details,
             }
         }
         _ => EmailError::ProviderDeliveryUnknown(format!(
             "AWS SES request returned an indeterminate transport result: {details}"
         )),
+    }
+}
+
+/// Watches every try the SDK makes at one send.
+#[derive(Debug, Clone, Default)]
+struct SendTries {
+    left_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SendTries {
+    /// Whether one of them may have been accepted without Temps knowing.
+    fn left_open(&self) -> bool {
+        self.left_open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Intercept for SendTries {
+    fn name(&self) -> &'static str {
+        "SendTries"
+    }
+
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let open = match context.response() {
+            Some(response) => answer_leaves_acceptance_open(response.status().as_u16()),
+            None => true,
+        };
+        if open {
+            self.left_open
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     }
 }
 
@@ -876,8 +923,14 @@ impl EmailProvider for SesProvider {
         // Attach SES Configuration Set for event notifications (bounces, complaints, deliveries)
         send_request = send_request.configuration_set_name(&self.configuration_set_name);
 
-        let result = send_request.send().await.map_err(|error| {
-            let mapped = classify_ses_send_retryability(error);
+        let tries = SendTries::default();
+        let sent = send_request
+            .customize()
+            .interceptor(tries.clone())
+            .send()
+            .await;
+        let result = sent.map_err(|error| {
+            let mapped = classify_ses_send_retryability(error, tries.left_open());
             error!("Failed to send email via SES: {mapped}");
             mapped
         })?;

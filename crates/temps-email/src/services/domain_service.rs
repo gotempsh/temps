@@ -18,8 +18,13 @@ use crate::providers::{
 };
 use crate::services::ProviderService;
 
+mod fallbacks;
 mod project_scoped;
 mod trust;
+
+pub use fallbacks::{
+    AddFallbackRequest, FallbackDnsRecord, FallbackProvider, MAX_FALLBACK_PROVIDERS,
+};
 
 pub use trust::DomainAuthority;
 
@@ -885,20 +890,31 @@ impl DomainService {
             domain.domain, delete_from_provider
         );
 
-        let provider_delete_result = if delete_from_provider {
+        // Why the domain may still exist at a provider, for each it may.
+        let mut left_behind = Vec::new();
+        if delete_from_provider {
             let provider = self.provider_service.get(domain.provider_id).await?;
             let provider_instance = self
                 .provider_service
                 .create_provider_instance(&provider)
                 .await?;
-            Some(
-                provider_instance
-                    .delete_identity(&domain.domain, domain.provider_identity_id.as_deref())
-                    .await,
-            )
-        } else {
-            None
-        };
+            // Read before the first is deleted, so a failure changes nothing.
+            let fallbacks = self.fallbacks(domain.id).await?;
+            if let Err(error) = provider_instance
+                .delete_identity(&domain.domain, domain.provider_identity_id.as_deref())
+                .await
+            {
+                left_behind.push(error.to_string());
+            }
+            for (fallback, provider) in &fallbacks {
+                if let Err(error) = self
+                    .delete_fallback_identity(&domain.domain, fallback, provider)
+                    .await
+                {
+                    left_behind.push(format!("fallback provider '{}': {error}", provider.name));
+                }
+            }
+        }
 
         // Lock, check again and delete in one transaction, so a receiving
         // domain set up since the check above is never removed by the cascade
@@ -921,15 +937,16 @@ impl DomainService {
             .await?;
         txn.commit().await?;
 
-        if let Some(Err(e)) = provider_delete_result {
+        if !left_behind.is_empty() {
+            let reason = left_behind.join("; ");
             error!(
                 "Domain '{}' removed from Temps, but the provider-side identity could not be \
-                 deleted: {}",
-                domain.domain, e
+                 deleted: {reason}",
+                domain.domain
             );
             return Err(EmailError::ProviderCleanupFailed {
                 domain: domain.domain,
-                reason: e.to_string(),
+                reason,
             });
         }
 

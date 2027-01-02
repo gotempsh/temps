@@ -144,15 +144,16 @@ impl TrackingSetupService {
     }
 
     /// The most recent provider-feedback event (delivered/bounced/complained)
-    /// recorded for any email sent through this provider's domains. Opens and
+    /// recorded for any email this provider sent for the domains it sends for,
+    /// also as a fallback. Opens and
     /// clicks are excluded — they come from the tracking pixel, not the SNS
     /// pipeline, so they say nothing about whether this setup works.
     pub async fn last_provider_event_at(
         &self,
         provider_id: i32,
     ) -> Result<Option<temps_core::DBDateTime>, EmailError> {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-        use temps_entities::{email_domains, email_events, emails};
+        use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+        use temps_entities::{email_domain_fallbacks, email_domains, email_events, emails};
 
         let db = self.db.as_ref();
         let domain_ids: Vec<i32> = email_domains::Entity::find()
@@ -162,13 +163,32 @@ impl TrackingSetupService {
             .into_iter()
             .map(|d| d.id)
             .collect();
-        if domain_ids.is_empty() {
+        let fallback_for: Vec<i32> = email_domain_fallbacks::Entity::find()
+            .filter(email_domain_fallbacks::Column::ProviderId.eq(provider_id))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|fallback| fallback.domain_id)
+            .collect();
+        if domain_ids.is_empty() && fallback_for.is_empty() {
             return Ok(None);
         }
 
+        // Emails sent before their provider was recorded went through the
+        // domain's own.
+        let sends_for: Vec<i32> = domain_ids.iter().chain(&fallback_for).copied().collect();
+        let sent_by_it = Condition::any()
+            .add(emails::Column::ProviderId.eq(provider_id))
+            .add(
+                Condition::all()
+                    .add(emails::Column::ProviderId.is_null())
+                    .add(emails::Column::DomainId.is_in(domain_ids)),
+            );
+
         let event = email_events::Entity::find()
             .inner_join(emails::Entity)
-            .filter(emails::Column::DomainId.is_in(domain_ids))
+            .filter(emails::Column::DomainId.is_in(sends_for))
+            .filter(sent_by_it)
             .filter(email_events::Column::EventType.is_in(["delivered", "bounced", "complained"]))
             .order_by_desc(email_events::Column::CreatedAt)
             .limit(1)

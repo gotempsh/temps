@@ -55,6 +55,13 @@ impl EmailProviderType {
     }
 }
 
+/// Whether an HTTP `status` that is not a success leaves open that the provider
+/// took the email: an error inside it, or a gateway that lost it, can come after
+/// that. 503 says that the request was not handled, and a 4xx refuses it.
+pub(super) fn answer_leaves_acceptance_open(status: u16) -> bool {
+    status >= 500 && status != 503
+}
+
 /// DNS record verification status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
 #[serde(rename_all = "lowercase")]
@@ -71,7 +78,7 @@ pub enum DnsRecordStatus {
 }
 
 /// DNS record for domain verification
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DnsRecord {
     /// Record type: TXT, CNAME, MX
     #[schema(example = "TXT")]
@@ -211,6 +218,7 @@ impl SendEmailRequest {
             EmailError::SendFailed {
                 provider: provider.to_string(),
                 retryable: false,
+                may_have_accepted: false,
                 message: "A custom header is not allowed; only single-line X-Temps-* metadata \
                           headers are accepted"
                     .to_string(),

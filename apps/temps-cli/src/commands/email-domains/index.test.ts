@@ -61,3 +61,71 @@ describe('project sender domains', () => {
     expect(run.requests).toEqual(['POST /email-domains/31/verify'])
   })
 })
+
+describe('fallback providers', () => {
+  const fallback = {
+    domain_id: 31,
+    provider_id: 4,
+    provider_name: 'Backup SES',
+    provider_type: 'ses',
+    provider_is_active: true,
+    status: 'pending',
+    dns_records: [
+      {
+        record_type: 'TXT',
+        name: 'send.example.com',
+        value: 'v=spf1 include:two.example ~all',
+        combined_value: 'v=spf1 include:one.example include:two.example ~all',
+        note: 'A name can have only one SPF record',
+        status: 'pending',
+      },
+    ],
+    created_at: '2026-12-03T10:30:00Z',
+  }
+  const run = (args: string[], routes: Parameters<typeof runWithApi>[2]) =>
+    runWithApi(registerEmailDomainsCommands, ['email-domains', ...args], routes)
+
+  test('a provider is added and its records are told', async () => {
+    const added = await run(['add-fallback', '--id', '31', '--provider-id', '4'], {
+      'POST /email-domains/31/fallback-providers': fallback,
+    })
+    expect(added.error).toBeUndefined()
+    expect(added.bodies[0]?.body).toEqual({ provider_id: 4, existing: false, provider_identity_id: null })
+    expect(added.stdout).toContain('v=spf1 include:one.example include:two.example ~all')
+    expect(added.stdout).toContain('verify-fallback --id 31 --provider-id 4')
+  })
+
+  test('the order is sent as given', async () => {
+    const ordered = await run(['order-fallbacks', '--id', '31', '--provider-ids', '7, 4'], {
+      'PUT /email-domains/31/fallback-providers': [fallback],
+    })
+    expect(ordered.error).toBeUndefined()
+    expect(ordered.bodies[0]?.body).toEqual({ provider_ids: [7, 4] })
+  })
+
+  test('verifying and removing name the provider', async () => {
+    const verified = await run(['verify-fallback', '--id', '31', '--provider-id', '4'], {
+      'POST /email-domains/31/fallback-providers/4/verify': { ...fallback, status: 'verified' },
+    })
+    expect(verified.requests).toEqual(['POST /email-domains/31/fallback-providers/4/verify'])
+    expect(verified.stdout).toContain('Backup SES can send')
+    const removed = await run(['remove-fallback', '--id', '31', '--provider-id', '4', '--yes'], {
+      'DELETE /email-domains/31/fallback-providers/4': {},
+    })
+    expect(removed.error).toBeUndefined()
+    expect(removed.requests).toEqual([
+      'DELETE /email-domains/31/fallback-providers/4?delete_from_provider=false',
+    ])
+  })
+
+  test('ids that are no numbers are refused before any request', async () => {
+    for (const args of [
+      ['fallbacks', '--id', 'x'],
+      ['add-fallback', '--id', '31', '--provider-id', 'x'],
+      ['order-fallbacks', '--id', '31', '--provider-ids', '4,x'],
+      ['remove-fallback', '--id', '0', '--provider-id', '4', '--yes'],
+    ]) {
+      expect((await run(args, {})).requests).toEqual([])
+    }
+  })
+})

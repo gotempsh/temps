@@ -34,7 +34,7 @@ use crate::services::{CreateProviderRequest, ProviderCredentials};
 
 // ── Callers ─────────────────────────────────────────────────────────────
 
-fn session(role: Role) -> AuthContext {
+pub(super) fn session(role: Role) -> AuthContext {
     AuthContext::new_session(test_user(), role)
 }
 
@@ -70,7 +70,7 @@ fn administrators() -> [(&'static str, AuthContext); 2] {
 
 /// Everyone who does not administer the instance, whatever they may do with
 /// email.
-fn not_administrators() -> [(&'static str, AuthContext); 4] {
+pub(super) fn not_administrators() -> [(&'static str, AuthContext); 4] {
     [
         ("user session", session(Role::User)),
         (
@@ -96,10 +96,10 @@ fn not_administrators() -> [(&'static str, AuthContext); 4] {
 
 /// Keeps every audit record written, as `(operation, body)`.
 #[derive(Default)]
-struct RecordingAudit(Mutex<Vec<(String, Value)>>);
+pub(super) struct RecordingAudit(Mutex<Vec<(String, Value)>>);
 
 impl RecordingAudit {
-    fn operations(&self) -> Vec<String> {
+    pub(super) fn operations(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
@@ -108,7 +108,7 @@ impl RecordingAudit {
             .collect()
     }
 
-    fn last(&self, operation: &str) -> Value {
+    pub(super) fn last(&self, operation: &str) -> Value {
         self.0
             .lock()
             .unwrap()
@@ -137,7 +137,7 @@ impl AuditLogger for RecordingAudit {
 
 /// Stands in for a provider and counts the connections it gets: AWS's SESv2
 /// and SNS answers over HTTP, and for a relay just the count.
-struct StandIn {
+pub(super) struct StandIn {
     port: u16,
     connections: Arc<AtomicUsize>,
 }
@@ -145,7 +145,7 @@ struct StandIn {
 impl StandIn {
     /// On its own thread, not a task: it must outlive nothing but the test
     /// process, whichever runtime asks.
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -208,20 +208,20 @@ impl StandIn {
         Self { port, connections }
     }
 
-    fn connections(&self) -> usize {
+    pub(super) fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
 }
 
-struct Env {
-    db: TestDatabase,
+pub(super) struct Env {
+    pub(super) db: TestDatabase,
     state: Arc<AppState>,
-    audit: Arc<RecordingAudit>,
+    pub(super) audit: Arc<RecordingAudit>,
 }
 
 impl Env {
     /// `None` when no container runtime is available.
-    async fn new() -> Option<Self> {
+    pub(super) async fn new() -> Option<Self> {
         let (db, base) = setup_test_env().await?;
         let audit = Arc::new(RecordingAudit::default());
         let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -245,7 +245,7 @@ impl Env {
         Some(Self { db, state, audit })
     }
 
-    async fn call(
+    pub(super) async fn call(
         &self,
         auth: Option<AuthContext>,
         method: &str,
@@ -271,7 +271,7 @@ impl Env {
         (status, body)
     }
 
-    async fn smtp_provider(&self, relay: &StandIn) -> i32 {
+    pub(super) async fn smtp_provider(&self, relay: &StandIn) -> i32 {
         self.provider(
             EmailProviderType::Smtp,
             "",
@@ -287,7 +287,7 @@ impl Env {
         .await
     }
 
-    async fn ses_provider(&self, aws: &StandIn) -> i32 {
+    pub(super) async fn ses_provider(&self, aws: &StandIn) -> i32 {
         self.provider(
             EmailProviderType::Ses,
             "us-east-1",
@@ -338,7 +338,7 @@ impl Env {
     /// Without credentials the answer is 401, and everyone who does not
     /// administer the instance gets 403. Nothing was contacted, stored or
     /// recorded.
-    async fn refuses_all_but_administrators(
+    pub(super) async fn refuses_all_but_administrators(
         &self,
         method: &str,
         uri: &str,
@@ -366,7 +366,12 @@ impl Env {
         assert!(self.rows().await == rows, "{method} {uri} changed a row");
     }
 
-    async fn domain(&self, provider_id: i32, name: &str, status: &str) -> email_domains::Model {
+    pub(super) async fn domain(
+        &self,
+        provider_id: i32,
+        name: &str,
+        status: &str,
+    ) -> email_domains::Model {
         email_domains::ActiveModel {
             provider_id: Set(provider_id),
             domain: Set(name.to_string()),

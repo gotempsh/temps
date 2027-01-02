@@ -58,6 +58,7 @@ function renderDomain({
   domain = DOMAIN,
   dnsProviders = [] as unknown[],
   provider = PROVIDER,
+  otherProviders = [] as unknown[],
   storedDomain = DOMAIN as Record<string, unknown>,
   role = 'admin',
   routes = {} as Parameters<typeof mockApi>[0],
@@ -76,7 +77,7 @@ function renderDomain({
     sending: 0,
     delivery_unknown: 0,
   })
-  client.setQueryData(['email-providers'], [provider])
+  client.setQueryData(['email-providers'], [provider, ...otherProviders])
   client.setQueryData(['email-domains'], [storedDomain])
   client.setQueryData(['dns-providers'], dnsProviders)
   client.setQueryData(['email-domain-projects', 7], [])
@@ -352,3 +353,95 @@ for (const [role, allowed] of [
     ).toBe(allowed)
   })
 }
+
+const BACKUP = { ...PROVIDER, id: 9, name: 'Backup SES' }
+const FALLBACK = {
+  domain_id: 7,
+  provider_id: 9,
+  provider_name: 'Backup SES',
+  provider_type: 'ses',
+  provider_is_active: true,
+  status: 'pending',
+  verification_error: null,
+  last_verified_at: null,
+  dns_records: [
+    {
+      record_type: 'TXT',
+      name: 'send.mail.example.com',
+      value: 'v=spf1 include:two.example ~all',
+      priority: null,
+      status: 'pending',
+      note: 'A name can have only one SPF record',
+      combined_value: 'v=spf1 include:one.example include:two.example ~all',
+    },
+  ],
+  created_at: '2026-10-12T00:00:00Z',
+}
+const FALLBACKS = '/email-domains/7/fallback-providers'
+
+test('a domain without another provider says what a fallback needs', async () => {
+  const view = renderDomain({
+    routes: { [`GET ${FALLBACKS}`]: () => jsonResponse([]) },
+  })
+  await view.findByText(/No other active email provider is configured/)
+  const link = view.getByRole('link', { name: 'Add provider' })
+  expect(link.getAttribute('href')).toBe('/email/providers/new')
+})
+
+test('a fallback shows the records to publish and is verified in place', async () => {
+  let fallback = FALLBACK
+  const view = renderDomain({
+    otherProviders: [BACKUP],
+    routes: {
+      [`GET ${FALLBACKS}`]: () => jsonResponse([fallback]),
+      [`POST ${FALLBACKS}/9/verify`]: () => {
+        fallback = { ...FALLBACK, status: 'verified' }
+        return jsonResponse(fallback)
+      },
+    },
+  })
+  await view.findByText('Not sending yet')
+  view.getByText('A name can have only one SPF record')
+  view.getByText('v=spf1 include:one.example include:two.example ~all')
+  const row = view.getByText('Not sending yet').closest('li') as HTMLElement
+  fireEvent.click(within(row).getByRole('button', { name: 'Verify DNS' }))
+  await view.findByText('Ready')
+})
+
+test('the order of the fallbacks changes with one click', async () => {
+  const second = { ...FALLBACK, provider_id: 11, provider_name: 'Third' }
+  const sent: unknown[] = []
+  const view = renderDomain({
+    routes: {
+      [`GET ${FALLBACKS}`]: () => jsonResponse([FALLBACK, second]),
+      [`PUT ${FALLBACKS}`]: async (request) => {
+        sent.push(await request.json())
+        return jsonResponse([second, FALLBACK])
+      },
+    },
+  })
+  fireEvent.click(
+    await view.findByRole('button', { name: 'Try Third earlier' })
+  )
+  await waitFor(() => expect(sent).toEqual([{ provider_ids: [11, 9] }]))
+  await waitFor(() =>
+    expect(
+      (
+        view.getByRole('button', {
+          name: 'Try Third earlier',
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true)
+  )
+})
+
+test('only an administrator enables a fallback on an SMTP relay', async () => {
+  const smtp = { ...FALLBACK, provider_type: 'smtp', dns_records: [] }
+  const routes = { [`GET ${FALLBACKS}`]: () => jsonResponse([smtp]) }
+  const user = renderDomain({ role: 'user', routes })
+  await user.findByText(/an instance administrator enables sending/)
+  expect(user.queryByRole('button', { name: 'Enable sending' })).toBeNull()
+  cleanup()
+  const admin = renderDomain({ routes })
+  await admin.findByRole('button', { name: 'Enable sending' })
+})

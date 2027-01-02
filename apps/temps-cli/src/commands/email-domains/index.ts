@@ -19,8 +19,13 @@ import {
   revokeEmailDomainProject,
   createProjectEmailDomain,
   verifyProjectEmailDomain,
+  listFallbackProviders,
+  addFallbackProvider,
+  orderFallbackProviders,
+  verifyFallbackProvider,
+  removeFallbackProvider,
 } from '../../api/sdk.gen.js'
-import type { AuthorizedEmailDomainProjectResponse, EmailDomainResponse, DnsRecordResponse } from '../../api/types.gen.js'
+import type { AuthorizedEmailDomainProjectResponse, EmailDomainResponse, DnsRecordResponse, FallbackProviderResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
@@ -83,6 +88,22 @@ interface RegisterOptions {
 interface ProjectAuthorizationOptions {
   id: string
   projectId: string
+  force?: boolean
+  yes?: boolean
+}
+
+interface FallbackOptions {
+  id: string
+  providerId: string
+}
+
+interface AddFallbackOptions extends FallbackOptions {
+  existing?: boolean
+  providerIdentityId?: string
+}
+
+interface RemoveFallbackOptions extends FallbackOptions {
+  deleteFromProvider?: boolean
   force?: boolean
   yes?: boolean
 }
@@ -204,6 +225,206 @@ export function registerEmailDomainsCommands(program: Command): void {
     .option('-f, --force', 'Skip confirmation')
     .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
     .action(revokeProjectAction)
+
+  emailDomains
+    .command('fallbacks')
+    .description('List the providers that send a domain\'s email when its own refuses it, in order')
+    .requiredOption('--id <id>', 'Email domain ID')
+    .option('--json', 'Output in JSON format')
+    .action(listFallbacksAction)
+
+  emailDomains
+    .command('add-fallback')
+    .description('Add a fallback provider to an email domain; it sends nothing until verified')
+    .requiredOption('--id <id>', 'Email domain ID')
+    .requiredOption('--provider-id <id>', 'Email provider ID')
+    .option('--existing', 'The domain is already set up at this provider')
+    .option(
+      '--provider-identity-id <id>',
+      'The provider\'s ID of that domain (required for Scaleway with --existing)'
+    )
+    .action(addFallbackAction)
+
+  emailDomains
+    .command('verify-fallback')
+    .description('Verify an email domain at a fallback provider')
+    .requiredOption('--id <id>', 'Email domain ID')
+    .requiredOption('--provider-id <id>', 'Email provider ID')
+    .action(verifyFallbackAction)
+
+  emailDomains
+    .command('order-fallbacks')
+    .description('Set the order the fallback providers of an email domain are tried in')
+    .requiredOption('--id <id>', 'Email domain ID')
+    .requiredOption('--provider-ids <ids>', 'Every fallback provider ID, first to last (e.g., 4,7)')
+    .action(orderFallbacksAction)
+
+  emailDomains
+    .command('remove-fallback')
+    .description('Remove a fallback provider from an email domain')
+    .requiredOption('--id <id>', 'Email domain ID')
+    .requiredOption('--provider-id <id>', 'Email provider ID')
+    .option('--delete-from-provider', 'Also delete the domain at that provider (SES, etc.)')
+    .option('-f, --force', 'Skip confirmation')
+    .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
+    .action(removeFallbackAction)
+}
+
+function parseFallbackIds(options: FallbackOptions): { id: number; provider_id: number } | undefined {
+  const id = parsePositiveSafeInteger(options.id)
+  const providerId = parsePositiveSafeInteger(options.providerId)
+  if (id === undefined || providerId === undefined) {
+    failure('Domain ID and provider ID must both be positive integers')
+    return undefined
+  }
+  return { id, provider_id: providerId }
+}
+
+function fallbackState(fallback: FallbackProviderResponse): string {
+  if (!fallback.provider_is_active) return 'inactive'
+  return fallback.status === 'verified' ? 'active' : fallback.status
+}
+
+/** The DNS records to publish: one value where a name has to serve all. */
+function printFallbackRecords(fallback: FallbackProviderResponse): void {
+  for (const record of fallback.dns_records) {
+    keyValue(record.record_type, `${record.name} -> ${record.combined_value ?? record.value}`)
+    if (record.note) warning(record.note)
+  }
+}
+
+async function listFallbacksAction(options: { id: string; json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const id = parsePositiveSafeInteger(options.id)
+  if (id === undefined) {
+    failure('Domain ID must be a positive integer')
+    return
+  }
+  const fallbacks = await withSpinner('Fetching fallback providers...', async () => {
+    const { data, error } = await listFallbackProviders({ client, path: { id } })
+    if (error) throw new Error(getErrorMessage(error))
+    return data ?? []
+  })
+  if (options.json) {
+    json(fallbacks)
+    return
+  }
+
+  newline()
+  header(`${icons.info} Fallback Providers (${fallbacks.length})`)
+  if (fallbacks.length === 0) {
+    info('An email the domain\'s provider refuses is not sent by another one')
+    info(`Run: temps email-domains add-fallback --id ${id} --provider-id <id>`)
+    newline()
+    return
+  }
+  const columns: TableColumn<FallbackProviderResponse>[] = [
+    { header: 'Provider ID', key: 'provider_id', width: 12 },
+    { header: 'Name', key: 'provider_name', color: (value) => colors.bold(value) },
+    { header: 'Type', key: 'provider_type' },
+    { header: 'Status', accessor: fallbackState, color: (value) => statusBadge(value) },
+  ]
+  printTable(fallbacks, columns, { style: 'minimal' })
+  for (const fallback of fallbacks) {
+    if (fallback.status === 'verified') continue
+    newline()
+    info(`DNS records ${fallback.provider_name} needs:`)
+    printFallbackRecords(fallback)
+  }
+  newline()
+}
+
+async function addFallbackAction(options: AddFallbackOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const ids = parseFallbackIds(options)
+  if (!ids) return
+  const added = await withSpinner('Adding fallback provider...', async () => {
+    const { data, error } = await addFallbackProvider({
+      client,
+      path: { id: ids.id },
+      body: {
+        provider_id: ids.provider_id,
+        existing: options.existing ?? false,
+        provider_identity_id: options.providerIdentityId ?? null,
+      },
+    })
+    if (error || !data) throw new Error(getErrorMessage(error) ?? 'The server sent no answer')
+    return data
+  })
+  success(`${added.provider_name} is now a fallback provider of email domain ${ids.id}`)
+  if (added.status !== 'verified') {
+    printFallbackRecords(added)
+    info(`It sends once verified: temps email-domains verify-fallback --id ${ids.id} --provider-id ${ids.provider_id}`)
+  }
+}
+
+async function verifyFallbackAction(options: FallbackOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const ids = parseFallbackIds(options)
+  if (!ids) return
+  const checked = await withSpinner('Verifying the domain...', async () => {
+    const { data, error } = await verifyFallbackProvider({ client, path: ids })
+    if (error || !data) throw new Error(getErrorMessage(error) ?? 'The server sent no answer')
+    return data
+  })
+  if (checked.status === 'verified') {
+    success(`${checked.provider_name} can send for email domain ${ids.id}`)
+    return
+  }
+  warning(`The domain is ${checked.status} at ${checked.provider_name}, so it does not send yet`)
+  if (checked.verification_error) info(checked.verification_error)
+  printFallbackRecords(checked)
+}
+
+async function orderFallbacksAction(options: { id: string; providerIds: string }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const id = parsePositiveSafeInteger(options.id)
+  const parsed = options.providerIds.split(',').map((value) => parsePositiveSafeInteger(value.trim()))
+  const providerIds = parsed.filter((value) => value !== undefined)
+  if (id === undefined || providerIds.length !== parsed.length) {
+    failure('Domain ID and provider IDs must be positive integers')
+    return
+  }
+  const ordered = await withSpinner('Changing the order...', async () => {
+    const { data, error } = await orderFallbackProviders({
+      client,
+      path: { id },
+      body: { provider_ids: providerIds },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data ?? []
+  })
+  success(`Tried in this order: ${ordered.map((fallback) => fallback.provider_name).join(', ')}`)
+}
+
+async function removeFallbackAction(options: RemoveFallbackOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const ids = parseFallbackIds(options)
+  if (!ids) return
+  if (!options.force && !options.yes) {
+    const confirmed = await promptConfirm({
+      message: `Remove fallback provider ${ids.provider_id} from email domain ${ids.id}?`,
+      default: false,
+    })
+    if (!confirmed) {
+      cancelled()
+      return
+    }
+  }
+  await withSpinner('Removing fallback provider...', async () => {
+    const { error } = await removeFallbackProvider({
+      client,
+      path: ids,
+      query: { delete_from_provider: options.deleteFromProvider ?? false },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+  })
+  success(`Provider ${ids.provider_id} no longer sends for email domain ${ids.id}`)
 }
 
 function parseAuthorizationIds(options: { id: string; projectId: string }): { domainId: number; projectId: number } | undefined {

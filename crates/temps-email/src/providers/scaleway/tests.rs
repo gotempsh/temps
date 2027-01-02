@@ -128,11 +128,28 @@ fn domain_paths_only_accept_uuid_identity_components() {
 /// does for a given HTTP status, so we can assert retryability without a
 /// real HTTP server.
 fn make_scaleway_send_error(status: reqwest::StatusCode, body: &str) -> EmailError {
-    let retryable = status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-    EmailError::SendFailed {
-        provider: "scaleway".to_string(),
-        retryable,
-        message: scaleway_send_rejection_message(status, body),
+    scaleway_send_rejection(status, body)
+}
+
+/// Only an answer that proves Scaleway did not take the email lets another
+/// provider send it.
+#[test]
+fn only_a_server_error_leaves_open_whether_the_email_was_taken() {
+    for (status, open) in [
+        (400, false),
+        (403, false),
+        (429, false),
+        (500, true),
+        (502, true),
+        (503, false),
+        (504, true),
+    ] {
+        let status = reqwest::StatusCode::from_u16(status).unwrap();
+        let error = make_scaleway_send_error(status, "no");
+        assert!(
+            matches!(error, EmailError::SendFailed { may_have_accepted, .. } if may_have_accepted == open),
+            "{status}: {error:?}"
+        );
     }
 }
 

@@ -528,7 +528,7 @@ fn ses_construction_failure_is_non_retryable_send_failed() {
             std::io::ErrorKind::InvalidInput,
             "missing required field",
         ));
-    let result = classify_ses_send_retryability(error);
+    let result = classify_ses_send_retryability(error, false);
     assert!(
         matches!(
             result,
@@ -550,7 +550,7 @@ fn ses_timeout_error_is_delivery_unknown() {
             std::io::ErrorKind::TimedOut,
             "timed out",
         ));
-    let result = classify_ses_send_retryability(error);
+    let result = classify_ses_send_retryability(error, false);
     assert!(
         matches!(result, EmailError::ProviderDeliveryUnknown(_)),
         "TimeoutError must be ProviderDeliveryUnknown (ambiguous), got: {result:?}"
