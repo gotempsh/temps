@@ -140,6 +140,8 @@ describe('the request behind the notice', () => {
     expect((await runAnnounced(['setup'])).requests).toEqual([])
   })
 
+  const cachePath = () => maturityCachePath()!
+
   /** Like the next `temps` process: nothing is announced yet, the file is still there. */
   const nextRun = (argv: string[], answer?: unknown, apiUrl?: string) => {
     __resetMaturityNotices()
@@ -168,14 +170,14 @@ describe('the request behind the notice', () => {
 
   test('an answer that is no registry is asked for again', async () => {
     await nextRun(['analytics', 'overview'], new Response('not found', { status: 404 }))
-    expect(existsSync(maturityCachePath())).toBe(false)
+    expect(existsSync(cachePath())).toBe(false)
     expect((await nextRun(['analytics', 'overview'])).stderr).toContain('Beta')
   })
 
   test('a damaged file, or one that cannot be written, only costs the request', async () => {
-    mkdirSync(dirname(maturityCachePath()), { recursive: true })
+    mkdirSync(dirname(cachePath()), { recursive: true })
     for (const content of ['', '{', '[]', 'null', '{"http://127.0.0.1:9/api":{"fetchedAt":"x"}}', `{"http://127.0.0.1:9/api":{"fetchedAt":${Date.now()},"features":[1]}}`]) {
-      writeFileSync(maturityCachePath(), content)
+      writeFileSync(cachePath(), content)
       const run = await nextRun(['analytics', 'overview'])
       expect({ content, error: run.error, requests: run.requests }).toEqual({ content, error: undefined, requests: [REGISTRY, 'GET /projects'] })
     }
@@ -187,6 +189,24 @@ describe('the request behind the notice', () => {
     expect(run.stderr).toContain('Beta')
   })
 
+  test('without a home directory nothing is written', async () => {
+    const savedProfile = process.env.USERPROFILE
+    const cwd = process.cwd()
+    const empty = mkdtempSync(join(homes, 'cwd-'))
+    try {
+      process.chdir(empty)
+      delete process.env.HOME
+      delete process.env.USERPROFILE
+      const run = await nextRun(['analytics', 'overview'])
+      expect(run.error).toBeUndefined()
+      expect(run.stderr).toContain('Beta')
+      expect(readdirSync(empty)).toEqual([])
+    } finally {
+      process.chdir(cwd)
+      if (savedProfile !== undefined) process.env.USERPROFILE = savedProfile
+    }
+  })
+
   test('is remembered for a day, for a limited number of servers, and holds no credential', async () => {
     const now = Date.now()
     await rememberMaturity('https://user:secret@a.example.test/api/?token=secret', registry, now)
@@ -194,12 +214,12 @@ describe('the request behind the notice', () => {
     expect(recalled?.map((feature) => feature.key)).toEqual(['web-analytics', 'project-groups'])
     expect(await recallMaturity('https://a.example.test/api', now + REMEMBER_MS)).toBeUndefined()
     expect(await recallMaturity('https://a.example.test/api', now - 1)).toBeUndefined()
-    expect(readFileSync(maturityCachePath(), 'utf8')).not.toContain('secret')
-    expect(statSync(maturityCachePath()).mode & 0o777).toBe(0o600)
+    expect(readFileSync(cachePath(), 'utf8')).not.toContain('secret')
+    expect(statSync(cachePath()).mode & 0o777).toBe(0o600)
 
     for (let i = 1; i <= MAX_SERVERS; i++) await rememberMaturity(`https://${i}.example.test/api`, registry, now + i)
-    expect(Object.keys(JSON.parse(readFileSync(maturityCachePath(), 'utf8')))).toHaveLength(MAX_SERVERS)
+    expect(Object.keys(JSON.parse(readFileSync(cachePath(), 'utf8')))).toHaveLength(MAX_SERVERS)
     expect(await recallMaturity('https://a.example.test/api', now + MAX_SERVERS)).toBeUndefined()
-    expect(readdirSync(dirname(maturityCachePath()))).toEqual(['feature-maturity.json'])
+    expect(readdirSync(dirname(cachePath()))).toEqual(['feature-maturity.json'])
   })
 })

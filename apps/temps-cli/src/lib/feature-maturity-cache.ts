@@ -22,9 +22,10 @@ interface Remembered {
   features: FeatureMaturity[]
 }
 
-export function maturityCachePath(): string {
-  const home = process.env.HOME || process.env.USERPROFILE || '~'
-  return `${home}/.temps/feature-maturity.json`
+/** Nothing without a home directory: a command must not write where it was started. */
+export function maturityCachePath(): string | undefined {
+  const home = process.env.HOME || process.env.USERPROFILE
+  return home ? `${home}/.temps/feature-maturity.json` : undefined
 }
 
 /** The server's address, without credentials or query it may carry. */
@@ -43,8 +44,10 @@ function isFeature(value: unknown): value is FeatureMaturity {
 
 async function readCache(now: number): Promise<Map<string, Remembered>> {
   const servers = new Map<string, Remembered>()
+  const path = maturityCachePath()
+  if (!path) return servers
   try {
-    const parsed: unknown = JSON.parse(await readFile(maturityCachePath(), 'utf-8'))
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf-8'))
     if (!isRecord(parsed)) return servers
     for (const [server, entry] of Object.entries(parsed)) {
       if (!isRecord(entry) || typeof entry.fetchedAt !== 'number' || !Array.isArray(entry.features)) continue
@@ -66,6 +69,7 @@ export async function recallMaturity(apiUrl: string, now = Date.now()): Promise<
 
 export async function rememberMaturity(apiUrl: string, registry: readonly FeatureMaturity[], now = Date.now()): Promise<void> {
   const path = maturityCachePath()
+  if (!path) return
   // Commands run at the same time each write a file of their own and the last
   // rename wins, so nobody reads half of one.
   const temporary = `${path}.${process.pid}.tmp`
