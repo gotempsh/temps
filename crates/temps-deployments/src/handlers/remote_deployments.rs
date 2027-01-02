@@ -199,6 +199,11 @@ pub(super) fn deployment_target_problem(error: RemoteDeploymentError) -> Problem
                 .with_title("Environment Not Found")
                 .with_detail(format!("Environment {} not found", environment_id))
         }
+        RemoteDeploymentError::UploadedImageNotFound { .. } => {
+            problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Uploaded Image Not Found")
+                .with_detail(error.to_string())
+        }
         RemoteDeploymentError::Database(error) => {
             error!(%error, "Could not load the deployment target");
             problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1522,7 +1527,7 @@ pub async fn deploy_from_image(
             )));
     }
 
-    let (image_ref, uploaded_image_id) = if req.claim_local {
+    let (image_ref, uploaded, uploaded_image_id) = if req.claim_local {
         if external_image_id.is_some() {
             return Err(problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Local Image Claim")
@@ -1534,13 +1539,26 @@ pub async fn deploy_from_image(
             .await?;
         let (internal_ref, image_id) =
             claim_local_image(&state, project_id, environment_id, &image_ref).await?;
-        (internal_ref, Some(image_id))
+        (internal_ref, true, Some(image_id))
+    } else if is_reserved_local_image_ref(&image_ref) {
+        // An image uploaded to this environment before: run the one this
+        // server stored, with the environment's settings of today.
+        let image_id = state
+            .remote_deployment_service
+            .uploaded_image_id(project_id, environment_id, &image_ref)
+            .await
+            .map_err(deployment_target_problem)?;
+        state
+            .deployment_service
+            .check_sources(project_id, environment_id, &[WorkloadSource::ImageUpload])
+            .await?;
+        (image_ref, true, image_id)
     } else {
         state
             .deployment_service
             .check_requested_image(project_id, environment_id, &image_ref)
             .await?;
-        (image_ref, None)
+        (image_ref, false, None)
     };
 
     // 3. Generate deployment slug using project slug (canonical hostname source —
@@ -1555,7 +1573,7 @@ pub async fn deploy_from_image(
         external_image_ref: Some(image_ref.clone()),
         external_image_id,
         deployment_source_type: Some(SourceType::DockerImage),
-        image_uploaded_locally: uploaded_image_id.is_some(),
+        image_uploaded_locally: uploaded,
         uploaded_image_id,
         health_check_path: effective_health_check_path,
         command: effective_command,

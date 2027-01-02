@@ -19,7 +19,6 @@ import {
   deployFromStatic,
   getDeployment,
   getEnvironments,
-  rollbackToDeployment,
   triggerProjectPipeline,
 } from '@/api/client/sdk.gen'
 import {
@@ -128,7 +127,6 @@ export type RedeployApi = {
   triggerProjectPipeline: typeof triggerProjectPipeline
   deployFromImage: typeof deployFromImage
   deployFromStatic: typeof deployFromStatic
-  rollbackToDeployment: typeof rollbackToDeployment
 }
 
 export const sdkRedeployApi: RedeployApi = {
@@ -136,11 +134,7 @@ export const sdkRedeployApi: RedeployApi = {
   triggerProjectPipeline,
   deployFromImage,
   deployFromStatic,
-  rollbackToDeployment,
 }
-
-/** States whose image the server runs again as it is. */
-const REUSABLE_STATES = ['completed', 'deployed', 'stopped']
 
 /**
  * Redeploy one deployment with the same source it was built from. Resolves to
@@ -168,19 +162,6 @@ export async function redeployDeployment(
       })
       return undefined
     case 'docker_image': {
-      // An uploaded image is in no registry, so its name cannot be pulled:
-      // the server runs the image it stored once more, with the variables of
-      // today.
-      if (deployment.metadata?.imageUploadedLocally) {
-        if (!REUSABLE_STATES.includes(deployment.status)) {
-          return 'it runs an uploaded image; upload it again'
-        }
-        await api.rollbackToDeployment({
-          path: { project_id: projectId, deployment_id: deployment.id },
-          throwOnError: true,
-        })
-        return undefined
-      }
       const imageRef = deployment.metadata?.externalImageRef
       if (!imageRef) return 'its image reference is unknown'
       await api.deployFromImage({

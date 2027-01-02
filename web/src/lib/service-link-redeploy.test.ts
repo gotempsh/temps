@@ -105,7 +105,6 @@ describe('redeployCurrentDeployments', () => {
       triggerProjectPipeline: record('git'),
       deployFromImage: record('image'),
       deployFromStatic: record('static'),
-      rollbackToDeployment: record('rollback'),
     } as unknown as RedeployApi
     return { api, calls }
   }
@@ -192,42 +191,32 @@ describe('redeployCurrentDeployments', () => {
     ])
   })
 
-  test('runs an uploaded image again from what the server stored', async () => {
-    const uploaded = (id: number, environmentId: number, status: string) =>
-      deployment(id, environmentId, {
-        status,
+  test('runs an uploaded image again as a new deployment, not a rollback', async () => {
+    // The settings changed since apply only to a new deployment.
+    const image = 'temps.internal/project-7/environment-1/upload-a:immutable'
+    const { api, calls } = fakeApi({
+      10: deployment(10, 1, {
         metadata: {
           deploymentSourceType: 'docker_image',
-          externalImageRef: 'temps.internal/project-7/environment-1/upload-a',
+          externalImageRef: image,
           imageUploadedLocally: true,
           uploadedImageId: 'sha256:0f3c9a',
         },
-      } as Partial<DeploymentResponse>)
-    const { api, calls } = fakeApi({
-      10: uploaded(10, 1, 'completed'),
-      20: uploaded(20, 2, 'failed'),
+      } as Partial<DeploymentResponse>),
     })
     const outcomes = await redeployCurrentDeployments(
       7,
       'git',
-      [env(1, 'production', 10), env(2, 'staging', 20)],
+      [env(1, 'production', 10)],
       api
     )
-    expect(calls).toEqual([
-      {
-        fn: 'rollback',
-        options: {
-          path: { project_id: 7, deployment_id: 10 },
-          throwOnError: true,
-        },
-      },
-    ])
+    expect(calls.map((call) => call.fn)).toEqual(['image'])
+    expect(calls[0].options).toMatchObject({
+      path: { project_id: 7, environment_id: 1 },
+      body: { image_ref: image },
+    })
     expect(outcomes).toEqual([
       { environment: 'production', skipped: undefined },
-      {
-        environment: 'staging',
-        skipped: 'it runs an uploaded image; upload it again',
-      },
     ])
   })
 
