@@ -103,7 +103,7 @@ describe.skipIf(!node)('uploads on Node', () => {
         ['ai', 'gateway', 'upload-file', '--file', path, '--purpose', 'batch'],
         () => change(path)
       )
-      expect(output).toContain('Could not upload file: The file changed or could no longer be read while it was uploaded')
+      expect(output).toMatch(/Could not upload file: The file sent to \S+\/ai\/v1\/files changed or could no longer be read while it was uploaded/)
       expect(output).not.toContain('Node.js v')
       expect(code).toBe(1)
       expect(sent).toEqual(['POST /ai/v1/files'])

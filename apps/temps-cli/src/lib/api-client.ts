@@ -225,7 +225,7 @@ export function describeApiFailure(
     }
     if (isUnreadable(error)) {
       return new ApiResponseError(
-        'The file changed or could no longer be read while it was uploaded',
+        `The file sent to ${url} changed or could no longer be read while it was uploaded`,
         undefined,
         url,
         { cause: error },
