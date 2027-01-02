@@ -129,17 +129,50 @@ static SHARED_SLOTS: LazyLock<CheckSlots> = LazyLock::new(|| {
     CheckSlots::new(slots_for(cores), MAX_SLOT_WAIT)
 });
 
-/// Whether `password` matches the Argon2 `hash`, checked off this thread.
-/// A hash that cannot be read matches nothing.
-pub(crate) async fn check(password: &str, hash: &str) -> Result<bool, NotChecked> {
-    let password = password.to_owned();
-    let hash = hash.to_owned();
-    let work = move || matches_hash(&password, &hash);
+/// Run `work` in one of the process's slots.
+async fn in_a_slot<T, F>(work: F) -> Result<T, NotChecked>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     #[cfg(test)]
     if let Some(slots) = test_support::slots_of_this_thread() {
         return slots.run(work).await;
     }
     SHARED_SLOTS.run(work).await
+}
+
+/// Whose stored hash a check reads, so a hash that cannot be read is
+/// reported with the environment or sandbox it belongs to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Owner<'a> {
+    Environment(i32),
+    Sandbox(&'a str),
+}
+
+/// Whether `password` matches the Argon2 `hash` of `owner`, checked off this
+/// thread. A hash that cannot be read matches nothing, and is logged.
+pub(crate) async fn check(
+    password: &str,
+    hash: &str,
+    owner: Owner<'_>,
+) -> Result<bool, NotChecked> {
+    let password = password.to_owned();
+    let hash = hash.to_owned();
+    let matched = in_a_slot(move || matches_hash(&password, &hash)).await?;
+    Ok(matched.unwrap_or_else(|| {
+        match owner {
+            Owner::Environment(environment_id) => warn!(
+                environment_id,
+                "the environment's stored password hash cannot be read; no password matches it"
+            ),
+            Owner::Sandbox(sandbox) => warn!(
+                sandbox,
+                "the sandbox's stored password hash cannot be read; no password matches it"
+            ),
+        }
+        false
+    }))
 }
 
 /// What a form answers when its password could not be checked
@@ -159,17 +192,17 @@ pub(crate) fn busy_response(request_id: &str) -> pingora::Result<ResponseHeader>
     Ok(response)
 }
 
-/// The check itself. It blocks its thread for the whole Argon2 computation:
+/// The check itself: whether `password` matches, or `None` for a hash that
+/// cannot be read. It blocks its thread for the whole Argon2 computation:
 /// call it through [`check`].
-pub(crate) fn matches_hash(password: &str, hash: &str) -> bool {
+fn matches_hash(password: &str, hash: &str) -> Option<bool> {
     use argon2::{Argon2, PasswordHash, PasswordVerifier};
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        warn!("stored password hash is malformed");
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
+    let parsed = PasswordHash::new(hash).ok()?;
+    Some(
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+    )
 }
 
 /// Lets a test give the current thread its own slots, so it can fill them
@@ -220,15 +253,18 @@ mod tests {
     #[tokio::test]
     async fn the_right_password_matches_and_a_wrong_one_does_not() {
         let hash = hash_of("open-sesame");
-        assert_eq!(check("open-sesame", &hash).await, Ok(true));
-        assert_eq!(check("open-sesame ", &hash).await, Ok(false));
-        assert_eq!(check("", &hash).await, Ok(false));
+        let owner = Owner::Environment(7);
+        assert_eq!(check("open-sesame", &hash, owner).await, Ok(true));
+        assert_eq!(check("open-sesame ", &hash, owner).await, Ok(false));
+        assert_eq!(check("", &hash, owner).await, Ok(false));
     }
 
     #[tokio::test]
     async fn an_unreadable_hash_matches_nothing() {
-        assert_eq!(check("anything", "not-a-hash").await, Ok(false));
-        assert_eq!(check("", "").await, Ok(false));
+        assert_eq!(matches_hash("anything", "not-a-hash"), None);
+        let owner = Owner::Sandbox("7702c56bfb804b49");
+        assert_eq!(check("anything", "not-a-hash", owner).await, Ok(false));
+        assert_eq!(check("", "", owner).await, Ok(false));
     }
 
     /// A proxy thread is a single-threaded runtime. While checks are in
@@ -237,10 +273,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn another_request_on_the_same_thread_is_not_held_up_by_sixteen_checks() {
         let hash = hash_of("open-sesame");
-        let started = Instant::now();
-        assert!(matches_hash("open-sesame", &hash));
-        let one_check = started.elapsed();
-
         let slots = Arc::new(CheckSlots::new(2, Duration::from_secs(60)));
         let mut checks = Vec::new();
         for _ in 0..16 {
@@ -253,19 +285,30 @@ mod tests {
 
         // The other request: it only needs its thread for an instant, again
         // and again, for as long as the checks run.
+        let burst_started = Instant::now();
+        let mut waited = Duration::ZERO;
         let mut slowest = Duration::ZERO;
         while !checks.iter().all(tokio::task::JoinHandle::is_finished) {
             let asked = Instant::now();
             tokio::task::yield_now().await;
-            slowest = slowest.max(asked.elapsed());
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            let took = asked.elapsed();
+            waited += took;
+            slowest = slowest.max(took);
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        let burst = burst_started.elapsed();
         for check in checks {
-            assert_eq!(check.await.unwrap(), Ok(false));
+            assert_eq!(check.await.unwrap(), Ok(Some(false)));
         }
+        // With the checks on this thread it is inside one of them for the
+        // whole burst, and that is where the other request waits. Off the
+        // thread it gets its turn at once and the time goes to the pauses
+        // between turns. Half the burst is far from both, so one slow turn
+        // on a busy machine does not decide the test.
         assert!(
-            slowest < one_check,
-            "the thread was held for {slowest:?}; one check takes {one_check:?}"
+            waited * 2 < burst,
+            "the other request waited {waited:?} of a {burst:?} burst of checks for its thread \
+             (the slowest turn took {slowest:?})"
         );
     }
 

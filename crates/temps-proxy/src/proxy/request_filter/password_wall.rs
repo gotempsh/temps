@@ -213,7 +213,8 @@ impl LoadBalancer {
         // proxy thread and only a few at a time. When none can start in time
         // the post is refused as busy; the attempt taken above stays
         // counted, as nothing about the password was learned either way.
-        let matches = match crate::password_check::check(password, password_hash).await {
+        let owner = crate::password_check::Owner::Environment(env_id);
+        let matches = match crate::password_check::check(password, password_hash, owner).await {
             Ok(matches) => matches,
             Err(not_checked) => {
                 warn!(

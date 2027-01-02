@@ -3761,14 +3761,15 @@ impl LoadBalancer {
         let verified_hash = if let Some(password_hash) = grant_password_hash {
             Ok(Some(password_hash))
         } else {
-            match crate::password_check::check(password, &stored_hash).await {
+            let owner = crate::password_check::Owner::Sandbox(hex);
+            match crate::password_check::check(password, &stored_hash, owner).await {
                 Ok(true) => Ok(Some(stored_hash)),
                 Ok(false) => {
                     let fresh = self.sandbox_lookup_cache.lookup_fresh(hex).await;
                     match crate::preview_auth::hash_to_recheck(&stored_hash, fresh.password_hash())
                     {
                         Some(fresh_hash) => {
-                            crate::password_check::check(password, fresh_hash)
+                            crate::password_check::check(password, fresh_hash, owner)
                                 .await
                                 .map(|matches| {
                                     matches.then(|| {
