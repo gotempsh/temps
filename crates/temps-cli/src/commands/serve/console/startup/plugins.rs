@@ -439,6 +439,10 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // OtelPlugin (where records are stored) and NetworkPolicyPlugin
         // (which nodes can record), both optional to it.
         || Box::new(temps_workload_egress::WorkloadEgressPlugin::new()),
+        // Drives: directories backed by S3 that several sandboxes, on
+        // several nodes, mount at once. Registers the service sandboxes
+        // attach through in their second phase, and the `/drives` API.
+        || Box::new(temps_workload_drives::WorkloadDrivesPlugin::new()),
     ]);
 
     Ok(skipped_plugins)
@@ -590,6 +594,7 @@ mod tests {
         "external-plugins",
         "network-policy",
         "workload-egress",
+        "workload-drives",
     ];
 
     /// One `{ present: false }` row: the stateless identity table is absent.

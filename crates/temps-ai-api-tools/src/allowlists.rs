@@ -1016,6 +1016,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // security review on PR #732 (Greptile, 4th + 5th pass).
     "get_sandbox",
     "list_sandboxes",
+    // Drives: names, the bucket and prefix that hold them, who attaches
+    // them, and whether they are set up. No credential is in any of these.
+    "list_drives",
+    "get_drive",
+    "drives_capability",
     // Sandbox event list — lifecycle events (created, started, stopped).
     "list_events",
     // A sandbox create's ordered steps (status, timings, image download

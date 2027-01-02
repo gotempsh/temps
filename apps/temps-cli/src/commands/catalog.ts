@@ -474,6 +474,10 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
     load: async () => (await import('./domains/endpoints.js')).registerDomainsEndpoints,
   },
   {
+    names: ['drives'],
+    load: async () => (await import('./drives/endpoints.js')).registerDrivesEndpoints,
+  },
+  {
     names: ['email-providers', 'eprov'],
     load: async () => (await import('./email-providers/endpoints.js')).registerEmailProvidersEndpoints,
   },

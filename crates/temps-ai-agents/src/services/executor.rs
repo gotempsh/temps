@@ -862,6 +862,7 @@ impl AgentExecutor {
             .and_then(|r| r.triggered_by_user_id);
 
         let mut sandbox_config = SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             run_id,
             owner_user_id,

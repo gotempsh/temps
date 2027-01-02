@@ -459,6 +459,26 @@ describe('sandbox create limits and clone options', () => {
     expect(requests[0]?.body).toEqual({ pids_limit: 256, creation_id: 'create-0001' })
   })
 
+  it('sends each --drive as an attachment with its path and mode', async () => {
+    route = () => ({ status: 201, body: { sandbox: sandboxInner() } })
+    await run('create', '--drive', 'datasets', '--drive', 'models:/data/models:ro', '--drive', 'logs:ro', '--json')
+    expect(requests[0]?.body).toEqual({
+      drives: [
+        { drive: 'datasets' },
+        { drive: 'models', mount_path: '/data/models', read_only: true },
+        { drive: 'logs', read_only: true },
+      ],
+    })
+  })
+
+  it('rejects a --drive that is not name[:/path][:ro] before sending anything', async () => {
+    route = () => ({ status: 201, body: { sandbox: sandboxInner() } })
+    for (const bad of [':/data', 'datasets:relative', 'datasets:/a:/b', 'datasets:/a:rw']) {
+      await expect(run('create', '--drive', bad, '--json')).rejects.toThrow('is not name[:/path][:ro]')
+    }
+    expect(requests).toEqual([])
+  })
+
   it('rejects a malformed creation id before sending anything', async () => {
     route = () => ({ status: 201, body: { sandbox: sandboxInner() } })
     await expect(run('create', '--creation-id', 'short', '--json')).rejects.toThrow('--creation-id must be 8 to 64')

@@ -279,6 +279,10 @@ pub struct CreateSandboxRequest {
     /// server generates one; the steps are still readable by sandbox id once
     /// the row exists.
     pub creation_id: Option<String>,
+    /// Drives to mount into the sandbox, by name or id, each the caller's
+    /// own. Needs the docker backend; the create fails, rather than starting
+    /// the sandbox without one, when a drive cannot be mounted on its node.
+    pub drives: Vec<temps_workload_drives::RequestedAttachment>,
 }
 
 /// Output DTO — what the service returns to handlers and what handlers
@@ -563,6 +567,10 @@ pub struct SandboxService {
     /// Anonymous product telemetry (see [`telemetry`]). Set once, after
     /// every plugin has registered its services; nothing is reported before.
     telemetry: Arc<std::sync::OnceLock<Arc<dyn temps_core::telemetry::TelemetryReporter>>>,
+    /// Attaches drives to sandboxes and keeps each node holding the ones its
+    /// sandboxes use. Set once, after every plugin has registered its
+    /// services; while unset a create that asks for a drive is refused.
+    drives: Arc<std::sync::OnceLock<Arc<temps_workload_drives::DriveService>>>,
 }
 
 /// What must follow a recorded sandbox's new egress policy at once: the
@@ -699,6 +707,38 @@ impl SandboxService {
             audit: Arc::new(std::sync::OnceLock::new()),
             shared_change_audits: Arc::default(),
             telemetry: Arc::new(std::sync::OnceLock::new()),
+            drives: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Wires the drive service. Set once.
+    pub fn set_drives(&self, drives: Arc<temps_workload_drives::DriveService>) {
+        let _ = self.drives.set(drives);
+    }
+
+    /// The sandbox's drives are mounted on its node, or the start that asks
+    /// is refused with the reason.
+    pub(super) async fn ready_drives(&self, row: &sandboxes::Model) -> Result<(), SandboxError> {
+        let Some(drives) = self.drives.get() else {
+            return Ok(());
+        };
+        Ok(drives
+            .ready_to_start(crate::services::drives::workload_ref(row.id), row.node_id)
+            .await?)
+    }
+
+    /// Lets go of every drive sandbox row `id` attaches, once it is
+    /// destroyed. Never fails the destroy: what this misses, the drive
+    /// service's reconcile removes with the destroyed row.
+    pub(super) async fn release_drives(&self, id: i32) {
+        let Some(drives) = self.drives.get() else {
+            return;
+        };
+        if let Err(error) = drives
+            .detach(crate::services::drives::workload_ref(id))
+            .await
+        {
+            tracing::warn!(sandbox_row_id = id, %error, "drives not detached from a destroyed sandbox; the drive reconcile retries");
         }
     }
 

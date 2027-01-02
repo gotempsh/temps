@@ -1367,6 +1367,19 @@ impl SandboxProvider for DockerSandboxProvider {
         }
     }
 
+    async fn sync_drives(
+        &self,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        let report = self.drives.sync(drives).await;
+        self.hand_drives_to_running_sandboxes(&report.drives).await;
+        Ok(report)
+    }
+
+    async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {
+        self.drives.capability()
+    }
+
     async fn remove_prepared_image(&self, image: &str) -> Result<crate::ImageRemoval, AgentError> {
         if self
             .image_pull_status(image)

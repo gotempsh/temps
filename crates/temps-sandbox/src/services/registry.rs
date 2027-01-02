@@ -2202,6 +2202,7 @@ mod tests {
         );
         let registry = StandaloneSandboxRegistry::local_only(provider.clone());
         let config = |image: &str| SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             run_id: 42,
             container_name_override: Some("abc123".to_string()),
@@ -2236,6 +2237,7 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let reg = StandaloneSandboxRegistry::local_only(provider.clone());
         reg.create(SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             run_id: 42,
             container_name_override: Some("abc123".to_string()),

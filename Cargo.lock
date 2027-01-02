@@ -12972,6 +12972,7 @@ dependencies = [
  "sysinfo",
  "tar",
  "tempfile",
+ "temps-agent-core",
  "temps-ai-agents",
  "temps-ai-api-tools",
  "temps-ai-chat",
@@ -13054,6 +13055,7 @@ dependencies = [
  "temps-workflows",
  "temps-workload",
  "temps-workload-activator",
+ "temps-workload-drives",
  "temps-workload-egress",
  "temps-workload-plane",
  "thiserror 2.0.21",
@@ -13073,6 +13075,7 @@ dependencies = [
  "x25519-dalek 3.0.0",
  "x509-parser",
  "yaml_serde",
+ "zip",
 ]
 
 [[package]]
@@ -15884,6 +15887,7 @@ dependencies = [
  "temps-sandbox-providers",
  "temps-test-utils",
  "temps-workload",
+ "temps-workload-drives",
  "temps-workload-egress",
  "temps-workload-netpol",
  "thiserror 2.0.21",
@@ -15932,6 +15936,7 @@ dependencies = [
  "temps-test-utils",
  "temps-vm-agent",
  "temps-workload",
+ "temps-workload-drives",
  "temps-workload-netpol",
  "thiserror 2.0.21",
  "tokenless-control",
@@ -16487,6 +16492,35 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "temps-workload-drives"
+version = "0.1.0-beta.71"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "hex",
+ "libc",
+ "rand 0.10.5",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "temps-authz",
+ "temps-core",
+ "temps-entities",
+ "temps-test-utils",
+ "temps-workload",
+ "temps-workload-volumes",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
 ]
 
 [[package]]

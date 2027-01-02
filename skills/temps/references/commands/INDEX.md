@@ -111,4 +111,5 @@ syntax may have changed.
 - [`start`](start.md)
 - [`stop`](stop.md)
 - [`agents`](agents.md)
+- [`drives`](drives.md)
 - [`shield`](shield.md)

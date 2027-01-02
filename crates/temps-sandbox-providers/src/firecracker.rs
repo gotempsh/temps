@@ -2527,6 +2527,7 @@ impl SandboxProvider for FirecrackerSandboxProvider {
     async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
         config.validate_allow_docker(super::SandboxBackend::Firecracker)?;
         config.refuse_restricted_egress(super::SandboxBackend::Firecracker)?;
+        config.refuse_drives(super::SandboxBackend::Firecracker)?;
         let name = self.resolve_name(&config);
         let vm_dir = self.config.vm_dir(&name);
         let image = config
@@ -3037,6 +3038,7 @@ impl SandboxProvider for FirecrackerSandboxProvider {
     ) -> Result<SandboxHandle, AgentError> {
         config.validate_allow_docker(super::SandboxBackend::Firecracker)?;
         config.refuse_restricted_egress(super::SandboxBackend::Firecracker)?;
+        config.refuse_drives(super::SandboxBackend::Firecracker)?;
         if artifact.backend != super::SandboxBackend::Firecracker {
             return Err(AgentError::SandboxCreationFailed {
                 run_id: config.run_id,
@@ -3736,6 +3738,7 @@ mod tests {
     fn resolve_name_prefers_override() {
         let p = provider();
         let mut config = SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id: 7,
@@ -5291,6 +5294,7 @@ mod tests {
         };
         let label = "failed-restore-cleanup";
         let config = SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id: 17,

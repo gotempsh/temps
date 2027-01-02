@@ -61,6 +61,10 @@ pub use image_prepare::{
 };
 
 pub use temps_agent_core::sandbox_user as user;
+/// Drives, for the processes that start a provider with a drive host: they
+/// reach the mounter through this crate, as they reach everything else a
+/// sandbox needs on a node.
+pub use temps_workload_drives as drives;
 pub use user::{
     SANDBOX_CHOWN, SANDBOX_GID, SANDBOX_GROUP, SANDBOX_HOME, SANDBOX_UID, SANDBOX_USER,
     SANDBOX_WORK_DIR,
@@ -382,6 +386,10 @@ pub struct SandboxCreateConfig {
     /// host. Only read by [`node_routing::NodeRoutingSandboxProvider`];
     /// concrete providers ignore it.
     pub node_id: Option<i32>,
+    /// Drives to mount into the sandbox. The node that runs it must already
+    /// hold each one ([`SandboxProvider::sync_drives`]). Only the Docker
+    /// backend mounts drives; every other backend refuses the create.
+    pub drives: Vec<temps_workload::DriveMount>,
 }
 
 impl SandboxCreateConfig {
@@ -404,6 +412,21 @@ impl SandboxCreateConfig {
         self.container_name_override
             .clone()
             .unwrap_or_else(|| self.run_id.to_string())
+    }
+
+    /// Fail closed on a backend that cannot mount drives, rather than
+    /// starting a sandbox without the files it was promised.
+    pub(crate) fn refuse_drives(&self, backend: SandboxBackend) -> Result<(), AgentError> {
+        if self.drives.is_empty() {
+            return Ok(());
+        }
+        Err(AgentError::Validation {
+            message: format!(
+                "sandbox '{}' runs on the {} backend, which cannot mount drives; use the docker backend",
+                self.sandbox_label(),
+                backend
+            ),
+        })
     }
 
     /// Fail closed on a backend that cannot enforce a restricted egress
@@ -1815,6 +1838,47 @@ pub trait SandboxProvider: Send + Sync {
     ) -> Result<ImagePrepareStatus, AgentError> {
         let _ = node_id;
         self.prepare_image(image, backend).await
+    }
+
+    /// Make this host hold exactly `drives`: mount what is missing, remount
+    /// what died or changed, unmount the rest. One status per drive asked
+    /// for. A provider that cannot mount drives reports each as not mounted.
+    async fn sync_drives(
+        &self,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        Ok(temps_workload_drives::DriveSyncReport::none_mounted(
+            drives,
+            &format!("the '{}' sandbox provider cannot mount drives", self.name()),
+        ))
+    }
+
+    /// [`sync_drives`](Self::sync_drives) on a specific node. `None` = the
+    /// local host.
+    async fn sync_drives_on(
+        &self,
+        node_id: Option<i32>,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        let _ = node_id;
+        self.sync_drives(drives).await
+    }
+
+    /// Whether this host can mount drives, and what is missing when not.
+    async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {
+        temps_workload_drives::DriveHostCapability::unavailable(
+            format!("the '{}' sandbox provider cannot mount drives", self.name()),
+            None,
+        )
+    }
+
+    /// [`drive_capability`](Self::drive_capability) on a specific node.
+    async fn drive_capability_on(
+        &self,
+        node_id: Option<i32>,
+    ) -> Result<temps_workload_drives::DriveHostCapability, AgentError> {
+        let _ = node_id;
+        Ok(self.drive_capability().await)
     }
 
     /// [`image_prepare_status`](Self::image_prepare_status) on a node.

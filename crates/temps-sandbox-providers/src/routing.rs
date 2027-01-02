@@ -497,6 +497,30 @@ impl SandboxProvider for RoutingSandboxProvider {
         }
     }
 
+    async fn sync_drives(
+        &self,
+        drives: &[temps_workload_drives::DriveSpec],
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        // Drives are mounted by the Docker backend, which binds them.
+        match self.backends.get(&SandboxBackend::Docker) {
+            Some(provider) => provider.sync_drives(drives).await,
+            None => Ok(temps_workload_drives::DriveSyncReport::none_mounted(
+                drives,
+                "this host has no Docker sandbox backend, which is what mounts drives",
+            )),
+        }
+    }
+
+    async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {
+        match self.backends.get(&SandboxBackend::Docker) {
+            Some(provider) => provider.drive_capability().await,
+            None => temps_workload_drives::DriveHostCapability::unavailable(
+                "this host has no Docker sandbox backend, which is what mounts drives",
+                None,
+            ),
+        }
+    }
+
     async fn remove_prepared_image(&self, image: &str) -> Result<crate::ImageRemoval, AgentError> {
         // Prepared images are Docker images.
         match self.backends.get(&SandboxBackend::Docker) {
@@ -743,6 +767,7 @@ mod tests {
 
     fn create_config() -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id: 1,

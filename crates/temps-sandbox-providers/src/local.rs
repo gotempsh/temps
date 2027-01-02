@@ -27,6 +27,7 @@ impl SandboxProvider for LocalSandboxProvider {
     async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
         config.validate_allow_docker(super::SandboxBackend::Local)?;
         config.refuse_restricted_egress(super::SandboxBackend::Local)?;
+        config.refuse_drives(super::SandboxBackend::Local)?;
         let sandbox_name = format!("local-sandbox-{}", config.run_id);
         tracing::debug!(
             "LocalSandboxProvider: creating sandbox {} at {:?}",
@@ -352,6 +353,7 @@ mod tests {
 
     fn test_config(run_id: i32, work_dir: PathBuf) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,

@@ -148,6 +148,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`start`](#start) - Run Temps on this computer, sign in the CLI and add the Temps skill for your coding agent
 - [`stop`](#stop) - Stop the Temps server, database and ClickHouse started by `temps start`
 - [`agents`](#agents) - Project agents, their MCP servers, skills and AI providers
+- [`drives`](#drives) - Directories backed by S3 that several sandboxes mount at once
 - [`shield`](#shield) - Shield: bot and abuse protection rules, entries and proposals
 
 ## Commands
@@ -22686,6 +22687,7 @@ Create a new sandbox
 | `--egress-allow <host\|cidr[:ports]>` | Restrict outbound traffic to this destination (repeatable; no ports = 80 and 443). IPv6 with ports: [addr/prefix]:port | - | No |
 | `--egress-deny-all` | Allow no outbound traffic at all | - | No |
 | `--from-snapshot <snap-id>` | Create sandbox from a snapshot (mutually exclusive with --image) | - | No |
+| `--drive <name[:path][:ro]>` | Attach a drive (repeatable): mounted at /mnt/drives/<name>, or at the path given; `:ro` makes it read-only. See `temps drives` | - | No |
 | `--node <name\|id>` | Node to run the sandbox on (name, id, or 'control-plane'). Omit to let Temps place it; see `sandbox nodes` | - | No |
 | `--backend <backend>` | Isolation backend: docker, firecracker, microsandbox. Omit for the host default. An unavailable backend fails instead of downgrading | - | No |
 | `--allow-docker` | Allow installing/running Docker inside microsandbox; relaxes guest privilege restrictions. Requires --backend microsandbox | - | No |
@@ -29331,6 +29333,82 @@ Download a skill's archive (tar.gz) — global
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-o, --output <path>` | Where to write the reply (default: stdout) | `-` | No |
+| `--json` | Output in JSON format | - | No |
+
+## `drives`
+
+Directories backed by S3 that several sandboxes mount at once
+
+**Subcommands:**
+
+- `list` - List your drives
+- `create` - Create a drive in an S3 source's bucket
+- `show` - Show a drive and the sandboxes that attach it
+- `delete` - Delete a drive's record; its files stay in the bucket
+- `capability` - Whether drives can be used here, and what is missing when not
+
+### `drives list`
+
+List your drives
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number (default: 1) | - | No |
+| `--page-size <n>` | Drives per page (default: 20, max: 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `drives create`
+
+Create a drive in an S3 source's bucket
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--name <value>` | 2-64 characters of a-z, 0-9, '_', '.', '-'; sandboxes attach the drive by this name [required] | - | No |
+| `--s3-source-id <n>` | S3 source that holds the files; optional with one source or a default one | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `drives show`
+
+Show a drive and the sandboxes that attach it
+
+**Usage:** `drives show <drive> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `drives delete`
+
+Delete a drive's record; its files stay in the bucket
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `drives delete <drive> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `drives capability`
+
+Whether drives can be used here, and what is missing when not
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--node-id <n>` | Worker node to ask about (default: the control plane) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `shield`

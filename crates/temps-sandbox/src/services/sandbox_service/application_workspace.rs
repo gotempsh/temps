@@ -1060,6 +1060,7 @@ impl ApplicationWorkspaceConfig {
         backend: Option<temps_sandbox_providers::SandboxBackend>,
     ) -> SandboxCreateConfig {
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,

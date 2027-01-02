@@ -256,6 +256,7 @@ impl MicrosandboxSetupCommand {
 #[cfg(not(any(target_env = "musl", all(target_os = "macos", target_arch = "x86_64"))))]
 async fn smoke_test(provider: &MicrosandboxSandboxProvider) -> anyhow::Result<()> {
     let config = SandboxCreateConfig {
+        drives: Vec::new(),
         run_id: 0,
         container_name_override: Some(SMOKE_LABEL.to_string()),
         // Never created: the VM's workspace is seeded from this directory,

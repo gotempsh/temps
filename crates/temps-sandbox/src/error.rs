@@ -548,6 +548,11 @@ pub enum SandboxError {
     #[error(transparent)]
     SourceRefused(#[from] temps_core::WorkloadSourceError),
 
+    /// A drive the sandbox asked for could not be attached: it does not
+    /// exist, is not the caller's, or its node could not mount it.
+    #[error(transparent)]
+    Drive(#[from] temps_workload_drives::DriveError),
+
     /// The platform settings holding the sandbox limits could not be read, so
     /// a create request cannot be checked against them. Fails closed rather
     /// than creating a sandbox no limit was applied to. Mapped to 500.

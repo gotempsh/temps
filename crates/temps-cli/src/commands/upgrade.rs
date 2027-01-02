@@ -1906,6 +1906,32 @@ pub(crate) async fn download_asset(url: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("Failed to read download response: {}", e))
 }
 
+/// [`download_asset`] for an asset that is never larger than `max_bytes`:
+/// reading stops there, whatever the server sends.
+pub(crate) async fn download_asset_up_to(url: &str, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    let mut response = temps_core::http_client::client()
+        .get(url)
+        .header("User-Agent", "temps-self-upgrade")
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to download {url}: {e}"))?;
+    if !response.status().is_success() {
+        anyhow::bail!("Failed to download {url}: HTTP {}", response.status());
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to read {url}: {e}"))?
+    {
+        if data.len() as u64 + chunk.len() as u64 > max_bytes {
+            anyhow::bail!("{url} is larger than the {max_bytes} bytes expected at most");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
 /// Download a release asset as text (for checksums).
 pub(crate) async fn download_asset_text(url: &str) -> anyhow::Result<String> {
     let client = temps_core::http_client::client();

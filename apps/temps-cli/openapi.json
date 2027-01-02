@@ -22158,6 +22158,27 @@
         ],
         "type": "object"
       },
+      "CreateDriveRequest": {
+        "properties": {
+          "name": {
+            "description": "2-64 characters of `[a-z0-9_.-]`, starting with a letter or digit.\nUnique among your drives; sandboxes attach the drive by this name.",
+            "example": "team-datasets",
+            "type": "string"
+          },
+          "s3_source_id": {
+            "description": "The S3 source whose bucket holds the files. Optional when there is\none source, or one marked default.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "CreateEdgeRuleRequest": {
         "description": "Body for creating a rule.",
         "properties": {
@@ -24664,6 +24685,13 @@
               "integer",
               "null"
             ]
+          },
+          "drives": {
+            "description": "Drives to mount into the sandbox (temps-native): shared directories\nbacked by S3, which other sandboxes, on this node or another, mount\nat the same time. Each is one of your drives (`POST /drives`), by\nname or id. Needs the docker backend and the `drives:write`\npermission (`drives:read` when every mount is `read_only`). The\ncreate fails, rather than starting the sandbox without it, when a\ndrive cannot be mounted on the sandbox's node.",
+            "items": {
+              "$ref": "#/components/schemas/SandboxDriveBody"
+            },
+            "type": "array"
           },
           "egress_policy": {
             "$ref": "#/components/schemas/SandboxEgressPolicy",
@@ -27931,6 +27959,27 @@
         },
         "required": [
           "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteDriveResponse": {
+        "properties": {
+          "files_kept_at": {
+            "description": "The files are not deleted with the drive. They stay here until you\nremove them from the bucket.",
+            "example": "s3://bucket/temps/drives/drv_0123456789abcdef",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "files_kept_at"
         ],
         "type": "object"
       },
@@ -34082,6 +34131,184 @@
         },
         "required": [
           "device"
+        ],
+        "type": "object"
+      },
+      "DriveListResponse": {
+        "properties": {
+          "drives": {
+            "items": {
+              "$ref": "#/components/schemas/DriveResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "drives",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "DriveResponse": {
+        "properties": {
+          "attachments": {
+            "description": "How many workloads attach the drive now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "default_mount_path": {
+            "description": "`/mnt/drives/<name>`, unless the sandbox asks for another path.",
+            "type": "string"
+          },
+          "id": {
+            "description": "`drv_...`",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Where the files are inside the bucket. They are plain objects: what a\nsandbox writes to `a/b.txt` is the object `<prefix>/a/b.txt`.",
+            "type": "string"
+          },
+          "s3_source_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "s3_source_name": {
+            "type": "string"
+          },
+          "used_by": {
+            "description": "Who attaches it. Only on a single drive, not in lists.",
+            "items": {
+              "$ref": "#/components/schemas/DriveUseResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "s3_source_id",
+          "s3_source_name",
+          "bucket",
+          "prefix",
+          "default_mount_path",
+          "attachments",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "DriveUseResponse": {
+        "properties": {
+          "mount_path": {
+            "type": "string"
+          },
+          "node_id": {
+            "description": "The node it runs on; absent on the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "workload_id": {
+            "description": "The workload's own id (`sbx_...`), when it still exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workload_kind": {
+            "description": "`sandbox`, ...",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workload_kind",
+          "mount_path",
+          "read_only"
+        ],
+        "type": "object"
+      },
+      "DrivesCapabilityResponse": {
+        "properties": {
+          "configured": {
+            "description": "Drives can be created and mounted on the node asked about.",
+            "type": "boolean"
+          },
+          "mounter_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_ready": {
+            "description": "The node's mounter can mount drives.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What is missing, when something is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_command": {
+            "description": "Command to run on the node, when that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path that fixes it, when the console can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "node_ready"
         ],
         "type": "object"
       },
@@ -84772,6 +84999,33 @@
         },
         "required": [
           "url"
+        ],
+        "type": "object"
+      },
+      "SandboxDriveBody": {
+        "additionalProperties": false,
+        "description": "One drive to mount into a new sandbox. An unknown field is refused: a\nmisspelled `read_only` would mount shared files writable.",
+        "properties": {
+          "drive": {
+            "description": "The drive's name or id (`drv_...`).",
+            "example": "team-datasets",
+            "type": "string"
+          },
+          "mount_path": {
+            "description": "Absolute path inside the sandbox. Omit for `/mnt/drives/<name>`.",
+            "example": "/mnt/drives/team-datasets",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_only": {
+            "description": "Mount it read-only: the sandbox can read the files but not change them.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "drive"
         ],
         "type": "object"
       },
@@ -141362,6 +141616,274 @@
         "summary": "Check domain status",
         "tags": [
           "Domains"
+        ]
+      }
+    },
+    "/drives": {
+      "get": {
+        "operationId": "list_drives",
+        "parameters": [
+          {
+            "description": "1-based page (default 1).",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Drives per page (default 20, max 100).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveListResponse"
+                }
+              }
+            },
+            "description": "Your drives, newest first; an administrator sees everyone's"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List your drives",
+        "tags": [
+          "Drives"
+        ]
+      },
+      "post": {
+        "description": "The drive is a new, empty prefix in the source's bucket. Nothing is\nmounted until a sandbox attaches it.",
+        "operationId": "create_drive",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDriveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveResponse"
+                }
+              }
+            },
+            "description": "Drive created"
+          },
+          "400": {
+            "description": "Invalid name, or no S3 source can hold a drive"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "S3 source not found"
+          },
+          "409": {
+            "description": "You already have a drive with that name"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Create a drive",
+        "tags": [
+          "Drives"
+        ]
+      }
+    },
+    "/drives/capability": {
+      "get": {
+        "operationId": "drives_capability",
+        "parameters": [
+          {
+            "description": "A worker node to ask about. Absent: the control plane.",
+            "in": "query",
+            "name": "node_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DrivesCapabilityResponse"
+                }
+              }
+            },
+            "description": "Whether drives are set up"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether drives can be used here, and what is missing",
+        "tags": [
+          "Drives"
+        ]
+      }
+    },
+    "/drives/{drive}": {
+      "delete": {
+        "description": "Refused while a workload attaches it. The files stay in the bucket; the\nresponse says where.",
+        "operationId": "delete_drive",
+        "parameters": [
+          {
+            "description": "The drive's id (`drv_...`) or, for your own drives, its name",
+            "in": "path",
+            "name": "drive",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteDriveResponse"
+                }
+              }
+            },
+            "description": "Drive deleted; its files stay in the bucket"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such drive among those you can see"
+          },
+          "409": {
+            "description": "A workload still attaches the drive"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a drive",
+        "tags": [
+          "Drives"
+        ]
+      },
+      "get": {
+        "operationId": "get_drive",
+        "parameters": [
+          {
+            "description": "The drive's id (`drv_...`) or, for your own drives, its name",
+            "in": "path",
+            "name": "drive",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveResponse"
+                }
+              }
+            },
+            "description": "The drive"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such drive among those you can see"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get a drive and who attaches it",
+        "tags": [
+          "Drives"
         ]
       }
     },
@@ -239511,6 +240033,10 @@
     {
       "description": "Which other projects may call a project's *.temps.local addresses",
       "name": "Internal Access"
+    },
+    {
+      "description": "Directories backed by S3 that several sandboxes mount at once",
+      "name": "Drives"
     }
   ]
 }

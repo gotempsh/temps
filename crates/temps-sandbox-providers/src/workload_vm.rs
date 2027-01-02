@@ -916,6 +916,7 @@ impl RuntimeDriver for FirecrackerWorkloadDriver {
         self.provider
             .set_io_limits(&vm_id, vm_io_limits(&spec.limits));
         let config = SandboxCreateConfig {
+            drives: Vec::new(),
             allow_docker: false,
             run_id: 0,
             container_name_override: Some(id),

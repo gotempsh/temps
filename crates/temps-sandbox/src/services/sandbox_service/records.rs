@@ -102,11 +102,13 @@ impl SandboxService {
             last_activity_at: Set(Utc::now()),
             ..Default::default()
         };
-        Ok(
-            row_status::update_when(self.db.as_ref(), changes, Expect::NotDestroyed)
-                .await?
-                .is_some(),
-        )
+        let changed = row_status::update_when(self.db.as_ref(), changes, Expect::NotDestroyed)
+            .await?
+            .is_some();
+        if changed {
+            self.release_drives(id).await;
+        }
+        Ok(changed)
     }
 
     /// Move `row` to [`row_status::REMOVAL_PENDING`] before its container is
@@ -142,6 +144,7 @@ impl SandboxService {
             ..Default::default()
         };
         active.update(self.db.as_ref()).await?;
+        self.release_drives(id).await;
         Ok(())
     }
 

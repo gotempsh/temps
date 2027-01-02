@@ -112,6 +112,8 @@ pub mod domain_certificate_settings;
 pub mod domain_delivery_bindings;
 pub mod domain_delivery_previews;
 pub mod domains;
+pub mod drive_attachments;
+pub mod drives;
 pub mod durable_job_deliveries;
 pub mod durable_jobs;
 pub mod egress_recording_changes;

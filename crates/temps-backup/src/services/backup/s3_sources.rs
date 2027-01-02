@@ -631,6 +631,20 @@ impl BackupService {
             )));
         }
 
+        // A drive's files are in this source, and its record needs the source
+        // to say where.
+        let drive_count = temps_entities::drives::Entity::find()
+            .filter(temps_entities::drives::Column::S3SourceId.eq(id))
+            .count(&txn)
+            .await?;
+        if drive_count > 0 {
+            return Err(BackupError::Validation(format!(
+                "Cannot delete S3 source '{}': it still holds the files of {} drive(s); delete \
+                 the drives first (their files stay in the bucket)",
+                source.name, drive_count
+            )));
+        }
+
         // `is_default` as of the lock: a concurrent set-default may have moved
         // it since the read above.
         let was_default = current.is_default;
@@ -814,6 +828,7 @@ impl BackupService {
         // otherwise upload to the old store.
         if store_changed {
             refuse_moving_database_backups(self.db.as_ref(), &current).await?;
+            refuse_moving_drives(self.db.as_ref(), &current).await?;
         }
         let connection_changed = differs(&request.bucket_name, &current.bucket_name)
             || credential_changed(
@@ -951,6 +966,7 @@ impl BackupService {
         }
         if store_changed {
             refuse_moving_database_backups(&txn, &locked).await?;
+            refuse_moving_drives(&txn, &locked).await?;
         }
         let updated = active.update(&txn).await?;
         txn.commit().await?;
@@ -992,6 +1008,28 @@ async fn refuse_moving_database_backups<C: sea_orm::ConnectionTrait>(
              delete them from their projects first, or add the new destination as a \
              new source",
             source.name, database_backup_count, source.bucket_name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse to move `source` to another store while drives keep their files in
+/// it: every sandbox that uses one would find it empty, and files still being
+/// uploaded would be split between two buckets.
+async fn refuse_moving_drives<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    source: &temps_entities::s3_sources::Model,
+) -> Result<(), BackupError> {
+    let drive_count = temps_entities::drives::Entity::find()
+        .filter(temps_entities::drives::Column::S3SourceId.eq(source.id))
+        .count(db)
+        .await?;
+    if drive_count > 0 {
+        return Err(BackupError::Validation(format!(
+            "Cannot point S3 source '{}' at another bucket, endpoint, region or \
+             addressing style: {} drive(s) keep their files in bucket '{}'; \
+             add the new destination as a new source",
+            source.name, drive_count, source.bucket_name
         )));
     }
     Ok(())

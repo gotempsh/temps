@@ -26,6 +26,7 @@ temps-entities = { path = "../temps-entities" }
 temps-vm-agent = { path = "../temps-vm-agent" }
 # ADR-055 §6: sandbox backends are runtime drivers (`SandboxExt`).
 temps-workload = { path = "../temps-workload", features = ["openapi"] }
+temps-workload-drives = { path = "../temps-workload-drives" }
 sea-orm = { workspace = true }
 tokio = { workspace = true, features = ["process", "fs"] }
 async-trait = { workspace = true }

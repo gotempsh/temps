@@ -305,6 +305,7 @@ mod tests {
     fn test_config(run_id: i32) -> SandboxCreateConfig {
         let work_dir = std::env::temp_dir().join(format!("test-registry-{}", run_id));
         SandboxCreateConfig {
+            drives: Vec::new(),
             node_id: None,
             owner_user_id: None,
             run_id,

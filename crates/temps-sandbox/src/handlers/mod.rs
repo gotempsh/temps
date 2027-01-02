@@ -147,6 +147,7 @@ pub struct SandboxAppState {
         temps_workload_egress::EgressActivityRecord,
         temps_workload_egress::EgressOutcomeFilter,
         sandboxes::CreateSandboxBody,
+        sandboxes::SandboxDriveBody,
         sandboxes::SourceBody,
         sandboxes::SandboxResponse,
         sandboxes::SandboxAccessResponse,
