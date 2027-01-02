@@ -7,7 +7,7 @@ use chrono::{SubsecRound, Utc};
 use sea_orm::{
     sea_query::{Expr, LockType},
     ActiveModelTrait,
-    ActiveValue::Set,
+    ActiveValue::{self, Set},
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult, IdenStatic, Iterable,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use temps_core::retry::RetryConfig;
-use temps_entities::{email_idempotency_keys, emails};
+use temps_entities::{email_domains, email_idempotency_keys, email_providers, emails};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -27,6 +27,11 @@ use crate::services::{
     attachment_store, DomainService, ProviderService, SuppressionService, TrackingService,
 };
 use crate::threading::{normalize_in_reply_to, normalize_references};
+
+mod failover;
+pub(crate) use failover::recorded_attempts;
+use failover::{Answered, Delivery, DeliveryRecord, Hold};
+pub use failover::{DeliveryAttempt, DeliveryAttemptOutcome};
 
 /// Trait for rewriting HTML to inject tracking (pixel + click links).
 /// Implemented by `temps-email-tracking::HtmlTrackingRewriter`.
@@ -89,6 +94,24 @@ pub struct SendEmailResponse {
     pub id: Uuid,
     pub status: String,
     pub provider_message_id: Option<String>,
+    /// A provider accepted the email, or answered so that it may have: an
+    /// email can be `captured` and still be on its way. Sending it again as a
+    /// new email could deliver it twice.
+    pub may_have_been_sent: bool,
+}
+
+impl SendEmailResponse {
+    /// The state `email` is in.
+    fn of(email: emails::Model) -> Self {
+        let may_have_been_sent = matches!(email.status.as_str(), "sent" | "delivery_unknown")
+            || failover::may_have_been_sent(email.delivery_attempts.as_ref());
+        Self {
+            id: email.id,
+            status: email.status,
+            provider_message_id: email.provider_message_id,
+            may_have_been_sent,
+        }
+    }
 }
 
 /// Query options for listing emails
@@ -177,7 +200,8 @@ const RETRY_OUTER_TIMEOUT_SECS: u64 = 45;
 ///
 /// `ProviderDeliveryUnknown` is **never** retried.  Once a request has left
 /// the process, a transport failure cannot prove the provider did not accept
-/// it; retrying that outcome risks delivering the same email twice.
+/// it; retrying that outcome risks delivering the same email twice. The same
+/// goes for an error answer that `may_have_accepted` the email.
 ///
 /// # Timeout budget
 ///
@@ -222,19 +246,14 @@ async fn send_with_retry(
                 // The provider's own deadline fired: equally ambiguous.
                 return (ProviderDeliveryOutcome::Unknown(error.to_string()), 1u32);
             }
-            Err(ref err)
-                if matches!(
-                    err,
-                    EmailError::SendFailed {
-                        retryable: true,
-                        ..
-                    }
-                ) =>
-            {
-                // Retryable throttle — fall through to attempt 2.
-            }
+            // Retryable throttle — on to attempt 2.
+            Err(EmailError::SendFailed {
+                retryable: true,
+                may_have_accepted: false,
+                ..
+            }) => {}
             Err(err) => {
-                // Non-retryable rejection.
+                // Non-retryable rejection, or one that may not be one.
                 return (ProviderDeliveryOutcome::Rejected(err), 1u32);
             }
         }
@@ -740,7 +759,9 @@ impl EmailService {
     ///   touched.
     /// - The provider definitively rejected it, and saving that failed. The
     ///   email goes back under the rejection, through the `sending` claim the
-    ///   attempt took before calling the provider.
+    ///   attempt took before calling the provider, and with what each provider
+    ///   answered: the attempts stored with the claim are still open, and would
+    ///   keep the other providers from sending it.
     ///
     /// A recorded outcome and a claim another resend took over are never
     /// overwritten. Neither is a resend the provider accepted, or may have:
@@ -753,7 +774,7 @@ impl EmailService {
         original_error: Option<String>,
         error: &EmailError,
     ) {
-        let (claim, error_message) = match error {
+        let (claim, error_message, answers) = match error {
             EmailError::DeliveryOutcomeNotRecorded { .. } => {
                 error!(
                     email_id = %email_id,
@@ -763,28 +784,32 @@ impl EmailService {
                 );
                 return;
             }
-            EmailError::DeliveryRejectionNotRecorded { rejection, .. } => {
-                let Some(sending) = attempt.sending.get() else {
-                    return;
-                };
-                (*sending, format!("Send failed: {rejection}"))
-            }
+            EmailError::DeliveryRejectionNotRecorded { rejection, .. } => (
+                attempt.current(),
+                format!("Send failed: {rejection}"),
+                attempt.answers(),
+            ),
             _ => (
                 attempt.queued,
                 original_error.unwrap_or_else(|| format!("Resend failed: {error}")),
+                None,
             ),
         };
+        let mut released = emails::ActiveModel {
+            status: Set("captured".to_string()),
+            error_message: Set(Some(error_message)),
+            ..Default::default()
+        };
+        if let Some(answers) = answers {
+            answers.apply(&mut released);
+        }
         warn!(email_id = %email_id, error = %error, "Resend failed; returning email to captured");
         let release = RetryConfig::new(OUTCOME_WRITE_ATTEMPTS)
             .with_base_delay(std::time::Duration::from_millis(200))
             .with_max_delay(std::time::Duration::from_secs(1))
             .retry(|| {
                 emails::Entity::update_many()
-                    .col_expr(emails::Column::Status, Expr::value("captured"))
-                    .col_expr(
-                        emails::Column::ErrorMessage,
-                        Expr::value(error_message.clone()),
-                    )
+                    .set(released.clone())
                     .filter(emails::Column::Id.eq(email_id))
                     .filter(emails::Column::Status.eq(claim.status))
                     .filter(emails::Column::SentAt.eq(claim.token))
@@ -802,13 +827,15 @@ impl EmailService {
     }
 
     /// Move a resend's claim to `sending` under a fresh token, immediately
-    /// before the provider is called. An attempt whose claim lapsed and was
+    /// before a provider is called, and record the `attempts` made at the email
+    /// with it, this one included. An attempt whose claim lapsed and was
     /// taken over fails here, so it never reaches the provider, and the fresh
     /// token dates the provider call rather than the work that preceded it.
     async fn begin_resend_delivery(
         &self,
         email_id: Uuid,
         claim: ResendClaim,
+        attempts: serde_json::Value,
     ) -> Result<ResendClaim, EmailError> {
         let sending = ResendClaim {
             status: "sending",
@@ -817,6 +844,7 @@ impl EmailService {
         let owned = emails::Entity::update_many()
             .col_expr(emails::Column::Status, Expr::value(sending.status))
             .col_expr(emails::Column::SentAt, Expr::value(sending.token))
+            .col_expr(emails::Column::DeliveryAttempts, Expr::value(attempts))
             .filter(emails::Column::Id.eq(email_id))
             .filter(emails::Column::Status.eq(claim.status))
             .filter(emails::Column::SentAt.eq(claim.token))
@@ -902,12 +930,19 @@ impl EmailService {
                 .capture_project_email(email_id, lease, active_model)
                 .await;
         }
+        let may_have_been_sent = match &active_model.delivery_attempts {
+            Set(attempts) | ActiveValue::Unchanged(attempts) => {
+                failover::may_have_been_sent(attempts.as_ref())
+            }
+            ActiveValue::NotSet => false,
+        };
         self.save_capture(email_id, active_model, resend_claim)
             .await?;
         Ok(SendEmailResponse {
             id: email_id,
             status: "captured".to_string(),
             provider_message_id: None,
+            may_have_been_sent,
         })
     }
 
@@ -948,20 +983,12 @@ impl EmailService {
                 status = %current.status,
                 "Capture discarded; a newer delivery attempt owns the email"
             );
-            return Ok(SendEmailResponse {
-                id: current.id,
-                status: current.status,
-                provider_message_id: current.provider_message_id,
-            });
+            return Ok(SendEmailResponse::of(current));
         }
 
-        active_model.update(&transaction).await?;
+        let captured = active_model.update(&transaction).await?;
         transaction.commit().await?;
-        Ok(SendEmailResponse {
-            id: email_id,
-            status: "captured".to_string(),
-            provider_message_id: None,
-        })
+        Ok(SendEmailResponse::of(captured))
     }
 
     /// Send an email, record it, and settle what is kept of its files.
@@ -1398,97 +1425,6 @@ impl EmailService {
             }
         };
 
-        // Check if domain is verified
-        if domain.status != "verified" {
-            info!(
-                "Domain '{}' is not verified (status: {}), capturing email without sending",
-                domain.domain, domain.status
-            );
-
-            let mut active_model: emails::ActiveModel = email_model.into();
-            active_model.status = Set("captured".to_string());
-            active_model.error_message = Set(Some(format!(
-                "Domain '{}' not verified (status: {})",
-                domain.domain, domain.status
-            )));
-            active_model.sent_at = Set(Some(Utc::now()));
-
-            return self
-                .capture(email_id, active_model, resend_claim, project_lease)
-                .await;
-        }
-
-        // Try to get provider - if not configured, capture email
-        let provider = match self.provider_service.get(domain.provider_id).await {
-            Ok(p) => Some(p),
-            Err(e) => {
-                info!(
-                    "No provider configured for domain '{}', capturing email without sending (Mailhog mode)",
-                    domain.domain
-                );
-                debug!("Provider lookup error: {}", e);
-                None
-            }
-        };
-
-        // If no provider, mark as captured and return success
-        let Some(provider) = provider else {
-            let mut active_model: emails::ActiveModel = email_model.into();
-            active_model.status = Set("captured".to_string());
-            active_model.sent_at = Set(Some(Utc::now()));
-
-            let response = self
-                .capture(email_id, active_model, resend_claim, project_lease)
-                .await?;
-
-            info!(
-                "Email captured (no provider), id: {}, from: {}, to: {:?}",
-                email_id, request.from, to
-            );
-
-            return Ok(response);
-        };
-
-        // An inactive provider must never be used for delivery.  Treat it
-        // exactly like "no provider configured" so callers get a predictable
-        // `captured` state rather than a mysterious send failure.
-        if !provider.is_active {
-            info!(
-                "Provider {} is inactive for domain '{}', capturing email without sending",
-                provider.id, domain.domain
-            );
-            let mut active_model: emails::ActiveModel = email_model.into();
-            active_model.status = Set("captured".to_string());
-            active_model.error_message =
-                Set(Some(format!("Email provider {} is inactive", provider.id)));
-            active_model.sent_at = Set(Some(Utc::now()));
-            return self
-                .capture(email_id, active_model, resend_claim, project_lease)
-                .await;
-        }
-
-        let provider_instance = match self
-            .provider_service
-            .create_provider_instance(&provider)
-            .await
-        {
-            Ok(instance) => instance,
-            Err(e) => {
-                // Provider exists but failed to create instance - capture email instead of failing
-                info!(
-                    "Failed to create provider instance, capturing email without sending: {}",
-                    e
-                );
-                let mut active_model: emails::ActiveModel = email_model.into();
-                active_model.status = Set("captured".to_string());
-                active_model.error_message = Set(Some(format!("Provider unavailable: {}", e)));
-                active_model.sent_at = Set(Some(Utc::now()));
-                return self
-                    .capture(email_id, active_model, resend_claim, project_lease)
-                    .await;
-            }
-        };
-
         // Use tracked HTML (with open/click tracking injected) if available
 
         let provider_request = ProviderSendRequest {
@@ -1507,45 +1443,71 @@ impl EmailService {
             attachments: request.attachments,
         };
 
-        if project_context.is_some() {
-            return self
-                .send_project_email_with_fence(
-                    email_id,
-                    provider_instance.as_ref(),
-                    Some(provider.id),
-                    &provider_request,
-                )
-                .await;
-        }
-
-        let resend_claim = match resend_attempt {
-            Some(attempt) => {
-                let sending = self.begin_resend_delivery(email_id, attempt.queued).await?;
-                // Set once per attempt; a failed release must know it.
-                let _ = attempt.sending.set(sending);
-                Some(sending)
-            }
-            None => None,
+        let mut hold = match (resend_attempt, &project_context) {
+            (_, Some(_)) => Hold::Project(None),
+            (Some(attempt), None) => Hold::Resend(attempt),
+            (None, None) => Hold::Nobody,
         };
-
-        let (outcome, attempt_count) =
-            send_with_retry(provider_instance.as_ref(), &provider_request).await;
-        self.finalize_unfenced_delivery(
-            email_model,
-            outcome,
-            Some(provider.id),
-            Some(attempt_count as i32),
-            resend_claim,
-        )
-        .await
+        let Answered { outcome, record } = match self
+            .deliver(&email_model, &domain, &provider_request, &mut hold, history)
+            .await?
+        {
+            Delivery::Answered(answered) => answered,
+            Delivery::TakenOver(state) => return Ok(state),
+            Delivery::NotAsked { reason, attempts } => {
+                info!(
+                    email_id = %email_id,
+                    domain = %domain.domain,
+                    reason = reason.as_deref().unwrap_or("no provider"),
+                    "No provider can send for the domain, capturing email without sending"
+                );
+                let mut active_model: emails::ActiveModel = email_model.into();
+                active_model.status = Set("captured".to_string());
+                active_model.sent_at = Set(Some(Utc::now()));
+                if let Some(reason) = reason {
+                    active_model.error_message = Set(Some(reason));
+                }
+                if let Some(attempts) = attempts {
+                    active_model.delivery_attempts = Set(Some(attempts));
+                }
+                return self
+                    .capture(email_id, active_model, resend_claim, project_lease)
+                    .await;
+            }
+        };
+        match hold {
+            Hold::Project(Some(token)) => {
+                self.finalize_project_email_delivery(email_id, token, outcome, record)
+                    .await
+            }
+            // It is claimed before any provider is asked.
+            Hold::Project(None) => Err(EmailError::DeliveryOutcomeNotRecorded {
+                email_id,
+                outcome: "unknown".to_string(),
+                reason: "the delivery had no claim on the email".to_string(),
+            }),
+            Hold::Resend(attempt) => {
+                attempt.answered(record.clone());
+                self.finalize_unfenced_delivery(
+                    email_model,
+                    outcome,
+                    record,
+                    Some(attempt.current()),
+                )
+                .await
+            }
+            Hold::Nobody => {
+                self.finalize_unfenced_delivery(email_model, outcome, record, None)
+                    .await
+            }
+        }
     }
 
     async fn finalize_unfenced_delivery(
         &self,
         email_model: emails::Model,
         outcome: ProviderDeliveryOutcome,
-        provider_id: Option<i32>,
-        attempt_count: Option<i32>,
+        record: DeliveryRecord,
         resend_claim: Option<ResendClaim>,
     ) -> Result<SendEmailResponse, EmailError> {
         let email_id = email_model.id;
@@ -1558,8 +1520,7 @@ impl EmailService {
                 active_model.error_message = Set(None);
                 active_model.provider_message_id = Set(Some(response.message_id.clone()));
                 active_model.sent_at = Set(Some(Utc::now()));
-                active_model.provider_id = Set(provider_id);
-                active_model.attempt_count = Set(attempt_count);
+                record.apply(&mut active_model);
 
                 let saved = self
                     .record_delivery_outcome(active_model, resend_claim)
@@ -1589,6 +1550,7 @@ impl EmailService {
                     id: email_id,
                     status: "sent".to_string(),
                     provider_message_id: Some(response.message_id),
+                    may_have_been_sent: true,
                 })
             }
             ProviderDeliveryOutcome::Rejected(e) => {
@@ -1598,12 +1560,12 @@ impl EmailService {
                     e
                 );
 
+                let may_have_been_sent = failover::may_have_been_sent(record.attempts.as_ref());
                 let mut active_model: emails::ActiveModel = email_model.into();
                 active_model.status = Set("captured".to_string());
                 active_model.error_message = Set(Some(format!("Send failed: {}", e)));
                 active_model.sent_at = Set(Some(Utc::now()));
-                active_model.provider_id = Set(provider_id);
-                active_model.attempt_count = Set(attempt_count);
+                record.apply(&mut active_model);
 
                 let saved = self
                     .record_delivery_outcome(active_model, resend_claim)
@@ -1618,6 +1580,7 @@ impl EmailService {
                     id: email_id,
                     status: "captured".to_string(),
                     provider_message_id: None,
+                    may_have_been_sent,
                 })
             }
             ProviderDeliveryOutcome::Unknown(reason) => {
@@ -1631,8 +1594,7 @@ impl EmailService {
                 active_model.status = Set("delivery_unknown".to_string());
                 active_model.error_message = Set(Some(reason));
                 active_model.sent_at = Set(Some(Utc::now()));
-                active_model.provider_id = Set(provider_id);
-                active_model.attempt_count = Set(attempt_count);
+                record.apply(&mut active_model);
                 let saved = self
                     .record_delivery_outcome(active_model, resend_claim)
                     .await
@@ -1646,6 +1608,7 @@ impl EmailService {
                     id: email_id,
                     status: "delivery_unknown".to_string(),
                     provider_message_id: None,
+                    may_have_been_sent: true,
                 })
             }
         };
@@ -1660,11 +1623,7 @@ impl EmailService {
             "Resend result discarded; the email is no longer owned by this attempt"
         );
         let current = self.get(email_id).await?;
-        Ok(SendEmailResponse {
-            id: current.id,
-            status: current.status,
-            provider_message_id: current.provider_message_id,
-        })
+        Ok(SendEmailResponse::of(current))
     }
 
     /// Save the result of a provider call that has already happened. This
@@ -1683,44 +1642,28 @@ impl EmailService {
             .await
     }
 
-    /// Deliver one project-scoped email with a durable, fenced attempt.
+    /// Atomically move a retryable email into `sending`, record the `attempts`
+    /// made at it, the one about to start included, and return a freshly
+    /// renewed lease as its fencing token. No external I/O occurs in this
+    /// short transaction.
     ///
     /// Claiming and finalization use short row-lock transactions. The provider
     /// call happens after the claim transaction commits, so slow or malicious
     /// providers cannot consume a database-pool connection for their whole
     /// timeout. The lease timestamp is also the fencing token: a stale attempt
     /// cannot overwrite a newer retry's state.
-    async fn send_project_email_with_fence(
-        &self,
-        email_id: Uuid,
-        provider: &dyn EmailProvider,
-        provider_id: Option<i32>,
-        request: &ProviderSendRequest,
-    ) -> Result<SendEmailResponse, EmailError> {
-        let attempt_token = match self.claim_project_email_delivery(email_id).await? {
-            DeliveryClaim::Acquired(token) => token,
-            DeliveryClaim::Return(response) => return Ok(response),
-        };
-
-        let (provider_outcome, attempt_count) = send_with_retry(provider, request).await;
-
-        self.finalize_project_email_delivery(
-            email_id,
-            attempt_token,
-            provider_outcome,
-            provider_id,
-            Some(attempt_count as i32),
-        )
-        .await
-    }
-
-    /// Atomically move a retryable email into `sending` and return a freshly
-    /// renewed lease as its fencing token. No external I/O occurs in this
-    /// short transaction.
+    ///
+    /// `fence` is the token of an attempt that goes on to another provider. It
+    /// goes on only while it still owns the email. Without one, the email must
+    /// be as `email` has it: somebody who tried it since may have left it with
+    /// a provider, which decides who may send it now.
     async fn claim_project_email_delivery(
         &self,
-        email_id: Uuid,
+        email: &emails::Model,
+        fence: Option<chrono::DateTime<Utc>>,
+        attempts: serde_json::Value,
     ) -> Result<DeliveryClaim, EmailError> {
+        let email_id = email.id;
         let transaction = self.db.begin().await?;
         let claim = email_idempotency_keys::Entity::find()
             .filter(email_idempotency_keys::Column::EmailId.eq(email_id))
@@ -1737,13 +1680,16 @@ impl EmailService {
             .await?
             .ok_or_else(|| EmailError::EmailNotFound(email_id.to_string()))?;
 
-        if !email_delivery_is_retryable(&current) {
+        let may_send = match fence {
+            Some(token) => claim.lease_expires_at == token && current.status == "sending",
+            None => {
+                email_delivery_is_retryable(&current)
+                    && current.delivery_attempts == email.delivery_attempts
+            }
+        };
+        if !may_send {
             transaction.commit().await?;
-            return Ok(DeliveryClaim::Return(SendEmailResponse {
-                id: current.id,
-                status: current.status,
-                provider_message_id: current.provider_message_id,
-            }));
+            return Ok(DeliveryClaim::Return(SendEmailResponse::of(current)));
         }
 
         // Refresh the token at the last possible moment before provider I/O.
@@ -1761,6 +1707,7 @@ impl EmailService {
 
         let mut active: emails::ActiveModel = current.into();
         active.status = Set("sending".to_string());
+        active.delivery_attempts = Set(Some(attempts));
         active.update(&transaction).await?;
         transaction.commit().await?;
 
@@ -1775,43 +1722,36 @@ impl EmailService {
         email_id: Uuid,
         attempt_token: chrono::DateTime<Utc>,
         provider_outcome: ProviderDeliveryOutcome,
-        provider_id: Option<i32>,
-        attempt_count: Option<i32>,
+        record: DeliveryRecord,
     ) -> Result<SendEmailResponse, EmailError> {
         let (outcome, rejection) = match &provider_outcome {
             ProviderDeliveryOutcome::Accepted(_) => ("sent", None),
             ProviderDeliveryOutcome::Unknown(_) => ("delivery_unknown", None),
             ProviderDeliveryOutcome::Rejected(error) => ("captured", Some(error.to_string())),
         };
-        self.record_project_email_delivery(
-            email_id,
-            attempt_token,
-            provider_outcome,
-            provider_id,
-            attempt_count,
-        )
-        .await
-        .map_err(|error| {
-            error!(
-                email_id = %email_id,
-                outcome,
-                %error,
-                "The provider's answer to a project email could not be recorded"
-            );
-            let reason = error.to_string();
-            match rejection {
-                Some(rejection) => EmailError::DeliveryRejectionNotRecorded {
-                    email_id,
-                    rejection,
-                    reason,
-                },
-                None => EmailError::DeliveryOutcomeNotRecorded {
-                    email_id,
-                    outcome: outcome.to_string(),
-                    reason,
-                },
-            }
-        })
+        self.record_project_email_delivery(email_id, attempt_token, provider_outcome, record)
+            .await
+            .map_err(|error| {
+                error!(
+                    email_id = %email_id,
+                    outcome,
+                    %error,
+                    "The provider's answer to a project email could not be recorded"
+                );
+                let reason = error.to_string();
+                match rejection {
+                    Some(rejection) => EmailError::DeliveryRejectionNotRecorded {
+                        email_id,
+                        rejection,
+                        reason,
+                    },
+                    None => EmailError::DeliveryOutcomeNotRecorded {
+                        email_id,
+                        outcome: outcome.to_string(),
+                        reason,
+                    },
+                }
+            })
     }
 
     /// Persist a provider result only when the attempt still owns the lease it
@@ -1822,8 +1762,7 @@ impl EmailService {
         email_id: Uuid,
         attempt_token: chrono::DateTime<Utc>,
         provider_outcome: ProviderDeliveryOutcome,
-        provider_id: Option<i32>,
-        attempt_count: Option<i32>,
+        record: DeliveryRecord,
     ) -> Result<SendEmailResponse, EmailError> {
         let transaction = self.db.begin().await?;
         let claim = email_idempotency_keys::Entity::find()
@@ -1842,31 +1781,20 @@ impl EmailService {
 
         if claim.lease_expires_at != attempt_token || current.status != "sending" {
             transaction.commit().await?;
-            return Ok(SendEmailResponse {
-                id: current.id,
-                status: current.status,
-                provider_message_id: current.provider_message_id,
-            });
+            return Ok(SendEmailResponse::of(current));
         }
 
-        let response = match provider_outcome {
+        let recorded = match provider_outcome {
             ProviderDeliveryOutcome::Accepted(provider_response) => {
                 let mut active: emails::ActiveModel = current.into();
                 active.status = Set("sent".to_string());
                 // A retried or resent email may carry the error of its
                 // earlier capture.
                 active.error_message = Set(None);
-                active.provider_message_id = Set(Some(provider_response.message_id.clone()));
+                active.provider_message_id = Set(Some(provider_response.message_id));
                 active.sent_at = Set(Some(Utc::now()));
-                active.provider_id = Set(provider_id);
-                active.attempt_count = Set(attempt_count);
-                active.update(&transaction).await?;
-
-                SendEmailResponse {
-                    id: email_id,
-                    status: "sent".to_string(),
-                    provider_message_id: Some(provider_response.message_id),
-                }
+                record.apply(&mut active);
+                active.update(&transaction).await?
             }
             ProviderDeliveryOutcome::Rejected(error) => {
                 info!(
@@ -1878,15 +1806,8 @@ impl EmailService {
                 active.status = Set("captured".to_string());
                 active.error_message = Set(Some(format!("Send failed: {error}")));
                 active.sent_at = Set(Some(Utc::now()));
-                active.provider_id = Set(provider_id);
-                active.attempt_count = Set(attempt_count);
-                active.update(&transaction).await?;
-
-                SendEmailResponse {
-                    id: email_id,
-                    status: "captured".to_string(),
-                    provider_message_id: None,
-                }
+                record.apply(&mut active);
+                active.update(&transaction).await?
             }
             ProviderDeliveryOutcome::Unknown(reason) => {
                 warn!(
@@ -1900,20 +1821,13 @@ impl EmailService {
                 active.status = Set("delivery_unknown".to_string());
                 active.error_message = Set(Some(message));
                 active.sent_at = Set(Some(Utc::now()));
-                active.provider_id = Set(provider_id);
-                active.attempt_count = Set(attempt_count);
-                active.update(&transaction).await?;
-
-                SendEmailResponse {
-                    id: email_id,
-                    status: "delivery_unknown".to_string(),
-                    provider_message_id: None,
-                }
+                record.apply(&mut active);
+                active.update(&transaction).await?
             }
         };
 
         transaction.commit().await?;
-        Ok(response)
+        Ok(SendEmailResponse::of(recorded))
     }
 
     async fn idempotency_decision(
@@ -1948,11 +1862,7 @@ impl EmailService {
         let now = Utc::now();
         let stale_sending_attempt = email.status == "sending" && claim.lease_expires_at <= now;
         if !email_delivery_is_retryable(&email) && !stale_sending_attempt {
-            return Ok(IdempotencyDecision::Return(SendEmailResponse {
-                id: email.id,
-                status: email.status,
-                provider_message_id: email.provider_message_id,
-            }));
+            return Ok(IdempotencyDecision::Return(SendEmailResponse::of(email)));
         }
 
         let new_lease = fence_token(now + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS));
@@ -1990,11 +1900,7 @@ impl EmailService {
             })
         } else {
             transaction.commit().await?;
-            Ok(IdempotencyDecision::Return(SendEmailResponse {
-                id: email.id,
-                status: email.status,
-                provider_message_id: email.provider_message_id,
-            }))
+            Ok(IdempotencyDecision::Return(SendEmailResponse::of(email)))
         }
     }
 
@@ -2283,18 +2189,53 @@ struct ResendClaim {
 }
 
 /// The claims one resend attempt holds: the `queued` one it starts with and,
-/// once it is about to call the provider, the `sending` one that replaces it.
+/// each time it is about to call a provider, the `sending` one that replaces
+/// the one before. And what came of it.
 struct ResendAttempt {
     queued: ResendClaim,
-    sending: std::sync::OnceLock<ResendClaim>,
+    sending: std::sync::Mutex<Option<ResendClaim>>,
+    /// What the providers answered, once they did.
+    answers: std::sync::Mutex<Option<DeliveryRecord>>,
 }
 
 impl ResendAttempt {
     fn new(queued: ResendClaim) -> Self {
         Self {
             queued,
-            sending: std::sync::OnceLock::new(),
+            sending: std::sync::Mutex::new(None),
+            answers: std::sync::Mutex::new(None),
         }
+    }
+
+    fn answered(&self, record: DeliveryRecord) {
+        *self
+            .answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+    }
+
+    fn answers(&self) -> Option<DeliveryRecord> {
+        self.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The claim it holds now.
+    fn current(&self) -> ResendClaim {
+        let sending = self
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sending.unwrap_or(self.queued)
+    }
+
+    /// `sending` replaced the claim it held.
+    fn replace(&self, sending: ResendClaim) {
+        *self
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sending);
     }
 }
 
@@ -2607,6 +2548,24 @@ mod tests {
         assert_eq!(provider.send_call_count(), 2);
     }
 
+    /// The first call may have sent it, so a second could send it twice.
+    #[tokio::test]
+    async fn an_unclear_answer_is_not_tried_again() {
+        let provider = MockEmailProvider::new().with_scripted_responses([
+            MockSendResult::FailUnclear { retryable: true },
+            MockSendResult::Succeed,
+        ]);
+        let (outcome, made) = send_with_retry(&provider, &test_provider_send_request()).await;
+        assert_eq!((made, provider.send_call_count()), (1, 1));
+        assert!(matches!(
+            outcome,
+            ProviderDeliveryOutcome::Rejected(EmailError::SendFailed {
+                may_have_accepted: true,
+                ..
+            })
+        ));
+    }
+
     fn test_send_request(subject: &str) -> SendEmailRequest {
         SendEmailRequest {
             from: "sender@test-pending.example.com".to_string(),
@@ -2634,9 +2593,43 @@ mod tests {
         Arc::new(EncryptionService::new(key).unwrap())
     }
 
+    fn record(provider_id: Option<i32>, attempt_count: i32) -> DeliveryRecord {
+        DeliveryRecord {
+            provider_id,
+            attempt_count: Some(attempt_count),
+            attempts: None,
+        }
+    }
+
+    /// What sending a project email to one provider does.
+    async fn send_project_email_with_fence(
+        service: &EmailService,
+        email_id: Uuid,
+        provider: &dyn EmailProvider,
+        request: &ProviderSendRequest,
+    ) -> Result<SendEmailResponse, EmailError> {
+        let email = service.get(email_id).await?;
+        let claim = service
+            .claim_project_email_delivery(&email, None, serde_json::json!([]))
+            .await?;
+        let token = match claim {
+            DeliveryClaim::Acquired(token) => token,
+            DeliveryClaim::Return(state) => return Ok(state),
+        };
+        let (outcome, attempts) = send_with_retry(provider, request).await;
+        service
+            .finalize_project_email_delivery(
+                email_id,
+                token,
+                outcome,
+                record(None, attempts as i32),
+            )
+            .await
+    }
+
     // Helper to setup test environment with real database
-    async fn setup_test_env() -> Option<(TestDatabase, EmailService, ProviderService, DomainService)>
-    {
+    pub(super) async fn setup_test_env(
+    ) -> Option<(TestDatabase, EmailService, ProviderService, DomainService)> {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error) => {
@@ -2786,6 +2779,7 @@ mod tests {
             id: Uuid::new_v4(),
             status: "sent".to_string(),
             provider_message_id: Some("msg-123".to_string()),
+            may_have_been_sent: true,
         };
 
         assert_eq!(response.status, "sent");
@@ -3234,8 +3228,7 @@ mod tests {
                 ProviderDeliveryOutcome::Unknown(
                     "provider disconnected after request upload".to_string(),
                 ),
-                None,
-                None,
+                DeliveryRecord::default(),
                 None,
             )
             .await
@@ -3554,7 +3547,7 @@ mod tests {
     }
 
     /// A project row for a test that sends through the project path.
-    async fn insert_test_project(db: &TestDatabase, label: &str) -> i32 {
+    pub(super) async fn insert_test_project(db: &TestDatabase, label: &str) -> i32 {
         let slug = format!("{label}-{}", Uuid::new_v4());
         db.db
             .query_one(Statement::from_string(
@@ -3644,7 +3637,11 @@ mod tests {
 
         // The retry delivers the email.
         let attempt_token = match email_service
-            .claim_project_email_delivery(email_id)
+            .claim_project_email_delivery(
+                &email_service.get(email_id).await.unwrap(),
+                None,
+                serde_json::json!([]),
+            )
             .await
             .unwrap()
         {
@@ -3658,8 +3655,7 @@ mod tests {
                 ProviderDeliveryOutcome::Accepted(crate::providers::SendEmailResponse {
                     message_id: "newer-delivery".to_string(),
                 }),
-                None,
-                Some(1),
+                record(None, 1),
             )
             .await
             .unwrap();
@@ -3959,15 +3955,12 @@ mod tests {
             attachments: Vec::new(),
         };
 
-        let first =
-            email_service.send_project_email_with_fence(email_id, &provider, None, &request);
+        let first = send_project_email_with_fence(&email_service, email_id, &provider, &request);
         let second = async {
             while provider.send_call_count() == 0 {
                 tokio::task::yield_now().await;
             }
-            email_service
-                .send_project_email_with_fence(email_id, &provider, None, &request)
-                .await
+            send_project_email_with_fence(&email_service, email_id, &provider, &request).await
         };
         let (first, second) = tokio::join!(first, second);
 
@@ -4036,7 +4029,11 @@ mod tests {
         .unwrap();
 
         let attempt_token = match email_service
-            .claim_project_email_delivery(email_id)
+            .claim_project_email_delivery(
+                &email_service.get(email_id).await.unwrap(),
+                None,
+                serde_json::json!([]),
+            )
             .await
             .unwrap()
         {
@@ -4048,8 +4045,7 @@ mod tests {
                 email_id,
                 attempt_token,
                 ProviderDeliveryOutcome::Unknown("test timeout".to_string()),
-                None,
-                None,
+                DeliveryRecord::default(),
             )
             .await
             .unwrap();
@@ -4335,6 +4331,7 @@ mod tests {
         let rejected = ProviderDeliveryOutcome::Rejected(EmailError::SendFailed {
             provider: "mock".to_string(),
             retryable: false,
+            may_have_accepted: false,
             message: "mailbox unavailable".to_string(),
         });
 
@@ -4366,7 +4363,11 @@ mod tests {
                 .await;
             assert_eq!(kept_files(&db, email_id).await, 1);
             let DeliveryClaim::Acquired(token) = email_service
-                .claim_project_email_delivery(email_id)
+                .claim_project_email_delivery(
+                    &email_service.get(email_id).await.unwrap(),
+                    None,
+                    serde_json::json!([]),
+                )
                 .await
                 .expect("claim the delivery")
             else {
@@ -4374,7 +4375,7 @@ mod tests {
             };
 
             let result = email_service
-                .finalize_project_email_delivery(email_id, token, answer, None, Some(1))
+                .finalize_project_email_delivery(email_id, token, answer, record(None, 1))
                 .await;
 
             let outcome = outcome_for_files(&result);
@@ -4785,8 +4786,7 @@ mod tests {
             .finalize_unfenced_delivery(
                 email_model,
                 outcome,
-                Some(provider.id),
-                Some(attempt_count as i32),
+                record(Some(provider.id), attempt_count as i32),
                 None,
             )
             .await
@@ -4858,8 +4858,7 @@ mod tests {
             .finalize_unfenced_delivery(
                 email_model,
                 outcome,
-                Some(provider.id),
-                Some(attempt_count as i32),
+                record(Some(provider.id), attempt_count as i32),
                 None,
             )
             .await
@@ -4935,8 +4934,7 @@ mod tests {
             .finalize_unfenced_delivery(
                 email_model,
                 outcome,
-                Some(provider.id),
-                Some(attempt_count as i32),
+                record(Some(provider.id), attempt_count as i32),
                 None,
             )
             .await
@@ -5194,7 +5192,9 @@ mod tests {
             .unwrap();
 
         // The stalled attempt can no longer reach the provider...
-        let refused = email_service.begin_resend_delivery(email_id, stalled).await;
+        let refused = email_service
+            .begin_resend_delivery(email_id, stalled, serde_json::json!([]))
+            .await;
         assert!(
             matches!(refused, Err(EmailError::NotResendable { .. })),
             "a resend that lost its claim must not start delivery, got {refused:?}"
@@ -5221,7 +5221,7 @@ mod tests {
 
         // The owner moves on to the provider under a fresh token.
         let sending = email_service
-            .begin_resend_delivery(email_id, owner)
+            .begin_resend_delivery(email_id, owner, serde_json::json!([]))
             .await
             .unwrap();
         let model = email_service.get(email_id).await.unwrap();
@@ -5234,7 +5234,7 @@ mod tests {
             token: stalled.token,
         };
         let response = email_service
-            .finalize_unfenced_delivery(model.clone(), accepted(), None, Some(1), Some(outdated))
+            .finalize_unfenced_delivery(model.clone(), accepted(), record(None, 1), Some(outdated))
             .await
             .unwrap();
         assert_eq!(response.status, "sending");
@@ -5244,7 +5244,7 @@ mod tests {
 
         // The owner's own result is recorded.
         let response = email_service
-            .finalize_unfenced_delivery(model, accepted(), None, Some(1), Some(sending))
+            .finalize_unfenced_delivery(model, accepted(), record(None, 1), Some(sending))
             .await
             .unwrap();
         assert_eq!(response.status, "sent");
@@ -5272,10 +5272,10 @@ mod tests {
         let (email_id, claim) = insert_claimed_email(&db.db).await;
         let attempt = ResendAttempt::new(claim);
         let sending = email_service
-            .begin_resend_delivery(email_id, claim)
+            .begin_resend_delivery(email_id, claim, serde_json::json!([]))
             .await
             .unwrap();
-        attempt.sending.set(sending).unwrap();
+        attempt.replace(sending);
         email_service
             .release_failed_resend(
                 email_id,
@@ -5304,10 +5304,10 @@ mod tests {
         let (email_id, claim) = insert_claimed_email(&db.db).await;
         let attempt = ResendAttempt::new(claim);
         let sending = email_service
-            .begin_resend_delivery(email_id, claim)
+            .begin_resend_delivery(email_id, claim, serde_json::json!([]))
             .await
             .unwrap();
-        attempt.sending.set(sending).unwrap();
+        attempt.replace(sending);
         for failure in [
             EmailError::Validation("simulated delivery failure".to_string()),
             EmailError::DeliveryOutcomeNotRecorded {
@@ -5337,10 +5337,10 @@ mod tests {
                 ProviderDeliveryOutcome::Rejected(EmailError::SendFailed {
                     provider: "mock".to_string(),
                     retryable: false,
+                    may_have_accepted: false,
                     message: "mailbox unavailable".to_string(),
                 }),
-                None,
-                Some(1),
+                record(None, 1),
                 None,
             )
             .await
@@ -5365,7 +5365,7 @@ mod tests {
         // The provider was being called when the process died, long ago.
         let (email_id, claim) = insert_claimed_email(&db.db).await;
         email_service
-            .begin_resend_delivery(email_id, claim)
+            .begin_resend_delivery(email_id, claim, serde_json::json!([]))
             .await
             .unwrap();
         emails::Entity::update_many()
@@ -5418,7 +5418,7 @@ mod tests {
                 .await
                 .unwrap();
             let error = email_service
-                .finalize_unfenced_delivery(model, outcome, None, Some(1), None)
+                .finalize_unfenced_delivery(model, outcome, record(None, 1), None)
                 .await
                 .unwrap_err();
             assert!(
@@ -5625,7 +5625,7 @@ mod tests {
         let mock = MockEmailProvider::new().with_scripted_responses([MockSendResult::Succeed]);
         let (outcome, attempts) = send_with_retry(&mock, &test_provider_send_request()).await;
         email_service
-            .finalize_unfenced_delivery(email_model, outcome, None, Some(attempts as i32), None)
+            .finalize_unfenced_delivery(email_model, outcome, record(None, attempts as i32), None)
             .await
             .unwrap();
 

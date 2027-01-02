@@ -19,13 +19,16 @@ mod validation;
 
 pub use dns_setup::{set_up_dns_records, DnsSetup, RecordSetup, SetupOutcome};
 pub use domain_service::{
-    CreateDomainRequest, DomainAuthority, DomainService, DomainWithDnsRecords, ImportDomainRequest,
+    AddFallbackRequest, CreateDomainRequest, DomainAuthority, DomainService, DomainWithDnsRecords,
+    FallbackDnsRecord, FallbackProvider, ImportDomainRequest, MAX_FALLBACK_PROVIDERS,
 };
+pub(crate) use email_service::recorded_attempts;
 pub(crate) use email_service::validate_email_recipients;
 pub(crate) use email_service::SMALL_SEND_BYTES;
 pub use email_service::{
-    EmailService, EmailStats, ListEmailsOptions, SendEmailRequest, SendEmailResponse,
-    TrackingRewriter, SUPPRESSED_RECIPIENTS_ERROR, WITHHELD_BODY, WITHHELD_RECIPIENT, WITHHELD_TAG,
+    DeliveryAttempt, DeliveryAttemptOutcome, EmailService, EmailStats, ListEmailsOptions,
+    SendEmailRequest, SendEmailResponse, TrackingRewriter, SUPPRESSED_RECIPIENTS_ERROR,
+    WITHHELD_BODY, WITHHELD_RECIPIENT, WITHHELD_TAG,
 };
 pub use provider_service::{
     CreateProviderRequest, ListProviderDomainsResult, ProviderCredentials, ProviderService,

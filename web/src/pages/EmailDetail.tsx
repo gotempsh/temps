@@ -13,6 +13,7 @@ import { resendEmail } from '@/api/client'
 import { problemMessage } from '@/components/email/sharedUtils'
 import { client } from '@/api/client/client.gen'
 import { EmailResponse } from '@/api/client/types.gen'
+import { EmailDeliveryAttempts } from '@/components/email/EmailDeliveryAttempts'
 import { EmailEventTimeline } from '@/components/email/EmailEventTimeline'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -346,6 +347,8 @@ function EmailDetailContent({ email }: { email: EmailResponse }) {
           ) : null}
         </Callout>
       ) : null}
+
+      <EmailDeliveryAttempts attempts={email.delivery_attempts} />
 
       {hasTrackingDetail ? (
         <Card>

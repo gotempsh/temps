@@ -9,6 +9,7 @@ mod access_tests;
 mod audit;
 mod domains;
 mod emails;
+mod fallbacks;
 mod project_domains;
 mod providers;
 pub mod tracking;
@@ -28,6 +29,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(providers::routes())
         .merge(domains::routes())
+        .merge(fallbacks::routes())
         .merge(project_domains::routes())
         .merge(emails::routes())
         .merge(validation::routes())
@@ -65,6 +67,11 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
         domains::list_email_domain_projects,
         domains::authorize_email_domain_project,
         domains::revoke_email_domain_project,
+        fallbacks::list_fallback_providers,
+        fallbacks::add_fallback_provider,
+        fallbacks::order_fallback_providers,
+        fallbacks::verify_fallback_provider,
+        fallbacks::remove_fallback_provider,
         project_domains::create_project_email_domain,
         project_domains::verify_project_email_domain,
         // Emails
@@ -111,11 +118,17 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
             types::SetupDnsResponse,
             types::DnsRecordSetupResult,
             types::AuthorizedEmailDomainProjectResponse,
+            fallbacks::AddFallbackProviderRequest,
+            fallbacks::OrderFallbackProvidersRequest,
+            fallbacks::FallbackProviderResponse,
+            fallbacks::FallbackDnsRecordResponse,
             // Email types
             types::SendEmailRequestBody,
             types::EmailAttachmentBody,
             types::SendEmailResponseBody,
             types::EmailResponse,
+            crate::services::DeliveryAttempt,
+            crate::services::DeliveryAttemptOutcome,
             types::EmailAttachmentResponse,
             types::EmailStatsResponse,
             types::PaginatedEmailsResponse,

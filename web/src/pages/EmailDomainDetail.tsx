@@ -27,6 +27,8 @@ import {
   DnsRecordsTable,
   DnsVerificationSummary,
 } from '@/components/email/EmailDomainsManagement'
+import { EmailFallbackProviders } from '@/components/email/EmailFallbackProviders'
+import { useFallbackProviders } from '@/components/email/useFallbackProviders'
 import { isAdvisoryDnsRecord } from '@/lib/email-dns-records'
 import { isSmtpProvider, smtpVerifyToast } from '@/lib/email-smtp-domains'
 import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
@@ -99,7 +101,7 @@ import {
 } from 'lucide-react'
 import { EmailsSentList } from '@/components/email/EmailsSentList'
 import { PublicIngressNotice } from '@/components/settings/PublicIngressNotice'
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { problemMessage } from '@/components/email/sharedUtils'
@@ -175,7 +177,8 @@ const DOMAIN_STATUS_VERDICT: Record<string, { tone: StatusTone; label: string }>
 
 function domainVerdict(
   status: string | undefined,
-  isSmtp: boolean
+  isSmtp: boolean,
+  fallbackSends: boolean
 ): { tone: StatusTone; label: string } {
   if (status === undefined) {
     return { tone: 'idle', label: 'Status unknown' }
@@ -185,7 +188,10 @@ function domainVerdict(
   if (isSmtp) {
     return status === 'verified'
       ? { tone: 'ok', label: 'Sending enabled' }
-      : { tone: 'warn', label: 'Sending paused' }
+      : {
+          tone: 'warn',
+          label: fallbackSends ? 'Sending by fallback' : 'Sending paused',
+        }
   }
   return DOMAIN_STATUS_VERDICT[status] ?? { tone: 'idle', label: status }
 }
@@ -409,6 +415,7 @@ export function EmailDomainDetail() {
   const dnsRecords = domainDetails?.dns_records ?? []
   const provider = providers?.find((p) => p.id === domain?.provider_id)
   const isSmtp = isSmtpProvider(provider)
+  const { data: fallbacks } = useFallbackProviders(id)
 
   useEffect(() => {
     setBreadcrumbs([
@@ -619,7 +626,13 @@ export function EmailDomainDetail() {
   const requiredDnsRecords = dnsRecords.filter(r => !isAdvisoryDnsRecord(r))
   const verifiedCount = requiredDnsRecords.filter(r => r.status === 'verified').length
   const totalCount = requiredDnsRecords.length
-  const verdict = domainVerdict(status, isSmtp)
+  // Who sends when the domain's own provider does not.
+  const fallback = fallbacks?.find(
+    (found) => found.status === 'verified' && found.provider_is_active
+  )
+  const canSend = isVerified || fallback !== undefined
+  const verdict = domainVerdict(status, isSmtp, fallback !== undefined)
+  const sentEmails = <EmailsSentList key="sent-emails" domainId={domain.id} />
 
   return (
     <>
@@ -658,8 +671,10 @@ export function EmailDomainDetail() {
             {isSmtpStatusUnknown && (
               <Callout tone="error" title="Couldn't load whether sending is enabled">
                 <p>
-                  Emails from {domain.domain} may be captured instead of delivered. Reload the
-                  domain&apos;s status to see whether sending is enabled.
+                  {fallback
+                    ? `When ${provider?.name ?? 'the domain’s provider'} does not send, ${fallback.provider_name} does.`
+                    : `Emails from ${domain.domain} may be captured instead of delivered.`}{' '}
+                  Reload the domain&apos;s status to see whether sending is enabled.
                 </p>
                 <Button
                   size="sm"
@@ -676,10 +691,21 @@ export function EmailDomainDetail() {
             {storedDomain && <SmtpDomainReviewNotice domains={[storedDomain]} />}
 
             {isSmtp && !isSmtpStatusUnknown && !isVerified && (
-              <Callout tone="warning" title="Sending is paused">
+              <Callout
+                tone="warning"
+                title={
+                  fallback
+                    ? `${provider?.name ?? 'The domain’s provider'} is not sending`
+                    : 'Sending is paused'
+                }
+              >
                 <p>
-                  Emails from {domain.domain} are captured, not delivered. Temps doesn&apos;t check DNS
-                  for SMTP domains{' '}
+                  {fallback
+                    ? `${fallback.provider_name} sends the emails from ${domain.domain} instead.`
+                    : fallbacks
+                      ? `Emails from ${domain.domain} are captured, not delivered.`
+                      : `Emails from ${domain.domain} are captured unless a fallback provider sends them.`}{' '}
+                  Temps doesn&apos;t check DNS for SMTP domains{' '}
                   {isAdmin
                     ? '— make sure the domain is verified at your SMTP provider, then enable sending.'
                     : 'and cannot tell who owns them, so an instance administrator enables sending.'}
@@ -782,9 +808,11 @@ export function EmailDomainDetail() {
             )}
 
             {/* What a working domain is for comes first; until it works, the
-                records that make it work do. */}
-            {isVerified && <EmailsSentList domainId={domain.id} />}
-
+                records that make it work do. Keyed, so that the list keeps its
+                filters and page when it moves. */}
+            {[
+              canSend && sentEmails,
+              <Fragment key="dns">
             {isSmtp ? (
               <Card>
                 <CardHeader>
@@ -966,7 +994,16 @@ export function EmailDomainDetail() {
               </>
             )}
 
-            {!isVerified && <EmailsSentList domainId={domain.id} />}
+              </Fragment>,
+              <EmailFallbackProviders
+                key="fallback-providers"
+                domainId={domain.id}
+                domain={domain.domain}
+                primary={provider}
+                providers={providers ?? []}
+              />,
+              !canSend && sentEmails,
+            ]}
           </>
         }
         aside={

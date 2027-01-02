@@ -8,7 +8,7 @@
 //! record was written.
 
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -34,13 +34,13 @@ use crate::services::{CreateProviderRequest, ProviderCredentials};
 
 // ── Callers ─────────────────────────────────────────────────────────────
 
-fn session(role: Role) -> AuthContext {
+pub(super) fn session(role: Role) -> AuthContext {
     AuthContext::new_session(test_user(), role)
 }
 
 /// A key with its own permission list. Such a key carries no role, so one an
 /// administrator owns looks the same as anyone else's.
-fn custom_key(permissions: Vec<Permission>) -> AuthContext {
+pub(super) fn custom_key(permissions: Vec<Permission>) -> AuthContext {
     AuthContext::new_api_key(
         test_user(),
         None,
@@ -70,7 +70,7 @@ fn administrators() -> [(&'static str, AuthContext); 2] {
 
 /// Everyone who does not administer the instance, whatever they may do with
 /// email.
-fn not_administrators() -> [(&'static str, AuthContext); 4] {
+pub(super) fn not_administrators() -> [(&'static str, AuthContext); 4] {
     [
         ("user session", session(Role::User)),
         (
@@ -96,10 +96,10 @@ fn not_administrators() -> [(&'static str, AuthContext); 4] {
 
 /// Keeps every audit record written, as `(operation, body)`.
 #[derive(Default)]
-struct RecordingAudit(Mutex<Vec<(String, Value)>>);
+pub(super) struct RecordingAudit(Mutex<Vec<(String, Value)>>);
 
 impl RecordingAudit {
-    fn operations(&self) -> Vec<String> {
+    pub(super) fn operations(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
@@ -108,7 +108,7 @@ impl RecordingAudit {
             .collect()
     }
 
-    fn last(&self, operation: &str) -> Value {
+    pub(super) fn last(&self, operation: &str) -> Value {
         self.0
             .lock()
             .unwrap()
@@ -137,24 +137,28 @@ impl AuditLogger for RecordingAudit {
 
 /// Stands in for a provider and counts the connections it gets: AWS's SESv2
 /// and SNS answers over HTTP, and for a relay just the count.
-struct StandIn {
+pub(super) struct StandIn {
     port: u16,
     connections: Arc<AtomicUsize>,
+    silent: Arc<AtomicBool>,
 }
 
 impl StandIn {
     /// On its own thread, not a task: it must outlive nothing but the test
     /// process, whichever runtime asks.
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
         let count = connections.clone();
+        let silent = Arc::new(AtomicBool::new(false));
+        let waits = silent.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 count.fetch_add(1, Ordering::SeqCst);
+                let waits = waits.clone();
                 std::thread::spawn(move || {
                     let mut request = [0_u8; 16384];
                     let mut read = 0;
@@ -177,6 +181,9 @@ impl StandIn {
                         if n == 0 || complete {
                             break;
                         }
+                    }
+                    while waits.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                     let text = String::from_utf8_lossy(&request[..read]);
                     let (kind, body) = if text.contains("Action=CreateTopic") {
@@ -205,23 +212,32 @@ impl StandIn {
                 });
             }
         });
-        Self { port, connections }
+        Self {
+            port,
+            connections,
+            silent,
+        }
     }
 
-    fn connections(&self) -> usize {
+    /// Keep what asks from now on waiting for its answer, or stop that.
+    pub(super) fn keep_waiting(&self, silent: bool) {
+        self.silent.store(silent, Ordering::SeqCst);
+    }
+
+    pub(super) fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
 }
 
-struct Env {
-    db: TestDatabase,
+pub(super) struct Env {
+    pub(super) db: TestDatabase,
     state: Arc<AppState>,
-    audit: Arc<RecordingAudit>,
+    pub(super) audit: Arc<RecordingAudit>,
 }
 
 impl Env {
     /// `None` when no container runtime is available.
-    async fn new() -> Option<Self> {
+    pub(super) async fn new() -> Option<Self> {
         let (db, base) = setup_test_env().await?;
         let audit = Arc::new(RecordingAudit::default());
         let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -245,7 +261,7 @@ impl Env {
         Some(Self { db, state, audit })
     }
 
-    async fn call(
+    pub(super) async fn call(
         &self,
         auth: Option<AuthContext>,
         method: &str,
@@ -271,7 +287,7 @@ impl Env {
         (status, body)
     }
 
-    async fn smtp_provider(&self, relay: &StandIn) -> i32 {
+    pub(super) async fn smtp_provider(&self, relay: &StandIn) -> i32 {
         self.provider(
             EmailProviderType::Smtp,
             "",
@@ -287,7 +303,7 @@ impl Env {
         .await
     }
 
-    async fn ses_provider(&self, aws: &StandIn) -> i32 {
+    pub(super) async fn ses_provider(&self, aws: &StandIn) -> i32 {
         self.provider(
             EmailProviderType::Ses,
             "us-east-1",
@@ -338,7 +354,7 @@ impl Env {
     /// Without credentials the answer is 401, and everyone who does not
     /// administer the instance gets 403. Nothing was contacted, stored or
     /// recorded.
-    async fn refuses_all_but_administrators(
+    pub(super) async fn refuses_all_but_administrators(
         &self,
         method: &str,
         uri: &str,
@@ -366,7 +382,12 @@ impl Env {
         assert!(self.rows().await == rows, "{method} {uri} changed a row");
     }
 
-    async fn domain(&self, provider_id: i32, name: &str, status: &str) -> email_domains::Model {
+    pub(super) async fn domain(
+        &self,
+        provider_id: i32,
+        name: &str,
+        status: &str,
+    ) -> email_domains::Model {
         email_domains::ActiveModel {
             provider_id: Set(provider_id),
             domain: Set(name.to_string()),
@@ -776,6 +797,7 @@ async fn an_unconfirmed_smtp_domain_is_reported_and_still_sends() {
     let relay = StandIn {
         port,
         connections: accepted.clone(),
+        silent: Arc::default(),
     };
     let provider = env.smtp_provider(&relay).await;
     let domain = env.domain(provider, "mail.example.test", "verified").await;

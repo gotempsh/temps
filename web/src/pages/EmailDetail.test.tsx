@@ -29,6 +29,7 @@ const EMAIL = {
       size_bytes: 1536,
     },
   ],
+  delivery_attempts: [] as object[],
   track_opens: false,
   track_clicks: false,
   open_count: 0,
@@ -74,4 +75,40 @@ test('an email without files has no attachments section', async () => {
   const view = renderEmail({ ...EMAIL, attachments: [] })
   await view.findByText('Message details')
   expect(view.queryByText('Attachments')).toBeNull()
+})
+
+const ACCEPTED = {
+  provider_id: 2,
+  provider_name: 'Backup SES',
+  provider_type: 'ses',
+  outcome: 'accepted',
+  error: null,
+  calls: 1,
+  at: '2026-10-12T00:00:00Z',
+}
+
+test('an email a fallback sent shows what the first provider answered', async () => {
+  const view = renderEmail({
+    ...EMAIL,
+    delivery_attempts: [
+      {
+        ...ACCEPTED,
+        provider_id: 1,
+        provider_name: 'Main relay',
+        outcome: 'refused',
+        error: 'The account is suspended',
+      },
+      ACCEPTED,
+    ],
+  })
+  await view.findByText('Delivery attempts')
+  view.getByText('Main relay')
+  view.getByText('The account is suspended')
+  view.getByText('Backup SES')
+})
+
+test('an email its provider accepted at once lists no attempts', async () => {
+  const view = renderEmail({ ...EMAIL, delivery_attempts: [ACCEPTED] })
+  await view.findByText('Message details')
+  expect(view.queryByText('Delivery attempts')).toBeNull()
 })

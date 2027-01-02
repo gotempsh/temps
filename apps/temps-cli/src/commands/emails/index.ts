@@ -390,6 +390,16 @@ async function showEmail(options: ShowOptions): Promise<void> {
     console.log(`  ${sanitizeEmailBody(body)}`)
   }
 
+  // One provider that accepted the email is what its status already says.
+  const attempts = email.delivery_attempts ?? []
+  if (attempts.some((attempt) => attempt.outcome !== 'accepted')) {
+    newline()
+    header('Delivery Attempts')
+    for (const attempt of attempts) {
+      keyValue(attempt.provider_name, attempt.error ? `${attempt.outcome}: ${attempt.error}` : attempt.outcome)
+    }
+  }
+
   if (email.error_message) {
     newline()
     warning(`Error: ${email.error_message}`)

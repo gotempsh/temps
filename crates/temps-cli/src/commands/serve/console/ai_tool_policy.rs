@@ -178,6 +178,8 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_domain_by_id",
             "delete_email_domain",
             "delete_email_provider",
+            // Can delete the domain at the provider, as `delete_email_domain`.
+            "remove_fallback_provider",
             // Receiving email: setup creates a bucket, topic and receipt rule
             // in the user's AWS account and can activate a rule set; removing
             // a domain or an address deletes or stops routing received mail,

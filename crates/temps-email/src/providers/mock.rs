@@ -25,6 +25,9 @@ pub enum MockSendResult {
     Succeed,
     /// Return a `SendFailed` error with the specified retryability.
     Fail { retryable: bool },
+    /// Return a `SendFailed` error that leaves open whether the message was
+    /// accepted.
+    FailUnclear { retryable: bool },
     /// Return a `ProviderDeliveryUnknown` error (ambiguous — never retried).
     Unknown,
 }
@@ -258,10 +261,14 @@ impl EmailProvider for MockEmailProvider {
         let scripted = self.scripted_responses.lock().unwrap().pop_front();
 
         match scripted {
-            Some(MockSendResult::Fail { retryable }) => {
+            Some(
+                ref failure @ (MockSendResult::Fail { retryable }
+                | MockSendResult::FailUnclear { retryable }),
+            ) => {
                 return Err(EmailError::SendFailed {
                     provider: "mock".to_string(),
                     retryable,
+                    may_have_accepted: matches!(failure, MockSendResult::FailUnclear { .. }),
                     message: format!("Mock scripted failure (retryable={retryable})"),
                 });
             }

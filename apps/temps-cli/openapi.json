@@ -2204,6 +2204,31 @@
         ],
         "type": "object"
       },
+      "AddFallbackProviderRequest": {
+        "properties": {
+          "existing": {
+            "description": "The domain is already set up at this provider: look it up there instead\nof registering it",
+            "type": "boolean"
+          },
+          "provider_id": {
+            "description": "Email provider to try after the ones the domain already has",
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_identity_id": {
+            "description": "The provider's id of that domain. Needed for Scaleway when `existing`\nis true",
+            "example": "12345678-1234-1234-1234-123456789012",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "provider_id"
+        ],
+        "type": "object"
+      },
       "AddManagedDomainApiRequest": {
         "description": "Request to add a managed domain",
         "properties": {
@@ -28001,6 +28026,65 @@
         ],
         "type": "object"
       },
+      "DeliveryAttempt": {
+        "description": "One provider's part in sending an email.",
+        "properties": {
+          "at": {
+            "example": "2026-12-03T10:30:00Z",
+            "type": "string"
+          },
+          "calls": {
+            "description": "Calls made to the provider, counting the immediate retry",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "description": "What the provider answered, or why it was skipped",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/DeliveryAttemptOutcome"
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "description": "Name of the provider at the time",
+            "example": "Backup SES",
+            "type": "string"
+          },
+          "provider_type": {
+            "description": "`ses`, `scaleway` or `smtp`",
+            "example": "ses",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_id",
+          "provider_name",
+          "provider_type",
+          "outcome",
+          "calls",
+          "at"
+        ],
+        "type": "object"
+      },
+      "DeliveryAttemptOutcome": {
+        "description": "What came of handing an email to one provider.",
+        "enum": [
+          "started",
+          "accepted",
+          "refused",
+          "unclear",
+          "skipped"
+        ],
+        "type": "string"
+      },
       "DeliveryCapabilityResponse": {
         "properties": {
           "configured": {
@@ -36068,6 +36152,13 @@
             "example": "2025-12-03T10:30:00Z",
             "type": "string"
           },
+          "delivery_attempts": {
+            "description": "What each provider asked to send it answered, oldest first. Empty when\nnone was asked, or it was sent before this was kept",
+            "items": {
+              "$ref": "#/components/schemas/DeliveryAttempt"
+            },
+            "type": "array"
+          },
           "domain_id": {
             "format": "int32",
             "type": [
@@ -36140,6 +36231,14 @@
             "type": "integer"
           },
           "project_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "description": "The provider asked last to send it",
             "format": "int32",
             "type": [
               "integer",
@@ -36229,7 +36328,8 @@
           "track_opens",
           "track_clicks",
           "open_count",
-          "click_count"
+          "click_count",
+          "delivery_attempts"
         ],
         "type": "object"
       },
@@ -42292,6 +42392,119 @@
           "container_security"
         ],
         "type": "string"
+      },
+      "FallbackDnsRecordResponse": {
+        "description": "A DNS record a fallback provider asks for.",
+        "properties": {
+          "combined_value": {
+            "description": "The value to publish instead of `value`, covering both providers",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "example": "send.example.com",
+            "type": "string"
+          },
+          "note": {
+            "description": "What to do when another provider of the domain needs a different record\nat the same name",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priority": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "record_type": {
+            "example": "TXT",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DnsRecordStatusResponse"
+          },
+          "value": {
+            "example": "v=spf1 include:amazonses.com ~all",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_type",
+          "name",
+          "value",
+          "status"
+        ],
+        "type": "object"
+      },
+      "FallbackProviderResponse": {
+        "description": "A provider that sends a domain's email when the ones before it did not.",
+        "properties": {
+          "created_at": {
+            "example": "2026-12-03T10:30:00Z",
+            "type": "string"
+          },
+          "dns_records": {
+            "description": "The DNS records this provider asks for, besides those of the others",
+            "items": {
+              "$ref": "#/components/schemas/FallbackDnsRecordResponse"
+            },
+            "type": "array"
+          },
+          "domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_verified_at": {
+            "example": "2026-12-03T10:30:00Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_is_active": {
+            "description": "An inactive provider is skipped",
+            "type": "boolean"
+          },
+          "provider_name": {
+            "example": "Backup SES",
+            "type": "string"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/EmailProviderTypeRoute"
+          },
+          "status": {
+            "description": "Whether the domain is verified at this provider. It sends only when\n`verified`",
+            "example": "verified",
+            "type": "string"
+          },
+          "verification_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain_id",
+          "provider_id",
+          "provider_name",
+          "provider_type",
+          "provider_is_active",
+          "status",
+          "dns_records",
+          "created_at"
+        ],
+        "type": "object"
       },
       "FeatureCapability": {
         "description": "Whether one feature works for this project now.",
@@ -65952,6 +66165,22 @@
           "page",
           "page_size",
           "running_count"
+        ],
+        "type": "object"
+      },
+      "OrderFallbackProvidersRequest": {
+        "properties": {
+          "provider_ids": {
+            "description": "Every fallback provider of the domain once, in the order to try them",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "provider_ids"
         ],
         "type": "object"
       },
@@ -141774,6 +142003,334 @@
           }
         ],
         "summary": "Get DNS records for an email domain",
+        "tags": [
+          "Email Domains"
+        ]
+      }
+    },
+    "/email-domains/{id}/fallback-providers": {
+      "get": {
+        "description": "In the order they are tried when the domain's own provider does not send an\nemail, with the DNS records each asks for.",
+        "operationId": "list_fallback_providers",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FallbackProviderResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Fallback providers, in order"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Domain not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the fallback providers of an email domain",
+        "tags": [
+          "Email Domains"
+        ]
+      },
+      "post": {
+        "description": "Registers the domain at the provider, which is then tried after the ones\nthe domain has, and only when they surely did not send the email. It sends\nnothing until the domain is verified there.",
+        "operationId": "add_fallback_provider",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddFallbackProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FallbackProviderResponse"
+                }
+              }
+            },
+            "description": "Fallback provider added"
+          },
+          "400": {
+            "description": "The domain already has as many fallback providers as it can"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the provider cannot check who controls an existing domain and the caller is not an instance administrator"
+          },
+          "404": {
+            "description": "Domain or provider not found"
+          },
+          "409": {
+            "description": "The domain already uses this provider"
+          },
+          "422": {
+            "description": "The email provider rejected its credentials"
+          },
+          "500": {
+            "description": "Internal server error"
+          },
+          "502": {
+            "description": "Email provider unreachable"
+          },
+          "504": {
+            "description": "Email provider timed out"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Add a fallback provider to an email domain",
+        "tags": [
+          "Email Domains"
+        ]
+      },
+      "put": {
+        "operationId": "order_fallback_providers",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderFallbackProvidersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FallbackProviderResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Fallback providers, in the new order"
+          },
+          "400": {
+            "description": "The list does not name each fallback provider once"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Domain not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the order of an email domain's fallback providers",
+        "tags": [
+          "Email Domains"
+        ]
+      }
+    },
+    "/email-domains/{id}/fallback-providers/{provider_id}": {
+      "delete": {
+        "description": "The domain stays registered at the provider unless\n`delete_from_provider=true`, which needs `email_domains:delete` too.",
+        "operationId": "remove_fallback_provider",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Fallback email provider ID",
+            "in": "path",
+            "name": "provider_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Also remove the domain identity on the provider's side (Scaleway/SES),\nnot just the local Temps record. Defaults to `false`: the same domain\nmay be shared with other tools against that provider account, so\ndeleting it from Temps must not silently un-register it elsewhere\nunless explicitly requested. If the provider-side deletion fails\n(network error, revoked credentials), the local record is still\ndeleted -- an unreachable provider never blocks removing it from Temps.",
+            "in": "query",
+            "name": "delete_from_provider",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Fallback provider removed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Domain not found, or it does not use this provider as a fallback"
+          },
+          "500": {
+            "description": "Internal server error"
+          },
+          "502": {
+            "description": "Removed from Temps, but the domain could not be deleted at the provider"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Remove a fallback provider from an email domain",
+        "tags": [
+          "Email Domains"
+        ]
+      }
+    },
+    "/email-domains/{id}/fallback-providers/{provider_id}/verify": {
+      "post": {
+        "description": "Checks the DNS records the provider asks for. A domain at an SMTP provider,\nwhich cannot check who controls it, is verified only for an instance\nadministrator.",
+        "operationId": "verify_fallback_provider",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Fallback email provider ID",
+            "in": "path",
+            "name": "provider_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FallbackProviderResponse"
+                }
+              }
+            },
+            "description": "What the provider found"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the provider cannot check who controls the domain and the caller is not an instance administrator"
+          },
+          "404": {
+            "description": "Domain not found, or it does not use this provider as a fallback"
+          },
+          "422": {
+            "description": "The email provider rejected its credentials"
+          },
+          "500": {
+            "description": "Internal server error"
+          },
+          "502": {
+            "description": "Email provider unreachable"
+          },
+          "504": {
+            "description": "Email provider timed out"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Verify an email domain at a fallback provider",
         "tags": [
           "Email Domains"
         ]

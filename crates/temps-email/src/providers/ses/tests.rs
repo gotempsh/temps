@@ -620,3 +620,48 @@ fn ses_verification_status_to_status_defaults_missing_to_not_started() {
         VerificationStatus::NotStarted
     ));
 }
+
+/// The SDK may repeat a send only when the one before surely did not go out.
+#[tokio::test]
+async fn a_send_is_repeated_only_when_it_was_surely_not_made() {
+    use aws_smithy_runtime_api::client::{
+        interceptors::context::Input, orchestrator::OrchestratorError, result::ConnectorError,
+    };
+    use aws_smithy_runtime_api::http::{Response, StatusCode};
+    let context = || InterceptorContext::new(Input::doesnt_matter());
+    let allowed = RetryAction::NoActionIndicated;
+    let forbidden = RetryAction::RetryForbidden;
+
+    for (status, action) in [
+        // A success the SDK could not read, for example because it was cut.
+        (200, &forbidden),
+        (400, &allowed),
+        (429, &allowed),
+        (500, &forbidden),
+        (503, &forbidden),
+    ] {
+        let mut context = context();
+        context.set_response(Response::new(
+            StatusCode::try_from(status).unwrap(),
+            "".into(),
+        ));
+        assert_eq!(&NeverSendTwice.classify_retry(&context), action, "{status}");
+    }
+
+    // Nobody listens on the port, so the connection never opens.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<String>();
+    let unopened = client.get(url.parse().unwrap()).await.unwrap_err();
+    for (error, action) in [
+        (ConnectorError::io(unopened.into()), &allowed),
+        (ConnectorError::io("connection cut".into()), &forbidden),
+        (ConnectorError::timeout("too slow".into()), &forbidden),
+    ] {
+        let mut context = context();
+        context.set_output_or_error(Err(OrchestratorError::connector(error)));
+        assert_eq!(&NeverSendTwice.classify_retry(&context), action);
+    }
+}

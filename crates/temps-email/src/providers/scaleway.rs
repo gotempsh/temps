@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
 
 use super::traits::{
-    DnsRecord, DnsRecordStatus, DomainIdentity, DomainIdentityDetails, EmailProvider,
-    EmailProviderType, ProviderDomainIdentity, SendEmailRequest, SendEmailResponse,
-    VerificationStatus,
+    answer_leaves_acceptance_open, DnsRecord, DnsRecordStatus, DomainIdentity,
+    DomainIdentityDetails, EmailProvider, EmailProviderType, ProviderDomainIdentity,
+    SendEmailRequest, SendEmailResponse, VerificationStatus,
 };
 use crate::dns::DnsVerifier;
 use crate::errors::EmailError;
@@ -179,6 +179,7 @@ impl ScalewayProvider {
             return Err(EmailError::SendFailed {
                 provider: "scaleway".to_string(),
                 retryable: false,
+                may_have_accepted: false,
                 message: format!(
                     "Scaleway cannot show attached files inside the HTML body, and attachment \
                      {} has a content_id. Send it without one, or link to the image instead",
@@ -280,6 +281,19 @@ struct ScalewayDomainResponse {
 #[derive(Debug, Deserialize)]
 struct ScalewayListDomainsResponse {
     domains: Vec<ScalewayDomainResponse>,
+}
+
+/// The error for a send Scaleway answered with `status`. 429 is transient and
+/// tried again. Other 4xx rejections are definitive (bad recipient, quota
+/// exceeded on account level, etc.), and after a 5xx the email may be on its
+/// way, so neither is.
+fn scaleway_send_rejection(status: reqwest::StatusCode, body: &str) -> EmailError {
+    EmailError::SendFailed {
+        provider: "scaleway".to_string(),
+        retryable: status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+        may_have_accepted: answer_leaves_acceptance_open(status.as_u16()),
+        message: scaleway_send_rejection_message(status, body),
+    }
 }
 
 /// Maps a single domain from Scaleway's list response to the provider-agnostic
@@ -919,15 +933,7 @@ impl EmailProvider for ScalewayProvider {
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
             error!("Failed to send email via Scaleway ({}): {}", status, body);
-            // 5xx and 429 are transient and safe to retry; 4xx rejections are
-            // definitive (bad recipient, quota exceeded on account level, etc.).
-            let retryable =
-                status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-            return Err(EmailError::SendFailed {
-                provider: "scaleway".to_string(),
-                retryable,
-                message: scaleway_send_rejection_message(status, &body),
-            });
+            return Err(scaleway_send_rejection(status, &body));
         }
 
         let email_response: ScalewayEmailResponse = response.json().await.map_err(|e| {

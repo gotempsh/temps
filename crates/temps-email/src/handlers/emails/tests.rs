@@ -1483,6 +1483,7 @@ async fn a_resend_with_files_waits_for_its_turn_and_one_without_does_not() {
         created_at: chrono::Utc::now(),
         provider_id: None,
         attempt_count: None,
+        delivery_attempts: None,
         track_opens: false,
         track_clicks: false,
         open_count: 0,

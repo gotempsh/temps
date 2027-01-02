@@ -178,17 +178,29 @@ pub enum EmailError {
     #[error("Tracking rewrite failed for email {email_id}: {reason}")]
     TrackingRewrite { email_id: String, reason: String },
 
-    /// A definitive provider rejection where the provider confirmed it did not
-    /// accept the message. `retryable` distinguishes transient throttles
-    /// (e.g. TooManyRequestsException, 4xx SMTP reply codes) from permanent
-    /// rejections (MessageRejected, 5xx SMTP). Only constructed inside each
+    /// A provider answered that it did not accept the message. `retryable`
+    /// distinguishes transient throttles (e.g. TooManyRequestsException, 4xx
+    /// SMTP reply codes) from permanent rejections (MessageRejected, 5xx SMTP). Only constructed inside each
     /// provider's `send()` method; never used for domain-verification paths.
+    ///
+    /// `may_have_accepted` says that the answer does not prove it: an error
+    /// inside the provider can come after it took the message. Such a message
+    /// is not sent again by itself, and never handed to another provider.
     #[error("Provider '{provider}' send rejected: {message}")]
     SendFailed {
         provider: String,
         retryable: bool,
+        may_have_accepted: bool,
         message: String,
     },
+
+    /// The domain's own provider and its fallback providers were tried, and
+    /// none accepted the message. `answers` says what each of them answered.
+    #[error("No email provider accepted it. {answers}")]
+    NoProviderAccepted { answers: String },
+
+    #[error("Provider {provider_id} is not a fallback provider of email domain {domain_id}")]
+    FallbackNotFound { domain_id: i32, provider_id: i32 },
 
     /// The provider's API definitively rejected the supplied credentials during
     /// the read-only verification check that runs before persisting a new or

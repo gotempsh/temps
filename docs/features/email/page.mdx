@@ -10,6 +10,7 @@ export const sections = [
   { title: 'Overview', id: 'overview' },
   { title: 'Providers', id: 'providers' },
   { title: 'Domains & DNS', id: 'domains' },
+  { title: 'Fallback Providers', id: 'fallback-providers' },
   { title: 'Sending', id: 'sending' },
   { title: 'Replies', id: 'replies' },
   { title: 'Attachments', id: 'attachments' },
@@ -63,6 +64,29 @@ A domain that receives mail serves the whole instance. An administrator can add 
 <Note>
   **Using API keys?** These administrator actions, and receiving setup, need an administrator's session or an API key with the administrator role. A key with its own list of permissions cannot do them, whoever created it.
 </Note>
+
+## Fallback Providers {{ id: 'fallback-providers' }}
+
+A domain can have up to three more providers, tried in order when its own does not send an email. Add them on the domain's page, under **Fallback providers**, or with the CLI:
+
+```bash
+temps email-domains add-fallback --id 3 --provider-id 7
+temps email-domains verify-fallback --id 3 --provider-id 7
+```
+
+Each provider signs email with keys of its own, so the domain is registered and verified at each of them, and a fallback sends nothing until then. Publish the DNS records shown for it. A name can have only one SPF record: when two providers need one at the same name, Temps shows the single value that covers both.
+
+Temps asks the next provider only when the one before surely did not send the email:
+
+| What happened | What Temps does |
+| --- | --- |
+| The provider refused the email, for example because the account is suspended, out of quota or sending too fast | The next provider sends it |
+| The provider is inactive, or the domain is not verified there | The next provider sends it |
+| No clear answer: a timeout, a connection cut after the email was handed over, or a server error (any HTTP 5xx) | No other provider sends it, now or later |
+
+In the last case the recipient may already have the email, so Temps does not send it again by itself, through the same provider either. It is marked `delivery_unknown`, or `captured` when the provider reported an error; resending a captured one asks the same provider again. If you removed that provider from the domain, nobody sends the email again and its page says so.
+
+The email's page lists what each provider answered under **Delivery attempts**. Bounces and complaints are recorded for the provider that sent the email, so [set up delivery events](#delivery-events) for each of them.
 
 ## Sending {{ id: 'sending' }}
 

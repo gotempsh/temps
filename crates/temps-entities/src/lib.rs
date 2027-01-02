@@ -116,6 +116,7 @@ pub mod durable_job_deliveries;
 pub mod durable_jobs;
 pub mod egress_recording_changes;
 pub mod email_attachment_contents;
+pub mod email_domain_fallbacks;
 pub mod email_domain_projects;
 pub mod email_domains;
 pub mod email_events;

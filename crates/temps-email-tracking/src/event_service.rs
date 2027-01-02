@@ -136,7 +136,22 @@ impl EmailEventService {
                     email.id
                 ))
             })?;
-        let provider = email_providers::Entity::find_by_id(domain.provider_id)
+        // A fallback provider may have sent it, and reports through its own
+        // topic. An email with recorded attempts had its provider stored too,
+        // so without one that provider was deleted since, and no topic speaks
+        // for it. Older emails were all sent by the domain's own provider.
+        let provider_id = match (email.provider_id, &email.delivery_attempts) {
+            (Some(provider_id), _) => provider_id,
+            (None, None) => domain.provider_id,
+            (None, Some(_)) => {
+                transaction.rollback().await?;
+                return Err(EmailTrackingError::TopicMismatch {
+                    email_id: email.id.to_string(),
+                    topic_arn: topic_arn.to_string(),
+                });
+            }
+        };
+        let provider = email_providers::Entity::find_by_id(provider_id)
             // Hold the provider configuration stable until the event and any
             // suppression are committed. Rotation/deactivation takes an
             // exclusive row lock and therefore cannot race this check.
@@ -145,8 +160,8 @@ impl EmailEventService {
             .await?
             .ok_or_else(|| {
                 EmailTrackingError::Configuration(format!(
-                    "Sending domain {domain_id} references missing provider {}",
-                    domain.provider_id
+                    "Email {} of domain {domain_id} references missing provider {provider_id}",
+                    email.id
                 ))
             })?;
         if !provider.is_active
@@ -660,6 +675,92 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// A bounce of an email a fallback provider sent arrives at the topic of
+    /// that provider, and only there.
+    #[tokio::test]
+    async fn the_provider_that_sent_an_email_reports_its_events() {
+        let Some(db) = setup_database().await else {
+            return;
+        };
+        let connection = db.db.as_ref();
+        let domain_id = create_domain(connection, "fallback").await;
+        let topic = "arn:aws:sns:eu-west-1:123456789012:fallback";
+        let fallback = email_providers::ActiveModel {
+            name: Set("Fallback".to_string()),
+            provider_type: Set("ses".to_string()),
+            region: Set("eu-west-1".to_string()),
+            credentials: Set("test-credentials".to_string()),
+            sns_topic_arn: Set(Some(topic.to_string())),
+            is_active: Set(true),
+            ..Default::default()
+        }
+        .insert(connection)
+        .await
+        .unwrap();
+        let recipient = "recipient@example.com";
+        let email_id =
+            create_email_with_recipients(connection, "sent-by-it", Some(domain_id), &[recipient])
+                .await;
+        emails::ActiveModel {
+            id: Set(email_id),
+            provider_id: Set(Some(fallback.id)),
+            ..Default::default()
+        }
+        .update(connection)
+        .await
+        .unwrap();
+
+        let event_service = EmailEventService::new(db.db.clone());
+        let suppression_service = temps_email::SuppressionService::new(db.db.clone());
+        let recipients = [recipient.to_string()];
+        let bounced = |topic: &'static str| {
+            event_service.process_sns_event(
+                &suppression_service,
+                topic,
+                "sns-fallback",
+                "sent-by-it",
+                "bounced",
+                &recipients,
+                None,
+                Some(temps_email::SuppressionReason::Bounced),
+            )
+        };
+        assert!(matches!(
+            bounced(TEST_TOPIC_ARN).await,
+            Err(EmailTrackingError::TopicMismatch { .. })
+        ));
+        bounced(topic).await.unwrap();
+        let events = email_events::Entity::find().all(connection).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].email_id, email_id);
+
+        // Once it is deleted, the domain's own provider does not speak for it.
+        email_events::Entity::delete_many()
+            .exec(connection)
+            .await
+            .unwrap();
+        emails::ActiveModel {
+            id: Set(email_id),
+            delivery_attempts: Set(Some(serde_json::json!([]))),
+            ..Default::default()
+        }
+        .update(connection)
+        .await
+        .unwrap();
+        email_providers::Entity::delete_by_id(fallback.id)
+            .exec(connection)
+            .await
+            .unwrap();
+        for topic in [TEST_TOPIC_ARN, topic] {
+            assert!(matches!(
+                bounced(topic).await,
+                Err(EmailTrackingError::TopicMismatch { .. })
+            ));
+        }
+        let events = email_events::Entity::find().all(connection).await.unwrap();
+        assert!(events.is_empty());
     }
 
     #[tokio::test]

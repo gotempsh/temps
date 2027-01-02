@@ -15,13 +15,17 @@ use aws_sdk_sesv2::{
     },
     Client,
 };
+use aws_smithy_runtime_api::client::{
+    interceptors::context::InterceptorContext,
+    retries::classifiers::{ClassifyRetry, RetryAction},
+};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
 
 use super::traits::{
-    DnsRecord, DnsRecordStatus, DomainIdentity, DomainIdentityDetails, EmailProvider,
-    EmailProviderType, ProviderDomainIdentity, SendEmailRequest, SendEmailResponse,
-    VerificationStatus, DEFAULT_MAIL_FROM_SUBDOMAIN,
+    answer_leaves_acceptance_open, DnsRecord, DnsRecordStatus, DomainIdentity,
+    DomainIdentityDetails, EmailProvider, EmailProviderType, ProviderDomainIdentity,
+    SendEmailRequest, SendEmailResponse, VerificationStatus, DEFAULT_MAIL_FROM_SUBDOMAIN,
 };
 use crate::attachments::EmailAttachment;
 use crate::dns::DnsVerifier;
@@ -102,6 +106,7 @@ fn ses_header_refusal(message: String) -> EmailError {
     EmailError::SendFailed {
         provider: "ses".to_string(),
         retryable: false,
+        may_have_accepted: false,
         message,
     }
 }
@@ -269,6 +274,9 @@ fn extract_ses_error_details<E: std::fmt::Display + std::fmt::Debug>(
 ///
 /// The retryability classification uses typed enum variant matching, never
 /// string-matching on error message text.
+///
+/// The SDK repeats a failed call by itself and returns the error of its last
+/// try. [`NeverSendTwice`] makes that the only one that can be unclear.
 fn classify_ses_send_retryability(
     error: aws_sdk_sesv2::error::SdkError<aws_sdk_sesv2::operation::send_email::SendEmailError>,
 ) -> EmailError {
@@ -286,6 +294,7 @@ fn classify_ses_send_retryability(
             EmailError::SendFailed {
                 provider: "ses".to_string(),
                 retryable: false,
+                may_have_accepted: false,
                 message: details,
             }
         }
@@ -297,6 +306,9 @@ fn classify_ses_send_retryability(
             EmailError::SendFailed {
                 provider: "ses".to_string(),
                 retryable,
+                may_have_accepted: answer_leaves_acceptance_open(
+                    service_err.raw().status().as_u16(),
+                ),
                 message: details,
             }
         }
@@ -304,6 +316,44 @@ fn classify_ses_send_retryability(
             "AWS SES request returned an indeterminate transport result: {details}"
         )),
     }
+}
+
+/// Keeps the SDK from repeating a send that may have gone through. By itself it
+/// repeats a call after a cut connection, a timeout or a server error, up to
+/// three times, and each of them could be delivered.
+#[derive(Debug)]
+struct NeverSendTwice;
+
+impl ClassifyRetry for NeverSendTwice {
+    fn name(&self) -> &'static str {
+        "NeverSendTwice"
+    }
+
+    fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
+        let surely_not_sent = match context.response() {
+            Some(response) => !answer_leaves_acceptance_open(response.status().as_u16()),
+            None => context
+                .output_or_error()
+                .and_then(|result| result.err())
+                .and_then(|error| error.as_connector_error())
+                .is_some_and(|error| never_connected(error)),
+        };
+        if surely_not_sent {
+            // The SDK decides, as it does for any other call.
+            RetryAction::NoActionIndicated
+        } else {
+            RetryAction::RetryForbidden
+        }
+    }
+}
+
+/// Whether `error` came before there was a connection to send anything over.
+fn never_connected(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(|error| error.is_connect())
+    })
 }
 
 fn require_ses_message_id(message_id: Option<&str>) -> Result<String, EmailError> {
@@ -876,7 +926,14 @@ impl EmailProvider for SesProvider {
         // Attach SES Configuration Set for event notifications (bounces, complaints, deliveries)
         send_request = send_request.configuration_set_name(&self.configuration_set_name);
 
-        let result = send_request.send().await.map_err(|error| {
+        let sent = send_request
+            .customize()
+            .config_override(
+                aws_sdk_sesv2::config::Config::builder().retry_classifier(NeverSendTwice),
+            )
+            .send()
+            .await;
+        let result = sent.map_err(|error| {
             let mapped = classify_ses_send_retryability(error);
             error!("Failed to send email via SES: {mapped}");
             mapped

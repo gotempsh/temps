@@ -54,6 +54,11 @@ pub struct Model {
     /// terminal state. 1 = first attempt succeeded or was definitively
     /// rejected. 2 = the retry path ran. NULL when no provider call was made.
     pub attempt_count: Option<i32>,
+    /// What each provider asked to send this email answered, oldest first.
+    /// `None` for one that no provider was asked to send, or sent before this
+    /// was kept.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub delivery_attempts: Option<Json>,
     pub track_opens: bool,
     pub track_clicks: bool,
     pub open_count: i32,
