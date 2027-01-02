@@ -275,6 +275,9 @@ pub enum AlertOutcome {
     Undelivered {
         /// Why, without a destination's address or any secret.
         reason: String,
+        /// Every one of them refused it in a way that sending it again does
+        /// not change, such as for a credential it does not accept.
+        for_good: bool,
     },
     /// Held back as a repeat of a similar one, and counted as another
     /// occurrence of it.

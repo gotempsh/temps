@@ -353,7 +353,7 @@ async fn a_database_that_does_not_answer_does_not_hold_up_an_accepted_notificati
     let accepted = tokio::time::timeout(LONG / 2, sending)
         .await
         .expect("the update has its own limit");
-    assert_eq!(accepted, [0], "the acceptance still counts");
+    assert_eq!(accepted.accepted, [0], "the acceptance still counts");
     assert_eq!(server.connections(), 1, "the database was asked");
 }
 
@@ -603,7 +603,7 @@ async fn a_notification_opens_a_bounded_number_of_connections() {
         async {},
     )
     .await;
-    assert_eq!(accepted, (0..count).collect::<Vec<_>>());
+    assert_eq!(accepted.accepted, (0..count).collect::<Vec<_>>());
     assert_eq!(
         server.most.load(Ordering::SeqCst),
         MAX_CONCURRENT_DELIVERIES
@@ -645,7 +645,7 @@ async fn the_update_after_an_acceptance_does_not_hold_up_the_other_sends() {
     let accepted = tokio::time::timeout(LONG, sending)
         .await
         .expect("the second send goes on during the update");
-    assert_eq!(accepted, [0, 1]);
+    assert_eq!(accepted.accepted, [0, 1]);
     assert_eq!(updated.load(Ordering::SeqCst), 1);
 }
 

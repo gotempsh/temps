@@ -16,6 +16,8 @@
 //!   lost sends nothing again.
 //! - **In order.** A notification waits for the earlier ones about its alarm,
 //!   or about its cron monitor. Others are not held back.
+//! - **Not for nothing.** One that every destination refused for good, such as
+//!   for a credential it does not accept, is not sent again.
 //! - **Bounded.** Attempts, age, notifications waiting and how long settled
 //!   ones are kept all have a limit. One that could not be sent is `failed`
 //!   with its reason, which the alarm shows.
@@ -33,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use temps_core::notifications::{
     AlertDelivery, AlertOutcome, NotificationData, NotificationError, NotificationSource,
 };
+use temps_core::retry::RetryConfig;
 use temps_entities::{alarm_notifications, alarms, notifications};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -45,9 +48,12 @@ use super::{
 
 /// Attempts at one notification, the first included.
 const MAX_ATTEMPTS: i32 = 10;
-/// How long after each failed attempt the next one is made, in seconds: about
-/// 14 hours over all of them.
-const RETRY_DELAYS: [i64; 9] = [30, 60, 300, 900, 1_800, 3_600, 7_200, 14_400, 21_600];
+/// How long after the first failed attempt the second one is made. Each later
+/// wait is [`RETRY_FACTOR`] times the one before, up to [`LONGEST_RETRY_DELAY`]:
+/// about 15 hours over all of them.
+const FIRST_RETRY_DELAY: StdDuration = StdDuration::from_secs(30);
+const RETRY_FACTOR: u32 = 3;
+const LONGEST_RETRY_DELAY: StdDuration = StdDuration::from_secs(4 * 3_600);
 /// A notification older than this is not sent any more.
 const MAX_AGE_HOURS: i64 = 24;
 /// Longest one attempt may take. Every destination is tried at the same time,
@@ -301,6 +307,8 @@ pub(super) fn with_notification(
                      AND (p.status = 'pending' OR {told})))), \
          hurried AS (UPDATE alarm_notifications p SET next_attempt_at = clock_timestamp() \
              FROM changed c WHERE p.status = 'pending' \
+             AND NOT (p.attempts = 0 \
+                 AND COALESCE((p.content->>'unfinished')::boolean, FALSE)) \
              AND (p.order_key = {ORDER_KEY} OR p.alarm_ids @> ARRAY[c.id])), \
          owed AS (INSERT INTO alarm_notifications \
              (alarm_id, alarm_ids, project_id, environment_id, cloud_account, kind, order_key, \
@@ -347,8 +355,9 @@ pub(super) fn with_notification(
 
 /// `insert`, which stores one alarm and returns every column, adding it in the
 /// same statement to what the digest `digest` announces. Its sender finishes
-/// the digest once it stored every alarm. One that stopped before that leaves
-/// it to the worker, which names the alarms it finds.
+/// the digest once it stored every alarm, and until then nothing makes it due:
+/// it would go out without the alarms still to come. One that stopped before
+/// that leaves it to the worker, which names the alarms it finds.
 pub(super) fn with_digest(
     insert: &str,
     values: Vec<Value>,
@@ -373,7 +382,8 @@ pub(super) fn with_digest(
                  {ORDER_KEY}, ${id}::text, c.severity, '[]'::jsonb, ${content_value}::jsonb, \
                  now() + interval '{DIGEST_WAIT_SECONDS} seconds' FROM changed c \
              ON CONFLICT (notification_id) DO UPDATE \
-                 SET alarm_ids = alarm_notifications.alarm_ids || excluded.alarm_ids) \
+                 SET alarm_ids = alarm_notifications.alarm_ids || excluded.alarm_ids, \
+                     next_attempt_at = excluded.next_attempt_at) \
          SELECT c.* FROM changed c"
     );
     let mut values = values;
@@ -570,20 +580,34 @@ fn after(
                 }
             };
         }
-        Ok(AlertOutcome::Undelivered { reason }) => reason,
+        Ok(AlertOutcome::Undelivered { reason, for_good }) => {
+            if for_good {
+                return Settled::over(FAILED, Some(reason), attempt.number);
+            }
+            reason
+        }
         // Its text can name a host or an address, so it stays in the log.
         Err(_) => "The notification could not be sent; the server log has the details".to_string(),
     };
-    let delay = usize::try_from(attempt.number - 1)
-        .ok()
-        .and_then(|index| RETRY_DELAYS.get(index));
-    match delay.map(|seconds| now + Duration::seconds(*seconds)) {
-        Some(again_at) if attempt.number < MAX_ATTEMPTS && again_at < gives_up_at => Settled {
+    let again_at = now + retry_delay(attempt.number);
+    if attempt.number < MAX_ATTEMPTS && again_at < gives_up_at {
+        Settled {
             again_at: Some(again_at),
             ..Settled::over(PENDING, Some(reason), attempt.number)
-        },
-        _ => Settled::over(FAILED, Some(reason), attempt.number),
+        }
+    } else {
+        Settled::over(FAILED, Some(reason), attempt.number)
     }
+}
+
+/// How long after failed attempt `number`, counted from 1, the next one is made.
+fn retry_delay(number: i32) -> Duration {
+    let delay = RetryConfig::default()
+        .with_base_delay(FIRST_RETRY_DELAY)
+        .with_backoff_factor(RETRY_FACTOR)
+        .with_max_delay(LONGEST_RETRY_DELAY)
+        .compute_delay(u32::try_from(number - 1).unwrap_or(0));
+    Duration::seconds(i64::try_from(delay.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// What became of the pages of an alarm that is over.
@@ -760,6 +784,7 @@ impl AlarmService {
                     "No destination answered within {} seconds",
                     SEND_TIMEOUT.as_secs()
                 ),
+                for_good: false,
             }),
         }
     }
@@ -857,8 +882,9 @@ impl AlarmService {
     }
 
     /// Finish the one notification for all the alarms of `digest` and send it.
-    /// They were stored without one each ([`Self::fire_alarm_for_digest`]). A
-    /// failure is logged and, once stored, tried again.
+    /// They were stored without one each ([`Self::fire_alarm_for_digest`]), and
+    /// with the digest: when it cannot be finished, it is left to the worker,
+    /// because sending it here too could tell everybody twice.
     pub async fn send_digest_notification(&self, digest: AlarmDigest) {
         let content = Digest {
             environment_id: digest.environment_id,
@@ -879,8 +905,8 @@ impl AlarmService {
         {
             Ok(stored) => stored,
             Err(error) => {
-                error!(project_id = digest.project_id, %error, "Failed to store a digest notification; sending it once");
-                Stored::Unknown
+                error!(project_id = digest.project_id, digest = %digest.id, %error, "Failed to finish a digest notification; it is sent without its details");
+                return;
             }
         };
         let severity = digest.severity.as_str();
@@ -917,7 +943,7 @@ impl AlarmService {
                      now() + interval '{CLAIM_SECONDS} seconds', $6, $7, $8) \
                      ON CONFLICT (notification_id) DO UPDATE SET severity = excluded.severity, \
                          content = excluded.content, attempts = 1, claim = excluded.claim, \
-                         claimed_until = excluded.claimed_until \
+                         claimed_until = excluded.claimed_until, next_attempt_at = now() \
                          WHERE alarm_notifications.status = 'pending' \
                          AND alarm_notifications.attempts = 0 \
                      RETURNING TRUE AS owed_known, id AS owed_id, notification_id AS owed_notification_id, \
@@ -1310,12 +1336,17 @@ impl AlarmService {
         };
         let (notification, severity, named) = match &owed.content {
             Some(content) => {
-                let content: Digest = serde_json::from_value(content.clone()).map_err(|error| {
-                    AlarmError::Database {
-                        operation: format!("read digest notification {}", owed.id),
-                        reason: error.to_string(),
-                    }
-                })?;
+                let mut content: Digest =
+                    serde_json::from_value(content.clone()).map_err(|error| {
+                        AlarmError::Database {
+                            operation: format!("read digest notification {}", owed.id),
+                            reason: error.to_string(),
+                        }
+                    })?;
+                if content.unfinished {
+                    // Its routes can depend on it.
+                    content.environment_id = owed.environment_id;
+                }
                 if open.len() == owed.alarm_ids.len() && !content.unfinished {
                     let severity = AlarmSeverity::of_rule(&owed.severity);
                     let notification = self

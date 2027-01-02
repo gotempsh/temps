@@ -414,12 +414,12 @@ Monitoring → **Delivery preferences** holds instance-wide preferences (minimum
 
 ### When a notification cannot be delivered
 
-Temps saves the notification of an alarm together with the alarm, before sending it, so a restart does not lose it. If no destination accepts it, Temps sends it again after 30 seconds, then waits longer each time, up to 6 hours. It stops as soon as one destination accepts it, after 10 attempts, or after 24 hours.
+Temps saves the notification of an alarm together with the alarm, before sending it, so a restart does not lose it. If no destination accepts it, Temps sends it again after 30 seconds, then waits longer each time, up to 4 hours. It stops as soon as one destination accepts it, after 10 attempts, or after 24 hours. It also stops at once when every destination refused it in a way that another attempt would not change, such as an expired token or an address that does not exist.
 
 The alarm shows what happened under its status in **Monitoring & Alerts → Alarms**, and `temps alarms list` prints the same:
 
 - **Retrying**: no destination accepted it yet. Hover it for the reason and the time of the next attempt.
-- **Notification not delivered**: every attempt failed, so nobody was told. Check the provider, then use **Test route**.
+- **Notification not delivered**: every attempt failed, or every destination refused it for good, so nobody was told. Hover it for the reason, check the provider, then use **Test route**.
 - **No destination to notify**: no enabled route sends this alarm to an enabled provider.
 - **Not repeated**: a similar notification was sent a short time before.
 

@@ -20,6 +20,7 @@ struct Sent {
     id: String,
     title: String,
     severity: String,
+    environment_id: Option<i32>,
     message: String,
     metadata: HashMap<String, String>,
     only: Option<Vec<String>>,
@@ -61,6 +62,7 @@ impl NotificationService for Scripted {
             id: alert.notification.id,
             title: alert.notification.title,
             severity: alert.notification.severity.unwrap_or_default(),
+            environment_id: alert.notification.environment_id,
             message: alert.notification.message,
             metadata: alert.notification.metadata,
             only: alert.only_destinations.map(<[String]>::to_vec),
@@ -103,6 +105,7 @@ fn held_back(accepted: bool) -> Result<AlertOutcome, NotificationError> {
 fn refused() -> Result<AlertOutcome, NotificationError> {
     Ok(AlertOutcome::Undelivered {
         reason: "The notification destination (slack) did not accept it".to_string(),
+        for_good: false,
     })
 }
 
@@ -251,7 +254,10 @@ fn attempts_are_spaced_further_and_further_apart_and_run_out() {
         assert_eq!(settled.attempts, number);
         waits.push((settled.again_at.unwrap() - now).num_seconds());
     }
-    assert_eq!(waits, RETRY_DELAYS);
+    assert_eq!(
+        waits,
+        [30, 90, 270, 810, 2_430, 7_290, 14_400, 14_400, 14_400]
+    );
     let last = after(attempt(Kind::Fired, MAX_ATTEMPTS), refused(), now);
     assert_eq!((last.status, last.again_at), (FAILED, None));
     assert!(last.reason.unwrap().contains("slack"));
@@ -261,6 +267,28 @@ fn attempts_are_spaced_further_and_further_apart_and_run_out() {
         ..attempt(Kind::Fired, 2)
     };
     assert_eq!(after(old, refused(), now).status, FAILED);
+}
+
+#[tokio::test]
+async fn a_page_every_destination_refused_for_good_is_not_sent_again() {
+    let test = "a_page_every_destination_refused_for_good_is_not_sent_again";
+    let for_good = Ok(AlertOutcome::Undelivered {
+        reason: "The notification destination (slack) did not accept it".to_string(),
+        for_good: true,
+    });
+    let Some(outbox) = Outbox::new(test, [for_good]).await else {
+        return;
+    };
+    let alarm = outbox.fire("Down").await;
+    let states = outbox.service.notification_states(&[alarm]).await.unwrap();
+    assert_eq!(states[&alarm].status, "failed");
+    assert!(states[&alarm]
+        .last_error
+        .as_ref()
+        .unwrap()
+        .contains("slack"));
+    outbox.deliver_later().await;
+    assert_eq!(outbox.sends.sent().len(), 1);
 }
 
 #[test]
@@ -1071,6 +1099,11 @@ async fn alarms_whose_digest_was_never_finished_are_announced_together() {
     let sent = outbox.sends.sent();
     assert_eq!(outbox.sends.titles(), ["2 alarms: Series a"]);
     assert_eq!(sent[0].message, "Series a\nSeries b");
+    assert_eq!(
+        sent[0].environment_id,
+        Some(outbox.base.environment_id),
+        "a route can be for this environment only"
+    );
 
     // The first process was only slow: what it says now is not sent too.
     outbox
@@ -1191,4 +1224,89 @@ async fn alarms_of_different_cloud_accounts_recover_separately() {
         .collect();
     let account = |name: &str| (1, Some(name.to_string()));
     assert_eq!(recoveries, [account("first"), account("second")]);
+}
+
+/// Store `title` for `digest`, and return its alarm.
+async fn add_to_digest(outbox: &Outbox, digest: Uuid, title: &str) -> i32 {
+    let request = outbox.request(title, serde_json::json!({ "series": title }));
+    let fired = outbox.service.fire_alarm_for_digest(request, digest).await;
+    fired.unwrap().unwrap()
+}
+
+fn digest_about(outbox: &Outbox, id: Uuid, alarm_ids: Vec<i32>) -> AlarmDigest {
+    AlarmDigest {
+        id,
+        project_id: outbox.base.project_id,
+        environment_id: Some(outbox.base.environment_id),
+        severity: AlarmSeverity::Warning,
+        title: format!("{} series", alarm_ids.len()),
+        message: "what breached".to_string(),
+        metadata: None,
+        alarm_ids,
+    }
+}
+
+#[tokio::test]
+async fn a_digest_waits_between_its_attempts_like_any_other() {
+    let test = "a_digest_waits_between_its_attempts_like_any_other";
+    for (first, at_least) in [(refused(), 20), (held_back(true), 200)] {
+        let Some(outbox) = Outbox::new(test, [first]).await else {
+            return;
+        };
+        digest_of_three(&outbox).await;
+        let waits = outbox.stored().await[0].next_attempt_at - Utc::now();
+        assert!(waits.num_seconds() > at_least, "{waits}");
+        assert_eq!(outbox.service.deliver_due().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_digest_that_cannot_be_finished_is_sent_once() {
+    let test = "a_digest_that_cannot_be_finished_is_sent_once";
+    let Some(outbox) = Outbox::new(test, []).await else {
+        return;
+    };
+    let digest = Uuid::new_v4();
+    let alarms = vec![
+        add_to_digest(&outbox, digest, "Series a").await,
+        add_to_digest(&outbox, digest, "Series b").await,
+    ];
+    outbox
+        .run(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql \
+             AS 'BEGIN RAISE EXCEPTION ''not now''; END'; \
+             CREATE TRIGGER refuse BEFORE UPDATE ON alarm_notifications \
+             FOR EACH ROW EXECUTE FUNCTION refuse()",
+        )
+        .await;
+    let about = digest_about(&outbox, digest, alarms);
+    outbox.service.send_digest_notification(about).await;
+    outbox
+        .run("DROP TRIGGER refuse ON alarm_notifications; DROP FUNCTION refuse()")
+        .await;
+    outbox.deliver_later().await;
+    outbox.deliver_later().await;
+    assert_eq!(outbox.sends.titles(), ["2 alarms: Series a"]);
+}
+
+#[tokio::test]
+async fn a_digest_waits_for_all_its_alarms_when_one_is_resolved_meanwhile() {
+    let test = "a_digest_waits_for_all_its_alarms_when_one_is_resolved_meanwhile";
+    let Some(outbox) = Outbox::new(test, []).await else {
+        return;
+    };
+    let digest = Uuid::new_v4();
+    let first = add_to_digest(&outbox, digest, "Series a").await;
+    outbox.resolve(first).await;
+    assert_eq!(outbox.service.deliver_due().await.unwrap(), 0);
+    // Storing the alarms can take longer than the digest waits after one.
+    outbox
+        .run("UPDATE alarm_notifications SET next_attempt_at = now() WHERE kind = 'fired'")
+        .await;
+    let second = add_to_digest(&outbox, digest, "Series b").await;
+    assert_eq!(outbox.service.deliver_due().await.unwrap(), 0);
+
+    let about = digest_about(&outbox, digest, vec![first, second]);
+    outbox.service.send_digest_notification(about).await;
+    assert_eq!(outbox.sends.titles(), ["2 series"]);
 }

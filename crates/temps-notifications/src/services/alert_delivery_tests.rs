@@ -133,11 +133,14 @@ async fn an_alert_is_sent_again_until_it_is_accepted_and_not_after() {
     let Some(alerts) = Alerts::new().await else {
         return;
     };
-    let server = answering(403).await;
+    let server = answering(503).await;
     let id = alerts.destination("Mail", &server).await;
-    let AlertOutcome::Undelivered { reason } = alerts.attempt("one", false, None, &[]).await else {
+    let AlertOutcome::Undelivered { reason, for_good } =
+        alerts.attempt("one", false, None, &[]).await
+    else {
         panic!("the destination refused it");
     };
+    assert!(!for_good, "it is only busy");
     assert!(reason.contains("cloudflare"), "{reason}");
     assert!(!reason.contains("127.0.0.1"), "{reason}");
 
@@ -179,6 +182,63 @@ async fn an_alert_held_back_says_until_when_and_is_counted_once() {
     }
     assert_eq!(received(&server).await, 1);
     assert_eq!(alerts.recorded().await, [2], "two occurrences");
+}
+
+#[tokio::test]
+async fn an_alert_is_refused_for_good_only_when_no_destination_may_still_take_it() {
+    let Some(alerts) = Alerts::new().await else {
+        return;
+    };
+    let (rejecting, busy) = (answering(401).await, answering(503).await);
+    let rejecting_id = alerts.destination("Expired token", &rejecting).await;
+    alerts.destination("Busy", &busy).await;
+    let for_good = |outcome| match outcome {
+        AlertOutcome::Undelivered { for_good, .. } => for_good,
+        other => panic!("nobody takes it: {other:?}"),
+    };
+    assert!(!for_good(alerts.attempt("one", false, None, &[]).await));
+
+    answer(&busy, 404).await;
+    assert!(for_good(alerts.attempt("one", false, None, &[]).await));
+
+    // Settings that cannot be read are no different.
+    alerts
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE notification_providers SET config = 'unreadable' WHERE id = {rejecting_id}"
+        ))
+        .await
+        .unwrap();
+    assert!(for_good(alerts.attempt("one", false, None, &[]).await));
+    answer(&busy, 503).await;
+    assert!(!for_good(alerts.attempt("one", false, None, &[]).await));
+}
+
+#[tokio::test]
+async fn alerts_to_different_destinations_do_not_hold_each_other_back() {
+    let Some(alerts) = Alerts::new().await else {
+        return;
+    };
+    let (first, second) = (answering(200).await, answering(200).await);
+    let first_id = alerts.destination("First", &first).await;
+    let second_id = alerts.destination("Second", &second).await;
+    let only =
+        |ids: &[i32]| -> Vec<String> { ids.iter().map(|id| format!("provider:{id}")).collect() };
+    // Two recoveries with one title, for who heard of each alarm.
+    for (id, to) in [("one", first_id), ("two", second_id)] {
+        let outcome = alerts.attempt(id, false, Some(&only(&[to])), &[]).await;
+        assert!(matches!(outcome, AlertOutcome::Delivered { .. }), "{to}");
+    }
+    assert_eq!((received(&first).await, received(&second).await), (1, 1));
+
+    let both = only(&[first_id, second_id]);
+    let reversed = only(&[second_id, first_id]);
+    alerts.attempt("three", false, Some(&both), &[]).await;
+    let repeat = alerts.attempt("four", false, Some(&reversed), &[]).await;
+    assert!(
+        matches!(repeat, AlertOutcome::Throttled { .. }),
+        "{repeat:?}"
+    );
 }
 
 #[tokio::test]
@@ -351,7 +411,9 @@ async fn an_alert_held_back_is_not_counted_again_when_it_goes_out() {
     alerts.attempt("two", false, None, &[]).await;
     alerts
         .db
-        .execute_unprepared("UPDATE notifications SET next_allowed_at = now()")
+        .execute_unprepared(
+            "UPDATE notifications SET next_allowed_at = now() - interval '1 minute'",
+        )
         .await
         .unwrap();
     assert!(matches!(

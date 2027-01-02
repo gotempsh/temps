@@ -58,6 +58,7 @@ use utoipa::ToSchema;
 mod account_notice;
 mod cloud_retry;
 mod delivery_failure;
+use delivery_failure::refused_for_good;
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
 mod provider_changes;
@@ -2821,8 +2822,16 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
-/// Send `notification` through every provider; returns the positions of those
-/// that accepted it.
+/// What sending through several providers came to.
+#[derive(Debug, Default)]
+struct SentToAll {
+    /// The positions of those that accepted it, in order.
+    accepted: Vec<usize>,
+    /// How many of the others will not accept it later either.
+    refused_for_good: usize,
+}
+
+/// Send `notification` through every provider.
 /// `first_accepted` runs as soon as one has, next to the sends still under way:
 /// their time runs on, so a slow database update must not stop their work.
 ///
@@ -2832,7 +2841,7 @@ async fn send_to_all(
     providers: &[&dyn NotificationProvider],
     notification: &Notification,
     first_accepted: impl std::future::Future<Output = ()>,
-) -> Vec<usize> {
+) -> SentToAll {
     let sends: Vec<_> =
         providers
             .iter()
@@ -2847,22 +2856,25 @@ async fn send_to_all(
     let mut first_accepted = std::pin::pin!(first_accepted);
     let mut update_runs = false;
     let mut sending = true;
-    let mut accepted = Vec::new();
+    let mut sent = SentToAll::default();
     while sending || update_runs {
         tokio::select! {
             () = &mut first_accepted, if update_runs => update_runs = false,
             result = results.next(), if sending => match result {
                 Some(Ok(position)) => {
-                    accepted.push(position);
-                    update_runs |= accepted.len() == 1;
+                    sent.accepted.push(position);
+                    update_runs |= sent.accepted.len() == 1;
                 }
-                Some(Err(e)) => error!("Failed to send notification via provider: {}", e),
+                Some(Err(e)) => {
+                    error!("Failed to send notification via provider: {}", e);
+                    sent.refused_for_good += usize::from(refused_for_good(&e));
+                }
                 None => sending = false,
             },
         }
     }
-    accepted.sort_unstable();
-    accepted
+    sent.accepted.sort_unstable();
+    sent
 }
 
 /// The email addresses of the administrators, which every email provider
@@ -2941,6 +2953,8 @@ struct SelectedDestinations {
     usable: Vec<Destination>,
     /// The types of those whose stored settings cannot be used.
     unusable: Vec<String>,
+    /// How many of these may be usable later, as they are.
+    unusable_now: usize,
 }
 
 /// The name of Temps Cloud among the destinations of an alert.
@@ -3105,6 +3119,20 @@ impl NotificationService {
         )
     }
 
+    /// [`Self::get_batch_key`] of an alert that goes to exactly the
+    /// destinations `only`: one sent to others does not hold it back, because
+    /// whoever gets this one did not get that one.
+    fn get_alert_batch_key(notification: &Notification, only: Option<&[String]>) -> String {
+        let key = Self::get_batch_key(notification);
+        let Some(only) = only else {
+            return key;
+        };
+        let mut only: Vec<&str> = only.iter().map(String::as_str).collect();
+        only.sort_unstable();
+        only.dedup();
+        format!("to[{}]:{key}", only.join(","))
+    }
+
     /// The providers `notification` goes to: the enabled ones its routes
     /// select, without the kinds in `excluded_provider_kinds` (a sender
     /// whose operator turned those channels off), plus Temps Cloud when it
@@ -3159,6 +3187,7 @@ impl NotificationService {
                 }),
                 Err(e) => {
                     error!("Failed to load provider {}: {}", db_provider.name, e);
+                    selected.unusable_now += usize::from(!refused_for_good(&e));
                     selected.unusable.push(db_provider.provider_type);
                 }
             }
@@ -3751,7 +3780,10 @@ impl NotificationService {
             .iter()
             .map(|destination| destination.provider.as_ref())
             .collect();
-        let accepted = send_to_all(&providers, &notification, async {
+        let SentToAll {
+            accepted,
+            refused_for_good,
+        } = send_to_all(&providers, &notification, async {
             hold_repeats_until(
                 &self.db,
                 inserted.id,
@@ -3763,6 +3795,10 @@ impl NotificationService {
         })
         .await;
 
+        // What is in the way of every one of them stays until somebody
+        // changes it.
+        let for_good = selected.unusable_now == 0
+            && accepted.len() + refused_for_good == selected.usable.len();
         let refused = selected
             .usable
             .iter()
@@ -3781,6 +3817,7 @@ impl NotificationService {
                 .map(|(_, destination)| destination.key)
                 .collect(),
             refused,
+            for_good,
         })
     }
 
@@ -5150,7 +5187,7 @@ impl CoreNotificationService for NotificationService {
         alert: AlertDelivery<'_>,
     ) -> Result<AlertOutcome, CoreNotificationError> {
         let notification = notification_from_core(alert.notification);
-        let batch_key = Self::get_batch_key(&notification);
+        let batch_key = Self::get_alert_batch_key(&notification, alert.only_destinations);
         let options = SendOptions {
             excluded_provider_kinds: alert.excluded_provider_kinds,
             only_destinations: alert.only_destinations,
@@ -5169,14 +5206,18 @@ impl CoreNotificationService for NotificationService {
                 destinations: Vec::new(),
             },
             Delivery::Sent {
-                accepted, refused, ..
+                accepted,
+                refused,
+                for_good,
+                ..
             } => match (accepted.is_empty(), refused.is_empty()) {
                 (false, _) => AlertOutcome::Delivered {
                     destinations: accepted,
                 },
                 (true, true) => AlertOutcome::NoDestination,
                 (true, false) => AlertOutcome::Undelivered {
-                    reason: refusal_summary(refused),
+                    reason: refusal_summary(refused, for_good),
+                    for_good,
                 },
             },
         })
@@ -5292,6 +5333,8 @@ enum Delivery {
         accepted: Vec<String>,
         /// The types of those that did not.
         refused: Vec<String>,
+        /// None of these will accept it later either.
+        for_good: bool,
     },
     /// An alert a destination accepted in an earlier attempt: not sent again.
     AlreadyAccepted,
@@ -5299,15 +5342,21 @@ enum Delivery {
 
 /// Why an alert reached nobody, for whoever can see the alarm: which types of
 /// destination did not take it, and not their addresses or answers, which
-/// only administrators may see and are in the server's log.
-fn refusal_summary(mut refused: Vec<String>) -> String {
+/// only administrators may see and are in the server's log. One refused
+/// `for_good` needs somebody to change something first.
+fn refusal_summary(mut refused: Vec<String>, for_good: bool) -> String {
     let count = refused.len();
     refused.sort_unstable();
     refused.dedup();
     let kinds = refused.join(", ");
-    match count {
+    let summary = match count {
         1 => format!("The notification destination ({kinds}) did not accept it"),
         _ => format!("None of the {count} notification destinations ({kinds}) accepted it"),
+    };
+    if for_good {
+        format!("{summary}, and sending it again would not change that: check the settings")
+    } else {
+        summary
     }
 }
 
