@@ -39,6 +39,32 @@ pub trait NotificationService: Send + Sync {
         self.send_notification(notification).await.map(|()| true)
     }
 
+    /// One attempt at an alert whose sender stored it and sends it again, with
+    /// the same [`NotificationData::id`], until it is received. An attempt
+    /// repeats nothing: once a destination accepted the alert, every later one
+    /// answers [`AlertOutcome::Delivered`] without sending, also after a
+    /// restart, and a repeat is neither throttled by the alert's own earlier
+    /// attempt nor counted as another occurrence.
+    ///
+    /// Default impl sends it as an ordinary notification, to every route.
+    async fn deliver_alert(
+        &self,
+        alert: AlertDelivery<'_>,
+    ) -> Result<AlertOutcome, NotificationError> {
+        self.send_notification_excluding(alert.notification, alert.excluded_provider_kinds)
+            .await
+            .map(|()| AlertOutcome::Delivered {
+                destinations: Vec::new(),
+            })
+    }
+
+    /// The Temps Cloud account alerts are delivered to now, for
+    /// [`AlertDelivery::cloud_account`]. `None` while the instance is not
+    /// linked to one.
+    fn cloud_account(&self) -> Option<String> {
+        None
+    }
+
     /// [`send_notification`](Self::send_notification) without the providers
     /// of the kinds in `excluded_provider_kinds` (a provider's type, such as
     /// `"email"` or `"slack"`), for a sender whose operator turned those
@@ -212,6 +238,55 @@ pub trait NotificationService: Send + Sync {
     async fn close_episode(&self, _batch_key: &str) -> Result<(), NotificationError> {
         Ok(())
     }
+}
+
+/// One attempt at an alert; see [`NotificationService::deliver_alert`].
+#[derive(Debug, Clone)]
+pub struct AlertDelivery<'a> {
+    pub notification: NotificationData,
+    /// Provider types left out.
+    pub excluded_provider_kinds: &'a [&'a str],
+    /// Send it only to these destinations, as an earlier
+    /// [`AlertOutcome::Delivered`] named them, whatever severity their routes
+    /// are for now. One that was disabled or deleted since is left out, and so
+    /// is one no route sends this alert's project, environment and source to
+    /// any more: it may belong to somebody else by now.
+    pub only_destinations: Option<&'a [String]>,
+    /// The Temps Cloud account that was linked when what this tells happened,
+    /// as [`NotificationService::cloud_account`] named it, `None` when none
+    /// was. An account linked since does not get it.
+    pub cloud_account: Option<&'a str>,
+    /// Whether an [`AlertOutcome::Throttled`] attempt already counted it as
+    /// another occurrence of what it repeats.
+    pub counted: bool,
+}
+
+/// What came of one attempt at an alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertOutcome {
+    /// Some destination accepted it, now or in an earlier attempt.
+    Delivered {
+        /// Those that accepted it. Empty when the service cannot tell.
+        destinations: Vec<String>,
+    },
+    /// No enabled destination is selected for it: nothing was tried.
+    NoDestination,
+    /// Every destination tried refused it or did not answer.
+    Undelivered {
+        /// Why, without a destination's address or any secret.
+        reason: String,
+        /// Every one of them refused it in a way that sending it again does
+        /// not change, such as for a credential it does not accept.
+        for_good: bool,
+    },
+    /// Held back as a repeat of a similar one, and counted as another
+    /// occurrence of it.
+    Throttled {
+        until: DateTime<Utc>,
+        /// Whether a destination accepted the similar one. One still being
+        /// sent may yet reach nobody.
+        accepted: bool,
+    },
 }
 
 /// The metadata key naming the cron monitor a notification is about, set on

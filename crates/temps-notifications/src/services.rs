@@ -32,8 +32,9 @@ use lettre::{
     Message,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, JoinType, ModelTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, JoinType, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, Set, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,8 +42,8 @@ use std::sync::Arc;
 use temps_cloud::CloudService;
 use temps_cloud_protocol::{ManagedNotificationRequest, ManagedNotificationSeverity};
 use temps_core::notifications::{
-    EmailMessage, NotificationData, NotificationError as CoreNotificationError,
-    NotificationService as CoreNotificationService,
+    AlertDelivery, AlertOutcome, EmailMessage, NotificationData,
+    NotificationError as CoreNotificationError, NotificationService as CoreNotificationService,
 };
 use temps_core::url_validation::{resolve_and_validate_domain, validate_external_url};
 use temps_entities::approval_settings::ConfirmError;
@@ -57,6 +58,7 @@ use utoipa::ToSchema;
 mod account_notice;
 mod cloud_retry;
 mod delivery_failure;
+use delivery_failure::refused_for_good;
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
 mod provider_changes;
@@ -1514,6 +1516,14 @@ trait ManagedNotificationSender: Send + Sync {
         &self,
         request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError>;
+    /// The account the instance is linked to.
+    fn account(&self) -> Option<String>;
+    /// [`Self::send_managed_notification`] while `account` is linked.
+    async fn send_managed_notification_to(
+        &self,
+        account: &str,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError>;
     /// Send `request` as one request, for a caller that makes the later
     /// attempts itself ([`cloud_retry`]). `request` was prepared for
     /// notification `notification_id`; a link made since does not take it.
@@ -1553,6 +1563,28 @@ impl ManagedNotificationSender for CloudService {
             .map_err(|error| CloudNotificationError::of(&error))
     }
 
+    fn account(&self) -> Option<String> {
+        let link = self.link();
+        link.is_linked()
+            .then(|| link.tenant_id())
+            .flatten()
+            .map(|tenant| tenant.to_string())
+    }
+
+    async fn send_managed_notification_to(
+        &self,
+        account: &str,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError> {
+        let Ok(tenant) = account.parse() else {
+            return Err(CloudNotificationError::LinkReplaced);
+        };
+        self.send_notification_to(tenant, request)
+            .await
+            .map(|_| ())
+            .map_err(|error| CloudNotificationError::of(&error))
+    }
+
     async fn send_managed_notification_once(
         &self,
         notification_id: &str,
@@ -1569,6 +1601,8 @@ impl ManagedNotificationSender for CloudService {
 #[derive(Clone)]
 pub struct TempsCloudProvider {
     cloud: Arc<dyn ManagedNotificationSender>,
+    /// Send only while this account is linked.
+    only_account: Option<String>,
 }
 
 fn bound_cloud_text(value: &str, max_chars: usize) -> String {
@@ -1778,9 +1812,15 @@ impl NotificationProvider for TempsCloudProvider {
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
-        self.cloud
-            .send_managed_notification(&self.request(notification)?)
-            .await?;
+        let request = self.request(notification)?;
+        match &self.only_account {
+            Some(account) => {
+                self.cloud
+                    .send_managed_notification_to(account, &request)
+                    .await?
+            }
+            None => self.cloud.send_managed_notification(&request).await?,
+        }
         Ok(())
     }
 
@@ -2782,7 +2822,16 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
-/// Send `notification` through every provider and count those that accepted it.
+/// What sending through several providers came to.
+#[derive(Debug, Default)]
+struct SentToAll {
+    /// The positions of those that accepted it, in order.
+    accepted: Vec<usize>,
+    /// How many of the others will not accept it later either.
+    refused_for_good: usize,
+}
+
+/// Send `notification` through every provider.
 /// `first_accepted` runs as soon as one has, next to the sends still under way:
 /// their time runs on, so a slow database update must not stop their work.
 ///
@@ -2792,32 +2841,40 @@ async fn send_to_all(
     providers: &[&dyn NotificationProvider],
     notification: &Notification,
     first_accepted: impl std::future::Future<Output = ()>,
-) -> usize {
-    let sends: Vec<_> = providers
-        .iter()
-        .map(|provider| provider.send(notification))
-        .collect();
+) -> SentToAll {
+    let sends: Vec<_> =
+        providers
+            .iter()
+            .enumerate()
+            .map(|(position, provider)| async move {
+                provider.send(notification).await.map(|()| position)
+            })
+            .collect();
     // Unordered, so that a finished send makes room at once. In order, it would
     // keep its place until every stalled one before it ended.
     let mut results = stream::iter(sends).buffer_unordered(MAX_CONCURRENT_DELIVERIES);
     let mut first_accepted = std::pin::pin!(first_accepted);
     let mut update_runs = false;
     let mut sending = true;
-    let mut accepted = 0;
+    let mut sent = SentToAll::default();
     while sending || update_runs {
         tokio::select! {
             () = &mut first_accepted, if update_runs => update_runs = false,
             result = results.next(), if sending => match result {
-                Some(Ok(())) => {
-                    accepted += 1;
-                    update_runs |= accepted == 1;
+                Some(Ok(position)) => {
+                    sent.accepted.push(position);
+                    update_runs |= sent.accepted.len() == 1;
                 }
-                Some(Err(e)) => error!("Failed to send notification via provider: {}", e),
+                Some(Err(e)) => {
+                    error!("Failed to send notification via provider: {}", e);
+                    sent.refused_for_good += usize::from(refused_for_good(&e));
+                }
                 None => sending = false,
             },
         }
     }
-    accepted
+    sent.accepted.sort_unstable();
+    sent
 }
 
 /// The email addresses of the administrators, which every email provider
@@ -2842,22 +2899,31 @@ async fn admin_addresses(db: &DatabaseConnection, within: std::time::Duration) -
 }
 
 /// Hold back repeats of the notification recorded as row `id` until
-/// `next_allowed`. When this cannot be saved `within` the time allowed, the
+/// `next_allowed`, and record with it when a destination accepted it
+/// (`accepted_at`), which is what keeps a later attempt at the same alert from
+/// sending it twice. When this cannot be saved `within` the time allowed, the
 /// short gap the row was recorded with stays, so a repeat goes out early rather
 /// than never.
 async fn hold_repeats_until(
     db: &DatabaseConnection,
     id: i32,
     next_allowed: DateTime<Utc>,
+    accepted_at: impl FnOnce() -> Option<DateTime<Utc>>,
     within: std::time::Duration,
 ) {
-    let update = notifications::Entity::update_many()
+    let mut update = notifications::Entity::update_many()
         .col_expr(
             notifications::Column::NextAllowedAt,
             sea_orm::sea_query::Expr::value(next_allowed),
         )
-        .filter(notifications::Column::Id.eq(id))
-        .exec(db);
+        .filter(notifications::Column::Id.eq(id));
+    if let Some(accepted_at) = accepted_at() {
+        update = update.col_expr(
+            notifications::Column::SentAt,
+            sea_orm::sea_query::Expr::value(accepted_at),
+        );
+    }
+    let update = update.exec(db);
     match tokio::time::timeout(within, update).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => warn!(
@@ -2871,6 +2937,76 @@ async fn hold_repeats_until(
             "Recording when a notification may be repeated took too long; a repeat may be sent early"
         ),
     }
+}
+
+/// A destination a notification goes to.
+struct Destination {
+    /// How [`AlertOutcome::Delivered`] names it.
+    key: String,
+    kind: String,
+    provider: Box<dyn NotificationProvider>,
+}
+
+/// The destinations selected for a notification.
+#[derive(Default)]
+struct SelectedDestinations {
+    usable: Vec<Destination>,
+    /// The types of those whose stored settings cannot be used.
+    unusable: Vec<String>,
+    /// How many of these may be usable later, as they are.
+    unusable_now: usize,
+}
+
+/// The name of Temps Cloud among the destinations of an alert.
+const CLOUD_DESTINATION: &str = "temps_cloud";
+const PROVIDER_DESTINATION_PREFIX: &str = "provider:";
+
+fn destination_key(provider_id: i32) -> String {
+    format!("{PROVIDER_DESTINATION_PREFIX}{provider_id}")
+}
+
+fn provider_of(destination: &str) -> Option<i32> {
+    destination
+        .strip_prefix(PROVIDER_DESTINATION_PREFIX)?
+        .parse()
+        .ok()
+}
+
+/// How a notification is sent besides its batch key.
+#[derive(Debug, Clone, Copy, Default)]
+struct SendOptions<'a> {
+    /// Provider types left out.
+    excluded_provider_kinds: &'a [&'a str],
+    /// Exactly these destinations, instead of those the routes select.
+    only_destinations: Option<&'a [String]>,
+    /// An alert that is sent again under one id until it is received.
+    alert: Option<RepeatedAlert<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RepeatedAlert<'a> {
+    /// Whether it was held back before, and counted then.
+    counted: bool,
+    /// The only Temps Cloud account it may go to.
+    cloud_account: Option<&'a str>,
+}
+
+/// Whether a notification is sent now.
+enum Admission {
+    /// An earlier attempt at it was accepted.
+    AlreadyAccepted,
+    /// A similar one went out too recently.
+    HeldBack {
+        until: DateTime<Utc>,
+        accepted: bool,
+    },
+    Send {
+        row: Box<notifications::Model>,
+        /// Until when its repeats are held back once it is accepted.
+        next_allowed: DateTime<Utc>,
+        /// How often it happened since the last one sent, this one included.
+        occurrences: i32,
+    },
 }
 
 pub struct NotificationService {
@@ -2983,23 +3119,56 @@ impl NotificationService {
         )
     }
 
+    /// [`Self::get_batch_key`] of an alert that goes to exactly the
+    /// destinations `only`: one sent to others does not hold it back, because
+    /// whoever gets this one did not get that one.
+    fn get_alert_batch_key(notification: &Notification, only: Option<&[String]>) -> String {
+        let key = Self::get_batch_key(notification);
+        let Some(only) = only else {
+            return key;
+        };
+        let mut only: Vec<&str> = only.iter().map(String::as_str).collect();
+        only.sort_unstable();
+        only.dedup();
+        format!("to[{}]:{key}", only.join(","))
+    }
+
     /// The providers `notification` goes to: the enabled ones its routes
     /// select, without the kinds in `excluded_provider_kinds` (a sender
     /// whose operator turned those channels off), plus Temps Cloud when it
-    /// delivers.
-    async fn get_enabled_providers(
+    /// delivers and, for an alert, while the account it is for is linked.
+    /// With `only_destinations`, those of them its routes select at some
+    /// severity: a provider can be given to another project, and pointed
+    /// somewhere else, after it received the alert this one follows.
+    async fn select_destinations(
         &self,
         notification: &Notification,
-        excluded_provider_kinds: &[&str],
-    ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
-        let db_providers = self
-            .routing_service
-            .resolve_provider_models(
-                notification.effective_severity(),
-                &RouteQuery::for_notification(notification),
-            )
-            .await?;
-        let mut providers: Vec<Box<dyn NotificationProvider>> = vec![];
+        options: SendOptions<'_>,
+    ) -> Result<SelectedDestinations, NotificationRouteError> {
+        let SendOptions {
+            excluded_provider_kinds,
+            only_destinations: only,
+            alert,
+        } = options;
+        let query = RouteQuery::for_notification(notification);
+        let db_providers = match only {
+            None => {
+                self.routing_service
+                    .resolve_provider_models(notification.effective_severity(), &query)
+                    .await?
+            }
+            Some(only) => {
+                let mut providers = self
+                    .routing_service
+                    .resolve_provider_models_at_any_severity(&query)
+                    .await?;
+                providers.retain(|provider| {
+                    only.iter().any(|key| provider_of(key) == Some(provider.id))
+                });
+                providers
+            }
+        };
+        let mut selected = SelectedDestinations::default();
         for db_provider in db_providers {
             if excluded_provider_kinds.contains(&db_provider.provider_type.as_str()) {
                 debug!(
@@ -3011,23 +3180,63 @@ impl NotificationService {
                 continue;
             }
             match self.load_provider(&db_provider).await {
-                Ok(provider) => {
-                    providers.push(provider);
-                }
+                Ok(provider) => selected.usable.push(Destination {
+                    key: destination_key(db_provider.id),
+                    kind: db_provider.provider_type,
+                    provider,
+                }),
                 Err(e) => {
                     error!("Failed to load provider {}: {}", db_provider.name, e);
+                    selected.unusable_now += usize::from(!refused_for_good(&e));
+                    selected.unusable.push(db_provider.provider_type);
                 }
             }
         }
-        if let Some(cloud) = self.temps_cloud_provider() {
-            providers.push(Box::new(BoundedProvider {
-                provider_id: None,
-                provider_type: CLOUD_PROVIDER_TYPE.to_string(),
-                limit: CLOUD_DELIVERY_TIMEOUT,
-                inner: Box::new(cloud),
-            }));
+        let cloud = self
+            .temps_cloud_provider()
+            .filter(|_| only.is_none_or(|only| only.iter().any(|key| key == CLOUD_DESTINATION)))
+            .filter(|_| {
+                alert.is_none_or(|alert| {
+                    alert.cloud_account.is_some()
+                        && alert.cloud_account == self.cloud_account().as_deref()
+                })
+            });
+        if let Some(mut cloud) = cloud {
+            cloud.only_account = alert.and_then(|alert| alert.cloud_account.map(str::to_string));
+            selected.usable.push(Destination {
+                key: CLOUD_DESTINATION.to_string(),
+                kind: CLOUD_PROVIDER_TYPE.to_string(),
+                provider: Box::new(BoundedProvider {
+                    provider_id: None,
+                    provider_type: CLOUD_PROVIDER_TYPE.to_string(),
+                    limit: CLOUD_DELIVERY_TIMEOUT,
+                    inner: Box::new(cloud),
+                }),
+            });
         }
-        Ok(providers)
+        Ok(selected)
+    }
+
+    #[cfg(test)]
+    async fn get_enabled_providers(
+        &self,
+        notification: &Notification,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
+        let selected = self
+            .select_destinations(
+                notification,
+                SendOptions {
+                    excluded_provider_kinds,
+                    ..SendOptions::default()
+                },
+            )
+            .await?;
+        Ok(selected
+            .usable
+            .into_iter()
+            .map(|destination| destination.provider)
+            .collect())
     }
 
     /// Load only enabled `email`-type providers, initialized and ready to
@@ -3202,11 +3411,15 @@ impl NotificationService {
         let batch_key = Self::get_batch_key(&notification);
         Ok(
             match self.deliver_with_batch_key(notification, batch_key).await? {
-                Delivery::Batched => NotificationOutcome::Throttled,
-                Delivery::Sent { accepted: 0, .. } => NotificationOutcome::Undelivered,
+                Delivery::Batched { .. } => NotificationOutcome::Throttled,
+                Delivery::Sent { accepted, .. } if accepted.is_empty() => {
+                    NotificationOutcome::Undelivered
+                }
                 Delivery::Sent { accepted, .. } => NotificationOutcome::Delivered {
-                    destinations: accepted,
+                    destinations: accepted.len(),
                 },
+                // Only an alert sent again under its id.
+                Delivery::AlreadyAccepted => NotificationOutcome::Delivered { destinations: 1 },
             },
         )
     }
@@ -3244,15 +3457,18 @@ impl NotificationService {
         let delivery = self
             .deliver_with_batch_key(notification, batch_key.to_string())
             .await?;
-        if let Delivery::Sent { row, accepted: 0 } = delivery {
-            // Nobody got it: leave the episode closed so the next open
-            // retries, rather than "once per episode" becoming never.
-            Self::mark_episode_row(self.db.as_ref(), *row, Self::EPISODE_UNDELIVERED_AT).await?;
-            warn!(
-                batch_key,
-                "no notification destination accepted the episode; it will be sent again"
-            );
-            return Ok(false);
+        if let Delivery::Sent { row, accepted, .. } = delivery {
+            if accepted.is_empty() {
+                // Nobody got it: leave the episode closed so the next open
+                // retries, rather than "once per episode" becoming never.
+                Self::mark_episode_row(self.db.as_ref(), *row, Self::EPISODE_UNDELIVERED_AT)
+                    .await?;
+                warn!(
+                    batch_key,
+                    "no notification destination accepted the episode; it will be sent again"
+                );
+                return Ok(false);
+            }
         }
         info!(batch_key, "opened a notification episode");
         Ok(true)
@@ -3308,52 +3524,94 @@ impl NotificationService {
         notification: Notification,
         batch_key_str: String,
     ) -> Result<Delivery> {
-        self.deliver_with_batch_key_excluding(notification, batch_key_str, &[])
+        self.deliver_with_options(notification, batch_key_str, SendOptions::default())
             .await
     }
 
-    /// [`Self::deliver_with_batch_key`] without the providers of the kinds
-    /// in `excluded_provider_kinds`.
-    async fn deliver_with_batch_key_excluding(
-        &self,
-        notification: Notification,
-        batch_key_str: String,
-        excluded_provider_kinds: &[&str],
-    ) -> Result<Delivery> {
+    /// Decide whether `notification` is sent now, and record it when it is.
+    async fn admit<C: ConnectionTrait>(
+        db: &C,
+        notification: &Notification,
+        batch_key: &str,
+        alert: Option<RepeatedAlert<'_>>,
+    ) -> Result<Admission> {
         let now = Utc::now();
+        let similar =
+            || notifications::Entity::find().filter(notifications::Column::BatchKey.eq(batch_key));
 
-        // Check for existing similar notifications
-        let existing = notifications::Entity::find()
-            .filter(notifications::Column::BatchKey.eq(&batch_key_str))
+        // The row an earlier attempt at this alert left, whoever accepted it
+        // and whatever the alert said then.
+        let earlier_attempt = match alert {
+            Some(_) => notifications::Entity::find()
+                .filter(notifications::Column::NotificationId.eq(&notification.id))
+                .order_by_desc(notifications::Column::CreatedAt)
+                .one(db)
+                .await
+                .map_err(NotificationError::database(
+                    "load the alert's earlier attempt",
+                ))?,
+            None => None,
+        };
+        if earlier_attempt
+            .as_ref()
+            .is_some_and(|row| row.sent_at.is_some())
+        {
+            return Ok(Admission::AlreadyAccepted);
+        }
+        let others = || match &earlier_attempt {
+            Some(earlier) => similar().filter(notifications::Column::Id.ne(earlier.id)),
+            None => similar(),
+        };
+        let existing = others()
             .order_by_desc(notifications::Column::CreatedAt)
-            .one(self.db.as_ref())
+            .one(db)
             .await
             .map_err(NotificationError::database(
                 "load the previous notification",
             ))?;
+        // Several alerts can repeat each other and be sent again for hours, so
+        // the newest one is not always the one that went out last.
+        let in_the_way = match (&existing, alert) {
+            (None, _) => None,
+            (Some(existing), None) => Some(existing.clone()),
+            (Some(_), Some(_)) => others()
+                .filter(notifications::Column::NextAllowedAt.gt(now))
+                .order_by_desc(notifications::Column::SentAt.is_not_null())
+                .order_by_desc(notifications::Column::NextAllowedAt)
+                .one(db)
+                .await
+                .map_err(NotificationError::database(
+                    "load what holds back the alert",
+                ))?,
+        };
 
-        if let Some(existing) = existing.clone() {
-            // If we have a similar notification, check if we should send it or batch it.
-            // `bypass_throttling` lets callers (e.g. weekly digest, manual test sends)
-            // skip the gate entirely. Critical alarms intentionally still respect the
-            // backoff — bypassing them is what produced 100 emails/day.
-            if !notification.bypass_throttling && now < existing.next_allowed_at {
-                // Update occurrence count and return
-                let mut existing_update: notifications::ActiveModel = existing.clone().into();
-                existing_update.occurrence_count = Set(existing.occurrence_count + 1);
-                existing_update
-                    .update(self.db.as_ref())
-                    .await
-                    .map_err(NotificationError::database("batch the notification"))?;
-
-                info!(
-                    "Batching notification '{}'. Current count: {}, next send allowed at {}",
-                    notification.title,
-                    existing.occurrence_count + 1,
-                    existing.next_allowed_at,
-                );
-                return Ok(Delivery::Batched);
+        // If we have a similar notification, check if we should send it or batch it.
+        // `bypass_throttling` lets callers (e.g. weekly digest, manual test sends)
+        // skip the gate entirely. Critical alarms intentionally still respect the
+        // backoff — bypassing them is what produced 100 emails/day.
+        if let Some(blocking) = in_the_way
+            .filter(|blocking| !notification.bypass_throttling && now < blocking.next_allowed_at)
+        {
+            let held_back = Admission::HeldBack {
+                until: blocking.next_allowed_at,
+                accepted: blocking.sent_at.is_some(),
+            };
+            // Held back before, it was counted then.
+            if alert.is_some_and(|alert| alert.counted) {
+                return Ok(held_back);
             }
+            let occurrences = blocking.occurrence_count + 1;
+            info!(
+                "Batching notification '{}'. Current count: {}, next send allowed at {}",
+                notification.title, occurrences, blocking.next_allowed_at,
+            );
+            let mut counted: notifications::ActiveModel = blocking.into();
+            counted.occurrence_count = Set(occurrences);
+            counted
+                .update(db)
+                .await
+                .map_err(NotificationError::database("batch the notification"))?;
+            return Ok(held_back);
         }
 
         // If we reach here, we should send the notification.
@@ -3370,7 +3628,7 @@ impl NotificationService {
         let metadata_json = serde_json::to_string(&persisted_metadata).map_err(|source| {
             NotificationError::MetadataSerialization {
                 what: "notification metadata",
-                batch_key: batch_key_str.clone(),
+                batch_key: batch_key.to_string(),
                 source,
             }
         })?;
@@ -3382,34 +3640,106 @@ impl NotificationService {
         // retry quiet for a day.
         let retry_allowed = next_allowed.min(now + Self::UNACCEPTED_RETRY_DELAY);
 
-        // Create new notification record
-        let new_notification = notifications::ActiveModel {
-            notification_id: Set(notification.id.clone()),
-            title: Set(notification.title.clone()),
-            message: Set(notification.message.clone()),
-            notification_type: Set(notification.notification_type.to_string()),
-            priority: Set(notification.priority.to_string()),
-            metadata: Set(metadata_json),
-            created_at: Set(now),
-            batch_key: Set(batch_key_str.clone()),
-            occurrence_count: Set(1),
-            next_allowed_at: Set(retry_allowed),
-            ..Default::default()
+        // An alert keeps the record of its first attempt: its repeats must not
+        // read as more occurrences. Each holds the others back while it runs.
+        let row = match earlier_attempt {
+            Some(earlier) => {
+                let mut again: notifications::ActiveModel = earlier.into();
+                again.next_allowed_at = Set(retry_allowed);
+                again
+                    .update(db)
+                    .await
+                    .map_err(NotificationError::database("record the repeated attempt"))?
+            }
+            None => notifications::ActiveModel {
+                notification_id: Set(notification.id.clone()),
+                title: Set(notification.title.clone()),
+                message: Set(notification.message.clone()),
+                notification_type: Set(notification.notification_type.to_string()),
+                priority: Set(notification.priority.to_string()),
+                metadata: Set(metadata_json),
+                created_at: Set(now),
+                batch_key: Set(batch_key.to_string()),
+                occurrence_count: Set(1),
+                next_allowed_at: Set(retry_allowed),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .map_err(NotificationError::database("record the notification"))?,
         };
 
-        // Insert the new notification record
-        let inserted = new_notification
-            .insert(self.db.as_ref())
-            .await
-            .map_err(NotificationError::database("record the notification"))?;
-
-        // Get the occurrence count for the message modification. A send that
-        // bypasses throttling was never held back, so nothing was batched
-        // behind it: it reports only its own event, never the previous row's
-        // count (a security alert must not claim events that did not happen).
-        let occurrence_count_val = match existing {
-            Some(existing) if !notification.bypass_throttling => existing.occurrence_count + 1,
+        // A send that bypasses throttling was never held back, so nothing was
+        // batched behind it: it reports only its own event, never the previous
+        // row's count (a security alert must not claim events that did not
+        // happen). One that was held back is in the previous row's count.
+        let itself = i32::from(!alert.is_some_and(|alert| alert.counted));
+        let occurrences = match existing {
+            Some(existing) if !notification.bypass_throttling => existing.occurrence_count + itself,
             _ => 1,
+        };
+        Ok(Admission::Send {
+            row: Box::new(row),
+            next_allowed,
+            occurrences,
+        })
+    }
+
+    /// [`Self::admit`] for an alert, one at a time per batch key: several that
+    /// repeat each other can come due together, and only one is sent.
+    async fn admit_alert(
+        &self,
+        notification: &Notification,
+        batch_key: &str,
+        alert: RepeatedAlert<'_>,
+    ) -> Result<Admission> {
+        let transaction = self
+            .db
+            .begin()
+            .await
+            .map_err(NotificationError::database("start admitting the alert"))?;
+        transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                [format!("alert:{batch_key}").into()],
+            ))
+            .await
+            .map_err(NotificationError::database(
+                "wait for the alerts it repeats",
+            ))?;
+        let admission = Self::admit(&transaction, notification, batch_key, Some(alert)).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(NotificationError::database("admit the alert"))?;
+        Ok(admission)
+    }
+
+    /// [`Self::deliver_with_batch_key`], sent as `options` say.
+    async fn deliver_with_options(
+        &self,
+        notification: Notification,
+        batch_key_str: String,
+        options: SendOptions<'_>,
+    ) -> Result<Delivery> {
+        let admission = match options.alert {
+            Some(alert) => {
+                self.admit_alert(&notification, &batch_key_str, alert)
+                    .await?
+            }
+            None => Self::admit(self.db.as_ref(), &notification, &batch_key_str, None).await?,
+        };
+        let (inserted, next_allowed, occurrence_count_val) = match admission {
+            Admission::AlreadyAccepted => return Ok(Delivery::AlreadyAccepted),
+            Admission::HeldBack { until, accepted } => {
+                return Ok(Delivery::Batched { until, accepted })
+            }
+            Admission::Send {
+                row,
+                next_allowed,
+                occurrences,
+            } => (row, next_allowed, occurrences),
         };
 
         // Modify the notification message if there were batched occurrences
@@ -3430,26 +3760,64 @@ impl NotificationService {
         }
 
         // Resolve routes and deliver once to each matching provider.
-        let providers = self
-            .get_enabled_providers(&notification, excluded_provider_kinds)
+        let selected = self
+            .select_destinations(&notification, options)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
-        if providers.is_empty() {
+        if selected.usable.is_empty() {
             // Nothing was tried, so there is nothing to retry soon.
-            hold_repeats_until(&self.db, inserted.id, next_allowed, HOLD_REPEATS_TIMEOUT).await;
+            hold_repeats_until(
+                &self.db,
+                inserted.id,
+                next_allowed,
+                || None,
+                HOLD_REPEATS_TIMEOUT,
+            )
+            .await;
         }
-        let providers: Vec<&dyn NotificationProvider> =
-            providers.iter().map(|provider| provider.as_ref()).collect();
-        let accepted = send_to_all(
-            &providers,
-            &notification,
-            hold_repeats_until(&self.db, inserted.id, next_allowed, HOLD_REPEATS_TIMEOUT),
-        )
+        let providers: Vec<&dyn NotificationProvider> = selected
+            .usable
+            .iter()
+            .map(|destination| destination.provider.as_ref())
+            .collect();
+        let SentToAll {
+            accepted,
+            refused_for_good,
+        } = send_to_all(&providers, &notification, async {
+            hold_repeats_until(
+                &self.db,
+                inserted.id,
+                next_allowed,
+                || Some(Utc::now()),
+                HOLD_REPEATS_TIMEOUT,
+            )
+            .await;
+        })
         .await;
 
+        // What is in the way of every one of them stays until somebody
+        // changes it.
+        let for_good = selected.unusable_now == 0
+            && accepted.len() + refused_for_good == selected.usable.len();
+        let refused = selected
+            .usable
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !accepted.contains(position))
+            .map(|(_, destination)| destination.kind.clone())
+            .chain(selected.unusable)
+            .collect();
         Ok(Delivery::Sent {
-            row: Box::new(inserted),
-            accepted,
+            row: inserted,
+            accepted: selected
+                .usable
+                .into_iter()
+                .enumerate()
+                .filter(|(position, _)| accepted.contains(position))
+                .map(|(_, destination)| destination.key)
+                .collect(),
+            refused,
+            for_good,
         })
     }
 
@@ -4800,10 +5168,59 @@ impl CoreNotificationService for NotificationService {
     ) -> Result<(), CoreNotificationError> {
         let notification = notification_from_core(notification_data);
         let batch_key = Self::get_batch_key(&notification);
-        self.deliver_with_batch_key_excluding(notification, batch_key, excluded_provider_kinds)
+        let options = SendOptions {
+            excluded_provider_kinds,
+            ..SendOptions::default()
+        };
+        self.deliver_with_options(notification, batch_key, options)
             .await
             .map(|_| ())
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))
+    }
+
+    fn cloud_account(&self) -> Option<String> {
+        self.cloud.as_ref().and_then(|cloud| cloud.account())
+    }
+
+    async fn deliver_alert(
+        &self,
+        alert: AlertDelivery<'_>,
+    ) -> Result<AlertOutcome, CoreNotificationError> {
+        let notification = notification_from_core(alert.notification);
+        let batch_key = Self::get_alert_batch_key(&notification, alert.only_destinations);
+        let options = SendOptions {
+            excluded_provider_kinds: alert.excluded_provider_kinds,
+            only_destinations: alert.only_destinations,
+            alert: Some(RepeatedAlert {
+                counted: alert.counted,
+                cloud_account: alert.cloud_account,
+            }),
+        };
+        let delivery = self
+            .deliver_with_options(notification, batch_key, options)
+            .await
+            .map_err(|e| CoreNotificationError::SendError(e.to_string()))?;
+        Ok(match delivery {
+            Delivery::Batched { until, accepted } => AlertOutcome::Throttled { until, accepted },
+            Delivery::AlreadyAccepted => AlertOutcome::Delivered {
+                destinations: Vec::new(),
+            },
+            Delivery::Sent {
+                accepted,
+                refused,
+                for_good,
+                ..
+            } => match (accepted.is_empty(), refused.is_empty()) {
+                (false, _) => AlertOutcome::Delivered {
+                    destinations: accepted,
+                },
+                (true, true) => AlertOutcome::NoDestination,
+                (true, false) => AlertOutcome::Undelivered {
+                    reason: refusal_summary(refused, for_good),
+                    for_good,
+                },
+            },
+        })
     }
 
     async fn send_notification_confirmed(
@@ -4816,7 +5233,7 @@ impl CoreNotificationService for NotificationService {
             .deliver_with_batch_key(notification, batch_key)
             .await
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))?;
-        Ok(matches!(delivery, Delivery::Sent { accepted, .. } if accepted > 0))
+        Ok(matches!(delivery, Delivery::Sent { accepted, .. } if !accepted.is_empty()))
     }
 
     async fn open_episode(
@@ -4903,13 +5320,44 @@ pub enum NotificationOutcome {
 }
 
 enum Delivery {
-    /// Throttled: counted on the previous row, not sent.
-    Batched,
-    /// Recorded as `row`; `accepted` destinations took it.
+    /// Throttled: counted on the previous row, not sent before `until`.
+    Batched {
+        until: DateTime<Utc>,
+        /// Whether what it repeats was accepted.
+        accepted: bool,
+    },
+    /// Recorded as `row`.
     Sent {
         row: Box<notifications::Model>,
-        accepted: usize,
+        /// The destinations that took it.
+        accepted: Vec<String>,
+        /// The types of those that did not.
+        refused: Vec<String>,
+        /// None of these will accept it later either.
+        for_good: bool,
     },
+    /// An alert a destination accepted in an earlier attempt: not sent again.
+    AlreadyAccepted,
+}
+
+/// Why an alert reached nobody, for whoever can see the alarm: which types of
+/// destination did not take it, and not their addresses or answers, which
+/// only administrators may see and are in the server's log. One refused
+/// `for_good` needs somebody to change something first.
+fn refusal_summary(mut refused: Vec<String>, for_good: bool) -> String {
+    let count = refused.len();
+    refused.sort_unstable();
+    refused.dedup();
+    let kinds = refused.join(", ");
+    let summary = match count {
+        1 => format!("The notification destination ({kinds}) did not accept it"),
+        _ => format!("None of the {count} notification destinations ({kinds}) accepted it"),
+    };
+    if for_good {
+        format!("{summary}, and sending it again would not change that: check the settings")
+    } else {
+        summary
+    }
 }
 
 /// Whether an episode row's metadata says its condition cleared.
@@ -5336,6 +5784,8 @@ impl NotificationPreferencesService {
 #[cfg(test)]
 mod admin_recipients_tests;
 #[cfg(test)]
+mod alert_delivery_tests;
+#[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
 mod timeout_tests;
@@ -5498,6 +5948,21 @@ mod tests {
                 }
             }
             Err(CloudNotificationError::Unavailable)
+        }
+
+        fn account(&self) -> Option<String> {
+            Some(self.link.lock().unwrap().to_string())
+        }
+
+        async fn send_managed_notification_to(
+            &self,
+            account: &str,
+            request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            if self.account().as_deref() != Some(account) {
+                return Err(CloudNotificationError::LinkReplaced);
+            }
+            self.send_managed_notification(request).await
         }
 
         async fn send_managed_notification_once(
@@ -6143,6 +6608,7 @@ mod tests {
         let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
         let provider = TempsCloudProvider {
             cloud: cloud.clone(),
+            only_account: None,
         };
         let mut notification = create_test_notification();
         notification.message = "<!DOCTYPE html><html><body>Weekly Digest</body></html>".into();
@@ -6161,6 +6627,7 @@ mod tests {
         let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
         let provider = TempsCloudProvider {
             cloud: cloud.clone(),
+            only_account: None,
         };
         let mut notification = create_test_notification();
         notification.metadata.insert(
@@ -6182,6 +6649,7 @@ mod tests {
         let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
         let provider = TempsCloudProvider {
             cloud: cloud.clone(),
+            only_account: None,
         };
         let mut notification = create_test_notification();
         notification
@@ -6197,6 +6665,7 @@ mod tests {
         let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
         let provider = TempsCloudProvider {
             cloud: cloud.clone(),
+            only_account: None,
         };
         let mut notification = create_test_notification();
         notification.id = "local-notification-id".to_string();
@@ -6263,7 +6732,10 @@ mod tests {
     #[tokio::test]
     async fn cloud_send_failure_exposes_no_upstream_or_internal_detail() {
         let cloud = Arc::new(MockManagedNotificationSender::failing());
-        let provider = TempsCloudProvider { cloud };
+        let provider = TempsCloudProvider {
+            cloud,
+            only_account: None,
+        };
 
         let error = provider
             .send(&create_test_notification())
