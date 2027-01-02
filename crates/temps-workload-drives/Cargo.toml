@@ -21,6 +21,7 @@ temps-workload-volumes = { path = "../temps-workload-volumes" }
 async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
+futures = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }

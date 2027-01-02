@@ -453,7 +453,7 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
     async fn sync_drives(
         &self,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
         self.local.sync_drives(drives).await
     }
 
@@ -461,7 +461,7 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
         &self,
         node_id: Option<i32>,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
         self.for_node(node_id).await?.sync_drives(drives).await
     }
 

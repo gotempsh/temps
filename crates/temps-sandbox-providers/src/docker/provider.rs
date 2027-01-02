@@ -1370,10 +1370,10 @@ impl SandboxProvider for DockerSandboxProvider {
     async fn sync_drives(
         &self,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
-        let statuses = self.drives.sync(drives).await;
-        self.hand_drives_to_running_sandboxes(&statuses).await;
-        Ok(statuses)
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        let report = self.drives.sync(drives).await;
+        self.hand_drives_to_running_sandboxes(&report.drives).await;
+        Ok(report)
     }
 
     async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {

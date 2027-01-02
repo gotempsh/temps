@@ -20,7 +20,7 @@ use colored::Colorize;
 use temps_workload_drives::host::SETUP_COMMAND;
 use temps_workload_drives::{DriveHost, DriveOwner};
 
-use super::upgrade::download_asset;
+use super::upgrade::download_asset_up_to;
 
 /// The mounter release every node runs. Bump the version and both digests
 /// together; the digests are of the release's `.zip` archives.
@@ -32,6 +32,8 @@ const MOUNTER_SHA256_ARM64: &str =
     "3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698";
 /// The mounter binary is ~70 MiB; an archive claiming more is not it.
 const MOUNTER_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The release archives are about 25 MiB.
+const ARCHIVE_MAX_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Args)]
 pub struct DrivesCommand {
@@ -119,33 +121,86 @@ fn mounter_from_archive(archive: &[u8], stem: &str) -> anyhow::Result<Vec<u8>> {
     Ok(binary)
 }
 
-/// What this command creates belongs to whoever owns the data directory: run
-/// with `sudo` it would otherwise leave directories the server or agent,
-/// running as its own user, cannot mount drives in.
-#[cfg(unix)]
-fn give_to_data_dir_owner(data_dir: &Path) -> anyhow::Result<()> {
+/// Runs `work` with the file permissions of whoever owns the data directory.
+///
+/// Run with `sudo`, this command would otherwise leave files the server or
+/// agent, running as its own user, cannot mount drives with. Giving them away
+/// afterwards is not enough: that user controls the directory, and a symbolic
+/// link in it would have root write wherever it points. This way the kernel
+/// allows exactly what the owner could do, and what is created is theirs.
+#[cfg(target_os = "linux")]
+fn as_data_dir_owner<T: Send>(
+    data_dir: &Path,
+    work: impl FnOnce() -> anyhow::Result<T> + Send,
+) -> anyhow::Result<T> {
     use std::os::unix::fs::MetadataExt;
     let owner = std::fs::metadata(data_dir)
         .map_err(|e| anyhow::anyhow!("read the owner of {}: {e}", data_dir.display()))?;
-    let drives = data_dir.join("drives");
-    let bin = drives.join("bin");
-    for path in [drives, bin.clone(), bin.join("rclone"), bin.join("VERSION")] {
-        let Ok(current) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if (current.uid(), current.gid()) == (owner.uid(), owner.gid()) {
-            continue;
-        }
-        std::os::unix::fs::lchown(&path, Some(owner.uid()), Some(owner.gid())).map_err(|e| {
-            anyhow::anyhow!(
-                "give {} to the owner of {} (uid {}): {e}",
-                path.display(),
-                data_dir.display(),
-                owner.uid()
-            )
-        })?;
+    // SAFETY: takes no argument and cannot fail.
+    if unsafe { libc::geteuid() } != 0 || owner.uid() == 0 {
+        return work();
     }
-    Ok(())
+    // A thread of its own: these identities belong to the thread, and it
+    // ends with the work.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: plain syscalls on this thread; the group list is
+                // empty. The raw call changes this thread only, where the
+                // library's `setgroups` changes the process.
+                let (groups, uid) = unsafe {
+                    let groups = libc::syscall(
+                        libc::SYS_setgroups,
+                        0_usize,
+                        std::ptr::null::<libc::gid_t>(),
+                    );
+                    libc::setfsgid(owner.gid());
+                    libc::setfsuid(owner.uid());
+                    // Reports no failure itself: an invalid id changes
+                    // nothing and returns the one in force.
+                    (groups, libc::setfsuid(u32::MAX))
+                };
+                if groups != 0 || u32::try_from(uid) != Ok(owner.uid()) {
+                    anyhow::bail!(
+                        "act as the owner of {} (uid {}): the system refused",
+                        data_dir.display(),
+                        owner.uid()
+                    );
+                }
+                work()
+            })
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("installing the drive mounter panicked")))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn as_data_dir_owner<T: Send>(
+    _data_dir: &Path,
+    work: impl FnOnce() -> anyhow::Result<T> + Send,
+) -> anyhow::Result<T> {
+    work()
+}
+
+/// Puts the mounter and its version into `bin`.
+fn place_mounter(bin: &Path, binary: &[u8]) -> anyhow::Result<()> {
+    let target = bin.join("rclone");
+    std::fs::create_dir_all(bin).map_err(|e| anyhow::anyhow!("create {}: {e}", bin.display()))?;
+    // Written beside the target and renamed over it: a running mounter
+    // keeps the file it started from.
+    let staged = bin.join(".rclone.new");
+    std::fs::write(&staged, binary)
+        .map_err(|e| anyhow::anyhow!("write {}: {e}", staged.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| anyhow::anyhow!("make {} executable: {e}", staged.display()))?;
+    }
+    std::fs::rename(&staged, &target)
+        .map_err(|e| anyhow::anyhow!("install {}: {e}", target.display()))?;
+    std::fs::write(bin.join("VERSION"), format!("{MOUNTER_VERSION}\n"))
+        .map_err(|e| anyhow::anyhow!("record the mounter version in {}: {e}", bin.display()))
 }
 
 fn installed_version(bin: &Path) -> Option<String> {
@@ -199,9 +254,7 @@ impl DrivesSetupCommand {
 
         let bin = data_dir.join("drives").join("bin");
         if !self.check {
-            self.install_mounter(&bin).await?;
-            #[cfg(unix)]
-            give_to_data_dir_owner(&data_dir)?;
+            self.install_mounter(&data_dir, &bin).await?;
         }
 
         // The same check the server and the agent make before they mount.
@@ -236,7 +289,7 @@ impl DrivesSetupCommand {
         anyhow::bail!("this machine cannot mount drives yet: {reason}")
     }
 
-    async fn install_mounter(&self, bin: &Path) -> anyhow::Result<()> {
+    async fn install_mounter(&self, data_dir: &Path, bin: &Path) -> anyhow::Result<()> {
         let target = bin.join("rclone");
         if target.is_file() && installed_version(bin).as_deref() == Some(MOUNTER_VERSION) {
             pass("Mounter", format!("{MOUNTER_VERSION} already installed"));
@@ -244,7 +297,7 @@ impl DrivesSetupCommand {
         }
         let (stem, digest) = mounter_asset(std::env::consts::ARCH)?;
         let url = format!("{MOUNTER_RELEASES}/{MOUNTER_VERSION}/{stem}.zip");
-        let archive = download_asset(&url).await?;
+        let archive = download_asset_up_to(&url, ARCHIVE_MAX_BYTES).await?;
         let got = sha256_hex(&archive);
         if got != digest {
             fail(
@@ -254,23 +307,7 @@ impl DrivesSetupCommand {
             anyhow::bail!("{url}: sha256 {got}, expected {digest}; nothing was installed");
         }
         let binary = mounter_from_archive(&archive, &stem)?;
-        std::fs::create_dir_all(bin)
-            .map_err(|e| anyhow::anyhow!("create {}: {e}", bin.display()))?;
-        // Written beside the target and renamed over it: a running mounter
-        // keeps the file it started from.
-        let staged = bin.join(".rclone.new");
-        std::fs::write(&staged, &binary)
-            .map_err(|e| anyhow::anyhow!("write {}: {e}", staged.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| anyhow::anyhow!("make {} executable: {e}", staged.display()))?;
-        }
-        std::fs::rename(&staged, &target)
-            .map_err(|e| anyhow::anyhow!("install {}: {e}", target.display()))?;
-        std::fs::write(bin.join("VERSION"), format!("{MOUNTER_VERSION}\n"))
-            .map_err(|e| anyhow::anyhow!("record the mounter version in {}: {e}", bin.display()))?;
+        as_data_dir_owner(data_dir, || place_mounter(bin, &binary))?;
         pass(
             "Mounter",
             format!(
@@ -339,27 +376,47 @@ mod tests {
         assert!(error.contains("not a zip file"), "{error}");
     }
 
-    /// Only root can give files away, so the change of owner is checked when
-    /// the tests run as root; anyone can check that nothing is refused.
+    /// Only root can act as someone else, so that half is checked when the
+    /// tests run as root; anyone can check that the files are put in place.
     #[cfg(unix)]
     #[test]
-    fn what_setup_creates_belongs_to_the_data_directorys_owner() {
-        use std::os::unix::fs::MetadataExt;
+    fn setup_can_do_what_the_data_directorys_owner_can_and_no_more() {
+        use std::os::unix::fs::{chown, symlink, MetadataExt};
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("drives/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("rclone"), "x").unwrap();
-        let wanted = match std::os::unix::fs::chown(dir.path(), Some(12_345), Some(12_346)) {
-            Ok(()) => (12_345, 12_346),
-            Err(_) => {
-                let meta = std::fs::metadata(dir.path()).unwrap();
-                (meta.uid(), meta.gid())
-            }
-        };
-        give_to_data_dir_owner(dir.path()).unwrap();
-        for path in [dir.path().join("drives"), bin.clone(), bin.join("rclone")] {
+        let data_dir = dir.path().join("data");
+        let bin = data_dir.join("drives/bin");
+        std::fs::create_dir(&data_dir).unwrap();
+        let roots_file = dir.path().join("roots-file");
+        std::fs::write(&roots_file, "untouched").unwrap();
+        let another =
+            cfg!(target_os = "linux") && chown(&data_dir, Some(12_345), Some(12_346)).is_ok();
+        if another {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        as_data_dir_owner(&data_dir, || place_mounter(&bin, b"mounter")).unwrap();
+        assert_eq!(std::fs::read(bin.join("rclone")).unwrap(), b"mounter");
+        assert_eq!(installed_version(&bin).as_deref(), Some(MOUNTER_VERSION));
+        let owner = std::fs::metadata(&data_dir).unwrap();
+        for path in [data_dir.join("drives"), bin.clone(), bin.join("rclone")] {
             let meta = std::fs::metadata(&path).unwrap();
-            assert_eq!((meta.uid(), meta.gid()), wanted, "{}", path.display());
+            assert_eq!(
+                (meta.uid(), meta.gid()),
+                (owner.uid(), owner.gid()),
+                "{}",
+                path.display()
+            );
+        }
+
+        if another {
+            // The owner points the next install at a file of root's.
+            symlink(&roots_file, bin.join(".rclone.new")).unwrap();
+            let refused = as_data_dir_owner(&data_dir, || place_mounter(&bin, b"planted"));
+            assert!(refused.is_err());
+            assert_eq!(std::fs::read(&roots_file).unwrap(), b"untouched");
+            // Only the thread that did the work was anyone else.
+            std::fs::write(dir.path().join("still-root"), "x").unwrap();
         }
     }
 

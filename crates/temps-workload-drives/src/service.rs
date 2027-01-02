@@ -25,9 +25,9 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqlErr, TransactionTrait,
 };
 use temps_core::EncryptionService;
-use temps_entities::{drive_attachments, drives, s3_sources};
+use temps_entities::{drive_attachments, drives, nodes, s3_sources};
 use temps_workload::{WorkloadKind, WorkloadRef};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::adapter::{node_label, DriveNodes, DriveWorkloadAdapter, WorkloadPlacement};
 use crate::error::DriveError;
@@ -42,6 +42,8 @@ pub const PUBLIC_ID_PREFIX: &str = "drv_";
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const DEFAULT_PAGE_SIZE: u64 = 20;
 pub const MAX_PAGE_SIZE: u64 = 100;
+/// How many attachments a reconcile reads at a time.
+const RECONCILE_PAGE_SIZE: u64 = 500;
 /// Where the console lists S3 sources.
 pub const SOURCES_SETUP_PATH: &str = "/backups/s3-sources/new";
 
@@ -113,6 +115,10 @@ pub struct DriveService {
     /// with nothing to hold succeeds. The control plane starts in it, so
     /// mounts left by an earlier run are removed.
     held: Mutex<HashSet<Option<i32>>>,
+    /// Workers not heard from since this process started. Which of them
+    /// still hold a drive nothing uses is recorded nowhere, so each is asked
+    /// once. `None` until the first reconcile lists them.
+    unvisited: Mutex<Option<BTreeSet<i32>>>,
 }
 
 impl DriveService {
@@ -124,6 +130,7 @@ impl DriveService {
             nodes: OnceLock::new(),
             node_locks: Mutex::new(HashMap::new()),
             held: Mutex::new(HashSet::from([None])),
+            unvisited: Mutex::new(None),
         }
     }
 
@@ -206,6 +213,16 @@ impl DriveService {
         Ok(drive_of(row, &source, 0))
     }
 
+    /// Every S3 source: a page of them could leave out the default one, or
+    /// the only one that can hold a drive. An operator adds each by hand.
+    async fn sources(&self) -> Result<Vec<s3_sources::Model>, DriveError> {
+        s3_sources::Entity::find()
+            .order_by_asc(s3_sources::Column::Id)
+            .all(self.db.as_ref())
+            .await
+            .map_err(DriveError::db("listing S3 sources"))
+    }
+
     async fn pick_source(&self, requested: Option<i32>) -> Result<s3_sources::Model, DriveError> {
         if let Some(id) = requested {
             return s3_sources::Entity::find_by_id(id)
@@ -214,13 +231,7 @@ impl DriveService {
                 .map_err(DriveError::db("loading the drive's S3 source"))?
                 .ok_or(DriveError::SourceNotFound { s3_source_id: id });
         }
-        // Sources are a handful of rows an operator typed in.
-        let mut sources = s3_sources::Entity::find()
-            .order_by_asc(s3_sources::Column::Id)
-            .limit(MAX_PAGE_SIZE)
-            .all(self.db.as_ref())
-            .await
-            .map_err(DriveError::db("listing S3 sources"))?;
+        let mut sources = self.sources().await?;
         if sources.is_empty() {
             return Err(DriveError::NoSource);
         }
@@ -578,8 +589,8 @@ impl DriveService {
     ///
     /// The node is the one the workload's own adapter names. Should the
     /// control plane stop before that background sync ran, the control
-    /// plane's own mounts are dropped by the first reconcile after it
-    /// starts, and a worker's when it next receives its drives.
+    /// plane's own mounts and every worker's are dropped by a reconcile
+    /// after it starts again.
     pub async fn detach(self: &Arc<Self>, workload: WorkloadRef) -> Result<u64, DriveError> {
         let node = match self.adapter(workload.kind) {
             Some(adapter) => adapter
@@ -663,24 +674,119 @@ impl DriveService {
         Ok(placements)
     }
 
-    /// Every attachment with where its workload is. Attachments are as
-    /// many as live workloads that use drives, so this is one bounded read.
-    async fn placed_attachments(
-        &self,
-    ) -> Result<Vec<(drive_attachments::Model, Option<WorkloadPlacement>)>, DriveError> {
-        let rows = drive_attachments::Entity::find()
-            .order_by_asc(drive_attachments::Column::Id)
+    /// The drives live workloads on `node` attach.
+    async fn drives_wanted_on(&self, node: Option<i32>) -> Result<BTreeSet<i64>, DriveError> {
+        let adapters: Vec<_> = match self.adapters.read() {
+            Ok(adapters) => adapters.values().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+        };
+        let mut wanted = BTreeSet::new();
+        for adapter in adapters {
+            let workloads = adapter.attached_on(node).await?;
+            if workloads.is_empty() {
+                continue;
+            }
+            let drive_ids: Vec<i64> = drive_attachments::Entity::find()
+                .select_only()
+                .column(drive_attachments::Column::DriveId)
+                .distinct()
+                .filter(drive_attachments::Column::WorkloadKind.eq(adapter.kind().as_str()))
+                .filter(drive_attachments::Column::WorkloadId.is_in(workloads))
+                .into_tuple()
+                .all(self.db.as_ref())
+                .await
+                .map_err(DriveError::db("loading the drives attached on a node"))?;
+            wanted.extend(drive_ids);
+        }
+        Ok(wanted)
+    }
+
+    /// Forgets the attachments of workloads that are gone, and says which
+    /// nodes have live ones. Reads the attachments a page at a time.
+    async fn review_attachments(&self) -> Result<BTreeSet<Option<i32>>, DriveError> {
+        let mut nodes = BTreeSet::new();
+        let mut removed = 0;
+        let mut after = 0;
+        loop {
+            let rows = drive_attachments::Entity::find()
+                .filter(drive_attachments::Column::Id.gt(after))
+                .order_by_asc(drive_attachments::Column::Id)
+                .limit(RECONCILE_PAGE_SIZE)
+                .all(self.db.as_ref())
+                .await
+                .map_err(DriveError::db("loading drive attachments"))?;
+            let Some(last) = rows.last() else { break };
+            after = last.id;
+            let placements = self.placements_of(&rows).await?;
+            let mut gone = Vec::new();
+            for row in &rows {
+                let workload = workload_of(row);
+                match workload.and_then(|w| placements.get(&w)) {
+                    Some(placement) if placement.live => {
+                        nodes.insert(placement.node_id);
+                    }
+                    Some(_) => gone.push(row.id),
+                    // No row of that workload at all, as its own adapter says.
+                    None if workload.is_some_and(|w| self.adapter(w.kind).is_some()) => {
+                        gone.push(row.id)
+                    }
+                    None => {}
+                }
+            }
+            if !gone.is_empty() {
+                removed += drive_attachments::Entity::delete_many()
+                    .filter(drive_attachments::Column::Id.is_in(gone))
+                    .exec(self.db.as_ref())
+                    .await
+                    .map_err(DriveError::db(
+                        "removing the attachments of removed workloads",
+                    ))?
+                    .rows_affected;
+            }
+        }
+        if removed > 0 {
+            info!(
+                removed,
+                "removed drive attachments of workloads that no longer exist"
+            );
+        }
+        Ok(nodes)
+    }
+
+    /// Active workers this process has not exchanged drives with yet.
+    async fn unvisited_workers(&self) -> Result<Vec<i32>, DriveError> {
+        let known = self.unvisited.lock().ok().and_then(|set| set.clone());
+        if known.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut query = nodes::Entity::find()
+            .select_only()
+            .columns([nodes::Column::Id, nodes::Column::Status]);
+        if let Some(known) = known {
+            query = query.filter(nodes::Column::Id.is_in(known));
+        }
+        let rows: Vec<(i32, String)> = query
+            .into_tuple()
             .all(self.db.as_ref())
             .await
-            .map_err(DriveError::db("loading drive attachments"))?;
-        let placements = self.placements_of(&rows).await?;
+            .map_err(DriveError::db("listing the workers to check for drives"))?;
+        if let Ok(mut unvisited) = self.unvisited.lock() {
+            *unvisited = Some(rows.iter().map(|(id, _)| *id).collect());
+        }
+        // One that is offline is asked when it is back.
         Ok(rows
             .into_iter()
-            .map(|row| {
-                let placement = workload_of(&row).and_then(|w| placements.get(&w).cloned());
-                (row, placement)
-            })
+            .filter(|(_, status)| status != "offline")
+            .map(|(id, _)| id)
             .collect())
+    }
+
+    fn mark_visited(&self, node: Option<i32>) {
+        if let (Some(id), Ok(mut unvisited)) = (node, self.unvisited.lock()) {
+            if let Some(unvisited) = unvisited.as_mut() {
+                unvisited.remove(&id);
+            }
+        }
     }
 
     /// Refuses what no mount attempt could fix, as its own error and before
@@ -704,6 +810,16 @@ impl DriveService {
             })?;
             usable_source(&source)?;
             worker_may_mount(&drive, &source, node)?;
+            if let Some(node_id) = node {
+                info!(
+                    node_id,
+                    drive_id = drive.id,
+                    drive = %drive.name,
+                    s3_source_id = source.id,
+                    s3_source = %source.name,
+                    "a worker node receives the full credential of an S3 source to mount a drive (worker credentials: allow_full)"
+                );
+            }
         }
         Ok(())
     }
@@ -753,16 +869,6 @@ impl DriveService {
     ) -> Result<DriveSpec, DriveError> {
         usable_source(source)?;
         worker_may_mount(drive, source, node)?;
-        if let Some(node_id) = node {
-            warn!(
-                node_id,
-                drive_id = drive.id,
-                drive = %drive.name,
-                s3_source_id = source.id,
-                s3_source = %source.name,
-                "a worker node receives the full credential of an S3 source to mount a drive (worker credentials: allow_full)"
-            );
-        }
         let decrypt = |field: &'static str, value: &str| {
             self.encryption
                 .decrypt_string(value)
@@ -797,17 +903,7 @@ impl DriveService {
         let nodes = self.nodes.get().ok_or(DriveError::NoNodeRuntime)?.clone();
         let lock = self.node_lock(node);
         let _guard = lock.lock().await;
-        let wanted: BTreeSet<i64> = self
-            .placed_attachments()
-            .await?
-            .into_iter()
-            .filter(|(_, placement)| {
-                placement
-                    .as_ref()
-                    .is_some_and(|p| p.live && p.node_id == node)
-            })
-            .map(|(row, _)| row.drive_id)
-            .collect();
+        let wanted = self.drives_wanted_on(node).await?;
         self.sync_locked(nodes.as_ref(), node, &wanted).await
     }
 
@@ -818,11 +914,20 @@ impl DriveService {
         wanted: &BTreeSet<i64>,
     ) -> Result<Vec<DriveMountStatus>, DriveError> {
         let (specs, mut statuses) = self.specs(node, wanted).await?;
-        self.mark_held(node, true);
-        statuses.extend(nodes.sync(node, &specs).await?);
-        if specs.is_empty() {
-            self.mark_held(node, false);
+        if !specs.is_empty() {
+            self.mark_held(node, true);
         }
+        let report = nodes.sync(node, &specs).await?;
+        self.mark_visited(node);
+        if !report.unreleased.is_empty() {
+            warn!(
+                node = %node_label(node),
+                drive_ids = ?report.unreleased,
+                "a node could not let go of drives nothing uses there; the next reconcile tells it again"
+            );
+        }
+        self.mark_held(node, !specs.is_empty() || !report.unreleased.is_empty());
+        statuses.extend(report.drives);
         Ok(statuses)
     }
 
@@ -831,41 +936,22 @@ impl DriveService {
     /// the attachments of workloads that are gone. Returns how many nodes
     /// could not be brought in line.
     pub async fn reconcile(&self) -> Result<usize, DriveError> {
-        let Some(nodes) = self.nodes.get().cloned() else {
+        if self.nodes.get().is_none() {
             return Ok(0);
-        };
-        let placed = self.placed_attachments().await?;
-        let gone: Vec<i64> = placed
-            .iter()
-            .filter(|(row, placement)| match placement {
-                Some(placement) => !placement.live,
-                // No row of that workload at all, as its own adapter says.
-                None => workload_of(row).is_some_and(|w| self.adapter(w.kind).is_some()),
-            })
-            .map(|(row, _)| row.id)
-            .collect();
-        if !gone.is_empty() {
-            let removed = drive_attachments::Entity::delete_many()
-                .filter(drive_attachments::Column::Id.is_in(gone))
-                .exec(self.db.as_ref())
-                .await
-                .map_err(DriveError::db(
-                    "removing the attachments of removed workloads",
-                ))?
-                .rows_affected;
-            info!(
-                removed,
-                "removed drive attachments of workloads that no longer exist"
-            );
         }
-        let mut targets: BTreeSet<Option<i32>> = placed
-            .iter()
-            .filter_map(|(_, placement)| placement.as_ref())
-            .filter(|placement| placement.live)
-            .map(|placement| placement.node_id)
-            .collect();
+        let mut targets = self.review_attachments().await?;
         if let Ok(held) = self.held.lock() {
             targets.extend(held.iter().copied());
+        }
+        for worker in self.unvisited_workers().await? {
+            if targets.contains(&Some(worker)) {
+                continue;
+            }
+            // Nothing says it holds a drive, so a worker that cannot answer
+            // (an agent from before drives) is no failure.
+            if let Err(error) = self.sync_node(Some(worker)).await {
+                debug!(node_id = worker, %error, "worker not checked for unused drives yet");
+            }
         }
         let mut failed = 0;
         for node in targets {
@@ -882,6 +968,7 @@ impl DriveService {
                             "drive is not mounted"
                         );
                     }
+                    failed += usize::from(statuses.iter().any(|status| !status.mounted));
                 }
                 Err(error) => {
                     failed += 1;
@@ -889,7 +976,6 @@ impl DriveService {
                 }
             }
         }
-        let _ = nodes;
         Ok(failed)
     }
 
@@ -901,12 +987,7 @@ impl DriveService {
             Some(nodes) => nodes.capability(node).await,
             None => DriveHostCapability::unavailable(DriveError::NoNodeRuntime.to_string(), None),
         };
-        let sources = s3_sources::Entity::find()
-            .order_by_asc(s3_sources::Column::Id)
-            .limit(MAX_PAGE_SIZE)
-            .all(self.db.as_ref())
-            .await
-            .map_err(DriveError::db("listing S3 sources"))?;
+        let sources = self.sources().await?;
         let (reason, setup_path) = if sources.is_empty() {
             (
                 Some(DriveError::NoSource.to_string()),
@@ -915,6 +996,21 @@ impl DriveService {
         } else if !sources.iter().any(|source| usable_source(source).is_ok()) {
             (
                 Some(DriveError::NoUsableSource.to_string()),
+                Some(SOURCES_SETUP_PATH.to_string()),
+            )
+        } else if let (Some(_), false) = (
+            node,
+            sources
+                .iter()
+                .any(|source| usable_source(source).is_ok() && allows_workers(source)),
+        ) {
+            (
+                Some(
+                    DriveError::NoWorkerSource {
+                        node: node_label(node),
+                    }
+                    .to_string(),
+                ),
                 Some(SOURCES_SETUP_PATH.to_string()),
             )
         } else if !host.available {
@@ -931,6 +1027,10 @@ impl DriveService {
     }
 }
 
+fn allows_workers(source: &s3_sources::Model) -> bool {
+    source.worker_credentials == s3_sources::WORKER_CREDENTIALS_ALLOW_FULL
+}
+
 /// A worker mounts a drive with the source's own credential, which it only
 /// receives when the operator allowed that for the source (ADR-102).
 fn worker_may_mount(
@@ -938,7 +1038,7 @@ fn worker_may_mount(
     source: &s3_sources::Model,
     node: Option<i32>,
 ) -> Result<(), DriveError> {
-    if node.is_some() && source.worker_credentials != s3_sources::WORKER_CREDENTIALS_ALLOW_FULL {
+    if node.is_some() && !allows_workers(source) {
         return Err(DriveError::WorkerCredentialRefused {
             drive: drive.name.clone(),
             source_name: source.name.clone(),

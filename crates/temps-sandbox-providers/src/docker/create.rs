@@ -251,6 +251,18 @@ impl DockerSandboxProvider {
 
         self.ensure_labelled_home_volume(&home_volume_name).await;
 
+        // The image pull above can take minutes, and a drive can be lost
+        // meanwhile. Checked again here, and no mount changes until the
+        // container that binds it runs.
+        let _drives_held = if config.drives.is_empty() {
+            None
+        } else {
+            let held = self.drives.hold().await;
+            if let Err(error) = self.check_drives(&config).await {
+                return Err(self.rollback_failed_create(&container_name, error).await);
+            }
+            Some(held)
+        };
         let container_id = match self
             .launch_sandbox_container(
                 &container_name,
@@ -923,6 +935,18 @@ mod tests {
     use temps_docker_capture::{Call, FakeDocker, Method, CAPTURED_MESSAGE};
 
     const CUSTOM_IMAGE: &str = "registry.invalid/sandbox-create-test:1";
+
+    /// Docker refuses a bind where a tmpfs goes, after everything else was
+    /// made: each of them has to be a path drives may not use.
+    #[test]
+    fn no_drive_can_be_mounted_over_a_tmpfs_of_the_container() {
+        for path in DockerSandboxProvider::container_tmpfs().keys() {
+            assert!(
+                temps_workload_drives::validate_mount_path(path).is_err(),
+                "{path}"
+            );
+        }
+    }
 
     fn config(run_id: i32, network_mode: Option<&str>) -> SandboxCreateConfig {
         SandboxCreateConfig {

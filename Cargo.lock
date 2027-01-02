@@ -16501,6 +16501,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures",
  "hex",
  "libc",
  "rand 0.10.5",

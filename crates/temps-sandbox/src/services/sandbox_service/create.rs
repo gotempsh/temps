@@ -284,6 +284,14 @@ impl SandboxService {
         let drive_mounts = self
             .resolve_drives(user_id, backend, std::mem::take(&mut req.drives))
             .await?;
+        // Only Docker mounts drives. Settled here rather than by the facade,
+        // so the limits, the image and the capacity are that backend's too.
+        let backend = match backend {
+            None if !drive_mounts.is_empty() => {
+                Some(temps_sandbox_providers::SandboxBackend::Docker)
+            }
+            requested => requested,
+        };
 
         progress.done(CreationStepKind::CheckRequest, None);
 

@@ -12,7 +12,7 @@
 //! node that is not root leaves the container as it is, and the drive comes
 //! back when the workload restarts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::DriveError;
 
@@ -40,16 +40,55 @@ pub(crate) fn mounted_at(mountinfo: &str, mount_point: &Path) -> Option<(String,
     found
 }
 
-/// Whether process `pid` sees at `target` the mount this node now holds at
-/// `source`, read-only when it must be. `None` when that cannot be told: the process is gone, its
-/// mounts are not readable (this node is not root), or `source` is not
-/// mounted.
-pub async fn holds_current_mount(
+/// Where the workload has the drive of `source` mounted, for an attachment
+/// at `target`. That is `target` itself, unless a parent of it is a symbolic
+/// link in the workload's image (`/var/run` is one in most): the runtime
+/// follows it once, when it makes the bind. The kernel's own list then says
+/// where it ended up, by what is mounted there: the drive's device name, or
+/// the node's bare mount point for a container started before the drive was
+/// mounted. A path in that list has no links left to follow. A workload
+/// attaches a drive once, so more than one place is no answer.
+fn bound_at(mountinfo: &str, source: &Path, target: &Path) -> PathBuf {
+    if mounted_at(mountinfo, target).is_some() {
+        return target.to_path_buf();
+    }
+    let Some(drive) = source.file_name().map(|id| id.to_string_lossy()) else {
+        return target.to_path_buf();
+    };
+    let (device, bare) = (
+        crate::host::device_name(&drive),
+        format!("/drives/mounts/{drive}"),
+    );
+    let mut places: Vec<PathBuf> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mut left = left.split(' ').skip(3);
+            let (root, point) = (left.next()?, left.next()?);
+            let source = right.split(' ').nth(1)?;
+            (source == device || crate::host::unescape_mountinfo(root).ends_with(&bare))
+                .then(|| PathBuf::from(crate::host::unescape_mountinfo(point)))
+        })
+        .collect();
+    places.sort();
+    places.dedup();
+    match places.pop() {
+        Some(place) if places.is_empty() => place,
+        _ => target.to_path_buf(),
+    }
+}
+
+/// Where in process `pid` the mount this node now holds at `source` has to
+/// be put, for a drive attached at `target`. `None` when it is there
+/// already, read-only if it must be, and when that cannot be told: the
+/// process is gone, its mounts are not readable (this node is not root), or
+/// `source` is not mounted.
+pub async fn outdated_mount(
     source: &Path,
     pid: u32,
     target: &Path,
     read_only: bool,
-) -> Option<bool> {
+) -> Option<PathBuf> {
     let ours = tokio::fs::read_to_string("/proc/self/mountinfo")
         .await
         .ok()?;
@@ -57,11 +96,8 @@ pub async fn holds_current_mount(
         .await
         .ok()?;
     let (current, _) = mounted_at(&ours, source)?;
-    Some(is_current(
-        &current,
-        mounted_at(&theirs, target).as_ref(),
-        read_only,
-    ))
+    let place = bound_at(&theirs, source, target);
+    (!is_current(&current, mounted_at(&theirs, &place).as_ref(), read_only)).then_some(place)
 }
 
 /// Whether what a workload has mounted is the node's mount, on device
@@ -374,7 +410,7 @@ mod tests {
     async fn a_process_that_is_gone_cannot_be_told() {
         // No process has this id: the kernel's maximum is far below it.
         assert_eq!(
-            holds_current_mount(Path::new("/"), u32::MAX, Path::new("/"), false).await,
+            outdated_mount(Path::new("/"), u32::MAX, Path::new("/"), false).await,
             None
         );
     }
@@ -384,10 +420,35 @@ mod tests {
         if !cfg!(target_os = "linux") {
             return;
         }
+        let (root, pid) = (Path::new("/"), std::process::id());
+        assert_eq!(outdated_mount(root, pid, root, false).await, None);
+        // A place that does not hold it is one to put it at.
+        let elsewhere = Path::new("/not/mounted/here");
         assert_eq!(
-            holds_current_mount(Path::new("/"), std::process::id(), Path::new("/"), false).await,
-            Some(true)
+            outdated_mount(root, pid, elsewhere, false).await.as_deref(),
+            Some(elsewhere)
         );
+    }
+
+    #[test]
+    fn a_drive_bound_through_a_linked_directory_is_found_where_it_ended_up() {
+        let source = Path::new("/data/drives/mounts/7");
+        let asked = Path::new("/var/run/shared");
+        let mounted = "\
+900 800 0:60 / /run/shared rw,nosuid,nodev,relatime - fuse.rclone temps-drive-7 rw
+901 800 0:61 / /run/other rw,nosuid,nodev,relatime - fuse.rclone temps-drive-71 rw
+";
+        assert_eq!(bound_at(mounted, source, asked), Path::new("/run/shared"));
+        // Started before the drive was mounted: a bind of the bare directory.
+        let bare = "900 800 8:1 /data/drives/mounts/7 /run/shared ro - ext4 /dev/sda1 rw\n";
+        assert_eq!(bound_at(bare, source, asked), Path::new("/run/shared"));
+        // What is at the path asked for decides, whatever it is.
+        let exact = format!("{mounted}902 800 0:62 / /var/run/shared rw - tmpfs tmpfs rw\n");
+        assert_eq!(bound_at(&exact, source, asked), asked);
+        // Nowhere, or in two places: nothing to go by but the path itself.
+        assert_eq!(bound_at("", source, asked), asked);
+        let twice = format!("{mounted}903 800 0:60 / /srv/x rw - fuse.rclone temps-drive-7 rw\n");
+        assert_eq!(bound_at(&twice, source, asked), asked);
     }
 
     #[tokio::test]

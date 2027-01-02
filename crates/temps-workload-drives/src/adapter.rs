@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use temps_workload::{WorkloadKind, WorkloadRef};
 
 use crate::error::DriveError;
-use crate::spec::{DriveHostCapability, DriveMountStatus, DriveSpec};
+use crate::spec::{DriveHostCapability, DriveSpec, DriveSyncReport};
 
 /// One workload as its own product's tables describe it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,18 +36,22 @@ pub trait DriveWorkloadAdapter: Send + Sync {
     /// The workloads with these ids, as the database has them now, in one
     /// query. An id with no row is left out.
     async fn placements(&self, ids: &[i64]) -> Result<Vec<WorkloadPlacement>, DriveError>;
+
+    /// The live workloads on `node` that attach a drive, in one query that
+    /// reads that node's workloads only.
+    async fn attached_on(&self, node: Option<i32>) -> Result<Vec<i64>, DriveError>;
 }
 
 /// Carries the drives a node should hold to that node.
 #[async_trait]
 pub trait DriveNodes: Send + Sync {
     /// Make `node` (`None` is this host) hold exactly `drives`: mount what
-    /// is missing and unmount the rest. One status per drive asked for.
+    /// is missing and unmount the rest.
     async fn sync(
         &self,
         node: Option<i32>,
         drives: &[DriveSpec],
-    ) -> Result<Vec<DriveMountStatus>, DriveError>;
+    ) -> Result<DriveSyncReport, DriveError>;
 
     /// Whether `node` can mount drives, and what is missing when not.
     async fn capability(&self, node: Option<i32>) -> DriveHostCapability;

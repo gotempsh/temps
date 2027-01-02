@@ -1846,19 +1846,11 @@ pub trait SandboxProvider: Send + Sync {
     async fn sync_drives(
         &self,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
-        Ok(drives
-            .iter()
-            .map(|drive| temps_workload_drives::DriveMountStatus {
-                drive_id: drive.drive_id,
-                name: drive.name.clone(),
-                mounted: false,
-                error: Some(format!(
-                    "the '{}' sandbox provider cannot mount drives",
-                    self.name()
-                )),
-            })
-            .collect())
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        Ok(temps_workload_drives::DriveSyncReport::none_mounted(
+            drives,
+            &format!("the '{}' sandbox provider cannot mount drives", self.name()),
+        ))
     }
 
     /// [`sync_drives`](Self::sync_drives) on a specific node. `None` = the
@@ -1867,7 +1859,7 @@ pub trait SandboxProvider: Send + Sync {
         &self,
         node_id: Option<i32>,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
         let _ = node_id;
         self.sync_drives(drives).await
     }

@@ -12,6 +12,7 @@ use temps_test_utils::TestDatabase;
 
 use super::*;
 use crate::adapter::WorkloadPlacement;
+use crate::spec::DriveSyncReport;
 
 const SECRET: &str = "s3cr3t-access-key-value";
 
@@ -45,6 +46,15 @@ impl DriveWorkloadAdapter for Workloads {
             })
             .collect())
     }
+
+    async fn attached_on(&self, node: Option<i32>) -> Result<Vec<i64>, DriveError> {
+        let known = self.0.lock().unwrap();
+        Ok(known
+            .iter()
+            .filter(|(_, (on, live))| *live && *on == node)
+            .map(|(id, _)| *id)
+            .collect())
+    }
 }
 
 /// Nodes that record what they were asked to hold.
@@ -53,9 +63,18 @@ struct Nodes {
     syncs: StdMutex<Vec<(Option<i32>, Vec<DriveSpec>)>>,
     /// Drives that "fail to mount", with the reason a node would give.
     failing: StdMutex<HashMap<i64, String>>,
+    /// Drives each node says it could not unmount.
+    stuck: StdMutex<HashMap<Option<i32>, Vec<i64>>>,
+    /// Nodes that do not answer.
+    silent: StdMutex<HashSet<i32>>,
 }
 
 impl Nodes {
+    fn times_asked(&self, node: Option<i32>) -> usize {
+        let syncs = self.syncs.lock().unwrap();
+        syncs.iter().filter(|(asked, _)| *asked == node).count()
+    }
+
     fn last(&self, node: Option<i32>) -> Option<Vec<DriveSpec>> {
         let syncs = self.syncs.lock().unwrap();
         syncs
@@ -72,10 +91,17 @@ impl DriveNodes for Nodes {
         &self,
         node: Option<i32>,
         drives: &[DriveSpec],
-    ) -> Result<Vec<DriveMountStatus>, DriveError> {
+    ) -> Result<DriveSyncReport, DriveError> {
         self.syncs.lock().unwrap().push((node, drives.to_vec()));
+        if node.is_some_and(|id| self.silent.lock().unwrap().contains(&id)) {
+            return Err(DriveError::NodeSync {
+                node: node_label(node),
+                reason: "no route".to_string(),
+            });
+        }
         let failing = self.failing.lock().unwrap();
-        Ok(drives
+        let unreleased = self.stuck.lock().unwrap().get(&node).cloned();
+        let drives = drives
             .iter()
             .map(|spec| DriveMountStatus {
                 drive_id: spec.drive_id,
@@ -83,7 +109,11 @@ impl DriveNodes for Nodes {
                 mounted: !failing.contains_key(&spec.drive_id),
                 error: failing.get(&spec.drive_id).cloned(),
             })
-            .collect())
+            .collect();
+        Ok(DriveSyncReport {
+            drives,
+            unreleased: unreleased.unwrap_or_default(),
+        })
     }
 
     async fn capability(&self, node: Option<i32>) -> DriveHostCapability {
@@ -133,6 +163,10 @@ async fn rig() -> Option<Rig> {
     let database = match TestDatabase::with_migrations().await {
         Ok(database) => database,
         Err(error) => {
+            assert!(
+                temps_test_utils::is_container_runtime_unavailable(&error.to_string()),
+                "the test database could not be set up: {error}"
+            );
             println!("Database not available, skipping test: {error}");
             return None;
         }
@@ -626,13 +660,24 @@ async fn capability_says_what_is_missing_and_where_to_fix_it() {
     assert_eq!(none.setup_path.as_deref(), Some(SOURCES_SETUP_PATH));
     assert!(none.reason.unwrap().contains("no S3 source"));
 
-    rig.source("store", "", true).await;
+    let source = rig.source("store", "", true).await;
     // Node 0 is the control plane, like `None`.
     for node in [None, Some(0)] {
         let ready = rig.service.capability(node).await.unwrap();
         assert!(ready.configured && ready.host.available, "{node:?}");
         assert_eq!((ready.reason, ready.setup_path), (None, None));
     }
+    // A worker needs a source that may be sent to it, which none is at first.
+    let scoped = rig.service.capability(Some(4)).await.unwrap();
+    assert!(!scoped.configured);
+    let reason = scoped.reason.unwrap();
+    assert!(
+        reason.contains("allow_full") && reason.contains("node 4"),
+        "{reason}"
+    );
+    assert_eq!(scoped.setup_path.as_deref(), Some(SOURCES_SETUP_PATH));
+    rig.set_source(source.id, "worker_credentials = 'allow_full'")
+        .await;
     let worker = rig.service.capability(Some(4)).await.unwrap();
     assert!(!worker.configured);
     assert_eq!(worker.reason.as_deref(), Some("node 4 is a test"));
@@ -670,4 +715,134 @@ async fn a_workload_starts_again_only_with_its_drives_mounted() {
     let syncs = rig.nodes.syncs.lock().unwrap().len();
     rig.service.ready_to_start(sandbox(8), None).await.unwrap();
     assert_eq!(rig.nodes.syncs.lock().unwrap().len(), syncs);
+}
+
+impl Rig {
+    async fn worker(&self, id: i32, status: &str) {
+        self._database
+            .execute_sql(&format!(
+                "INSERT INTO nodes (id, name, token_hash, address, private_address, role, status, \
+                 labels, capacity) VALUES ({id}, 'worker-{id}', 'hash-{id}', '127.0.0.{id}', \
+                 '10.0.0.{id}', 'worker', '{status}', '{{}}', '{{}}')"
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_unmount_a_drive_is_told_again_until_it_did() {
+    let Some(rig) = rig().await else { return };
+    let source = rig.source("store", "", true).await;
+    rig.set_source(source.id, "worker_credentials = 'allow_full'")
+        .await;
+    let drive = rig.service.create(1, "shared", None).await.unwrap();
+    rig.attach(70, Some(3), "shared").await.unwrap();
+
+    // The last sandbox goes, and the node's unmount fails.
+    rig.nodes
+        .stuck
+        .lock()
+        .unwrap()
+        .insert(Some(3), vec![drive.id]);
+    rig.workloads.place(70, Some(3), false);
+    rig.service.reconcile().await.unwrap();
+    assert_eq!(rig.attachment_count().await, 0);
+    let asked = rig.nodes.times_asked(Some(3));
+    rig.service.reconcile().await.unwrap();
+    assert_eq!(rig.nodes.times_asked(Some(3)), asked + 1);
+
+    // It let go: that pass hears so, and the node is left alone after it.
+    rig.nodes.stuck.lock().unwrap().clear();
+    rig.service.reconcile().await.unwrap();
+    rig.service.reconcile().await.unwrap();
+    assert_eq!(rig.nodes.times_asked(Some(3)), asked + 2);
+}
+
+#[tokio::test]
+async fn every_worker_is_checked_once_for_drives_an_earlier_run_left_on_it() {
+    let Some(rig) = rig().await else { return };
+    for (id, status) in [(3, "active"), (4, "offline"), (5, "active")] {
+        rig.worker(id, status).await;
+    }
+    rig.nodes.silent.lock().unwrap().insert(5);
+
+    // No attachment names any of them: this process never saw the detach.
+    // One that does not answer held nothing as far as anyone knows.
+    assert_eq!(rig.service.reconcile().await.unwrap(), 0);
+    assert_eq!(rig.nodes.last(Some(3)), Some(Vec::new()));
+    assert_eq!(rig.nodes.times_asked(Some(4)), 0);
+
+    // The offline one is asked when it is back, the silent one again, and
+    // the one that answered no more.
+    rig.nodes.silent.lock().unwrap().clear();
+    rig._database
+        .execute_sql("UPDATE nodes SET status = 'active' WHERE id = 4")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        rig.service.reconcile().await.unwrap();
+    }
+    assert_eq!(
+        [3, 4, 5].map(|id| rig.nodes.times_asked(Some(id))),
+        [1, 1, 2]
+    );
+}
+
+#[tokio::test]
+async fn reconcile_reads_every_page_of_attachments() {
+    let Some(rig) = rig().await else { return };
+    rig.source("store", "", true).await;
+    let drive = rig.service.create(1, "shared", None).await.unwrap();
+    // More than two pages, every third one of a sandbox that is gone.
+    let count = 2 * RECONCILE_PAGE_SIZE as i64 + 7;
+    rig._database
+        .execute_sql(&format!(
+            "INSERT INTO drive_attachments (drive_id, workload_kind, workload_id, mount_path, read_only) \
+             SELECT {}, 'sandbox', n, '/mnt/drives/shared', false FROM generate_series(1, {count}) n",
+            drive.id
+        ))
+        .await
+        .unwrap();
+    for id in 1..=count {
+        rig.workloads.place(id, None, id % 3 != 0);
+    }
+    rig.service.reconcile().await.unwrap();
+    assert_eq!(rig.attachment_count().await, (count - count / 3) as u64);
+}
+
+#[tokio::test]
+async fn the_default_source_is_found_however_many_there_are() {
+    let Some(rig) = rig().await else { return };
+    let first = rig.source("first", "", false).await;
+    rig.set_source(first.id, "managed_by_cloud = true").await;
+    rig._database
+        .execute_sql(
+            "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
+             bucket_path, managed_by_cloud, created_at, updated_at) \
+             SELECT 'store-' || n, 'bucket', 'key', 'secret', 'us-east-1', '', true, now(), now() \
+             FROM generate_series(1, 120) n",
+        )
+        .await
+        .unwrap();
+    let last = rig.source("last", "", false).await;
+    assert!(rig.service.capability(None).await.unwrap().configured);
+    let drive = rig.service.create(1, "shared", None).await.unwrap();
+    assert_eq!(drive.s3_source_id, last.id);
+}
+
+#[tokio::test]
+async fn a_node_whose_drives_did_not_mount_counts_as_failed_once() {
+    let Some(rig) = rig().await else { return };
+    rig.source("store", "", true).await;
+    for (id, name) in [(80, "one"), (81, "two")] {
+        let drive = rig.service.create(1, name, None).await.unwrap();
+        rig.attach(id, None, name).await.unwrap();
+        rig.nodes
+            .failing
+            .lock()
+            .unwrap()
+            .insert(drive.id, "no route to the store".to_string());
+    }
+    assert_eq!(rig.service.reconcile().await.unwrap(), 1);
 }

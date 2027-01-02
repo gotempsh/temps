@@ -50,15 +50,14 @@ use temps_sandbox_providers::docker::SANDBOX_CONTAINER_LABEL;
 use temps_sandbox_providers::remote::{
     is_sandbox_handle, is_valid_sandbox_label, RemoteAliveResponse, RemoteByteChannel,
     RemoteByteChannelError, RemoteByteChannelQuery, RemoteCreateRequest, RemoteDestroyRequest,
-    RemoteDrivesSyncRequest, RemoteDrivesSyncResponse, RemoteEgressPolicyRequest, RemoteErrorBody,
-    RemoteExecFrame, RemoteExecRequest, RemoteExecResponse, RemoteFileContents,
-    RemoteHandleRequest, RemoteImageIdentityResponse, RemoteImagePrepareRequest,
-    RemoteImageRemoveRequest, RemoteImageRemoveResponse, RemoteKillRequest, RemoteOkResponse,
-    RemoteReadFileRequest, RemoteRecoverHarnessRequest, RemoteRecoverRequest,
-    RemoteReleaseOrphanedRequest, RemoteResizeDiskRequest, RemoteRuntimeCompatibility,
-    RemoteStatusResponse, RemoteWriteDirectoryRequest, RemoteWriteFileRequest,
-    EXEC_STREAM_HEARTBEAT_INTERVAL, SANDBOX_CONTAINER_PREFIX, WORKER_EXEC_OUTPUT_LIMIT,
-    WORKER_READ_FILE_MAX_BYTES,
+    RemoteDrivesSyncRequest, RemoteEgressPolicyRequest, RemoteErrorBody, RemoteExecFrame,
+    RemoteExecRequest, RemoteExecResponse, RemoteFileContents, RemoteHandleRequest,
+    RemoteImageIdentityResponse, RemoteImagePrepareRequest, RemoteImageRemoveRequest,
+    RemoteImageRemoveResponse, RemoteKillRequest, RemoteOkResponse, RemoteReadFileRequest,
+    RemoteRecoverHarnessRequest, RemoteRecoverRequest, RemoteReleaseOrphanedRequest,
+    RemoteResizeDiskRequest, RemoteRuntimeCompatibility, RemoteStatusResponse,
+    RemoteWriteDirectoryRequest, RemoteWriteFileRequest, EXEC_STREAM_HEARTBEAT_INTERVAL,
+    SANDBOX_CONTAINER_PREFIX, WORKER_EXEC_OUTPUT_LIMIT, WORKER_READ_FILE_MAX_BYTES,
 };
 use temps_sandbox_providers::user::SANDBOX_WORK_DIR;
 use temps_sandbox_providers::{
@@ -1892,7 +1891,7 @@ pub async fn sandbox_image_prepare_status(
     path = "/agent/drives/sync",
     request_body = RemoteDrivesSyncRequest,
     responses(
-        (status = 200, description = "One status per drive asked for", body = RemoteDrivesSyncResponse),
+        (status = 200, description = "One status per drive asked for, and the drives that could not be unmounted", body = temps_sandbox_providers::drives::DriveSyncReport),
         (status = 401, description = "Unauthorized"),
         (status = 503, description = "No Docker daemon on this node", body = RemoteErrorBody)
     ),
@@ -1901,14 +1900,14 @@ pub async fn sandbox_image_prepare_status(
 pub async fn sync_drives(
     State(state): HostState,
     Json(req): Json<RemoteDrivesSyncRequest>,
-) -> ApiResult<RemoteDrivesSyncResponse> {
+) -> ApiResult<temps_sandbox_providers::drives::DriveSyncReport> {
     let host = host(&state)?;
-    let drives = host
+    let report = host
         .provider
         .sync_drives(&req.drives)
         .await
         .map_err(provider_err)?;
-    Ok(Json(RemoteDrivesSyncResponse { drives }))
+    Ok(Json(report))
 }
 
 /// `POST /agent/drives/capability`: whether this node can mount drives, and

@@ -881,7 +881,7 @@ impl SandboxProvider for DriverSandboxProvider {
     async fn sync_drives(
         &self,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
         self.product.sync_drives(drives).await
     }
 

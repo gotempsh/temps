@@ -81,6 +81,11 @@ pub enum DriveError {
         node: String,
     },
 
+    #[error(
+        "no S3 source lets worker nodes receive its credential, so no drive can be mounted on {node}. Set a source's worker credentials to allow_full, or use drives on the control plane"
+    )]
+    NoWorkerSource { node: String },
+
     #[error("no {kind} adapter is registered, so {kind} workloads cannot attach drives")]
     UnsupportedWorkload { kind: String },
 

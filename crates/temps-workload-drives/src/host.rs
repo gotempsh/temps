@@ -32,16 +32,18 @@
 //! [`CACHE_MAX_SIZE`]. A drive is unmounted as soon as no workload on the
 //! node attaches it.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::{stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::error::DriveError;
-use crate::spec::{DriveHostCapability, DriveMountStatus, DriveSource, DriveSpec};
+use crate::spec::{DriveHostCapability, DriveMountStatus, DriveSource, DriveSpec, DriveSyncReport};
 
 /// How long a closed file waits before its upload starts.
 pub const WRITE_BACK: &str = "2s";
@@ -63,6 +65,13 @@ const REPLACE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a mounter told to stop may take before it is killed.
 const MOUNTER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many drives are mounted or unmounted at once. Each starts processes,
+/// and the smallest node has 2 GB.
+const SYNC_CONCURRENCY: usize = 4;
+/// How long one sync keeps starting work. What it has started finishes
+/// within about two minutes more, so the whole answers before the control
+/// plane stops waiting (five minutes); the rest is left to the next sync.
+const SYNC_BUDGET: Duration = Duration::from_secs(120);
 const LOG_TAIL_BYTES: u64 = 2048;
 /// Bumped when the mounter's flags change, so running mounts are replaced.
 const FLAGS_REVISION: &str = "1";
@@ -79,9 +88,12 @@ pub struct DriveHost {
     /// `<data dir>/drives`. `None` when this process has no data directory.
     root: Option<PathBuf>,
     owner: DriveOwner,
-    /// One mount operation at a time: they are rare, and two mounters racing
-    /// for one mount point would both fail.
-    ops: tokio::sync::Mutex<()>,
+    /// Written by a sync: two at once would race for one mount point. Read
+    /// while a container that binds drives is launched ([`Self::hold`]).
+    ops: tokio::sync::RwLock<()>,
+    /// When each drive last failed to mount here, so that drives which keep
+    /// failing are tried after the others.
+    failures: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
 }
 
 impl DriveHost {
@@ -89,7 +101,8 @@ impl DriveHost {
         Self {
             root: Some(resolved_root(data_dir)),
             owner,
-            ops: tokio::sync::Mutex::new(()),
+            ops: tokio::sync::RwLock::new(()),
+            failures: std::sync::Mutex::default(),
         }
     }
 
@@ -98,7 +111,8 @@ impl DriveHost {
         Self {
             root: None,
             owner: DriveOwner { uid: 0, gid: 0 },
-            ops: tokio::sync::Mutex::new(()),
+            ops: tokio::sync::RwLock::new(()),
+            failures: std::sync::Mutex::default(),
         }
     }
 
@@ -211,38 +225,92 @@ impl DriveHost {
     }
 
     /// Make this node hold exactly `desired`: mount what is missing, dead or
-    /// changed, and unmount what is no longer wanted. Returns one status per
-    /// desired drive; a drive that fails does not stop the others.
-    pub async fn sync(&self, desired: &[DriveSpec]) -> Vec<DriveMountStatus> {
-        let _guard = self.ops.lock().await;
-        let mut statuses = Vec::with_capacity(desired.len());
-        for spec in desired {
-            let result = self.ensure_locked(spec).await;
-            if let Err(error) = &result {
-                warn!(drive_id = spec.drive_id, drive = %spec.name, %error, "drive not mounted");
-            }
-            statuses.push(DriveMountStatus {
-                drive_id: spec.drive_id,
-                name: spec.name.clone(),
-                mounted: result.is_ok(),
-                error: result.err().map(DriveError::into_reason),
-            });
-        }
-        for drive_id in self.present_drive_ids().await {
-            if desired.iter().any(|spec| spec.drive_id == drive_id) {
-                continue;
-            }
-            if let Err(error) = self.release_locked(drive_id).await {
-                warn!(drive_id, %error, "drive not unmounted");
-            }
-        }
-        statuses
+    /// changed, and unmount what is no longer wanted. Reports one status per
+    /// desired drive, and the unwanted ones it could not let go of; a drive
+    /// that fails does not stop the others.
+    pub async fn sync(&self, desired: &[DriveSpec]) -> DriveSyncReport {
+        self.sync_within(desired, SYNC_BUDGET).await
     }
 
-    /// Mount one drive without touching the others.
-    pub async fn ensure(&self, spec: &DriveSpec) -> Result<PathBuf, DriveError> {
-        let _guard = self.ops.lock().await;
-        self.ensure_locked(spec).await
+    async fn sync_within(&self, desired: &[DriveSpec], budget: Duration) -> DriveSyncReport {
+        let _guard = self.ops.write().await;
+        let deadline = tokio::time::Instant::now() + budget;
+        let out_of_time = || tokio::time::Instant::now() >= deadline;
+        let mut drives: Vec<DriveMountStatus> = stream::iter(self.in_mount_order(desired))
+            .map(|spec| async move {
+                let error = if out_of_time() {
+                    Some(
+                        "this node is still busy with its other drives; it is tried again within a minute"
+                            .to_string(),
+                    )
+                } else {
+                    let result = self.ensure_locked(&spec).await;
+                    self.note_attempt(spec.drive_id, result.is_ok());
+                    result.err().map(|error| {
+                        warn!(drive_id = spec.drive_id, drive = %spec.name, %error, "drive not mounted");
+                        error.into_reason()
+                    })
+                };
+                DriveMountStatus {
+                    drive_id: spec.drive_id,
+                    name: spec.name,
+                    mounted: error.is_none(),
+                    error,
+                }
+            })
+            .buffer_unordered(SYNC_CONCURRENCY)
+            .collect()
+            .await;
+        drives.sort_by_key(|status| status.drive_id);
+        let unwanted: Vec<i64> = self
+            .present_drive_ids()
+            .await
+            .into_iter()
+            .filter(|id| !desired.iter().any(|spec| spec.drive_id == *id))
+            .collect();
+        let mut unreleased: Vec<i64> = stream::iter(unwanted)
+            .map(|drive_id| async move {
+                if out_of_time() {
+                    return Some(drive_id);
+                }
+                let error = self.release_locked(drive_id).await.err()?;
+                warn!(drive_id, %error, "drive not unmounted");
+                Some(drive_id)
+            })
+            .buffer_unordered(SYNC_CONCURRENCY)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        unreleased.sort_unstable();
+        DriveSyncReport { drives, unreleased }
+    }
+
+    /// Keeps every mount as it is until the guard is dropped: no sync
+    /// replaces or removes one between a check and the launch that binds it.
+    pub async fn hold(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.ops.read().await
+    }
+
+    /// Drives that never failed here first, then the ones whose failure is
+    /// longest ago: a sync that runs out of time must not skip the same
+    /// healthy drive every time.
+    fn in_mount_order(&self, desired: &[DriveSpec]) -> Vec<DriveSpec> {
+        let mut order = desired.to_vec();
+        if let Ok(mut failures) = self.failures.lock() {
+            failures.retain(|id, _| desired.iter().any(|spec| spec.drive_id == *id));
+            order.sort_by_key(|spec| failures.get(&spec.drive_id).copied());
+        }
+        order
+    }
+
+    fn note_attempt(&self, drive_id: i64, mounted: bool) {
+        if let Ok(mut failures) = self.failures.lock() {
+            if mounted {
+                failures.remove(&drive_id);
+            } else {
+                failures.insert(drive_id, std::time::Instant::now());
+            }
+        }
     }
 
     /// Drive ids this node has a mount or a record for.
@@ -607,6 +675,11 @@ fn remote_of(source: &DriveSource) -> String {
 
 /// The mounter's command line. Never holds the credential: that travels in
 /// the environment ([`mounter_env`]).
+/// What a drive's mount is listed as, on the node and in workloads.
+pub(crate) fn device_name(drive_id: &str) -> String {
+    format!("temps-drive-{drive_id}")
+}
+
 fn mount_args(
     source: &DriveSource,
     mount_point: &Path,
@@ -641,7 +714,7 @@ fn mount_args(
     // are the operator's, not the tenant's, to know.
     let device = mount_point
         .file_name()
-        .map(|id| format!("temps-drive-{}", id.to_string_lossy()))
+        .map(|id| device_name(&id.to_string_lossy()))
         .unwrap_or_else(|| "temps-drive".to_string());
     flag(&mut args, "--devname", &device);
     flag(&mut args, "--log-file", &log);
@@ -1643,29 +1716,99 @@ mod tests {
         let host = DriveHost::disabled();
         assert!(!host.capability().available);
         assert!(host.mount_point(1).is_none());
-        let error = host
-            .ensure(&DriveSpec {
-                drive_id: 1,
-                name: "d".into(),
-                source: source(),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no data directory"), "{error}");
-        let statuses = host
+        let report = host
             .sync(&[DriveSpec {
                 drive_id: 1,
                 name: "d".into(),
                 source: source(),
             }])
             .await;
-        assert_eq!(statuses.len(), 1);
-        assert!(!statuses[0].mounted);
-        assert!(statuses[0]
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("data directory"));
+        assert_eq!(report.drives.len(), 1);
+        assert!(!report.drives[0].mounted);
+        let error = report.drives[0].error.as_deref().unwrap_or_default();
+        assert!(error.contains("no data directory"), "{error}");
+        assert!(report.unreleased.is_empty());
+    }
+
+    fn specs(ids: &[i64]) -> Vec<DriveSpec> {
+        ids.iter()
+            .map(|id| DriveSpec {
+                drive_id: *id,
+                name: format!("d{id}"),
+                source: source(),
+            })
+            .collect()
+    }
+
+    /// The control plane stops waiting at some point: every drive has to be
+    /// answered for before that, started or not.
+    #[tokio::test]
+    async fn a_sync_out_of_time_still_answers_for_every_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DriveHost::new(dir.path(), DriveOwner { uid: 1, gid: 1 });
+        let run = host.root().unwrap().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("9.fp"), "x").unwrap();
+
+        let late = host.sync_within(&specs(&[2, 1]), Duration::ZERO).await;
+        assert_eq!(
+            late.drives.iter().map(|d| d.drive_id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        for status in &late.drives {
+            let error = status.error.as_deref().unwrap_or_default();
+            assert!(!status.mounted && error.contains("still busy"), "{error}");
+        }
+        // Not let go of, and said so: it is asked again.
+        assert_eq!(late.unreleased, [9]);
+        assert!(run.join("9.fp").exists());
+
+        let report = host.sync(&specs(&[1, 2])).await;
+        assert!(report.unreleased.is_empty());
+        assert!(!run.join("9.fp").exists());
+    }
+
+    #[test]
+    fn drives_that_keep_failing_are_tried_after_the_others() {
+        let host = DriveHost::disabled();
+        let desired = specs(&[1, 2, 3, 4]);
+        let order = || {
+            host.in_mount_order(&desired)
+                .iter()
+                .map(|spec| spec.drive_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(), [1, 2, 3, 4]);
+        for id in [3, 1] {
+            host.note_attempt(id, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(order(), [2, 4, 3, 1]);
+        host.note_attempt(3, true);
+        assert_eq!(order(), [2, 3, 4, 1]);
+        // A drive that is no longer wanted is not remembered.
+        host.in_mount_order(&specs(&[2]));
+        assert_eq!(order(), [1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn no_mount_changes_while_a_container_is_being_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DriveHost::new(dir.path(), DriveOwner { uid: 1, gid: 1 });
+        let record = host.root().unwrap().join("run/9.fp");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "x").unwrap();
+
+        let launching = host.hold().await;
+        // Launches do not wait for each other, and a sync waits for them.
+        drop(host.hold().await);
+        let waiting = tokio::time::timeout(Duration::from_millis(50), host.sync(&[])).await;
+        assert!(waiting.is_err());
+        assert!(record.exists());
+
+        drop(launching);
+        host.sync(&[]).await;
+        assert!(!record.exists());
     }
 
     #[tokio::test]
@@ -1755,7 +1898,7 @@ mod tests {
             );
         }
 
-        assert!(host.sync(&[]).await.is_empty());
+        assert_eq!(host.sync(&[]).await, DriveSyncReport::default());
 
         // Neither drive is mounted any more: one left a file behind.
         assert!(root.join("cache/7/vfsMeta").exists());

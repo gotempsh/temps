@@ -91,8 +91,8 @@ const ERROR_BODY_CAP: usize = 16 * 1024;
 
 /// Cap for responses that carry a few fields (handles, status, `{ok}`).
 const SMALL_RESPONSE_CAP: usize = 1024 * 1024;
-/// A worker mounts each drive within 30 seconds and lets one it unmounts
-/// finish its uploads for up to a minute; a sync of a few drives fits.
+/// A worker stops starting work on a sync after two minutes and then answers
+/// for every drive, so a few that hang do not hide the others.
 const DRIVES_SYNC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Cap for an exec response: two streams of up to
@@ -200,12 +200,6 @@ pub struct RemoteCreateRequest {
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RemoteDrivesSyncRequest {
     pub drives: Vec<temps_workload_drives::DriveSpec>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct RemoteDrivesSyncResponse {
-    /// One status per drive asked for.
-    pub drives: Vec<temps_workload_drives::DriveMountStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2464,22 +2458,20 @@ impl SandboxProvider for RemoteSandboxProvider {
     async fn sync_drives(
         &self,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
-        let response: RemoteDrivesSyncResponse = self
-            .call_body(
-                "/agent/drives/sync",
-                &RemoteDrivesSyncRequest {
-                    drives: drives.to_vec(),
-                },
-                // S3 credentials: sealed to the node, or not sent.
-                true,
-                DRIVES_SYNC_TIMEOUT,
-                None,
-                "drive sync",
-                SMALL_RESPONSE_CAP,
-            )
-            .await?;
-        Ok(response.drives)
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
+        self.call_body(
+            "/agent/drives/sync",
+            &RemoteDrivesSyncRequest {
+                drives: drives.to_vec(),
+            },
+            // S3 credentials: sealed to the node, or not sent.
+            true,
+            DRIVES_SYNC_TIMEOUT,
+            None,
+            "drive sync",
+            SMALL_RESPONSE_CAP,
+        )
+        .await
     }
 
     async fn drive_capability(&self) -> temps_workload_drives::DriveHostCapability {

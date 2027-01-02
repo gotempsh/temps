@@ -257,8 +257,9 @@ mod tests {
         }
     }
 
-    /// Drives decide the backend as well, and each backend has its own
-    /// default image: asked without them, the answer is another backend's.
+    /// Only Docker mounts drives, and each backend has its own default image
+    /// and limits: a sandbox with drives is a Docker one from the start, not
+    /// only once the facade places it.
     #[tokio::test]
     async fn the_default_image_is_asked_for_with_the_drives_of_the_sandbox() {
         let provider = provider_with_default(false);
@@ -278,7 +279,10 @@ mod tests {
         .await;
         assert_eq!(
             *asked.lock().expect("default image drives"),
-            [["shared".to_string()]]
+            [(
+                Some(temps_sandbox_providers::SandboxBackend::Docker),
+                vec!["shared".to_string()]
+            )]
         );
     }
 

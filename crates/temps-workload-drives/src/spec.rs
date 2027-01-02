@@ -27,6 +27,7 @@ const SANDBOX_RESERVED_PATHS: &[&str] = &[
     "/home/temps",
     "/run/temps-runtime",
     "/run/temps-pty",
+    "/run/temps-source-import",
 ];
 
 /// The objects of one drive and the credential that reaches them.
@@ -81,6 +82,36 @@ pub struct DriveMountStatus {
     pub mounted: bool,
     /// Why it is not mounted, when it should be.
     pub error: Option<String>,
+}
+
+/// What a node says after it was told which drives to hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DriveSyncReport {
+    /// One status per drive asked for.
+    pub drives: Vec<DriveMountStatus>,
+    /// Drives the node should no longer hold and could not let go of yet.
+    /// Their mounters still run with the credential, so the node is asked
+    /// again until this is empty.
+    #[serde(default)]
+    pub unreleased: Vec<i64>,
+}
+
+impl DriveSyncReport {
+    /// None of `drives` is mounted, each for the same `reason`.
+    pub fn none_mounted(drives: &[DriveSpec], reason: &str) -> Self {
+        Self {
+            drives: drives
+                .iter()
+                .map(|drive| DriveMountStatus {
+                    drive_id: drive.drive_id,
+                    name: drive.name.clone(),
+                    mounted: false,
+                    error: Some(reason.to_string()),
+                })
+                .collect(),
+            unreleased: Vec::new(),
+        }
+    }
 }
 
 /// Whether a node can mount drives at all, and what is missing when it

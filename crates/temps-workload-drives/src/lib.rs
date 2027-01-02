@@ -35,4 +35,5 @@ pub use service::{DriveService, DriveViewer, RequestedAttachment};
 pub use spec::{
     default_mount_path, validate_attachments, validate_drive_name, validate_mount_path,
     DriveAttachment, DriveHostCapability, DriveMountStatus, DriveSource, DriveSpec,
+    DriveSyncReport,
 };

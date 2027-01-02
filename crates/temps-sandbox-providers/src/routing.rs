@@ -500,22 +500,14 @@ impl SandboxProvider for RoutingSandboxProvider {
     async fn sync_drives(
         &self,
         drives: &[temps_workload_drives::DriveSpec],
-    ) -> Result<Vec<temps_workload_drives::DriveMountStatus>, AgentError> {
+    ) -> Result<temps_workload_drives::DriveSyncReport, AgentError> {
         // Drives are mounted by the Docker backend, which binds them.
         match self.backends.get(&SandboxBackend::Docker) {
             Some(provider) => provider.sync_drives(drives).await,
-            None => Ok(drives
-                .iter()
-                .map(|drive| temps_workload_drives::DriveMountStatus {
-                    drive_id: drive.drive_id,
-                    name: drive.name.clone(),
-                    mounted: false,
-                    error: Some(
-                        "this host has no Docker sandbox backend, which is what mounts drives"
-                            .to_string(),
-                    ),
-                })
-                .collect()),
+            None => Ok(temps_workload_drives::DriveSyncReport::none_mounted(
+                drives,
+                "this host has no Docker sandbox backend, which is what mounts drives",
+            )),
         }
     }
 

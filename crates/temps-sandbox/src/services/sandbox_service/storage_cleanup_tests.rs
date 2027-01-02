@@ -34,6 +34,9 @@ use temps_sandbox_providers::{
     SandboxBackend, SandboxCreateConfig, SandboxExecResult, SandboxHandle, SandboxProvider,
 };
 
+/// The backend and the drives of a sandbox whose default image was asked for.
+pub(super) type DefaultImageQuestion = (Option<SandboxBackend>, Vec<String>);
+
 /// Minimal provider. Each knob corresponds to a failure the service is
 /// supposed to clean up after.
 pub(super) struct FakeProvider {
@@ -82,8 +85,8 @@ pub(super) struct FakeProvider {
     /// The image it says it runs when none is named. Without one it does not
     /// say, like a provider that knows nothing of the question.
     pub(super) default_image: Option<temps_sandbox_providers::DefaultImage>,
-    /// The drives of each sandbox it was asked about the default image of.
-    pub(super) default_image_drives: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Every question about a default image.
+    pub(super) default_image_drives: Arc<Mutex<Vec<DefaultImageQuestion>>>,
     /// The image each `create` named.
     pub(super) created_images: Arc<Mutex<Vec<Option<String>>>>,
 }
@@ -148,7 +151,10 @@ impl SandboxProvider for FakeProvider {
         self.default_image_drives
             .lock()
             .expect("default image drives")
-            .push(config.drives.iter().map(|d| d.name.clone()).collect());
+            .push((
+                config.backend,
+                config.drives.iter().map(|d| d.name.clone()).collect(),
+            ));
         self.default_image
             .clone()
             .map(Some)

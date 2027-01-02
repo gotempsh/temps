@@ -8,11 +8,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
-use temps_entities::sandboxes;
+use sea_orm::sea_query::Query;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use temps_entities::{drive_attachments, sandboxes};
 use temps_sandbox_providers::SandboxProvider;
 use temps_workload::{WorkloadKind, WorkloadRef};
-use temps_workload_drives::spec::{DriveHostCapability, DriveMountStatus, DriveSpec};
+use temps_workload_drives::spec::{DriveHostCapability, DriveSpec, DriveSyncReport};
 use temps_workload_drives::{
     node_label, DriveError, DriveNodes, DriveWorkloadAdapter, WorkloadPlacement,
 };
@@ -58,6 +59,32 @@ impl DriveWorkloadAdapter for SandboxDriveAdapter {
             })?;
         Ok(rows.into_iter().map(placement).collect())
     }
+
+    async fn attached_on(&self, node: Option<i32>) -> Result<Vec<i64>, DriveError> {
+        let attaching = Query::select()
+            .column(drive_attachments::Column::WorkloadId)
+            .from(drive_attachments::Entity)
+            .and_where(drive_attachments::Column::WorkloadKind.eq(WorkloadKind::Sandbox.as_str()))
+            .to_owned();
+        let on_node = match node {
+            Some(id) => sandboxes::Column::NodeId.eq(id),
+            None => sandboxes::Column::NodeId.is_null(),
+        };
+        let ids: Vec<i32> = sandboxes::Entity::find()
+            .select_only()
+            .column(sandboxes::Column::Id)
+            .filter(on_node)
+            .filter(sandboxes::Column::Status.ne(row_status::DESTROYED))
+            .filter(sandboxes::Column::Id.in_subquery(attaching))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await
+            .map_err(|source| DriveError::Database {
+                operation: "loading the sandboxes of a node that attach drives",
+                source,
+            })?;
+        Ok(ids.into_iter().map(i64::from).collect())
+    }
 }
 
 /// A stopped sandbox keeps its drives: its container still binds them, and
@@ -89,7 +116,7 @@ impl DriveNodes for SandboxDriveNodes {
         &self,
         node: Option<i32>,
         drives: &[DriveSpec],
-    ) -> Result<Vec<DriveMountStatus>, DriveError> {
+    ) -> Result<DriveSyncReport, DriveError> {
         self.provider
             .sync_drives_on(node, drives)
             .await
@@ -142,5 +169,51 @@ mod tests {
             error.to_string().contains("sandboxes that attach drives"),
             "{error}"
         );
+    }
+
+    /// Against the migrated schema: the query compares two tables' id types.
+    #[tokio::test]
+    async fn a_node_is_asked_about_its_own_live_sandboxes_that_attach_a_drive() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) => {
+                assert!(
+                    temps_test_utils::is_container_runtime_unavailable(&error.to_string()),
+                    "the test database could not be set up: {error}"
+                );
+                println!("Database not available, skipping test: {error}");
+                return;
+            }
+        };
+        for sql in [
+            "INSERT INTO users (id, name, email, email_verified, created_at, updated_at) \
+             VALUES (1, 'User', 'user@example.com', true, now(), now())",
+            "INSERT INTO nodes (id, name, token_hash, address, private_address, role, status, \
+             labels, capacity) VALUES (3, 'worker', 'hash', '127.0.0.3', '10.0.0.3', 'worker', \
+             'active', '{}', '{}')",
+            "INSERT INTO s3_sources (id, name, bucket_name, access_key_id, secret_key, region, \
+             bucket_path, created_at, updated_at) \
+             VALUES (5, 'store', 'bucket', 'key', 'secret', 'us-east-1', '', now(), now())",
+            "INSERT INTO drives (id, public_id, name, user_id, s3_source_id, prefix) \
+             VALUES (7, 'drv_7', 'shared', 1, 5, 'drives/drv_7')",
+            // 11: here. 12: on the worker. 13: destroyed. 14: no drive.
+            "INSERT INTO sandboxes (id, public_id, user_id, name, status, work_dir, timeout_secs, \
+             node_id, created_at, last_activity_at, expires_at) \
+             SELECT id, 'sbx_' || id, 1, 's' || id, status, '/workspace', 3600, node_id, now(), \
+             now(), now() + interval '1 hour' \
+             FROM (VALUES (11, 'stopped', NULL::int), (12, 'running', 3), \
+             (13, 'destroyed', NULL::int), (14, 'running', NULL::int)) AS s (id, status, node_id)",
+            "INSERT INTO drive_attachments (drive_id, workload_kind, workload_id, mount_path, read_only) \
+             VALUES (7, 'sandbox', 11, '/mnt/drives/shared', false), \
+             (7, 'sandbox', 12, '/mnt/drives/shared', false), \
+             (7, 'sandbox', 13, '/mnt/drives/shared', false), \
+             (7, 'job', 14, '/mnt/drives/shared', false)",
+        ] {
+            database.execute_sql(sql).await.unwrap();
+        }
+        let adapter = SandboxDriveAdapter::new(database.connection_arc());
+        assert_eq!(adapter.attached_on(None).await.unwrap(), [11]);
+        assert_eq!(adapter.attached_on(Some(3)).await.unwrap(), [12]);
+        assert!(adapter.attached_on(Some(4)).await.unwrap().is_empty());
     }
 }

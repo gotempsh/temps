@@ -95,14 +95,14 @@ impl DockerSandboxProvider {
                 continue;
             };
             for bind in binds {
-                // `None`: its mounts cannot be read (this node is not root),
-                // so nothing can be put into them either.
-                if graft::holds_current_mount(&bind.source, pid, &bind.target, bind.read_only).await
-                    != Some(false)
-                {
+                // `None` also when its mounts cannot be read (this node is not
+                // root): nothing can be put into them either.
+                let Some(place) =
+                    graft::outdated_mount(&bind.source, pid, &bind.target, bind.read_only).await
+                else {
                     continue;
-                }
-                match graft::graft(&bind.source, pid, &bind.target, bind.read_only).await {
+                };
+                match graft::graft(&bind.source, pid, &place, bind.read_only).await {
                     Ok(()) => tracing::info!(
                         container = %id,
                         path = %bind.target.display(),

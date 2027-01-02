@@ -471,6 +471,10 @@ impl From<DriveError> for Problem {
                 StatusCode::CONFLICT,
                 "S3 Source Keeps Its Credential Off Worker Nodes",
             ),
+            DriveError::NoWorkerSource { .. } => problem(
+                StatusCode::CONFLICT,
+                "No S3 Source For Drives On Worker Nodes",
+            ),
             DriveError::HostUnavailable { .. } => {
                 problem(StatusCode::CONFLICT, "Drives Not Available On This Node")
             }
@@ -652,6 +656,10 @@ mod tests {
         let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error) => {
+                assert!(
+                    temps_test_utils::is_container_runtime_unavailable(&error.to_string()),
+                    "the test database could not be set up: {error}"
+                );
                 println!("Database not available, skipping test: {error}");
                 return;
             }

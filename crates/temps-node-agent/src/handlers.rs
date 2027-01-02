@@ -654,7 +654,7 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         temps_sandbox_providers::remote::RemoteImageIdentityResponse,
         temps_sandbox_providers::remote::RemoteImagePrepareRequest,
         temps_sandbox_providers::remote::RemoteDrivesSyncRequest,
-        temps_sandbox_providers::remote::RemoteDrivesSyncResponse,
+        temps_sandbox_providers::drives::DriveSyncReport,
         temps_sandbox_providers::drives::DriveSpec,
         temps_sandbox_providers::drives::DriveSource,
         temps_sandbox_providers::drives::DriveMountStatus,
