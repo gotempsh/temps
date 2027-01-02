@@ -12,7 +12,7 @@ use temps_entities::workload_public_ports::PublicPortState;
 use temps_entities::{deployments, public_port_handovers as handovers};
 
 use super::*;
-use crate::services::public_ports::PublicPortRollout;
+use crate::services::public_ports::{FormerPorts, PublicPortRollout};
 use crate::services::services::tests::MockContainerDeployer;
 
 #[derive(Default)]
@@ -769,17 +769,18 @@ async fn a_torn_down_environment_keeps_its_ports_closed() {
     assert_eq!(rig.ports().await, [(20007, PublicPortState::Pending, None)]);
 }
 
-/// Decides whether a TCP check may go without a port: only what really ran
-/// counts, or trying a broken deployment again would pass it.
+/// A public port that was removed leaves no claim, and the image still has it
+/// in its `EXPOSE`. What ran before tells it from where the app answers HTTP.
+/// Only what really ran counts, or trying a broken deployment again would
+/// change the answer.
 #[tokio::test]
-async fn a_lost_public_tcp_port_is_told_from_one_that_was_never_there() {
+async fn a_removed_public_port_is_remembered_by_what_ran() {
     use crate::services::runtime_health::{save_revision, EffectiveProbeRevision};
-    use temps_core::repo_config::HealthCheckConfig;
 
     let Some((rig, first)) = Rig::serving().await else {
         return;
     };
-    let lost = |id: i32| rig.rollout.lost_its_public_tcp_port(STAGING, id);
+    let former = |id: i32| rig.rollout.former_ports(STAGING, id);
     let set_port = |container: &'static str, port: Option<i32>| {
         let rig = &rig;
         async move {
@@ -788,51 +789,51 @@ async fn a_lost_public_tcp_port_is_told_from_one_that_was_never_there() {
             row.update(rig.f.db().as_ref()).await.unwrap();
         }
     };
-    let checked = |id: i32, kind: &'static str| {
+    let recorded = |id: i32, public: Vec<u16>| {
         let db = rig.f.db();
         async move {
-            let health = HealthCheckConfig {
-                probe_type: Some(kind.to_string()),
-                ..Default::default()
-            };
-            let revision = EffectiveProbeRevision::resolve(&health, None, None, "repository", 1);
+            let mut revision =
+                EffectiveProbeRevision::resolve(&Default::default(), None, None, "automatic", 1);
+            revision.public_tcp_ports = public;
             save_revision(db.as_ref(), PROJECT, STAGING, id, revision)
                 .await
                 .unwrap();
         }
     };
 
-    // A worker: no web port, and never checked on a public one.
+    // A worker that never had a public TCP port.
     set_port("first", None).await;
-    checked(first, "process").await;
+    recorded(first, Vec::new()).await;
     let second = rig.begin().await;
-    assert!(!lost(second).await.unwrap(), "a plain worker");
+    assert_eq!(former(second).await.unwrap(), FormerPorts::default());
 
-    // A version checked on a public port counts once it ran, also when its
-    // container is gone or its environment was stopped.
+    // A game, once it ran, also when its container is gone or its
+    // environment was stopped.
     rig.add(second, "second").await;
     set_port("second", None).await;
-    checked(second, "tcp").await;
+    recorded(second, vec![7777, 27015]).await;
     let third = rig.begin().await;
     rig.state(second, "failed").await;
-    assert!(!lost(third).await.unwrap(), "it never ran");
+    assert_eq!(former(third).await.unwrap(), FormerPorts::default());
     let mut row: deployment_containers::ActiveModel = rig.container("second").await.into();
     row.deleted_at = Set(Some(chrono::Utc::now()));
     row.update(rig.f.db().as_ref()).await.unwrap();
     for state in ["completed", "deployed", "paused", "stopped"] {
         rig.state(second, state).await;
-        assert!(lost(third).await.unwrap(), "{state}");
+        let ports = former(third).await.unwrap();
+        assert_eq!(ports.public_tcp, [7777, 27015], "{state}");
+        assert!(ports.only_public(), "{state}");
     }
+    // Recorded again with the next version, or it would be forgotten after
+    // one deployment.
+    assert_eq!(
+        rig.rollout.public_tcp_ports(STAGING, third).await.unwrap(),
+        [7777, 27015]
+    );
 
-    // Checking the process instead, and then rolling back, still works.
-    rig.add(third, "third").await;
-    set_port("third", None).await;
-    checked(third, "process").await;
-    rig.state(third, "completed").await;
-    let rollback = rig.begin().await;
-    assert!(lost(rollback).await.unwrap());
-
-    // By now it is a website: one without its port would lose its route.
-    set_port("third", Some(3000)).await;
-    assert!(!lost(rollback).await.unwrap());
+    // A website that has a public port beside its own.
+    set_port("second", Some(3000)).await;
+    let ports = former(third).await.unwrap();
+    assert_eq!(ports.public_tcp, [7777, 27015]);
+    assert!(!ports.only_public());
 }

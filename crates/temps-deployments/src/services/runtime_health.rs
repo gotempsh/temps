@@ -74,10 +74,11 @@ pub struct EffectiveProbeRevision {
     pub recovery_threshold: u32,
     pub desired_replicas: u32,
     pub unavailable_reason: Option<String>,
-    /// `health.type` is `tcp` and there is no web port. A deployment only
-    /// gets this far with that when its port is, or was, a public one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tcp_port_is_public: bool,
+    /// The container's TCP ports that are public, or were in an earlier
+    /// version, and so are not where the app answers HTTP (ADR-143). Kept
+    /// here because a removed port leaves no other trace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_tcp_ports: Vec<u16>,
 }
 
 impl EffectiveProbeRevision {
@@ -91,9 +92,11 @@ impl EffectiveProbeRevision {
         // The monitor connects to the web port. Without one, because the only
         // TCP port is a public one or was removed, it can still tell whether
         // the container runs.
-        let asked = health.kind(port.is_some());
-        let tcp_port_is_public = asked == "tcp" && port.is_none();
-        let kind = if tcp_port_is_public { "process" } else { asked }.to_string();
+        let kind = match health.kind(port.is_some()) {
+            "tcp" if port.is_none() => "process",
+            kind => kind,
+        }
+        .to_string();
         let probe = match kind.as_str() {
             "process" => Some(Probe::Process {
                 stable_for_secs: health.stable_for,
@@ -126,20 +129,30 @@ impl EffectiveProbeRevision {
             recovery_threshold: 2,
             desired_replicas: replicas,
             unavailable_reason,
-            tcp_port_is_public,
+            public_tcp_ports: Vec::new(),
         }
     }
 }
 
-/// Whether a version of the environment that ran, other than `deployment_id`,
-/// had its `tcp` check on a public port.
-pub async fn had_a_public_tcp_check(
+/// [`EffectiveProbeRevision::public_tcp_ports`] as `deployment_id` recorded
+/// them. Empty when it recorded none.
+pub async fn recorded_public_tcp_ports(
     db: &DatabaseConnection,
-    environment_id: i32,
     deployment_id: i32,
-) -> Result<bool, sea_orm::DbErr> {
-    let found = db.query_one(sql("SELECT 1 FROM runtime_health_revisions r JOIN deployments d ON d.id=r.deployment_id WHERE r.environment_id=$1 AND r.deployment_id<>$2 AND d.state IN ('completed','deployed','paused','stopped') AND r.configuration->'tcp_port_is_public'='true'::jsonb LIMIT 1", vec![environment_id.into(), deployment_id.into()])).await?;
-    Ok(found.is_some())
+) -> Result<Vec<u16>, sea_orm::DbErr> {
+    let rows = db
+        .query_all(sql(
+            "SELECT p.port::int AS port FROM runtime_health_revisions r \
+             CROSS JOIN LATERAL jsonb_array_elements_text(\
+             COALESCE(r.configuration->'public_tcp_ports','[]'::jsonb)) AS p(port) \
+             WHERE r.deployment_id=$1",
+            vec![deployment_id.into()],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get::<i32>("", "port"))
+        .filter_map(|port| port.map(|port| u16::try_from(port).ok()).transpose())
+        .collect()
 }
 
 /// Called by completion only after all container rows have been recorded. A
@@ -2055,11 +2068,9 @@ mod tests {
         assert_eq!(without.kind, "process");
         assert!(matches!(without.probe, Some(Probe::Process { .. })));
         assert_eq!(without.unavailable_reason, None);
-        assert!(without.tcp_port_is_public);
         let with = EffectiveProbeRevision::resolve(&health, Some(8080), None, "repository", 1);
         assert_eq!(with.kind, "tcp");
         assert!(matches!(with.probe, Some(Probe::Tcp {})));
-        assert!(!with.tcp_port_is_public);
         let worker = EffectiveProbeRevision::resolve(
             &HealthCheckConfig::default(),
             None,
@@ -2067,10 +2078,9 @@ mod tests {
             "automatic",
             1,
         );
-        assert!(!worker.tcp_port_is_public);
         // Records written before the field existed read, and are written, alike.
         let stored = serde_json::to_value(&worker).unwrap();
-        assert!(stored.get("tcp_port_is_public").is_none());
+        assert!(stored.get("public_tcp_ports").is_none());
         assert_eq!(
             serde_json::from_value::<EffectiveProbeRevision>(stored).unwrap(),
             worker

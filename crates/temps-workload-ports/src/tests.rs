@@ -790,6 +790,7 @@ async fn a_deployment_knows_which_tcp_ports_it_closes() {
         f.service.remove(f.first, id).await.unwrap();
     }
     assert_eq!(f.service.closing_tcp(f.first).await.unwrap(), [25565]);
+    assert_eq!(f.service.tcp_ports(f.first).await.unwrap(), [25565]);
     assert!(f.service.closing_tcp(f.second).await.unwrap().is_empty());
 }
 

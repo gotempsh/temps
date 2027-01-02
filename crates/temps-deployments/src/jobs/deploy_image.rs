@@ -4565,6 +4565,15 @@ impl WorkflowTask for DeployImageJob {
             context.set_output(&self.job_id, "health_check_path", effective)?;
         }
 
+        // Before the ports that are being closed are gone.
+        let public_tcp_ports = match &self.public_ports {
+            Some(rollout) => rollout
+                .public_tcp_ports(context.environment_id, context.deployment_id)
+                .await
+                .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?,
+            None => Vec::new(),
+        };
+
         // Deploy the image (logs written in real-time)
         let deployment_output = match self
             .deploy_image(&image_output, &context, health_override)
@@ -4603,13 +4612,18 @@ impl WorkflowTask for DeployImageJob {
         let effective_probe = repository_probe
             .or_else(|| self.config.health.clone())
             .unwrap_or_default();
-        let runtime_revision = crate::services::runtime_health::EffectiveProbeRevision::resolve(
+        let mut runtime_revision = crate::services::runtime_health::EffectiveProbeRevision::resolve(
             &effective_probe,
             deployment_output.container_port,
             effective_health_path.as_deref(),
             probe_source,
             self.config.replicas,
         );
+        // A port the settings name as the web port is one, public or not.
+        runtime_revision.public_tcp_ports = public_tcp_ports
+            .into_iter()
+            .filter(|port| Some(*port) != deployment_output.container_port)
+            .collect();
         context.set_output(&self.job_id, "runtime_health_revision", runtime_revision)?;
 
         // Set typed job outputs

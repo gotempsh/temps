@@ -99,6 +99,24 @@ fn server_id(node_id: Option<i32>) -> i32 {
     node_id.unwrap_or(temps_core::CONTROL_PLANE_NODE_ID)
 }
 
+/// The ports of the version before this one. A public port that was removed
+/// leaves no claim, and the image still has it in its `EXPOSE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormerPorts {
+    /// The container's TCP ports that were public, then or before.
+    pub public_tcp: Vec<u16>,
+    /// Whether there was a port for HTTP too.
+    pub had_web_port: bool,
+}
+
+impl FormerPorts {
+    /// Whether the app only had public TCP ports: a game, whose next version
+    /// has no port at all once they are removed.
+    pub fn only_public(&self) -> bool {
+        !self.public_tcp.is_empty() && !self.had_web_port
+    }
+}
+
 /// A container of another deployment that runs now.
 #[derive(Debug, Clone)]
 pub struct RunningContainer {
@@ -301,25 +319,14 @@ impl PublicPortRollout {
         Ok(self.ports.closing_tcp(workload(environment_id)).await?)
     }
 
-    /// Whether a `tcp` check without a port is what removing a public port
-    /// left behind: a version that ran was checked on one, and the last one
-    /// had no web port to lose. One that failed says nothing: it never ran.
-    pub async fn lost_its_public_tcp_port(
+    /// What the last version that ran, before `deployment_id`, had for ports.
+    /// One that failed says nothing: it never ran.
+    pub async fn former_ports(
         &self,
         environment_id: i32,
         deployment_id: i32,
-    ) -> Result<bool, RolloutError> {
+    ) -> Result<FormerPorts, RolloutError> {
         let failed = db("reading the last version that ran", environment_id);
-        if !crate::services::runtime_health::had_a_public_tcp_check(
-            self.db.as_ref(),
-            environment_id,
-            deployment_id,
-        )
-        .await
-        .map_err(&failed)?
-        {
-            return Ok(false);
-        }
         let last = deployments::Entity::find()
             .filter(deployments::Column::EnvironmentId.eq(environment_id))
             .filter(deployments::Column::Id.ne(deployment_id))
@@ -333,11 +340,18 @@ impl PublicPortRollout {
             .one(self.db.as_ref())
             .await
             .map_err(&failed)?;
-        let Some(last) = last.filter(|last| last.static_dir_location.is_none()) else {
-            return Ok(false);
+        let Some(last) = last else {
+            return Ok(FormerPorts::default());
         };
+        let public_tcp =
+            crate::services::runtime_health::recorded_public_tcp_ports(self.db.as_ref(), last.id)
+                .await
+                .map_err(&failed)?;
+        if public_tcp.is_empty() {
+            return Ok(FormerPorts::default());
+        }
         // Also those that are gone: this asks what it was, not what runs.
-        let ports: Vec<Option<i32>> = deployment_containers::Entity::find()
+        let web: Vec<Option<i32>> = deployment_containers::Entity::find()
             .select_only()
             .column(deployment_containers::Column::ContainerPort)
             .filter(deployment_containers::Column::DeploymentId.eq(last.id))
@@ -345,7 +359,31 @@ impl PublicPortRollout {
             .all(self.db.as_ref())
             .await
             .map_err(&failed)?;
-        Ok(!ports.is_empty() && ports.iter().all(Option::is_none))
+        Ok(FormerPorts {
+            public_tcp,
+            // Without a record of its containers, as a website: one without
+            // its port loses its route.
+            had_web_port: web.is_empty() || web.iter().any(Option::is_some),
+        })
+    }
+
+    /// The container's TCP ports that `deployment_id` must not take for where
+    /// the app answers HTTP, to be recorded with it: the public ones, and
+    /// those that were.
+    pub async fn public_tcp_ports(
+        &self,
+        environment_id: i32,
+        deployment_id: i32,
+    ) -> Result<Vec<u16>, RolloutError> {
+        let mut ports = self.ports.tcp_ports(workload(environment_id)).await?;
+        ports.extend(
+            self.former_ports(environment_id, deployment_id)
+                .await?
+                .public_tcp,
+        );
+        ports.sort_unstable();
+        ports.dedup();
+        Ok(ports)
     }
 
     /// How long the running version gets to save and exit.

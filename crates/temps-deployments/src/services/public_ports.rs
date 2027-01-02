@@ -49,7 +49,7 @@ use super::services::DeploymentService;
 mod rollout;
 
 pub(crate) use rollout::port_mapping;
-pub use rollout::{PublicPortRollout, RolloutError, Stopping};
+pub use rollout::{FormerPorts, PublicPortRollout, RolloutError, Stopping};
 
 const NOUN: &str = "environment";
 

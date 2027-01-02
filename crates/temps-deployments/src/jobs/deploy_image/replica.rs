@@ -18,6 +18,7 @@ use temps_providers::externalsvc::port_util::is_port_conflict_error;
 use crate::services::image_check::{
     check_image, explained_when_slow, ImageCheckError, ImageUse, DEPLOYMENT_CHECK_TIMEOUT,
 };
+use crate::services::public_ports::FormerPorts;
 use crate::services::NodeAssignment;
 
 /// What the create call needs, decided before anything exists on a host.
@@ -388,8 +389,15 @@ impl DeployImageJob {
             .map(|port| port.container_port)
             .chain(closing)
             .collect();
+        let former = match &self.public_ports {
+            Some(rollout) => rollout
+                .former_ports(context.environment_id, context.deployment_id)
+                .await
+                .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?,
+            None => FormerPorts::default(),
+        };
         let container_port = self
-            .resolve_replica_container_port(image_tag, context, assignment, &claimed)
+            .resolve_web_port(image_tag, context, assignment, claimed, &former)
             .await?;
         if let (Some(port), true, "http") = (
             self.config.configured_port,
@@ -623,6 +631,50 @@ impl DeployImageJob {
                 .min(),
             None => Some(self.config.port as u16), // Compatibility with older agents.
         })
+    }
+
+    /// Where the app answers HTTP, if it does: not on a port that is public
+    /// (`claimed`), nor on one that was until it was removed. The image still
+    /// has that one in its `EXPOSE`, and a game does not turn into a website
+    /// because its port was closed.
+    async fn resolve_web_port(
+        &self,
+        image_tag: &str,
+        context: &WorkflowContext,
+        assignment: &NodeAssignment,
+        claimed: Vec<u16>,
+        former: &FormerPorts,
+    ) -> Result<Option<u16>, WorkflowError> {
+        let not_web = [claimed.as_slice(), former.public_tcp.as_slice()].concat();
+        let port = self
+            .resolve_replica_container_port(image_tag, context, assignment, &not_web)
+            .await?;
+        let removed: Vec<String> = former
+            .public_tcp
+            .iter()
+            .filter(|port| !claimed.contains(port))
+            .map(u16::to_string)
+            .collect();
+        if port.is_some() || removed.is_empty() {
+            return Ok(port);
+        }
+        if former.had_web_port {
+            // A website would lose its route, so what is left is its port.
+            return self
+                .resolve_replica_container_port(image_tag, context, assignment, &claimed)
+                .await;
+        }
+        self.log(
+            context,
+            format!(
+                "No web port: container port {} was public until it was removed, so it is not \
+                 used for HTTP. If the app serves a website on it, set the port under Port and \
+                 health check",
+                removed.join(", ")
+            ),
+        )
+        .await?;
+        Ok(None)
     }
 
     /// The bindings of the public ports this environment holds (ADR-143).
@@ -1620,11 +1672,12 @@ impl DeployImageJob {
             return Ok(false);
         };
         rollout
-            .lost_its_public_tcp_port(
+            .former_ports(
                 replica.context.environment_id,
                 replica.context.deployment_id,
             )
             .await
+            .map(|former| former.only_public())
             .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))
     }
 

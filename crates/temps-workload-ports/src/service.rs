@@ -726,16 +726,31 @@ impl PublicPortService {
     /// The workload's own TCP ports that stop being public with its next
     /// deployment.
     pub async fn closing_tcp(&self, workload: WorkloadRef) -> Result<Vec<u16>, PublicPortError> {
+        let closing = Condition::all().add(claims::Column::State.eq(PublicPortState::Releasing));
+        self.tcp_ports_where(workload, closing).await
+    }
+
+    /// The workload's own TCP ports that are public, are about to be, or
+    /// are being closed.
+    pub async fn tcp_ports(&self, workload: WorkloadRef) -> Result<Vec<u16>, PublicPortError> {
+        self.tcp_ports_where(workload, Condition::all()).await
+    }
+
+    async fn tcp_ports_where(
+        &self,
+        workload: WorkloadRef,
+        filter: Condition,
+    ) -> Result<Vec<u16>, PublicPortError> {
         let ports: Vec<i32> = claims::Entity::find()
             .select_only()
             .column(claims::Column::ContainerPort)
             .filter(of_workload(workload))
-            .filter(claims::Column::State.eq(PublicPortState::Releasing))
             .filter(claims::Column::Transport.eq(PublicPortTransport::Tcp))
+            .filter(filter)
             .into_tuple()
             .all(self.db.as_ref())
             .await
-            .map_err(PublicPortError::db("reading the ports being closed"))?;
+            .map_err(PublicPortError::db("reading a workload's TCP ports"))?;
         // The column is checked to be a port by the database.
         Ok(ports
             .into_iter()

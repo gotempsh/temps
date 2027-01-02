@@ -1921,11 +1921,11 @@ async fn a_tcp_probe_without_a_port_passes_only_after_a_public_one_was_removed()
         }))
         .unwrap();
         let port = BTreeMap::from([("container_port", sea_orm::Value::Int(last_port))]);
-        let public = BTreeMap::from([("found", sea_orm::Value::Int(Some(1)))]);
+        let public = BTreeMap::from([("port", sea_orm::Value::Int(Some(7777)))]);
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results([if was_public { vec![public] } else { vec![] }])
                 .append_query_results([vec![last]])
+                .append_query_results([if was_public { vec![public] } else { vec![] }])
                 .append_query_results([vec![port]])
                 .into_connection(),
         );
@@ -1991,6 +1991,75 @@ async fn a_tcp_probe_without_a_port_passes_only_after_a_public_one_was_removed()
             result.is_ok(),
             ready,
             "{was_public} {last_port:?}: {result:?}"
+        );
+    }
+}
+
+/// The image of a game has its port in `EXPOSE`, also after the public port
+/// is removed. Taken for a web port, the game would be asked for HTTP and
+/// fail, or get a route it cannot serve.
+#[tokio::test]
+async fn a_port_that_was_public_does_not_become_the_web_port() {
+    let game = FormerPorts {
+        public_tcp: vec![7777],
+        had_web_port: false,
+    };
+    let website = FormerPorts {
+        had_web_port: true,
+        ..game.clone()
+    };
+    let job = |configured: Option<u16>| {
+        builder()
+            .configured_port(configured)
+            .build(Arc::new(ScriptedDeployer::default()))
+            .unwrap()
+    };
+    for (former, exposed, claimed, configured, expected) in [
+        (&game, vec![7777], vec![], None, None),
+        // Public again: it is the claim that says so.
+        (&game, vec![7777], vec![7777], None, None),
+        // It serves a website there after all, and its settings say so.
+        (&game, vec![7777], vec![], Some(7777), Some(7777)),
+        (&game, vec![7777, 8080], vec![], None, Some(8080)),
+        // Whichever the image lists first.
+        (&website, vec![7777, 3000], vec![], None, Some(3000)),
+        // Losing its route is worse than guessing its port.
+        (&website, vec![7777], vec![], None, Some(7777)),
+        (&website, vec![7777], vec![7777], None, None),
+        (
+            &FormerPorts::default(),
+            vec![7777],
+            vec![],
+            None,
+            Some(7777),
+        ),
+    ] {
+        let writer = Arc::new(RecordingLogWriter::default());
+        let mut context = context_writing_to(&writer);
+        context
+            .set_output(
+                "build",
+                "image_config",
+                crate::jobs::build_image::BuiltImageConfig {
+                    exposed_ports: exposed.clone(),
+                    working_dir: None,
+                    user: None,
+                    entrypoint: Vec::new(),
+                },
+            )
+            .unwrap();
+        let case = format!("{former:?} {exposed:?} {claimed:?} {configured:?}");
+        let explained = expected.is_none() && claimed.is_empty();
+        let port = job(configured)
+            .resolve_web_port("app:1", &context, &NodeAssignment::Local, claimed, former)
+            .await
+            .unwrap();
+        assert_eq!(port, expected, "{case}");
+        let lines = writer.lines.lock().unwrap();
+        assert_eq!(
+            lines.iter().any(|line| line.contains("7777 was public")),
+            explained,
+            "{case}: {lines:?}"
         );
     }
 }
