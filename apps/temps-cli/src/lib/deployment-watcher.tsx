@@ -286,8 +286,23 @@ export function showsLiveLogs(stdout: { isTTY?: boolean } | undefined): boolean 
 
 /** The rows of the live view that are not a job or its log: header, status, spacing. */
 const WATCH_FRAME_ROWS = 8
-/** The height assumed for a terminal that does not say its own. */
+/** The size assumed for a terminal that does not say its own. */
 const DEFAULT_TERMINAL_ROWS = 24
+const DEFAULT_TERMINAL_COLUMNS = 80
+
+/**
+ * The rows the reason of a failed job takes. It is shown whole, whatever its
+ * length: every line of it, and every row a line too long for the terminal
+ * runs over.
+ */
+function errorRows(job: DeploymentJobResponse, columns: number): number {
+  if (!FAILED_JOB_STATUSES.includes(job.status) || !job.error_message) return 0
+  // Indented by four columns.
+  const width = Math.max(1, columns - 4)
+  return `Error: ${job.error_message}`
+    .split('\n')
+    .reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / width)), 0)
+}
 
 /**
  * How many log lines each job shows in the live view, by `job_id`. A view
@@ -295,10 +310,16 @@ const DEFAULT_TERMINAL_ROWS = 24
  * the terminal leaves once every job has its own row: the running jobs come
  * first (up to {@link WATCH_LOG_LINES} each), then the others from the latest
  * back (up to five each), and a job for which nothing is left shows none.
+ * The reason of a failed job comes before any log line: it is never cut.
  */
-export function logRowsByJob(jobs: JobState[], terminalRows: number | undefined): Map<string, number> {
+export function logRowsByJob(
+  jobs: JobState[],
+  terminalRows: number | undefined,
+  terminalColumns?: number,
+): Map<string, number> {
   const height = terminalRows && terminalRows > 0 ? terminalRows : DEFAULT_TERMINAL_ROWS
-  const errors = jobs.filter(({ job }) => FAILED_JOB_STATUSES.includes(job.status) && job.error_message).length
+  const columns = terminalColumns && terminalColumns > 0 ? terminalColumns : DEFAULT_TERMINAL_COLUMNS
+  const errors = jobs.reduce((rows, { job }) => rows + errorRows(job, columns), 0)
   let left = Math.max(0, height - WATCH_FRAME_ROWS - jobs.length - errors)
   const rows = new Map<string, number>()
   const give = (state: JobState, most: number) => {
@@ -641,7 +662,7 @@ export function DeploymentWatcher({
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const sortedJobs = Array.from(jobStates.values()).sort((a, b) => a.job.id - b.job.id)
-  const logRows = logRowsByJob(sortedJobs, stdout?.rows)
+  const logRows = logRowsByJob(sortedJobs, stdout?.rows, stdout?.columns)
   const statusColor = deployment ? getStatusColor(deployment.status) : 'gray'
   const isFinished = !!result
   const webUrl = getWebUrl()

@@ -435,6 +435,20 @@ describe('how many log lines each job shows', () => {
     expect(Object.fromEntries(rows)).toEqual({ job_1: 3, job_2: 10 })
   })
 
+  test('a reason of several lines, or too long for one row, takes its rows from the logs', () => {
+    const reason = Array.from({ length: 10 }, (_, index) => `step ${index + 1} failed`).join('\n')
+    // 24 - 8 - 2 jobs - 10 rows of reason = 4 for the running job, none for the failed one.
+    expect(Object.fromEntries(logRowsByJob([state(1, 'failure', 30, reason), state(2, 'running', 30)], 24))).toEqual({ job_1: 0, job_2: 4 })
+    // 207 characters on rows of 76: three rows.
+    const long = 'x'.repeat(200)
+    expect(Object.fromEntries(logRowsByJob([state(1, 'failure', 30, long), state(2, 'running', 30)], 24, 80))).toEqual({ job_1: 1, job_2: 10 })
+    // And on a wide terminal, one.
+    expect(Object.fromEntries(logRowsByJob([state(1, 'failure', 30, long), state(2, 'running', 30)], 24, 240))).toEqual({ job_1: 3, job_2: 10 })
+    // A reason taller than the terminal leaves the logs no row at all.
+    const tall = Array.from({ length: 40 }, () => 'failed').join('\n')
+    expect(total(logRowsByJob([state(1, 'failure', 30, tall), state(2, 'running', 30)], 24))).toBe(0)
+  })
+
   test('a terminal that does not say its height is taken for 24 rows', () => {
     const jobs = [state(1, 'running', 30), state(2, 'running', 30)]
     expect(logRowsByJob(jobs, undefined)).toEqual(logRowsByJob(jobs, 24))
