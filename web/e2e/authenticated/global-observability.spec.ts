@@ -5,6 +5,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { pageAlert } from '../fixtures'
 const stamp = '2026-09-09T12:00:00Z'
 const traceId = 'a'.repeat(32)
+const storefront = { id: 1, name: 'Storefront', slug: 'storefront' }
 const fixtures = {
   analytics: {
     rows: [
@@ -39,7 +40,7 @@ const fixtures = {
       },
     ],
     total: 1,
-    projects: [{ id: 1, name: 'Storefront', slug: 'storefront' }],
+    projects: [storefront],
   },
   errors: {
     data: [
@@ -132,12 +133,13 @@ type QueriedWindow = { from: string | null; to: string | null }
 async function mock(page: Page, kind: Kind) {
   const windows: QueriedWindow[] = []
   await page.route(/\/api\/projects(?:\?|$)/, (route) =>
-    route.fulfill({
-      json: {
-        projects: [{ id: 1, name: 'Storefront', slug: 'storefront' }],
-        total: 1,
-      },
-    })
+    route.fulfill({ json: { projects: [storefront], total: 1 } })
+  )
+  // The scope picker reads the project named in the URL on its own. Without
+  // this, the real server answers with whatever its first project is.
+  await page.route(
+    (url) => url.pathname === `/api/projects/${storefront.id}`,
+    (route) => route.fulfill({ json: storefront })
   )
   await page.route(
     (url) => url.pathname === endpoints.logFacets,
