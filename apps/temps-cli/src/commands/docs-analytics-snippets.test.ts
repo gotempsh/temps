@@ -33,8 +33,10 @@ function problems(page: string): string[] {
     if (!tag.includes(`@temps-sdk/analytics-browser@${pin}/dist/temps.`)) {
       report(index, `the script tag does not load dist/temps.*.js of release ${pin}`)
     }
-    // `async` wins over `defer` when a tag has both.
-    if (!/\sdefer\b/.test(tag) || /\sasync\b/.test(tag)) report(index, 'the script tag is not deferred')
+    // The attribute names, without their values. `async` wins over `defer`
+    // when a tag has both.
+    const names = tag.replace(/=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/g, '').toLowerCase().split(/[\s>/]+/)
+    if (!names.includes('defer') || names.includes('async')) report(index, 'the script tag is not deferred')
   }
 
   for (const { 1: code, index } of page.matchAll(/^```[^\n]*\n(.*?)^```/gms)) {
@@ -63,6 +65,9 @@ test('a snippet that would store ids or not run is reported', () => {
   expect(problems(tag(`${cdn}@${pin}/dist/temps.min.js`, ''))).toEqual(['line 1: the script tag is not deferred'])
   expect(problems(tag(`${cdn}@${pin}/dist/temps.min.js`, 'async'))).toHaveLength(1)
   expect(problems(tag(`${cdn}@${pin}/dist/temps.min.js`, 'async defer'))).toHaveLength(1)
+  expect(problems(tag(`${cdn}@${pin}/dist/temps.min.js`, 'ASYNC defer'))).toHaveLength(1)
+  expect(problems(tag(`${cdn}@${pin}/dist/temps.min.js`, 'class="defer"'))).toHaveLength(1)
+  expect(problems(tag(`${cdn}@${pin}/dist/temps.min.js`, 'defer class="tracker async"'))).toEqual([])
   expect(problems('```tsx\n<TempsAnalyticsProvider cookieless>\n```\n')).toHaveLength(1)
   expect(problems('```ts\ninit({ cookieless: true })\n```\n')).toHaveLength(1)
 })
