@@ -363,7 +363,7 @@ fn require_ceremony_session(auth: &AuthContext) -> Result<i32, Problem> {
 /// `STEP_UP_REQUIRED` problem the console turns into a verification prompt.
 /// The services re-check the session's verification under the user lock, so
 /// this is the policy hook, not the only gate.
-async fn require_recent_verification_if_enrolled(
+pub(crate) async fn require_recent_verification_if_enrolled(
     state: &AuthState,
     auth: &AuthContext,
     user: &temps_entities::users::Model,

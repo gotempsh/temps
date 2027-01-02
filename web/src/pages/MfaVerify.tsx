@@ -258,7 +258,8 @@ export const MfaVerify = () => {
             <AlertDescription className="space-y-2">
               <p>
                 Temps could not check which second factors this sign-in accepts,
-                so a passkey is not offered yet. A code still works.
+                so a passkey is not offered yet. Try again, or enter a code if
+                you have one.
               </p>
               <Button
                 type="button"

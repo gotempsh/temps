@@ -32,6 +32,7 @@ import {
   getPasskeyAssertion,
   isPasskeySupported,
 } from '@/lib/webauthn'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Fingerprint, KeyRound, Loader2 } from 'lucide-react'
 import { FormEvent, useState } from 'react'
@@ -54,6 +55,7 @@ export function SensitiveActionVerificationDialog({
   const [error, setError] = useState<string | null>(null)
   const [isVerifying, setIsVerifying] = useState(false)
   const queryClient = useQueryClient()
+  const isAdmin = useIsInstanceAdmin()
 
   // Which factors the account has decides what is offered: a passkey
   // button when it has one, and a code field worded for what the code can
@@ -247,16 +249,22 @@ export function SensitiveActionVerificationDialog({
               <Alert variant="warning">
                 <AlertCircle className="h-4 w-4" />
                 <AlertDescription className="space-y-2">
-                  <p>
+                  <p className="[overflow-wrap:anywhere]">
                     This account verifies with a passkey, and passkeys are not
                     available on this instance right now.{' '}
                     {factors.data?.passkeys.reason ??
                       'The instance address is not configured for them.'}
+                    {!isAdmin &&
+                      ' Ask an administrator to set the external URL.'}
                   </p>
-                  {factors.data?.passkeys.setup_path && (
+                  {/* Only an administrator can open the settings form. */}
+                  {isAdmin && factors.data?.passkeys.setup_path && (
                     <Button asChild variant="outline" size="sm">
-                      <Link to={factors.data.passkeys.setup_path}>
-                        Set the external URL
+                      <Link
+                        to={factors.data.passkeys.setup_path}
+                        onClick={() => handleOpenChange(false)}
+                      >
+                        Set external URL
                       </Link>
                     </Button>
                   )}

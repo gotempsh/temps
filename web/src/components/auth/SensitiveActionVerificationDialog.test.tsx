@@ -9,6 +9,7 @@ import { getMfaStatusQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { installPasskeySupport } from '@/test/passkey-support'
+import { SignedInAs } from '@/test/signed-in-as'
 import { SensitiveActionVerificationDialog } from './SensitiveActionVerificationDialog'
 
 installBrowserWindow()
@@ -223,35 +224,75 @@ test('a read that started before the code was spent does not pass for the fresh 
   )
 })
 
+/** Passkeys only, no codes left, and an instance that lost its address. */
+const PASSKEYS_UNCONFIGURED = {
+  ...PASSKEY_ONLY,
+  recovery_codes_remaining: 0,
+  passkeys: {
+    configured: false,
+    reason: 'This instance has no external URL configured.',
+    setup_path: '/settings',
+    rp_id: null,
+    origin: null,
+  },
+}
+
 test('a passkey account with no codes left is told what the instance is missing when passkeys are not configured', async () => {
   const restore = installPasskeySupport(async () => null)
   mockApi({
-    'GET /users/me/mfa': () =>
-      jsonResponse({
-        ...PASSKEY_ONLY,
-        recovery_codes_remaining: 0,
-        passkeys: {
-          configured: false,
-          reason: 'This instance has no external URL configured.',
-          setup_path: '/settings',
-          rp_id: null,
-          origin: null,
-        },
-      }),
+    'GET /users/me/mfa': () => jsonResponse(PASSKEYS_UNCONFIGURED),
   })
   try {
-    const view = render(dialog(() => {}))
+    const openChanges: boolean[] = []
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <MemoryRouter>
+          <SignedInAs role="admin">
+            <SensitiveActionVerificationDialog
+              open
+              mfaSetupRequired={false}
+              onOpenChange={(open) => openChanges.push(open)}
+              onVerified={() => {}}
+            />
+          </SignedInAs>
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
     const alert = await view.findByRole('alert')
     expect(alert.textContent).toContain(
       'This instance has no external URL configured.'
     )
     expect(alert.textContent).not.toContain('configured address')
     expect(
-      view
-        .getByRole('link', { name: 'Set the external URL' })
-        .getAttribute('href')
+      view.getByRole('link', { name: 'Set external URL' }).getAttribute('href')
     ).toBe('/settings')
     expect(view.queryByRole('button', { name: 'Use a passkey' })).toBeNull()
+
+    // Following the link leaves the dialog: the page it opens would sit
+    // behind it otherwise.
+    fireEvent.click(view.getByRole('link', { name: 'Set external URL' }))
+    expect(openChanges).toEqual([false])
+  } finally {
+    restore()
+  }
+})
+
+test('someone who cannot open the settings is told whom to ask, not sent to a page that refuses them', async () => {
+  const restore = installPasskeySupport(async () => null)
+  mockApi({
+    'GET /users/me/mfa': () => jsonResponse(PASSKEYS_UNCONFIGURED),
+  })
+  try {
+    const view = render(<SignedInAs role="user">{dialog(() => {})}</SignedInAs>)
+    const alert = await view.findByRole('alert')
+    expect(alert.textContent).toContain(
+      'Ask an administrator to set the external URL.'
+    )
+    expect(view.queryByRole('link', { name: 'Set external URL' })).toBeNull()
   } finally {
     restore()
   }

@@ -233026,6 +233026,9 @@
           "409": {
             "description": "MFA is already enabled for this account"
           },
+          "428": {
+            "description": "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"
+          },
           "500": {
             "description": "Internal server error"
           }

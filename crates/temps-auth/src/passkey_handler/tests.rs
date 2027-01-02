@@ -146,6 +146,26 @@ async fn step_up(env: &Env, cookie: &str, device: &mut Device) -> (StatusCode, V
     .await
 }
 
+/// The cookie of another browser of an account that has a second factor:
+/// signed in with it, and not verified since.
+async fn another_session(env: &Env, user_id: i32) -> String {
+    let account = users::Entity::find_by_id(user_id)
+        .one(env.db.as_ref())
+        .await
+        .unwrap()
+        .expect("the user");
+    let token = env
+        .state
+        .auth_service
+        .create_session_after_mfa(&account, None)
+        .await
+        .expect("a second session");
+    format!(
+        "session={}",
+        env.state.cookie_crypto.encrypt(&token).expect("encrypt")
+    )
+}
+
 async fn second_factors(env: &Env, cookie: &str) -> Value {
     let (status, body) = send(
         &env.app,
@@ -617,6 +637,24 @@ async fn an_authenticator_app_can_be_added_to_and_removed_from_a_passkey_account
 
     let secret = setup["secret_key"].as_str().expect("secret");
     let code = crate::mfa_guard::test_support::code_at(secret, Utc::now());
+
+    // The pending seed is the account's. A browser that did not verify a
+    // factor the account already has cannot confirm it, even with a right
+    // code, and the code is not spent on the attempt.
+    let other = another_session(&env, user.id).await;
+    let (status, body) = send(
+        &env.app,
+        "POST",
+        "/users/me/mfa/verify",
+        Some(("cookie", &other)),
+        Some(json!({ "code": code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    assert_eq!(body["error_code"], "STEP_UP_REQUIRED", "{body}");
+    let summary = second_factors(&env, &cookie).await;
+    assert_eq!(summary["totp_enabled"], false, "{summary}");
+
     let (status, body) = send(
         &env.app,
         "POST",
@@ -754,21 +792,7 @@ async fn a_password_change_on_a_passkey_account_needs_a_verified_session() {
 
     // Another browser of the account, signed in with the second factor
     // before this one verifies.
-    let account = users::Entity::find_by_id(user_id)
-        .one(env.db.as_ref())
-        .await
-        .unwrap()
-        .expect("the user");
-    let token = env
-        .state
-        .auth_service
-        .create_session_after_mfa(&account, None)
-        .await
-        .expect("a second session");
-    let other = format!(
-        "session={}",
-        env.state.cookie_crypto.encrypt(&token).expect("encrypt")
-    );
+    let other = another_session(&env, user_id).await;
 
     let (status, body) = step_up(&env, &cookie, &mut laptop).await;
     assert_eq!(status, StatusCode::OK, "{body}");

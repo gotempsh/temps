@@ -127539,6 +127539,10 @@ export type VerifyAndEnableMfaErrors = {
      */
     409: unknown;
     /**
+     * The account already has a second factor: verify it first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;

@@ -155,6 +155,10 @@ test('a failed look-up of the factors says so and offers the passkey once it is 
     expect(view.getByRole('alert').textContent).toContain(
       'could not check which second factors'
     )
+    // Whether a code works is not known either, so it is not promised.
+    expect(view.getByRole('alert').textContent).not.toContain(
+      'A code still works'
+    )
     expect(view.queryByRole('button', { name: 'Use a passkey' })).toBeNull()
     expect(view.getByRole('button', { name: 'Verify' })).toBeTruthy()
 

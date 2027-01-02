@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -18,6 +24,7 @@ import {
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { installPasskeySupport } from '@/test/passkey-support'
+import { SignedInAs } from '@/test/signed-in-as'
 
 import { SecondFactorsCard } from './SecondFactorsCard'
 
@@ -42,7 +49,8 @@ const NO_FACTORS: SecondFactorStatusResponse = {
 
 function renderCard(
   status: SecondFactorStatusResponse,
-  passkeys: PasskeyListResponse = { passkeys: [], max_passkeys: 10 }
+  passkeys: PasskeyListResponse = { passkeys: [], max_passkeys: 10 },
+  role = 'admin'
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
@@ -52,7 +60,9 @@ function renderCard(
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <SecondFactorsCard onEnabledChange={() => undefined} />
+        <SignedInAs role={role}>
+          <SecondFactorsCard onEnabledChange={() => undefined} />
+        </SignedInAs>
       </MemoryRouter>
     </QueryClientProvider>
   )
@@ -81,6 +91,17 @@ describe('SecondFactorsCard', () => {
     expect(isDisabled(markup, 'Set up')).toBe(false)
     // Nothing to turn off yet.
     expect(markup).not.toContain('Turn off two-factor authentication')
+    // Labels stay within three words; titles carry no paragraph of their own.
+    expect(markup).toContain('Set external URL</a>')
+    expect(markup).not.toContain('Ask for a second proof')
+  })
+
+  test('tells someone who cannot open the settings whom to ask instead of linking there', () => {
+    const markup = renderCard(NO_FACTORS, undefined, 'user')
+
+    expect(markup).toContain('This instance has no external URL configured.')
+    expect(markup).toContain('Ask an administrator to set the external URL.')
+    expect(markup).not.toContain('href="/settings"')
   })
 
   test('points at the configured address when the page is open on another host', () => {
@@ -97,6 +118,8 @@ describe('SecondFactorsCard', () => {
 
     expect(markup).toContain('console.example.test')
     expect(markup).toContain('href="https://console.example.test/account"')
+    // A long address in the label could not wrap on a phone.
+    expect(markup).toContain('Open configured address</a>')
     expect(isDisabled(markup, 'Add passkey')).toBe(true)
   })
 
@@ -285,5 +308,136 @@ describe('SecondFactorsCard', () => {
     expect(
       view.queryByText('Your second factors could not be loaded.')
     ).toBeNull()
+  })
+
+  test('confirming an authenticator app asks to verify again when the verification ran out, then confirms', async () => {
+    const passkeyAccount: SecondFactorStatusResponse = {
+      ...NO_FACTORS,
+      mfa_enabled: true,
+      passkey_count: 1,
+      recovery_codes_remaining: 8,
+    }
+    let confirmations = 0
+    const api = mockApi({
+      'GET /users/me/mfa': () => jsonResponse(passkeyAccount),
+      'GET /users/me/mfa/passkeys': () =>
+        jsonResponse({
+          passkeys: [
+            {
+              id: 1,
+              name: 'Laptop',
+              created_at: '2026-01-05T10:00:00Z',
+              last_used_at: null,
+            },
+          ],
+          max_passkeys: 10,
+        }),
+      'POST /users/me/mfa/setup': () =>
+        jsonResponse({
+          secret_key: 'JBSWY3DPEHPK3PXP',
+          qr_code: '',
+          recovery_codes: [],
+        }),
+      'POST /users/me/mfa/verify': () => {
+        confirmations += 1
+        return confirmations === 1
+          ? jsonResponse(
+              {
+                title: 'Verification required',
+                status: 428,
+                error_code: 'STEP_UP_REQUIRED',
+                mfa_setup_required: false,
+              },
+              428
+            )
+          : new Response(null, { status: 204 })
+      },
+      'POST /auth/step-up': () =>
+        jsonResponse({ expires_at: '2026-01-01T00:10:00Z' }),
+    })
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <MemoryRouter>
+          <SecondFactorsCard onEnabledChange={() => undefined} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    fireEvent.click(await view.findByRole('button', { name: 'Set up' }))
+    const code = await view.findByLabelText('Verification code')
+    fireEvent.change(code, { target: { value: '123456' } })
+    fireEvent.submit(code.closest('form')!)
+
+    // The server wants a factor the account already has, not an error toast.
+    await view.findByText('Verify this sensitive action')
+    const recoveryCode = await view.findByLabelText('Recovery code')
+    fireEvent.change(recoveryCode, { target: { value: 'AAAAA-BBBBB' } })
+    fireEvent.submit(recoveryCode.closest('form')!)
+
+    await waitFor(() => expect(confirmations).toBe(2))
+    expect(api.called('POST', '/auth/step-up')).toBe(true)
+  })
+
+  test('a failed refresh keeps the verification prompt and what was typed in it', async () => {
+    let failing = false
+    let reads = 0
+    mockApi({
+      'GET /users/me/mfa': () => {
+        reads += 1
+        return failing
+          ? jsonResponse({ title: 'Internal server error', status: 500 }, 500)
+          : jsonResponse({
+              ...NO_FACTORS,
+              mfa_enabled: true,
+              totp_enabled: true,
+              recovery_codes_remaining: 8,
+            })
+      },
+      'GET /users/me/mfa/passkeys': () =>
+        jsonResponse({ passkeys: [], max_passkeys: 10 }),
+      'DELETE /users/me/mfa': () =>
+        jsonResponse(
+          {
+            title: 'Verification required',
+            status: 428,
+            error_code: 'STEP_UP_REQUIRED',
+            mfa_setup_required: false,
+          },
+          428
+        ),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SecondFactorsCard onEnabledChange={() => undefined} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    fireEvent.click(
+      await view.findByRole('button', {
+        name: 'Turn off two-factor authentication',
+      })
+    )
+    const confirm = await view.findByRole('alertdialog')
+    fireEvent.click(within(confirm).getByRole('button', { name: /^Turn off/ }))
+    const code = await view.findByLabelText('TOTP or recovery code')
+    fireEvent.change(code, { target: { value: '123456' } })
+
+    failing = true
+    const before = reads
+    await client.refetchQueries({ queryKey: getMfaStatusQueryKey() })
+    expect(reads).toBeGreaterThan(before)
+    await view.findByText('Your second factors could not be loaded.')
+
+    // The same field, not a new empty one: a rebuilt prompt would also forget
+    // a verification that is under way and let it be cancelled.
+    expect(view.getByLabelText('TOTP or recovery code')).toBe(code)
+    expect((code as HTMLInputElement).value).toBe('123456')
   })
 })

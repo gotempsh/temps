@@ -2728,6 +2728,7 @@ async fn change_password_self(
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
         (status = 400, description = "Invalid code"),
         (status = 409, description = "MFA is already enabled for this account"),
+        (status = 428, description = "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2743,6 +2744,13 @@ async fn verify_and_enable_mfa(
     // Self-service: authenticated session only, acting on the caller's own
     // account (see `require_self_service_mfa_user`).
     let user = require_self_service_mfa_user(&auth)?;
+    // The pending seed belongs to the account, not to the session that asked
+    // for it, and it does not expire. On an account that already has a second
+    // factor, confirming it adds one, so it is held to the same rule as
+    // starting it: a code for the seed is not enough from a session that did
+    // not verify a factor the account already has.
+    crate::passkey_handler::require_recent_verification_if_enrolled(&app_state, &auth, user)
+        .await?;
 
     app_state
         .user_service

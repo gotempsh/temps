@@ -23,13 +23,7 @@ import {
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -60,6 +54,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
 import { refreshOwnSessions } from '@/components/account/own-sessions'
@@ -286,6 +281,16 @@ export function SecondFactorsCard({ onEnabledChange }: SecondFactorsCardProps) {
       totpCodeForm.reset()
       refreshFactors(!mfaEnabled)
     },
+    // On an account that already has a factor the verification that allowed
+    // the setup may have run out while the code was being scanned.
+    onError: (error, variables, _onMutateResult, context) => {
+      if (
+        handleSensitiveActionError(error, () => confirmTotp.mutate(variables))
+      ) {
+        return
+      }
+      announceMutationFailure(error as unknown as ProblemDetails, context)
+    },
   })
 
   const removeApp = useMutation({
@@ -353,6 +358,8 @@ export function SecondFactorsCard({ onEnabledChange }: SecondFactorsCardProps) {
 
   // Rendered in the same place whatever the card shows, so the codes, which
   // cannot be read again, stay on screen when the read after a change fails.
+  // The verification prompt is kept there for the same reason: rebuilt, it
+  // would forget a verification that is under way.
   const recoveryCodesDialog = (
     <Dialog
       open={newRecoveryCodes !== null}
@@ -396,6 +403,7 @@ export function SecondFactorsCard({ onEnabledChange }: SecondFactorsCardProps) {
     return (
       <Card>
         {recoveryCodesDialog}
+        {verificationDialog}
         <CardHeader>
           <CardTitle>Two-factor authentication</CardTitle>
         </CardHeader>
@@ -429,26 +437,14 @@ export function SecondFactorsCard({ onEnabledChange }: SecondFactorsCardProps) {
             {mfaEnabled ? 'On' : 'Off'}
           </Badge>
         </div>
-        <CardDescription>
-          Ask for a second proof of identity after your password. Use an
-          authenticator app, a passkey, or both.
-        </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
         <section className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-start gap-3">
             <Smartphone className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                Authenticator app
-                {factors.totp_enabled && (
-                  <Badge variant="success">Set up</Badge>
-                )}
-              </div>
-              <p className="text-sm text-muted-foreground">
-                A 6-digit code from an app such as 1Password, Authy or Google
-                Authenticator.
-              </p>
+            <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+              Authenticator app
+              {factors.totp_enabled && <Badge variant="success">Set up</Badge>}
             </div>
           </div>
           {factors.totp_enabled ? (
@@ -480,20 +476,13 @@ export function SecondFactorsCard({ onEnabledChange }: SecondFactorsCardProps) {
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
               <Fingerprint className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                  Passkeys
-                  {factors.passkey_count > 0 && (
-                    <Badge variant="success">
-                      {factors.passkey_count} of {factors.max_passkeys}
-                    </Badge>
-                  )}
-                </div>
-                <p className="text-sm text-muted-foreground">
-                  Confirm with your fingerprint, face or device PIN instead of
-                  typing a code, for example Touch ID, Windows Hello or a
-                  security key.
-                </p>
+              <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                Passkeys
+                {factors.passkey_count > 0 && (
+                  <Badge variant="success">
+                    {factors.passkey_count} of {factors.max_passkeys}
+                  </Badge>
+                )}
               </div>
             </div>
             <Button
@@ -543,13 +532,15 @@ export function SecondFactorsCard({ onEnabledChange }: SecondFactorsCardProps) {
             </div>
             <Button
               variant="destructive"
+              aria-label="Turn off two-factor authentication"
+              title="Turn off two-factor authentication"
               onClick={() => setConfirmTurnOff(true)}
               disabled={turnOff.isPending}
             >
               {turnOff.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
-              Turn off two-factor authentication
+              Turn off
             </Button>
           </section>
         )}
@@ -979,18 +970,21 @@ function PasskeyAvailabilityNote({
   atLimit: boolean
   maxPasskeys: number
 }) {
+  const isAdmin = useIsInstanceAdmin()
   if (!configured) {
     return (
       <Alert variant="warning">
         <AlertCircle className="h-4 w-4" />
         <AlertDescription className="space-y-2">
-          <p>
+          <p className="[overflow-wrap:anywhere]">
             Passkeys are not available on this instance yet.{' '}
             {reason ?? 'The instance address is not configured for them.'}
+            {!isAdmin && ' Ask an administrator to set the external URL.'}
           </p>
-          {setupPath && (
+          {/* Only an administrator can open the settings form. */}
+          {isAdmin && setupPath && (
             <Button asChild variant="outline" size="sm">
-              <Link to={setupPath}>Set the external URL</Link>
+              <Link to={setupPath}>Set external URL</Link>
             </Button>
           )}
         </AlertDescription>
@@ -1002,14 +996,16 @@ function PasskeyAvailabilityNote({
       <Alert variant="warning">
         <AlertCircle className="h-4 w-4" />
         <AlertDescription className="space-y-2">
-          <p>
+          <p className="[overflow-wrap:anywhere]">
             Passkeys on this instance are tied to <strong>{rpId}</strong>, but
             this page is open on <strong>{window.location.hostname}</strong>.
             Open the console on its configured address to add or use one.
           </p>
           {origin && (
             <Button asChild variant="outline" size="sm">
-              <a href={`${origin}/account`}>Open {origin}</a>
+              <a href={`${origin}/account`} title={origin}>
+                Open configured address
+              </a>
             </Button>
           )}
         </AlertDescription>
