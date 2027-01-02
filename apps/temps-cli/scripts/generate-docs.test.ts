@@ -154,9 +154,10 @@ test('placeholders and braces in descriptions are literal text in MDX', () => {
   expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
 })
 
-test('a flag is required only when nothing else can give its value', () => {
+test('a flag is required only when nothing else can give its value', async () => {
+  const program = await createProgram()
   const rows = (path: string[]) => {
-    let command: Command = createProgram()
+    let command: Command = program
     for (const name of path) command = command.commands.find((sub) => sub.name() === name)!
     const lines = generateMarkdown([extractCommandInfo(command)]).split('\n')
     return (flag: string) => lines.find((line) => line.startsWith(`| \`${flag}`))
@@ -172,7 +173,7 @@ test('a flag is required only when nothing else can give its value', () => {
   expect(token('--from-file')).toEndWith('| - | No |')
 })
 
-test('the reference documents the same top-level commands as `temps --help`', () => {
+test('the reference documents the same top-level commands as `temps --help`', async () => {
   const generator = Bun.spawnSync([
     process.execPath,
     join(import.meta.dir, 'generate-docs.ts'),
@@ -185,10 +186,17 @@ test('the reference documents the same top-level commands as `temps --help`', ()
     subcommands: { name: string }[]
   }[]
   const documented = commands.map((command) => command.name)
-  const shown = createProgram()
+  const shown = (await createProgram())
     .commands.filter((command) => !(command as Command & { _hidden?: boolean })._hidden)
     .map((command) => command.name())
   expect(documented.sort()).toEqual(shown.sort())
   const plugin = commands.find((command) => command.name === 'plugin')
   expect(plugin?.subcommands.map((sub) => sub.name)).not.toContain('plugin publish')
+}, 30_000)
+
+test('the generator fails when it cannot produce the reference', () => {
+  const missing = join(import.meta.dir, 'generate-docs.ts', 'CLI.md')
+  const generator = Bun.spawnSync([process.execPath, join(import.meta.dir, 'generate-docs.ts'), '--output', missing])
+  expect(generator.stderr.toString()).not.toBe('')
+  expect(generator.exitCode).toBe(1)
 }, 30_000)

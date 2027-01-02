@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use temps_auth::{AuthContext, Permission};
+use temps_entities::TeamRole;
 use temps_host_policy::LocalHostPolicy;
 
 use tower::ServiceExt;
@@ -240,4 +241,66 @@ async fn a_denial_the_worker_advertised_names_the_worker() {
         .await
         .expect("answer");
     assert!(answer.available);
+}
+
+/// The tab says that it is the project role, not the instance one, that keeps
+/// a member out, since somebody else can change it.
+#[tokio::test]
+async fn a_project_role_without_exec_is_named_as_what_blocks_the_terminal() {
+    let Some(server) =
+        ControlPlane::start(closed_port().await, LocalHostPolicy::unrestricted(), true).await
+    else {
+        return;
+    };
+
+    for role in [TeamRole::Viewer, TeamRole::Deployer] {
+        server.set_role(Some(Ok(role)));
+        let answer = ask(&server, CONTAINER_ID, operator())
+            .await
+            .expect("answer");
+        assert!(!answer.available, "{role:?}");
+        assert_eq!(
+            answer.blocker,
+            Some(ContainerTerminalBlocker::PermissionRequired),
+            "{role:?}"
+        );
+        assert_eq!(answer.setup_path, None);
+        let reason = answer.reason.expect("a reason");
+        assert!(reason.contains("role on this project"), "{reason}");
+
+        // A key that cannot read environments learns nothing about them.
+        let exec_only = key_with(vec![Permission::ContainersExec]);
+        assert_eq!(
+            refusal(ask(&server, CONTAINER_ID, exec_only).await),
+            StatusCode::FORBIDDEN,
+            "{role:?}"
+        );
+
+        // Team roles do not narrow an instance admin.
+        let admin = crate::handlers::deployments::tests::create_test_auth_context();
+        let answer = ask(&server, CONTAINER_ID, admin).await.expect("answer");
+        assert!(answer.available, "{role:?}: {answer:?}");
+    }
+
+    for role in [TeamRole::Admin, TeamRole::Owner] {
+        server.set_role(Some(Ok(role)));
+        let answer = ask(&server, CONTAINER_ID, operator())
+            .await
+            .expect("answer");
+        assert!(answer.available, "{role:?}: {answer:?}");
+
+        // A project role gives nobody what their key or instance role lacks.
+        let reader = key_with(vec![Permission::EnvironmentsRead]);
+        let answer = ask(&server, CONTAINER_ID, reader).await.expect("answer");
+        assert!(!answer.available, "{role:?}");
+        let reason = answer.reason.expect("a reason");
+        assert!(reason.contains("instance admin"), "{reason}");
+    }
+
+    // Not knowing the role is a failure, not an answer about it.
+    server.set_role(Some(Err(())));
+    assert_eq!(
+        refusal(ask(&server, CONTAINER_ID, operator()).await),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }

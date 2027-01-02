@@ -1,5 +1,8 @@
 # Python observability
 
+Defaults, limits and console screens: <https://temps.sh/docs/deploy-fastapi.md>,
+<https://temps.sh/docs/deploy-django.md>.
+
 Detect the existing environment manager from `pyproject.toml`, lockfiles, or
 `requirements.txt`. Preserve it and request approval before adding packages.
 

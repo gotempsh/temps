@@ -18,11 +18,17 @@ on:
       - 'Cargo.lock'
       - 'crates/temps-presets/**'
       - '.github/workflows/starters.yml'
+  # A pull request runs this only when it changes the presets or this file.
+  # The lockfile is deliberately not a trigger here: it changes in a third of
+  # all pull requests, so nine in ten of these runs were on a change that
+  # touches no preset, and none of them found a preset the change had broken.
+  # A dependency bump that does break one is caught by the push to main above
+  # and by the nightly run below; `workflow_dispatch` runs it on a branch
+  # before merging when a bump looks risky. This is the same rule Rust Tests
+  # follows for the suites no required check depends on.
   pull_request:
     branches: [main]
     paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'crates/temps-presets/**'
       - '.github/workflows/starters.yml'
   workflow_dispatch:

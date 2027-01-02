@@ -3,7 +3,8 @@
 
 //! What the fleet learned (ADR 066, D9): addresses and fingerprints
 //! promoted from events, each until `expires_at`. A row is a proposal: it
-//! applies only once an instance admin approves it.
+//! applies once an instance admin approves it, or, while automatic bans are
+//! on, for as long as the rule banned it.
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,21 @@ pub struct Model {
     pub last_seen: DBDateTime,
     pub hits: i64,
     pub expires_at: DBDateTime,
-    /// `pending`, `approved` or `rejected`. Only `approved` rows apply.
+    /// The admin's decision: `pending`, `approved` or `rejected`. An
+    /// `approved` row applies until `expires_at`, a `pending` one only while
+    /// `banned_until` is ahead, a `rejected` one never.
     pub status: String,
     pub decided_at: Option<DBDateTime>,
     pub decided_by: Option<i32>,
+    /// When the last automatic ban began; set together with `banned_until`
+    /// and `ban_verdict`.
+    pub banned_at: Option<DBDateTime>,
+    /// When the last automatic ban ends, or ended.
+    pub banned_until: Option<DBDateTime>,
+    /// What the automatic ban does: `challenge` or `block`.
+    pub ban_verdict: Option<String>,
+    /// Automatic bans in a row; the next one is longer the higher it is.
+    pub offences: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

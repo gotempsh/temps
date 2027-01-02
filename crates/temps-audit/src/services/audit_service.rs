@@ -182,6 +182,50 @@ fn resource_ids_statement(
     )
 }
 
+/// One page of audit events with the user and address each names, newest
+/// first. `ids` is the page a resource filter already resolved, which is
+/// then read whole.
+///
+/// `ORDER BY audit_date DESC, id DESC` is the order of
+/// `idx_audit_logs_audit_date_id` read backward, and of
+/// `idx_audit_logs_user_audit_date_id` within one user, so a page costs the
+/// rows it returns (plus the ones a filter rejects on the way) instead of a
+/// sort of the whole history. Keep them in step: another order, or an
+/// expression around `audit_date`, puts the sort back.
+fn audit_page_select(
+    filter: &AuditLogFilter<'_>,
+    ids: Option<Vec<i32>>,
+) -> sea_orm::SelectThree<audit_logs::Entity, users::Entity, ip_geolocations::Entity> {
+    let mut query = audit_logs::Entity::find();
+    let offset = if ids.is_some() {
+        0
+    } else {
+        audit_page_offset(filter.offset)
+    };
+    if let Some(ids) = ids {
+        query = query.filter(audit_logs::Column::Id.is_in(ids));
+    }
+    if let Some(action) = filter.action {
+        query = query.filter(audit_logs::Column::OperationType.contains(action));
+    }
+    if let Some(user_id) = filter.user_id {
+        query = query.filter(audit_logs::Column::UserId.eq(user_id));
+    }
+    if let Some(from) = filter.from {
+        query = query.filter(audit_logs::Column::AuditDate.gte(from));
+    }
+    if let Some(to) = filter.to {
+        query = query.filter(audit_logs::Column::AuditDate.lte(to));
+    }
+    query
+        .order_by_desc(audit_logs::Column::AuditDate)
+        .order_by_desc(audit_logs::Column::Id)
+        .limit(audit_page_limit(filter.limit))
+        .offset(offset)
+        .find_also_related(users::Entity)
+        .find_also_related(ip_geolocations::Entity)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuditQueryError {
     #[error("Failed to list audit logs for resource {resource_id:?}, operation {operation:?}, user {user_id:?}, limit {limit}, offset {offset}: {source}")]
@@ -532,49 +576,18 @@ WHERE id IN (SELECT id FROM expired)
         let AuditLogFilter {
             action,
             resource_id,
-            user_id: user_id_p,
-            from,
-            to,
+            user_id,
             limit,
             offset,
+            ..
         } = filter;
-        let mut query = temps_entities::audit_logs::Entity::find();
-
-        if let Some(ids) = ids {
-            query = query.filter(audit_logs::Column::Id.is_in(ids));
-        }
-        // Apply filters
-        if let Some(action_filter) = action {
-            query = query
-                .filter(temps_entities::audit_logs::Column::OperationType.contains(action_filter));
-        }
-        if let Some(uid) = user_id_p {
-            query = query.filter(temps_entities::audit_logs::Column::UserId.eq(uid));
-        }
-        if let Some(from_date) = from {
-            query = query.filter(temps_entities::audit_logs::Column::AuditDate.gte(from_date));
-        }
-        if let Some(to_date) = to {
-            query = query.filter(temps_entities::audit_logs::Column::AuditDate.lte(to_date));
-        }
-
-        let logs = query
-            .order_by_desc(audit_logs::Column::AuditDate)
-            .order_by_desc(audit_logs::Column::Id)
-            .limit(audit_page_limit(limit))
-            .offset(if resource_id.is_some() {
-                0
-            } else {
-                audit_page_offset(offset)
-            })
-            .find_also_related(users::Entity)
-            .find_also_related(ip_geolocations::Entity)
+        let logs = audit_page_select(&filter, ids)
             .all(self.db.as_ref())
             .await
             .map_err(|source| AuditQueryError::Read {
                 resource_id: resource_id.map(str::to_owned),
                 operation: action.map(str::to_owned),
-                user_id: user_id_p,
+                user_id,
                 limit,
                 offset,
                 source,
@@ -656,6 +669,9 @@ fn audit_page_limit(limit: i32) -> u64 {
 fn audit_page_offset(offset: i32) -> u64 {
     u64::from(offset.max(0).unsigned_abs())
 }
+
+#[cfg(test)]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {

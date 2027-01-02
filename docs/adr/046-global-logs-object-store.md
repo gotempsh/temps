@@ -357,6 +357,15 @@ lessons change it in six places:
    transaction — insert the merged manifest, delete the originals; old
    objects are removed after the grace period in (3). Compaction is part
    of this ADR, not a later phase.
+
+   *Amended (2026-12, [#2602](https://github.com/gotempsh/temps/issues/2602)).*
+   The merged manifest is inserted first, *pending*: tombstoned in the year
+   9999, so every release, including the ones before this amendment, treats
+   it as not live and never collects it. The transaction that deletes the
+   originals makes it live. The merged object's footer also records the chunks
+   it was merged from (`merged_from`, in the labels section; older readers
+   ignore it), so a merged object whose manifest was lost is matched with the
+   chunks it replaces by their ids, not by time spans.
 2. **Visibility is the manifest commit, and the commit is idempotent.**
    Object first, row second. The chunk key is deterministic from
    `(container_id, first WAL sequence)`, so a crash-and-replay re-PUTs the
@@ -369,6 +378,15 @@ lessons change it in six places:
    carries the labels) or deletes them if past retention, and marks
    manifests whose object is gone so the UI says "chunk missing" rather
    than failing silently.
+
+   *Amended (2026-12, [#2602](https://github.com/gotempsh/temps/issues/2602)).*
+   A purge, or a retention run, records for each project the time before which
+   it deleted everything (`log_purge_cutoffs`). The sweep does not re-adopt an
+   object that holds lines from before it, so a restored log store does not
+   bring purged lines back. It keeps the object and reports it in the server
+   log rather than deleting it: what the object holds cannot be split, and the
+   bucket may be a backup the operator restored on purpose. For the same reason
+   an adoption that is taken back removes only its row, never its object.
 4. **The metadata store is what gets hot.** Nothing content-derived ever
    lives in a `log_chunks` row, and every planner index is partial on
    `deleted_at IS NULL`. Converting the table to a TimescaleDB hypertable

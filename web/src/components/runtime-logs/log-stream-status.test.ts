@@ -4,68 +4,40 @@
 import { expect, test } from 'bun:test'
 import {
   logPaneEmptyMessage,
-  MAX_STREAM_ATTEMPTS,
   mergedStreamStatus,
-  streamGaveUp,
-  type MergedStream,
+  streamLabel,
 } from './log-stream-status'
 
-const stream = (overrides: Partial<MergedStream> = {}): MergedStream => ({
-  open: false,
-  failures: 0,
-  ended: false,
-  ...overrides,
-})
-
 test('merged streams report connecting, then connected once any is open', () => {
-  expect(mergedStreamStatus([stream(), stream()]).status).toBe('connecting')
-  expect(mergedStreamStatus([stream({ open: true }), stream()]).status).toBe(
-    'connected'
-  )
+  expect(mergedStreamStatus(['connecting', 'connecting'])).toBe('connecting')
+  expect(mergedStreamStatus(['connected', 'connecting'])).toBe('connected')
 })
 
-test('one failing stream does not hide the lines of the one still open', () => {
-  const failing = stream({ failures: MAX_STREAM_ATTEMPTS })
-  expect(mergedStreamStatus([stream({ open: true }), failing])).toEqual({
-    status: 'connected',
-    attempt: 0,
-  })
+test('a stream that is down does not hide the lines of the one still open', () => {
+  expect(mergedStreamStatus(['connected', 'error'])).toBe('connected')
+  expect(mergedStreamStatus(['reconnecting', 'connected'])).toBe('connected')
 })
 
-test('each stream gives up on its own failures, whatever the others are doing', () => {
-  expect(streamGaveUp(stream({ failures: MAX_STREAM_ATTEMPTS - 1 }))).toBe(
-    false
-  )
-  expect(streamGaveUp(stream({ failures: MAX_STREAM_ATTEMPTS }))).toBe(true)
-})
-
-test('streams that never open fail visibly, then stop once all have given up', () => {
-  expect(mergedStreamStatus([stream({ failures: 1 }), stream()])).toEqual({
-    status: 'error',
-    attempt: 1,
-  })
-  // One has given up, the other is still trying: not final yet.
-  expect(
-    mergedStreamStatus([stream({ failures: 3 }), stream({ failures: 1 })])
-  ).toEqual({ status: 'error', attempt: 3 })
-  expect(
-    mergedStreamStatus([stream({ failures: 3 }), stream({ failures: 3 })])
-  ).toEqual({ status: 'permanent_error', attempt: 3 })
-})
-
-test('streams the server closed normally end, rather than staying connected', () => {
-  expect(
-    mergedStreamStatus([stream({ ended: true }), stream({ ended: true })])
-  ).toEqual({ status: 'ended', attempt: 0 })
-  // Still one to wait for.
-  expect(mergedStreamStatus([stream({ ended: true }), stream()]).status).toBe(
-    'connecting'
-  )
+test('the merged status is final only once every stream has stopped trying', () => {
+  expect(mergedStreamStatus(['error', 'reconnecting'])).toBe('reconnecting')
+  expect(mergedStreamStatus(['error', 'error'])).toBe('error')
+  expect(mergedStreamStatus(['complete', 'connecting'])).toBe('connecting')
+  expect(mergedStreamStatus(['complete', 'complete'])).toBe('complete')
   // An end does not excuse the stream that could not connect.
-  expect(
-    mergedStreamStatus([stream({ ended: true }), stream({ failures: 3 })])
-      .status
-  ).toBe('permanent_error')
+  expect(mergedStreamStatus(['complete', 'error'])).toBe('error')
+})
+
+test('the status line says Live only while the stream is open', () => {
+  expect(streamLabel('connected', false)).toBe('Live')
+  for (const status of [
+    'connecting',
+    'reconnecting',
+    'complete',
+    'error',
+  ] as const) {
+    expect(streamLabel(status, false)).not.toContain('Live')
+  }
+  expect(streamLabel('connecting', true)).toBe('Not streaming')
 })
 
 test('an empty pane says why, unless a connection alert already does', () => {
@@ -82,9 +54,9 @@ test('an empty pane says why, unless a connection alert already does', () => {
   )
   for (const status of [
     'connecting',
+    'reconnecting',
     'error',
-    'permanent_error',
-    'ended',
+    'complete',
   ] as const) {
     expect(logPaneEmptyMessage({ ...live, status })).toBeNull()
   }

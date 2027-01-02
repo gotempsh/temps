@@ -60,3 +60,23 @@ pub(super) async fn require_granted_project_write_authority_against(
     }
     Ok(())
 }
+
+/// Whether an environment settings write can change a granted runtime.
+pub(super) fn settings_change_granted_runtime(
+    settings: &super::types::UpdateEnvironmentSettingsRequest,
+) -> bool {
+    settings.load_balancing.is_some()
+        || settings.branch.is_some()
+        || settings.automatic_deploy.is_some()
+        || settings.protected.is_some()
+        || settings.target_nodes.is_some()
+        || settings.target_labels.is_some()
+        || settings.exposed_port.is_some()
+        || settings.health.is_some()
+        || settings.password.is_some()
+        || settings.security.is_some()
+        || settings.force_https.is_some()
+        || settings.attack_mode.is_some()
+        || settings.shield_mode.is_some()
+        || settings.shield_exempt_paths.is_some()
+}

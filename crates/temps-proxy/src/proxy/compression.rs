@@ -28,6 +28,12 @@
 //! brotli 0.9 MB per response, and both cost about 25% more CPU than gzip 6;
 //! zstd 3 already holds 0.9 MB.
 //!
+//! Pingora's encoders hold data back until they have enough of it or the body
+//! ends, so a compressed stream reaches the client late. An event stream is
+//! never compressed. Other streams do not announce themselves: on the paths
+//! where they are common ([`path_may_stream`]) only a response that is clearly
+//! one complete text document is compressed ([`is_complete_document`]).
+//!
 //! Files of a static deployment never pass through Pingora's upstream
 //! response, so its compression does not see them: [`StaticCompression`]
 //! applies the same choice to them while they are written, without brotli
@@ -334,6 +340,107 @@ pub(super) fn skip_compression_for_small_body(
     true
 }
 
+/// Whether the path suggests that the response may be a stream: an API, a log
+/// tail, an event feed. Only a hint, since most responses on these paths are
+/// ordinary documents; [`is_complete_document`] then decides from the response.
+pub(super) fn path_may_stream(path: &str) -> bool {
+    path.starts_with("/api/")
+        || ["/stream", "/events", "/logs", "/webhook"]
+            .iter()
+            .any(|part| path.contains(part))
+}
+
+/// Whether a response on a path that may stream can be compressed without
+/// delaying it or changing what the client relies on. All of these must hold:
+///
+/// - It declares its length. A stream cannot: the sender does not know where
+///   it ends. This is what keeps progress, NDJSON and long-poll responses
+///   uncompressed.
+/// - Its type is text that shrinks ([`text_type_compresses`]). A download that
+///   is already compressed or encrypted would only cost CPU.
+/// - It is the whole document, not a byte range of it.
+/// - It carries nothing that compressing would break: a strong `ETag` (it would
+///   be weakened, and a later `If-Match` write with it refused), a digest of
+///   the body, `no-transform`, or `X-Accel-Buffering: no`.
+///
+/// Anything else is sent as the upstream sent it.
+pub(super) fn is_complete_document(response: &ResponseHeader) -> bool {
+    let value = |name: &str| {
+        response
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+    };
+    let has_length = value("content-length").is_some_and(|length| length.parse::<u64>().is_ok())
+        && !response.headers.contains_key("transfer-encoding");
+    has_length
+        && value("content-type").is_some_and(text_type_compresses)
+        && !["content-range", "content-digest", "digest", "content-md5"]
+            .iter()
+            .any(|name| response.headers.contains_key(*name))
+        && !value("etag").is_some_and(|etag| !etag.starts_with("W/"))
+        && !value("x-accel-buffering").is_some_and(|value| value.eq_ignore_ascii_case("no"))
+        && !response
+            .headers
+            .get_all("cache-control")
+            .iter()
+            .any(|value| {
+                value.to_str().is_ok_and(|value| {
+                    value
+                        .split(',')
+                        .any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"))
+                })
+            })
+}
+
+/// Whether an API response of this type is text that shrinks: what
+/// [`static_type_compresses`] accepts except media and fonts, plus the
+/// structured types an API answers with (`application/problem+json`). Never an
+/// event stream.
+fn text_type_compresses(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    let ends_with = |suffix: &str| {
+        subtype
+            .len()
+            .checked_sub(suffix.len())
+            .and_then(|start| subtype.get(start..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+    };
+    if kind.eq_ignore_ascii_case("text") {
+        return !subtype.eq_ignore_ascii_case("event-stream");
+    }
+    kind.eq_ignore_ascii_case("application")
+        && (["json", "xml", "javascript"]
+            .iter()
+            .any(|known| subtype.eq_ignore_ascii_case(known))
+            || ends_with("+json")
+            || ends_with("+xml"))
+}
+
+/// Turn compression off for a final response that must reach the client as it
+/// is produced: an event stream anywhere, and on a path that may stream
+/// anything that is not [`is_complete_document`]. Same timing rules as
+/// [`skip_compression_for_small_body`].
+pub(super) fn skip_compression_for_stream(
+    compression: &mut ResponseCompressionCtx,
+    response: &ResponseHeader,
+    path_may_stream: bool,
+) {
+    if response.status.is_informational()
+        || !compression.is_header_phase()
+        || !compression.is_enabled()
+    {
+        return;
+    }
+    if super::is_event_stream(response) || (path_may_stream && !is_complete_document(response)) {
+        compression.adjust_level(0);
+    }
+}
+
 /// Whether a static file of this type shrinks when compressed. Images, video,
 /// WOFF fonts, PDFs and archives are compressed already, and a file of unknown
 /// type (`app.js.gz`) may be.
@@ -351,6 +458,16 @@ fn static_type_compresses(content_type: &str) -> bool {
                 | "font/ttf"
                 | "image/svg+xml"
         )
+}
+
+/// The client's encodings without brotli, for a response an API client may
+/// read (see [`without_brotli`]).
+pub(super) fn client_encodings_without_brotli(client: ClientEncodings) -> ClientEncodings {
+    match client {
+        ClientEncodings::Preferred(preferred) => without_brotli(preferred)
+            .map_or(ClientEncodings::NoneUsable, ClientEncodings::Preferred),
+        other => other,
+    }
 }
 
 /// `preferred` without brotli. Pingora's brotli encoder flushes the body but
@@ -569,6 +686,107 @@ mod tests {
             &response(Some("300")),
             true
         ));
+    }
+
+    fn document(headers: &[(&'static str, &str)]) -> ResponseHeader {
+        let mut response = ResponseHeader::build(200, None).expect("a response header");
+        for (name, value) in headers {
+            response
+                .append_header(*name, *value)
+                .expect("a valid header");
+        }
+        response
+    }
+
+    #[test]
+    fn the_path_is_a_hint_for_apis_logs_and_feeds() {
+        for path in [
+            "/api/items",
+            "/v1/stream",
+            "/events/1",
+            "/build/logs",
+            "/webhooks",
+        ] {
+            assert!(path_may_stream(path), "{path}");
+        }
+        for path in ["/", "/api", "/apidocs", "/v1/api/items"] {
+            assert!(!path_may_stream(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_document_declares_its_length_and_a_text_type() {
+        for content_type in [
+            "application/json",
+            "Application/JSON; charset=utf-8",
+            "application/problem+json",
+            "application/atom+xml",
+            "application/xml",
+            "text/plain; charset=utf-8",
+            "text/html",
+        ] {
+            assert!(
+                is_complete_document(&document(&[
+                    ("Content-Type", content_type),
+                    ("Content-Length", "90000"),
+                ])),
+                "{content_type}"
+            );
+            assert!(
+                !is_complete_document(&document(&[("Content-Type", content_type)])),
+                "{content_type} without a length"
+            );
+        }
+        for content_type in [
+            "text/event-stream",
+            "TEXT/Event-Stream; charset=utf-8",
+            "application/octet-stream",
+            "application/pdf",
+            "application/gzip",
+            "application/grpc",
+            "image/png",
+            "json",
+            "",
+        ] {
+            assert!(
+                !is_complete_document(&document(&[
+                    ("Content-Type", content_type),
+                    ("Content-Length", "90000"),
+                ])),
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_with_something_to_lose_is_left_alone() {
+        let with = |name: &'static str, value: &str| {
+            document(&[
+                ("Content-Type", "application/json"),
+                ("Content-Length", "90000"),
+                (name, value),
+            ])
+        };
+        for (name, value) in [
+            ("ETag", "\"strong\""),
+            ("Cache-Control", "private, No-Transform"),
+            ("Content-Range", "bytes 0-89999/100000"),
+            ("Content-Digest", "sha-256=:AAAA:"),
+            ("Digest", "sha-256=AAAA"),
+            ("Content-MD5", "AAAA"),
+            ("X-Accel-Buffering", "no"),
+            ("Transfer-Encoding", "chunked"),
+        ] {
+            assert!(!is_complete_document(&with(name, value)), "{name}: {value}");
+        }
+        for (name, value) in [
+            ("ETag", "W/\"weak\""),
+            ("Cache-Control", "no-store"),
+            ("X-Accel-Buffering", "yes"),
+            ("Accept-Ranges", "bytes"),
+        ] {
+            assert!(is_complete_document(&with(name, value)), "{name}: {value}");
+        }
     }
 
     /// A compression ctx as the proxy builds it for a client that accepts gzip.

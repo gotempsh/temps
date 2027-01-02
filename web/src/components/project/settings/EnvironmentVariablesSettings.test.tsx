@@ -115,11 +115,13 @@ function renderPage(
 
 type View = ReturnType<typeof renderPage>
 
+// A row off the page is not in the document, or hidden if it was on the page
+// before a refresh moved it.
 const rowHidden = (view: View, key: string) =>
   view
-    .getByLabelText(`View ${key} details`)
-    .closest('tr')
-    ?.classList.contains('hidden')
+    .queryByLabelText(`View ${key} details`)
+    ?.closest('tr')
+    ?.classList.contains('hidden') ?? true
 
 const shown = (view: View) =>
   variables

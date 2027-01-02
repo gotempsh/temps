@@ -4729,6 +4729,53 @@
         ],
         "type": "object"
       },
+      "AlarmNotificationResponse": {
+        "description": "What became of the latest notification of an alarm.",
+        "properties": {
+          "attempts": {
+            "description": "Attempts made.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "What it announces: `fired`, `raised` (the severity of an open alarm)\nor `resolved`.",
+            "type": "string"
+          },
+          "next_attempt_at": {
+            "description": "When it is sent next, while `pending`.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why it has not been delivered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settled_at": {
+            "description": "When it was delivered or given up.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`pending`: not delivered yet, and sent again at `next_attempt_at`.\n`delivered`: a destination accepted it. `failed`: every attempt\nfailed, so nobody was told. `no_destination`: no enabled destination\nis selected for it. `throttled`: held back as a repeat of a similar\nnotification.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "status",
+          "attempts"
+        ],
+        "type": "object"
+      },
       "AlarmResponse": {
         "description": "Full alarm representation returned by list/summary endpoints.",
         "properties": {
@@ -4791,6 +4838,17 @@
           },
           "metadata": {
             "description": "Arbitrary JSON metadata attached by the alarm source."
+          },
+          "notification": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlarmNotificationResponse",
+                "description": "Whether the alarm's latest notification reached anybody. Absent when\nit had none: kept off the notification channels, resolved before it\nwas sent, or raised before Temps kept track of it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "project_id": {
             "description": "`None` for host/control-plane-wide alarms with no associated project.",
@@ -5195,6 +5253,23 @@
           "compute_cidr",
           "bridge_address",
           "underlay_address"
+        ],
+        "type": "object"
+      },
+      "AllowShieldProposalResponse": {
+        "description": "An address or fingerprint that is let through from now on.",
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/ShieldEntryResponse",
+            "description": "The platform entry that allows it."
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/ShieldProposalResponse"
+          }
+        },
+        "required": [
+          "proposal",
+          "entry"
         ],
         "type": "object"
       },
@@ -7473,6 +7548,14 @@
           "shield": {
             "$ref": "#/components/schemas/ShieldSettings",
             "default": {
+              "auto_ban": {
+                "backoff_multiplier": 24,
+                "enabled": false,
+                "first_ban_minutes": 60,
+                "forget_after_days": 30,
+                "max_ban_minutes": 10080,
+                "probe_threshold": 5
+              },
               "share_observations": true
             },
             "description": "ADR 066: platform-wide Shield settings."
@@ -27640,6 +27723,52 @@
         "required": [
           "key",
           "decision"
+        ],
+        "type": "object"
+      },
+      "DecideShieldProposalsRequest": {
+        "description": "Decide several proposals at once.",
+        "properties": {
+          "proposal_ids": {
+            "description": "The proposals to decide, 1 to 100.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ShieldProposalDecision"
+          }
+        },
+        "required": [
+          "proposal_ids",
+          "status"
+        ],
+        "type": "object"
+      },
+      "DecideShieldProposalsResponse": {
+        "properties": {
+          "decided": {
+            "items": {
+              "$ref": "#/components/schemas/ShieldProposalResponse"
+            },
+            "type": "array"
+          },
+          "missing": {
+            "description": "Requested proposals that no longer exist or have expired.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "decided",
+          "missing"
         ],
         "type": "object"
       },
@@ -92074,6 +92203,110 @@
         ],
         "type": "object"
       },
+      "ShieldAutoBanPreview": {
+        "description": "What automatic bans would have done lately, and where they apply.",
+        "properties": {
+          "addresses": {
+            "description": "Addresses that would have been banned at least once. Those a ban\nnever touches, such as trusted proxies, are left out.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "days": {
+            "description": "How many days back it looked.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "enforcing_environments": {
+            "description": "Environments in `selective` or `attack` mode, where a ban applies.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probe_threshold": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_environments": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "There were more than were counted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "days",
+          "probe_threshold",
+          "addresses",
+          "truncated",
+          "enforcing_environments",
+          "total_environments"
+        ],
+        "type": "object"
+      },
+      "ShieldAutoBanSettings": {
+        "description": "When an address is banned without an approval, and for how long (ADR\n066, D9). Each ban in a row lasts `backoff_multiplier` times as long as\nthe one before it, up to `max_ban_minutes`.",
+        "properties": {
+          "backoff_multiplier": {
+            "default": 24,
+            "description": "How many times longer each further ban is; 1 keeps them all equal.",
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "enabled": {
+            "default": false,
+            "description": "Off by default: everything learned waits for an approval.",
+            "type": "boolean"
+          },
+          "first_ban_minutes": {
+            "default": 60,
+            "description": "How long an address's first ban lasts.",
+            "format": "int32",
+            "maximum": 43200,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "forget_after_days": {
+            "default": 30,
+            "description": "Days after its last ban ended that an address starts over at the\nfirst ban's length.",
+            "format": "int32",
+            "maximum": 365,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_ban_minutes": {
+            "default": 10080,
+            "description": "No ban lasts longer than this.",
+            "format": "int32",
+            "maximum": 129600,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "probe_threshold": {
+            "default": 5,
+            "description": "Probes for leaked secrets (`/.env`, `/.git`) from one address within\nan hour that ban it. One known exploit attempt is always enough.",
+            "format": "int32",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "probe_threshold",
+          "first_ban_minutes",
+          "backoff_multiplier",
+          "max_ban_minutes",
+          "forget_after_days"
+        ],
+        "type": "object"
+      },
       "ShieldChallengeCounts": {
         "description": "Challenges in the window.",
         "properties": {
@@ -92367,6 +92600,43 @@
         ],
         "type": "string"
       },
+      "ShieldProposalBan": {
+        "description": "An automatic ban on a proposal's address.",
+        "properties": {
+          "offences": {
+            "description": "Bans in a row, this one included; 0 once an admin lifted it.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "until": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ShieldEntryVerdict",
+            "description": "`block`, or `challenge` for an address many people share or a client\nthat looks like a browser."
+          }
+        },
+        "required": [
+          "verdict",
+          "since",
+          "until",
+          "offences"
+        ],
+        "type": "object"
+      },
+      "ShieldProposalDecision": {
+        "description": "What an admin decides about a proposal. There is no way back to pending.",
+        "enum": [
+          "approved",
+          "rejected"
+        ],
+        "type": "string"
+      },
       "ShieldProposalKind": {
         "description": "What a proposal names.",
         "enum": [
@@ -92412,6 +92682,17 @@
       "ShieldProposalResponse": {
         "description": "An address or fingerprint fleet learning proposes to challenge or block.",
         "properties": {
+          "ban": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ShieldProposalBan",
+                "description": "Its latest automatic ban; `null` when it never had one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "decided_at": {
             "format": "date-time",
             "type": [
@@ -92455,8 +92736,13 @@
             "description": "The evidence, as learning summarised it.",
             "type": "string"
           },
+          "state": {
+            "$ref": "#/components/schemas/ShieldProposalState",
+            "description": "What it does right now."
+          },
           "status": {
-            "$ref": "#/components/schemas/ShieldProposalStatus"
+            "$ref": "#/components/schemas/ShieldProposalStatus",
+            "description": "The admin's decision."
           },
           "subject": {
             "description": "The address or the fingerprint.",
@@ -92478,9 +92764,20 @@
           "first_seen",
           "last_seen",
           "expires_at",
+          "state",
           "status"
         ],
         "type": "object"
+      },
+      "ShieldProposalState": {
+        "description": "What a proposal does right now, from its decision and its automatic ban\ntogether.",
+        "enum": [
+          "review",
+          "active",
+          "ended",
+          "rejected"
+        ],
+        "type": "string"
       },
       "ShieldProposalStatus": {
         "description": "Where a learned proposal stands. Only `approved` ones apply.",
@@ -92494,12 +92791,28 @@
       "ShieldSettings": {
         "description": "Platform-wide Shield settings (ADR 066, I10).",
         "properties": {
+          "auto_ban": {
+            "$ref": "#/components/schemas/ShieldAutoBanSettings",
+            "default": {
+              "backoff_multiplier": 24,
+              "enabled": false,
+              "first_ban_minutes": 60,
+              "forget_after_days": 30,
+              "max_ban_minutes": 10080,
+              "probe_threshold": 5
+            },
+            "description": "Banning attacking addresses without waiting for an approval."
+          },
           "share_observations": {
             "default": true,
-            "description": "Whether what one environment's visitors did counts for every\nenvironment (D9): addresses and fingerprints learned from events are\nproposed, and an approved proposal applies fleet-wide. Nothing\napplies without an approval. Off, nothing is proposed or applied.",
+            "description": "Whether what one environment's visitors did counts for every\nenvironment (D9): addresses and fingerprints learned from events are\nproposed, and an approved proposal applies fleet-wide. Off, nothing\nis proposed or applied, automatic bans included.",
             "type": "boolean"
           }
         },
+        "required": [
+          "share_observations",
+          "auto_ban"
+        ],
         "type": "object"
       },
       "ShieldSolveTimes": {
@@ -106376,6 +106689,70 @@
         ],
         "description": "`PUT /settings` body: the settings document (partial documents keep the\nomitted fields), plus the revision it was read with.\n\nSchema only: the handler reads the raw body, because which fields were\nsent is information deserialization destroys."
       },
+      "UpdateShieldAutoBanRequest": {
+        "additionalProperties": false,
+        "description": "A change to [`ShieldAutoBanSettings`]; what is left out keeps its value.",
+        "properties": {
+          "backoff_multiplier": {
+            "description": "How many times longer each further ban is, 1 to 100.",
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Ban attacking addresses without waiting for an approval.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "first_ban_minutes": {
+            "description": "Length of the first ban in minutes, 5 to 43200.",
+            "format": "int32",
+            "maximum": 43200,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "forget_after_days": {
+            "description": "Days without a ban after which an address starts over, 1 to 365.",
+            "format": "int32",
+            "maximum": 365,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_ban_minutes": {
+            "description": "Longest a ban may last in minutes, 5 to 129600.",
+            "format": "int32",
+            "maximum": 129600,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probe_threshold": {
+            "description": "Secret probes from one address within an hour that ban it, 1 to 1000.",
+            "format": "int32",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateShieldEntryRequest": {
         "description": "Replaces an entry's verdict, note and expiry; what it matches stays.",
         "properties": {
@@ -106399,6 +106776,30 @@
         "required": [
           "verdict"
         ],
+        "type": "object"
+      },
+      "UpdateShieldSettingsRequest": {
+        "additionalProperties": false,
+        "description": "A change to [`ShieldSettings`]. What is left out keeps its value, so a\nclient that does not know a setting never resets it. A field this does\nnot have is refused: a misspelled `enabled` must not look saved.",
+        "properties": {
+          "auto_ban": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpdateShieldAutoBanRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "share_observations": {
+            "description": "Whether Shield learns from attacks across every environment.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateSkillRequest": {
@@ -191841,6 +192242,12 @@
           "400": {
             "description": "Cannot delete production environment"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:delete`"
+          },
           "404": {
             "description": "Project or environment not found"
           },
@@ -192220,6 +192627,12 @@
           "400": {
             "description": "Invalid input"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"
+          },
           "404": {
             "description": "Project or environment not found"
           },
@@ -192276,6 +192689,12 @@
         "responses": {
           "204": {
             "description": "Domain deleted successfully"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`"
           },
           "404": {
             "description": "Project, environment, or domain not found"
@@ -192592,6 +193011,12 @@
           "400": {
             "description": "On-demand not enabled for this environment"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write`"
+          },
           "404": {
             "description": "Environment not found"
           },
@@ -192662,6 +193087,12 @@
           },
           "400": {
             "description": "Invalid subdomain or conflict with another environment"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"
           },
           "404": {
             "description": "Project or environment not found"
@@ -192762,6 +193193,12 @@
           },
           "400": {
             "description": "On-demand not enabled for this environment"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write`"
           },
           "404": {
             "description": "Environment not found"
@@ -214996,6 +215433,12 @@
           "400": {
             "description": "Invalid key or value too large"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:create`"
+          },
           "409": {
             "description": "Key already exists in project"
           },
@@ -215042,6 +215485,12 @@
         "responses": {
           "204": {
             "description": "Secret deleted"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:delete`"
           },
           "404": {
             "description": "Secret not found"
@@ -215165,6 +215614,12 @@
           },
           "400": {
             "description": "Value too large or an invalid compose service name"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write`"
           },
           "404": {
             "description": "The secret, or a requested environment, was not found in the project"
@@ -225748,13 +226203,13 @@
         ]
       },
       "put": {
-        "description": "Instance admins only; audit-logged as `SHIELD_SETTINGS_UPDATED`.",
+        "description": "What the body leaves out keeps its value. Turning automatic bans off ends\nthe ones still running within about a minute. Instance admins only;\naudit-logged as `SHIELD_SETTINGS_UPDATED`.",
         "operationId": "update_shield_settings",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ShieldSettings"
+                "$ref": "#/components/schemas/UpdateShieldSettingsRequest"
               }
             }
           },
@@ -225770,6 +226225,100 @@
               }
             },
             "description": "Settings saved"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A setting is out of range; nothing was saved"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "422": {
+            "description": "The body names a setting that does not exist; nothing was saved"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the platform Shield settings",
+        "tags": [
+          "Shield"
+        ]
+      }
+    },
+    "/settings/shield/auto-ban/preview": {
+      "get": {
+        "description": "How many addresses automatic bans would have acted on in the last week\nwith this threshold, and in how many environments a ban applies. Changes\nnothing.",
+        "operationId": "preview_shield_auto_ban",
+        "parameters": [
+          {
+            "description": "Secret probes within an hour that ban, 1 to 1000; the saved setting\nwhen omitted.",
+            "in": "query",
+            "name": "probe_threshold",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShieldAutoBanPreview"
+                }
+              }
+            },
+            "description": "What automatic bans would have done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Threshold out of range"
           },
           "401": {
             "content": {
@@ -225800,6 +226349,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The recorded events could not be read in time"
           }
         },
         "security": [
@@ -225807,7 +226366,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Change the platform Shield settings",
+        "summary": "Preview automatic bans",
         "tags": [
           "Shield"
         ]
@@ -226202,11 +226761,20 @@
     },
     "/settings/shield/proposals": {
       "get": {
-        "description": "Addresses and fingerprints learning proposes to challenge or block. None\napplies until an instance admin approves it.",
+        "description": "Addresses and fingerprints learning proposes to challenge or block. One\napplies once an instance admin approves it, or for as long as an automatic\nban on it runs; `state=active` lists those.",
         "operationId": "list_shield_proposals",
         "parameters": [
           {
-            "description": "Only proposals in this state; all of them when omitted.",
+            "description": "Only proposals in this state: `review`, `active`, `ended` or\n`rejected`; all of them when omitted.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ShieldProposalState"
+            }
+          },
+          {
+            "description": "Only proposals with this decision; all of them when omitted.",
             "in": "query",
             "name": "status",
             "required": false,
@@ -226311,9 +226879,178 @@
         ]
       }
     },
+    "/settings/shield/proposals/decide": {
+      "post": {
+        "description": "Approves or rejects up to 100 proposals at once, as the single endpoints\ndo. Proposals that expired meanwhile are named in `missing`.",
+        "operationId": "decide_shield_proposals",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideShieldProposalsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecideShieldProposalsResponse"
+                }
+              }
+            },
+            "description": "Proposals decided"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No or too many proposals"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "422": {
+            "description": "The status is not `approved` or `rejected`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Decide several proposals",
+        "tags": [
+          "Shield"
+        ]
+      }
+    },
+    "/settings/shield/proposals/{proposal_id}/allow": {
+      "post": {
+        "description": "Rejects the proposal, lifts any ban on it, and adds a platform-wide allow\nentry, so Shield lets the address or fingerprint through and never bans it\nautomatically. Remove the entry to undo it.",
+        "operationId": "allow_shield_proposal",
+        "parameters": [
+          {
+            "description": "Proposal ID",
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowShieldProposalResponse"
+                }
+              }
+            },
+            "description": "Subject allowed"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Proposal not found or expired"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The platform already has as many entries as it can hold"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Always allow a proposal's subject",
+        "tags": [
+          "Shield"
+        ]
+      }
+    },
     "/settings/shield/proposals/{proposal_id}/approve": {
       "post": {
-        "description": "The address or fingerprint is challenged or blocked on every ingress\nuntil the proposal expires. Also changes an earlier rejection.",
+        "description": "The address or fingerprint is challenged or blocked on every ingress\nuntil the proposal expires, however long an automatic ban would have\nlasted. Also changes an earlier rejection.",
         "operationId": "approve_shield_proposal",
         "parameters": [
           {
@@ -226392,7 +227129,7 @@
     },
     "/settings/shield/proposals/{proposal_id}/reject": {
       "post": {
-        "description": "Learning keeps the rejection until the proposal expires, so it is not\nproposed again meanwhile. Also withdraws an earlier approval.",
+        "description": "Learning keeps the rejection until the proposal expires, so it is not\nproposed or banned again meanwhile. Also withdraws an earlier approval,\nlifts a running automatic ban and forgets how often the address was banned.",
         "operationId": "reject_shield_proposal",
         "parameters": [
           {

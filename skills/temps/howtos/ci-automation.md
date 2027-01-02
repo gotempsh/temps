@@ -1,5 +1,7 @@
 # CI automation
 
+Defaults, limits and console screens: <https://temps.sh/docs/ci-cd-setup.md>.
+
 Use `@temps-sdk/cli@beta` and the runtime preflight from [the CLI runtime](../references/cli-runtime.md).
 
 - Store `TEMPS_TOKEN` and `TEMPS_API_URL` in the CI provider's secret store.

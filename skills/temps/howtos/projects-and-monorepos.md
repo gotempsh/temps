@@ -1,5 +1,7 @@
 # Group services into a project, import a monorepo
 
+Defaults, limits and console screens: <https://temps.sh/docs/project-groups.md>.
+
 Terminology first, because the CLI and the console use different words:
 
 | Console | CLI | What it is |

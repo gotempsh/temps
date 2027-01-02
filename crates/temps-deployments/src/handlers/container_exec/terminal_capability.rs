@@ -7,11 +7,15 @@
 
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
     Json,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_auth::{
+    permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
+    AuthContext, Permission, RequireAuth,
+};
 use temps_core::problemdetails::Problem;
 use utoipa::ToSchema;
 
@@ -75,6 +79,39 @@ impl ContainerTerminalCapabilityResponse {
     }
 }
 
+/// What keeps this caller out of every container of the project, if anything:
+/// their instance role or API key, or their role on the project. Ask only about
+/// a caller who may enter the project.
+async fn missing_permission(
+    state: &AppState,
+    auth: &AuthContext,
+    project_id: i32,
+) -> Result<Option<&'static str>, Problem> {
+    if !auth.has_permission(&Permission::ContainersExec) {
+        return Ok(Some(
+            "Opening a terminal requires the containers:exec permission. Ask an instance admin.",
+        ));
+    }
+    // The guard that decides the request itself. The instance permission and
+    // the access to the project are there, so it refuses only for the role.
+    let project_role = async {
+        project_permission_guard!(
+            auth,
+            ContainersExec,
+            project_id,
+            state.project_access_checker
+        );
+        Ok::<(), Problem>(())
+    };
+    match project_role.await {
+        Ok(()) => Ok(None),
+        Err(refused) if refused.status_code == StatusCode::FORBIDDEN => Ok(Some(
+            "Your role on this project does not include opening terminals. Ask a project owner or admin to make you a project admin.",
+        )),
+        Err(failed) => Err(failed),
+    }
+}
+
 /// Check whether a terminal can be opened on a container
 #[utoipa::path(
     tag = "Containers",
@@ -101,21 +138,25 @@ pub async fn get_container_terminal_capability(
 ) -> Result<Json<ContainerTerminalCapabilityResponse>, Problem> {
     // Whoever may open the terminal may ask about it. Everyone else is told
     // only what reading the environment shows them.
-    if !auth.has_permission(&temps_auth::Permission::ContainersExec) {
+    if !auth.has_permission(&Permission::ContainersExec) {
         permission_guard!(auth, EnvironmentsRead);
     }
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
+    let missing_permission = missing_permission(&state, &auth, project_id).await?;
+    if missing_permission.is_some() {
+        permission_guard!(auth, EnvironmentsRead);
+    }
 
     let (container, environment) = state
         .deployment_service
         .get_container_detail(project_id, environment_id, container_id)
         .await?;
 
-    if !auth.has_permission(&temps_auth::Permission::ContainersExec) {
+    if let Some(reason) = missing_permission {
         return Ok(Json(ContainerTerminalCapabilityResponse::blocked(
             ContainerTerminalBlocker::PermissionRequired,
-            "Opening a terminal requires the containers:exec permission. Ask an instance admin.",
+            reason,
             None,
         )));
     }

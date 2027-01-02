@@ -74,7 +74,8 @@ function rowValue({ field, text }: ActiveFilter) {
 }
 
 /**
- * The filter row of a list, log or table page: search, "Filter", up to three
+ * The filter row of a list, log or table page: search, "Filter" (when there
+ * is a field the search box does not cover), up to three
  * presets, then the time range and the page's own controls; under it one
  * removable chip per active filter and "Clear all". Every change applies at
  * once, through the URL. On a phone the menu and editors open in a bottom
@@ -97,6 +98,14 @@ export function FilterBar<Fields extends readonly FilterField[]>({
   const disabled = disabledFields as Partial<Record<string, string>>
   const { active } = describeFilters(schema, values, optionSources)
   const chips = active.filter(({ shownBy }) => shownBy === 'chip')
+  // A list whose only filter is its search has nothing to add from a menu:
+  // the one entry would be the search box over again.
+  const hasMenu = schema.fields.some(
+    (field) =>
+      schema.search?.field !== field.id ||
+      field.kind !== 'text' ||
+      Object.keys(field.operators).length > 1
+  )
 
   const [addOpen, setAddOpen] = useState(false)
   const [addField, setAddField] = useState<string | null>(null)
@@ -268,6 +277,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
         type="search"
         aria-label={schema.search.placeholder.replace(/…$/, '')}
         placeholder={schema.search.placeholder}
+        maxLength={schema.search.maxLength}
         value={state.searchText}
         onChange={(event) => state.setSearchText(event.target.value)}
         onKeyDown={(event) => {
@@ -398,22 +408,26 @@ export function FilterBar<Fields extends readonly FilterField[]>({
     return (
       <div className={cn('space-y-2', className)}>
         {searchBox}
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            ref={addRef}
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setSheetField(null)
-              setSheetOpen(true)
-            }}
-          >
-            <ListFilter aria-hidden="true" />
-            {chips.length > 0 ? `Filters · ${chips.length}` : 'Filters'}
-          </Button>
-          {presets}
-        </div>
+        {hasMenu || presets.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {hasMenu ? (
+              <Button
+                ref={addRef}
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setSheetField(null)
+                  setSheetOpen(true)
+                }}
+              >
+                <ListFilter aria-hidden="true" />
+                {chips.length > 0 ? `Filters · ${chips.length}` : 'Filters'}
+              </Button>
+            ) : null}
+            {presets}
+          </div>
+        ) : null}
         {slots}
         {chipRow}
         {liveRegion}
@@ -543,52 +557,61 @@ export function FilterBar<Fields extends readonly FilterField[]>({
     <div className={cn('space-y-2', className)}>
       <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
         {searchBox}
-        <div className="flex flex-wrap items-center gap-2">
-          <Popover
-            open={addOpen}
-            onOpenChange={(open) => {
-              if (!open) finishEdit()
-              setAddOpen(open)
-              if (!open) setAddField(null)
-            }}
-          >
-            <PopoverTrigger asChild>
-              <Button ref={addRef} type="button" variant="outline" size="sm">
-                <ListFilter aria-hidden="true" />
-                Filter
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              className="w-72 p-0"
-              aria-label={
-                addFieldLabel
-                  ? `${addFieldLabel} filter`
-                  : `Add a filter to these ${noun}`
-              }
-              onEscapeKeyDown={(event) => {
-                // Escape in an editor goes back to the field list first.
-                if (addField) {
-                  event.preventDefault()
-                  finishEdit()
-                  setAddField(null)
-                }
-              }}
-            >
-              {addField
-                ? editor(
-                    addField,
-                    () => {
-                      setAddOpen(false)
+        {hasMenu || presets.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {hasMenu ? (
+              <Popover
+                open={addOpen}
+                onOpenChange={(open) => {
+                  if (!open) finishEdit()
+                  setAddOpen(open)
+                  if (!open) setAddField(null)
+                }}
+              >
+                <PopoverTrigger asChild>
+                  <Button
+                    ref={addRef}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                  >
+                    <ListFilter aria-hidden="true" />
+                    Filter
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="start"
+                  className="w-72 p-0"
+                  aria-label={
+                    addFieldLabel
+                      ? `${addFieldLabel} filter`
+                      : `Add a filter to these ${noun}`
+                  }
+                  onEscapeKeyDown={(event) => {
+                    // Escape in an editor goes back to the field list first.
+                    if (addField) {
+                      event.preventDefault()
+                      finishEdit()
                       setAddField(null)
-                    },
-                    () => setAddField(null)
-                  )
-                : fieldList('add')}
-            </PopoverContent>
-          </Popover>
-          {presets}
-        </div>
+                    }
+                  }}
+                >
+                  {addField
+                    ? editor(
+                        addField,
+                        () => {
+                          setAddOpen(false)
+                          setAddField(null)
+                        },
+                        () => setAddField(null)
+                      )
+                    : fieldList('add')}
+                </PopoverContent>
+              </Popover>
+            ) : null}
+            {presets}
+          </div>
+        ) : null}
         {slots}
       </div>
       {chipRow}

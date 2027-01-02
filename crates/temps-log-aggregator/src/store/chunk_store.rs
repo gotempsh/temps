@@ -1359,16 +1359,12 @@ impl LogLineStore for ChunkStore {
         project_id: i32,
         before: DateTime<Utc>,
     ) -> Result<u64, LogAggregatorError> {
-        let (lines, seqs) = self.manifests.purge_project(project_id, before).await?;
-        // Durably queued before the immediate attempt (ADR-047 §8a): a purge
-        // is an explicit user request to delete data, so leaving its rows
-        // queryable in the index for a whole retention window on a single
-        // failed remote call is worse here than anywhere else this pattern
-        // is used. `ForgetSweeper` retries whatever this attempt could not
-        // confirm.
-        if let Err(e) = self.manifests.enqueue_forget(&seqs).await {
-            tracing::warn!(project_id, chunks = seqs.len(), error = %e, "could not durably queue purged chunks for line index forget");
-        }
+        // The forgets are queued with the tombstones (ADR-047 §8a), so a
+        // purge whose immediate forget fails or never runs does not leave its
+        // rows queryable in the index for a whole retention window:
+        // `ForgetSweeper` retries whatever this attempt could not confirm.
+        let crate::store::manifest::Purged { lines, seqs, .. } =
+            self.manifests.purge(project_id, before).await?;
         let attempted_from = self.manifests.forget_clock().await;
         match self.line_index.forget_chunks(&seqs).await {
             Ok(()) => {

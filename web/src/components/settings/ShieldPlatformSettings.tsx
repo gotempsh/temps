@@ -7,6 +7,7 @@ import {
   getShieldSettingsQueryKey,
   updateShieldSettingsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { ShieldAutoBanSettings } from '@/components/settings/ShieldAutoBanSettings'
 import { ShieldEntriesPanel } from '@/components/shield/ShieldEntriesPanel'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -29,6 +30,9 @@ export function ShieldPlatformSettings() {
   const update = useMutation({
     ...updateShieldSettingsMutation(),
     meta: { errorTitle: 'Failed to update Shield settings' },
+    // As in the automatic ban form: an older answer must not stay on screen.
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: getShieldSettingsQueryKey() }),
     onSuccess: (saved) => {
       queryClient.setQueryData(getShieldSettingsQueryKey(), saved)
       toast.success(
@@ -76,9 +80,9 @@ export function ShieldPlatformSettings() {
                 Shield proposes blocking an address that sends exploit probes to
                 one service, for 7 days, and challenging one that fails or
                 abandons three challenges within an hour, for 24 hours. A
-                proposal applies on every service only once you approve it. Off,
-                Shield proposes nothing and acts only on the lists and your
-                entries.
+                proposal applies on every service once you approve it, or sooner
+                with automatic bans. Off, Shield proposes and bans nothing, and
+                acts only on the lists and your entries.
               </p>
             </div>
             <Switch
@@ -93,10 +97,17 @@ export function ShieldPlatformSettings() {
         )}
       </div>
 
+      {settings.data && (
+        <>
+          <Separator />
+          <ShieldAutoBanSettings settings={settings.data} />
+        </>
+      )}
+
       <Separator />
 
       <div className="space-y-3">
-        <h3 className="text-sm font-medium">Proposals</h3>
+        <h3 className="text-sm font-medium">Bans & proposals</h3>
         <ShieldProposalsSummary />
       </div>
 
@@ -111,28 +122,29 @@ export function ShieldPlatformSettings() {
 }
 
 /**
- * How many proposals wait for review, with the way to the page that
- * decides them. Only the count is read here.
+ * How many bans run and how many proposals wait for review, with the way to
+ * the page that handles them. Only the counts are read here.
  */
 function ShieldProposalsSummary() {
-  const pending = useQuery({
-    ...listShieldProposalsOptions({
-      query: { status: 'pending', page: 1, page_size: 1 },
-    }),
-  })
-  const count = pending.data?.total
+  const counted = (state: 'active' | 'review') =>
+    listShieldProposalsOptions({ query: { state, page: 1, page_size: 1 } })
+  const active = useQuery({ ...counted('active') }).data?.total
+  const review = useQuery({ ...counted('review') }).data?.total
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <p className="max-w-3xl text-sm text-muted-foreground">
-        {count === undefined
-          ? 'What Shield learned waits for your approval before it applies.'
-          : count === 0
-            ? 'Nothing waits for review. What Shield learns waits for your approval before it applies.'
-            : `${count.toLocaleString()} ${count === 1 ? 'proposal waits' : 'proposals wait'} for review. Nothing Shield learns applies until you approve it.`}
+      <p className="text-sm text-muted-foreground">
+        {active === undefined || review === undefined
+          ? 'What Shield learned, and what it bans now.'
+          : `${active.toLocaleString()} active ${active === 1 ? 'ban' : 'bans'}, ${review.toLocaleString()} ${review === 1 ? 'proposal' : 'proposals'} to review.`}
       </p>
-      <Button asChild size="sm" variant={count ? 'default' : 'outline'}>
-        <Link to="/settings/shield-proposals">Review proposals</Link>
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button asChild size="sm" variant="outline">
+          <Link to="/settings/shield-proposals?state=active">View bans</Link>
+        </Button>
+        <Button asChild size="sm" variant={review ? 'default' : 'outline'}>
+          <Link to="/settings/shield-proposals">Review proposals</Link>
+        </Button>
+      </div>
     </div>
   )
 }

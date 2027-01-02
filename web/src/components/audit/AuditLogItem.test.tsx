@@ -118,6 +118,46 @@ test('a retired preview names its branch and why it closed', () => {
   )
 })
 
+test('a new environment and its domain changes say what was touched', () => {
+  const row = (operation: string, data: Record<string, unknown>) =>
+    renderToStaticMarkup(
+      <table>
+        <tbody>
+          <AuditLogItemRow
+            id={5}
+            audit_date="1970-01-01T00:00:00Z"
+            operation_type={operation}
+            data={data}
+          />
+        </tbody>
+      </table>
+    )
+  expect(
+    row('ENVIRONMENT_CREATED', {
+      environment_name: 'staging',
+      branch: 'develop',
+    })
+  ).toContain(
+    'Created environment &quot;staging&quot; from branch &quot;develop&quot;'
+  )
+  const restored = { environment_name: 'staging', previous_branch: 'main' }
+  expect(
+    row('ENVIRONMENT_RESTORED', { ...restored, branch: 'develop' })
+  ).toContain(
+    'Restored deleted environment &quot;staging&quot; with its variables and secrets on branch &quot;develop&quot;, was &quot;main&quot;'
+  )
+  expect(
+    row('ENVIRONMENT_RESTORED', { ...restored, branch: 'main' })
+  ).not.toContain('was')
+  const domain = { domain: 'staging.example.test' }
+  expect(row('ENVIRONMENT_DOMAIN_ADDED', domain)).toContain(
+    'Added domain staging.example.test to an environment'
+  )
+  expect(row('ENVIRONMENT_DOMAIN_DELETED', domain)).toContain(
+    'Removed domain staging.example.test from an environment'
+  )
+})
+
 test('a change made on the server host names the command, not system', () => {
   const markup = renderToStaticMarkup(
     <table>

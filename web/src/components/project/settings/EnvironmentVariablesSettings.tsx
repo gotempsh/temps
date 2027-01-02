@@ -79,7 +79,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -88,6 +88,7 @@ import { ImportEnvDialog } from '@/components/ui/import-env-dialog'
 import { useKeyboardShortcut } from '@/hooks/useKeyboardShortcut'
 import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
+import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import {
   Select,
   SelectContent,
@@ -126,6 +127,12 @@ import {
   variableTableLayout,
   type VariableTableLayout,
 } from './variable-table-layout'
+import {
+  VARIABLES_PER_PAGE,
+  rowsOnPage,
+  useKeptRows,
+  variablePage,
+} from './variable-pages'
 import { useElementWidth } from '@/hooks/useElementWidth'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { detailReturnState } from '@/lib/detail-return-path'
@@ -152,6 +159,27 @@ import {
 } from '@/lib/environment-variable-comparison'
 
 const VISIBLE_ENVIRONMENT_CHIPS = 2
+
+// One array each, so a row whose checks did not change is not drawn again.
+const NO_CHECKS: EnvironmentVariableCheck[] = []
+const CHECKS_UNAVAILABLE: EnvironmentVariableCheck[] = [
+  {
+    id: 'load',
+    status: 'unknown',
+    label: 'Checks unavailable',
+    detail: 'Could not load check results. Open variable details to retry.',
+  },
+]
+const CHECKS_LOADING: EnvironmentVariableCheck[] = [
+  {
+    id: 'load',
+    status: 'pending',
+    label: 'Loading checks',
+    detail: 'Loading configured checks.',
+  },
+]
+const NO_ENVIRONMENTS: EnvironmentResponse[] = []
+
 /** Above this many bindings the environment popover offers a filter. */
 const ENVIRONMENT_FILTER_THRESHOLD = 8
 
@@ -505,12 +533,12 @@ interface EnvironmentVariableRowProps {
   showAllValues: boolean
   resolved?: ResolvedEnvVar
   checks: EnvironmentVariableCheck[]
-  onManageChecks: () => void
   /**
-   * Outside the checks filter. The row stays mounted: check results refresh on
-   * their own, and one changing must not close an edit being typed.
+   * No longer on the page shown, or outside the checks filter. The row stays
+   * mounted: the list and the check results refresh on their own, and a change
+   * there must not close an edit being typed.
    */
-  hiddenByFilter?: boolean
+  hidden?: boolean
   layout: VariableTableLayout
   previewIds: ReadonlySet<number>
   /** Ids of the project's current environments; undefined while not loaded. */
@@ -534,7 +562,9 @@ function summarizeKeys(keys: string[], shown = 3): string {
   return `${keys.slice(0, shown).join(', ')} and ${keys.length - shown} more`
 }
 
-function EnvironmentVariableRow({
+// Ticking one variable, or a refresh that changed nothing, must not draw every
+// row again.
+const EnvironmentVariableRow = memo(function EnvironmentVariableRow({
   variable,
   project,
   refetchEnvVariables,
@@ -543,8 +573,7 @@ function EnvironmentVariableRow({
   showAllValues,
   resolved,
   checks,
-  onManageChecks,
-  hiddenByFilter = false,
+  hidden = false,
   layout,
   previewIds,
   liveEnvironmentIds,
@@ -552,6 +581,8 @@ function EnvironmentVariableRow({
   environmentChoicesAvailable,
 }: EnvironmentVariableRowProps) {
   const location = useLocation()
+  const navigate = useNavigate()
+  const detailsPath = `/projects/${project.slug}/environment-variables/${variable.id}`
   const notifyChange = useVariableChangeRedeploy(project)
   const overridesService =
     resolved?.source.type === 'manual'
@@ -568,6 +599,9 @@ function EnvironmentVariableRow({
   const revealGuard = useRef(createCredentialRevealGuard())
   // Secret values remain write-only. Regular values can be revealed on demand.
   const isSecret = variable.is_secret ?? false
+  // A row kept off the page follows the bulk toggle, so "Hide all values"
+  // masks it too, but asks for its value only once it is back on the page.
+  const fetchForShowAll = showAllValues && !hidden
 
   useEffect(() => {
     const guard = createCredentialRevealGuard()
@@ -623,13 +657,13 @@ function EnvironmentVariableRow({
 
     // This synchronizes non-secret rows with the explicit bulk toggle.
     setIsVisible(showAllValues)
-    if (showAllValues) {
+    if (fetchForShowAll) {
       void revealValue()
     } else {
       setRevealedValue(undefined)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showAllValues, isSecret, revealScope])
+  }, [showAllValues, fetchForShowAll, isSecret, revealScope])
 
   const dataValue = credentialValueForScope(revealedValue, revealScope) ?? ''
 
@@ -865,7 +899,7 @@ function EnvironmentVariableRow({
   return (
     <>
       <RecordRow
-        className={cn('border-b border-border/60', hiddenByFilter && 'hidden')}
+        className={cn('border-b border-border/60', hidden && 'hidden')}
         data-state={isSelected ? 'selected' : undefined}
       >
         <TableCell>
@@ -882,7 +916,7 @@ function EnvironmentVariableRow({
                 <IntegrationBadge service={overridesService} overridden />
               )}
               <RecordLink
-                to={`/projects/${project.slug}/environment-variables/${variable.id}`}
+                to={detailsPath}
                 state={detailReturnState(location)}
                 className="font-mono [overflow-wrap:anywhere] [&>span]:[word-break:normal]"
                 aria-label={`View ${variable.key} details`}
@@ -939,7 +973,9 @@ function EnvironmentVariableRow({
               <EnvironmentVariableChecks
                 compact
                 checks={checks}
-                onManage={onManageChecks}
+                onManage={() =>
+                  navigate(detailsPath, { state: detailReturnState(location) })
+                }
               />
             )}
           </div>
@@ -1122,7 +1158,7 @@ function EnvironmentVariableRow({
       </Dialog>
     </>
   )
-}
+})
 
 interface IntegrationEnvVarRowProps {
   layout: VariableTableLayout
@@ -1701,8 +1737,6 @@ export function EnvironmentVariablesSettings({
   project,
 }: EnvironmentVariablesSettingsProps) {
   const checksQuery = useHttpChecks(project.id)
-  const navigate = useNavigate()
-  const location = useLocation()
   const notifyChange = useVariableChangeRedeploy(project)
   const checksByVariable = useMemo(
     () => indicatorsBySubject(checksQuery.data ?? [], 'env_var'),
@@ -1716,12 +1750,13 @@ export function EnvironmentVariablesSettings({
     new Set()
   )
   const [isBulkDeleteDialogOpen, setIsBulkDeleteDialogOpen] = useState(false)
-  const urlState = useUrlState<'env' | 'environment' | 'q' | 'check'>()
+  const urlState = useUrlState<'env' | 'environment' | 'q' | 'check' | 'page'>()
   const { get, patch } = urlState
   // The box keeps what was typed locally; `search` is the committed URL value
   // the list is filtered by.
   const [searchText, setSearchText, search] = useUrlSearchText('q', {
     urlState,
+    resetKeys: ['page'],
   })
   const [barEnvironmentId] = useEnvironmentFilter()
   const checkFilter = parseCheckFilter(get('check'))
@@ -1733,7 +1768,7 @@ export function EnvironmentVariablesSettings({
   const [showComparison, setShowComparison] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [tableWidthRef, tableWidth] = useElementWidth<HTMLDivElement>()
-  const layout = variableTableLayout(tableWidth)
+  const layout = useMemo(() => variableTableLayout(tableWidth), [tableWidth])
   const [comparisonFirstId, setComparisonFirstId] = useState<number | null>(
     null
   )
@@ -1803,6 +1838,7 @@ export function EnvironmentVariablesSettings({
   const selectedEnvId = selectedEnvironment?.id ?? null
   const filterScope = `${project.id}:${selectedEnvId ?? 'all'}:${search}:${checkFilter}`
   const showAllValues = revealAllScope === filterScope
+  const requestedPage = get('page')
 
   const {
     data: envVariables,
@@ -1820,6 +1856,7 @@ export function EnvironmentVariablesSettings({
     refetchOnWindowFocus: refetchOnFocusWhenStale,
     refetchInterval: IDLE_LIST_POLL_MS,
   })
+  const refetchEnvVariables = useCallback(() => void refetch(), [refetch])
 
   const {
     data: resolvedEnvVars,
@@ -2134,6 +2171,19 @@ export function EnvironmentVariablesSettings({
     checkFilterApplied && checkFilter !== 'warning'
       ? []
       : discoveredMissingVariables.filter(matchesName)
+  const visibleCount =
+    visibleVariables.length +
+    visibleIntegrations.length +
+    visibleDiscovered.length
+  // The three kinds are one list to page through.
+  const { page, totalPages } = variablePage(requestedPage, visibleCount)
+  const pageVariableIds = rowsOnPage(visibleVariables, page).map((v) => v.id)
+  const shownIds = new Set(pageVariableIds)
+  const keptIds = useKeptRows(
+    `${filterScope}:${requestedPage ?? 1}`,
+    pageVariableIds
+  )
+  const mountedVariables = listedVariables.filter((v) => keptIds.has(v.id))
   const visibleSelectedIds = new Set(
     visibleVariables.filter((v) => selectedVariables.has(v.id)).map((v) => v.id)
   )
@@ -2148,7 +2198,7 @@ export function EnvironmentVariablesSettings({
     setRevealAllScope(null)
   }
 
-  const handleSelectVariable = (id: number) => {
+  const handleSelectVariable = useCallback((id: number) => {
     setSelectedVariables((prev) => {
       const newSet = new Set(prev)
       if (newSet.has(id)) {
@@ -2158,7 +2208,7 @@ export function EnvironmentVariablesSettings({
       }
       return newSet
     })
-  }
+  }, [])
 
   const handleSelectAll = () => {
     if (visibleSelectedIds.size === visibleVariables.length) {
@@ -2256,6 +2306,9 @@ export function EnvironmentVariablesSettings({
     </Button>
   )
   const selectedCount = visibleSelectedIds.size
+  const selectedElsewhere =
+    selectedCount -
+    pageVariableIds.filter((id) => visibleSelectedIds.has(id)).length
   const allSelected =
     selectedCount === visibleVariables.length && visibleVariables.length > 0
   const { missingInFirst, missingInSecond } =
@@ -2389,7 +2442,7 @@ export function EnvironmentVariablesSettings({
                     value={checkFilter}
                     onValueChange={(check) =>
                       patch(
-                        { check: check === 'all' ? null : check },
+                        { check: check === 'all' ? null : check, page: null },
                         { replace: false }
                       )
                     }
@@ -2499,6 +2552,8 @@ export function EnvironmentVariablesSettings({
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
                   <span className="text-muted-foreground">
                     {selectedCount} selected
+                    {selectedElsewhere > 0 &&
+                      `, ${selectedElsewhere} on other pages`}
                   </span>
                   <Button
                     variant="ghost"
@@ -2563,10 +2618,7 @@ export function EnvironmentVariablesSettings({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {visibleVariables.length +
-                      visibleIntegrations.length +
-                      visibleDiscovered.length ===
-                      0 && (
+                    {visibleCount === 0 && (
                       <TableRow>
                         <TableCell
                           colSpan={variableTableColumnCount(layout)}
@@ -2580,7 +2632,9 @@ export function EnvironmentVariablesSettings({
                           {hasListFilter && (
                             <Button
                               variant="link"
-                              onClick={() => patch({ q: null, check: null })}
+                              onClick={() =>
+                                patch({ q: null, check: null, page: null })
+                              }
                             >
                               Clear filters
                             </Button>
@@ -2588,57 +2642,44 @@ export function EnvironmentVariablesSettings({
                         </TableCell>
                       </TableRow>
                     )}
-                    {listedVariables.map((variable) => (
-                      <EnvironmentVariableRow
-                        key={`${filterScope}:${variable.id}`}
-                        variable={variable}
-                        project={project}
-                        refetchEnvVariables={() => refetch()}
-                        isSelected={selectedVariables.has(variable.id)}
-                        onSelect={handleSelectVariable}
-                        showAllValues={
-                          showAllValues && matchesCheckFilter(variable.id)
-                        }
-                        hiddenByFilter={!matchesCheckFilter(variable.id)}
-                        layout={layout}
-                        resolved={resolvedByKey.get(variable.key)}
-                        checks={
-                          checksQuery.isError
-                            ? [
-                                {
-                                  id: 'load',
-                                  status: 'unknown',
-                                  label: 'Checks unavailable',
-                                  detail:
-                                    'Could not load check results. Open variable details to retry.',
-                                },
-                              ]
-                            : checksQuery.isPending
-                              ? [
-                                  {
-                                    id: 'load',
-                                    status: 'pending',
-                                    label: 'Loading checks',
-                                    detail: 'Loading configured checks.',
-                                  },
-                                ]
-                              : (checksByVariable.get(variable.id) ?? [])
-                        }
-                        onManageChecks={() =>
-                          navigate(
-                            `/projects/${project.slug}/environment-variables/${variable.id}`,
-                            { state: detailReturnState(location) }
-                          )
-                        }
-                        previewIds={previewIds}
-                        liveEnvironmentIds={liveEnvironmentIds}
-                        allEnvironments={projectEnvironments ?? []}
-                        environmentChoicesAvailable={
-                          !environmentsFailed && !environmentsPending
-                        }
-                      />
-                    ))}
-                    {visibleIntegrations.map((entry) => (
+                    {mountedVariables.map((variable) => {
+                      const hidden = !shownIds.has(variable.id)
+                      return (
+                        <EnvironmentVariableRow
+                          key={`${filterScope}:${variable.id}`}
+                          variable={variable}
+                          project={project}
+                          refetchEnvVariables={refetchEnvVariables}
+                          isSelected={selectedVariables.has(variable.id)}
+                          onSelect={handleSelectVariable}
+                          showAllValues={showAllValues}
+                          hidden={hidden}
+                          layout={layout}
+                          resolved={resolvedByKey.get(variable.key)}
+                          checks={
+                            checksQuery.isError
+                              ? CHECKS_UNAVAILABLE
+                              : checksQuery.isPending
+                                ? CHECKS_LOADING
+                                : (checksByVariable.get(variable.id) ??
+                                  NO_CHECKS)
+                          }
+                          previewIds={previewIds}
+                          liveEnvironmentIds={liveEnvironmentIds}
+                          allEnvironments={
+                            projectEnvironments ?? NO_ENVIRONMENTS
+                          }
+                          environmentChoicesAvailable={
+                            !environmentsFailed && !environmentsPending
+                          }
+                        />
+                      )
+                    })}
+                    {rowsOnPage(
+                      visibleIntegrations,
+                      page,
+                      visibleVariables.length
+                    ).map((entry) => (
                       <IntegrationEnvVarRow
                         key={`${filterScope}:integration-${entry.key}`}
                         projectId={project.id}
@@ -2649,7 +2690,11 @@ export function EnvironmentVariablesSettings({
                         previewIds={previewIds}
                       />
                     ))}
-                    {visibleDiscovered.map((variable) => (
+                    {rowsOnPage(
+                      visibleDiscovered,
+                      page,
+                      visibleVariables.length + visibleIntegrations.length
+                    ).map((variable) => (
                       <DiscoveredEnvironmentVariableRow
                         key={`discovered-${variable.key}`}
                         variable={variable}
@@ -2658,6 +2703,22 @@ export function EnvironmentVariablesSettings({
                     ))}
                   </TableBody>
                 </Table>
+                {totalPages > 1 && (
+                  <ResponsivePagination
+                    className="pt-3"
+                    ariaLabel="Environment variable pages"
+                    page={page}
+                    pageSize={VARIABLES_PER_PAGE}
+                    total={visibleCount}
+                    totalPages={totalPages}
+                    onPageChange={(next) =>
+                      patch(
+                        { page: next === 1 ? null : next },
+                        { replace: false }
+                      )
+                    }
+                  />
+                )}
               </div>
               {hasManualVariables && comparisonFirst && comparisonSecond && (
                 <section

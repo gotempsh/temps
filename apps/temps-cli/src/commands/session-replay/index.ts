@@ -15,6 +15,7 @@ import {
   deleteSessionReplay,
 } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { promptConfirm } from '../../ui/prompts.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import {
   header,
@@ -440,7 +441,6 @@ async function deleteSession(visitorId: string, sessionId: string, options: Dele
   if (isNaN(vid)) throw new Error('visitor-id must be a number')
 
   if (!options.yes) {
-    const { promptConfirm } = await import('../../ui/prompts.js')
     const ok = await promptConfirm({
       message: `Delete session ${chalk.cyan(sessionId)} for visitor #${vid}? This cannot be undone.`,
     })

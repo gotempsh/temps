@@ -31,6 +31,13 @@ describe('audit operation filters', () => {
       keywords: 'VISITOR_ENRICHED',
     })
   })
+  test('offers the creation of an environment and its domain changes', () => {
+    const values = buildOperationOptions().map((option) => option.value)
+    expect(values).toContain('ENVIRONMENT_CREATED')
+    expect(values).toContain('ENVIRONMENT_RESTORED')
+    expect(values).toContain('ENVIRONMENT_DOMAIN_ADDED')
+    expect(values).toContain('ENVIRONMENT_DOMAIN_DELETED')
+  })
   test('offers container commands and terminals', () => {
     const containers = buildOperationOptions().filter(
       (option) => option.group === 'Containers'
