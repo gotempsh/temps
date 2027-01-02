@@ -8,6 +8,7 @@ import {
   buildBulkFilter,
   buildBulkRequest,
   MAX_BULK_ALARM_IDS,
+  notificationProblem,
   parseAlarmAge,
   parseAlarmIds,
 } from './index.js'
@@ -150,5 +151,37 @@ describe('backlogCleanupCommand', () => {
     expect(backlogCleanupCommand({ kind: 'system' }, '24h')).toBeUndefined()
     expect(backlogCleanupCommand({ kind: 'system' }, '1w')).toBeUndefined()
     expect(backlogCleanupCommand({ kind: 'system' }, '8d')).toBe('temps alarms resolve --all --older-than 7d --since 8d --system')
+  })
+})
+
+describe('notificationProblem', () => {
+  const notification = { kind: 'fired', status: 'failed', attempts: 10, reason: 'slack: HTTP 500' }
+
+  test('says that and why nobody was told', () => {
+    expect(notificationProblem({ id: 7, notification })).toBe(
+      'Alarm 7: its notification was not delivered: slack: HTTP 500',
+    )
+    expect(notificationProblem({ id: 7, notification: { ...notification, kind: 'resolved' } })).toContain(
+      'its recovery notification was not delivered',
+    )
+    expect(notificationProblem({ id: 7, notification: { ...notification, status: 'no_destination' } })).toContain(
+      'no destination for its notification',
+    )
+  })
+
+  test('a pending one is a problem only after a failed attempt', () => {
+    const pending = { ...notification, status: 'pending', next_attempt_at: '2027-01-02T10:00:00Z' }
+    expect(notificationProblem({ id: 7, notification: { ...pending, attempts: 0 } })).toBeUndefined()
+    expect(notificationProblem({ id: 7, notification: { ...pending, attempts: 1 } })).toContain(
+      'is not delivered yet, next attempt',
+    )
+  })
+
+  test('says nothing when it was delivered, held back or never owed', () => {
+    expect(notificationProblem({ id: 7 })).toBeUndefined()
+    expect(notificationProblem({ id: 7, notification: null })).toBeUndefined()
+    for (const status of ['delivered', 'throttled']) {
+      expect(notificationProblem({ id: 7, notification: { ...notification, status } })).toBeUndefined()
+    }
   })
 })

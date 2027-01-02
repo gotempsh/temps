@@ -6158,6 +6158,169 @@ async fn test_project_groups_migration_up_down_up() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// m20270101_000001 — alarm_notifications
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn test_alarm_notifications_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_alarm_notifications_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20270101_000001_alarm_notifications";
+    let before = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    assert!(!table_exists_in_db(&db, "alarm_notifications").await?);
+    // An alarm from before the migration.
+    db.execute_unprepared(
+        "INSERT INTO alarms (id, alarm_type, severity, status, title, fired_at) \
+         VALUES (41, 'disk_space_low', 'warning', 'firing', 'Disk is filling up', now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let store = |id: &str, kind: &str| {
+        format!(
+            "INSERT INTO alarm_notifications \
+             (alarm_id, alarm_ids, kind, order_key, notification_id, severity) \
+             VALUES (41, ARRAY[41], '{kind}', 'alarm:41', '{id}', 'warning')"
+        )
+    };
+    db.execute_unprepared(&store("one", "fired")).await?;
+    assert!(
+        db.execute_unprepared(&store("one", "fired")).await.is_err(),
+        "an id is stored once"
+    );
+    assert!(
+        db.execute_unprepared(&store("two", "other")).await.is_err(),
+        "only known kinds"
+    );
+    let pending = "SELECT count(*) AS n FROM alarm_notifications \
+                   WHERE status = 'pending' AND attempts = 0 AND next_attempt_at <= now()";
+    let count = |rows: Option<sea_orm::QueryResult>| -> anyhow::Result<i64> {
+        Ok(rows.expect("a count").try_get("", "n")?)
+    };
+    let query = || {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            pending,
+        ))
+    };
+    assert_eq!(count(query().await?)?, 1, "due as soon as it is stored");
+    // Deleting an alarm deletes what it owed.
+    db.execute_unprepared("DELETE FROM alarms WHERE id = 41")
+        .await?;
+    assert_eq!(count(query().await?)?, 0);
+
+    roll_back_through(&db, target).await?;
+    assert!(!table_exists_in_db(&db, "alarm_notifications").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "alarm_notifications").await?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// m20270102_000001 — drives
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn test_drives_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_drives_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20270102_000001_create_drives";
+    let before = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    assert!(!table_exists_in_db(&db, "drives").await?);
+    // Two people and two sources from before the migration.
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+         (41, 'first', 'first@example.com', now(), now()), \
+         (42, 'second', 'second@example.com', now(), now())",
+    )
+    .await?;
+    db.execute_unprepared(
+        "INSERT INTO s3_sources (id, name, bucket_name, access_key_id, secret_key, region, \
+         bucket_path, created_at, updated_at) VALUES \
+         (51, 'used', 'bucket', 'key', 'secret', 'us-east-1', '', now(), now()), \
+         (52, 'unused', 'bucket', 'key', 'secret', 'us-east-1', '', now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let drive = |id: i32, user: i32, name: &str, prefix: &str| {
+        format!(
+            "INSERT INTO drives (id, public_id, name, user_id, s3_source_id, prefix) \
+             VALUES ({id}, 'drv_{id}', '{name}', {user}, 51, '{prefix}')"
+        )
+    };
+    db.execute_unprepared(&drive(1, 41, "shared", "drives/drv_1"))
+        .await?;
+    // A name is taken per person, and a prefix never leaves its folder.
+    db.execute_unprepared(&drive(2, 42, "shared", "drives/drv_2"))
+        .await?;
+    for (refused, why) in [
+        (
+            drive(3, 41, "shared", "drives/drv_3"),
+            "a name is used once",
+        ),
+        (drive(3, 41, "Not A Name", "drives/drv_3"), "a bad name"),
+        (drive(3, 41, "other", ""), "the whole bucket"),
+        (drive(3, 41, "other", "drives/../backups"), "another folder"),
+    ] {
+        assert!(db.execute_unprepared(&refused).await.is_err(), "{why}");
+    }
+    let attach = "INSERT INTO drive_attachments (drive_id, workload_kind, workload_id, \
+                  mount_path) VALUES (1, 'sandbox', 7, '/mnt/drives/shared')";
+    db.execute_unprepared(attach).await?;
+    assert!(
+        db.execute_unprepared(attach).await.is_err(),
+        "a workload attaches a drive once"
+    );
+    // What still holds files or a mount cannot be deleted under it.
+    for (delete, allowed) in [
+        ("DELETE FROM s3_sources WHERE id = 51", false),
+        ("DELETE FROM s3_sources WHERE id = 52", true),
+        ("DELETE FROM drives WHERE id = 1", false),
+        ("DELETE FROM drives WHERE id = 2", true),
+        // The drive of a deleted person stays, without an owner.
+        ("DELETE FROM users WHERE id = 41", true),
+    ] {
+        assert_eq!(
+            db.execute_unprepared(delete).await.is_ok(),
+            allowed,
+            "{delete}"
+        );
+    }
+    let left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT user_id FROM drives",
+        ))
+        .await?
+        .expect("the attached drive");
+    assert_eq!(left.try_get::<Option<i32>>("", "user_id")?, None);
+
+    roll_back_through(&db, target).await?;
+    assert!(!table_exists_in_db(&db, "drives").await?);
+    assert!(!table_exists_in_db(&db, "drive_attachments").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "drives").await?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // m20260928_000002 — project_group_env_vars
 // ---------------------------------------------------------------------------
 #[tokio::test]
