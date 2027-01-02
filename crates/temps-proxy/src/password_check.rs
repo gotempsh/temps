@@ -17,8 +17,13 @@
 //!   then refused with [`NotChecked::Busy`], which the forms answer with
 //!   `503` and `Retry-After`. Nothing queues without limit.
 //! - **A slot is never lost.** It belongs to the blocking task and is
-//!   released when the check ends: normally, by a panic, or after the client
-//!   went away. A client that leaves while still waiting takes no slot.
+//!   released when the check ends: normally, by a panic, or after the
+//!   request that asked for it was dropped. A request dropped while it still
+//!   waits takes no slot.
+//! - **A client that disconnects does not leave the queue.** The proxy keeps
+//!   running a request's filter after its client went away, so an abandoned
+//!   post waits and is checked like any other. It costs what a post from a
+//!   client that stays costs, and its attempt was counted before it waited.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -83,14 +88,11 @@ impl CheckSlots {
             // The semaphore is never closed; a closed one is reported
             // like a full one rather than checked without a slot.
             Ok(Err(_)) | Err(_) => {
-                let waited_ms = u64::try_from(self.max_wait.as_millis()).unwrap_or(u64::MAX);
-                warn!(
-                    slots = self.slot_count,
-                    waited_ms, "password check refused: every slot stayed in use"
-                );
+                // Not logged here: the caller logs the refusal with the
+                // environment or sandbox the post was for.
                 return Err(NotChecked::Busy {
                     slots: self.slot_count,
-                    waited_ms,
+                    waited_ms: u64::try_from(self.max_wait.as_millis()).unwrap_or(u64::MAX),
                 });
             }
         };
@@ -387,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_that_leaves_mid_check_frees_the_slot_only_when_the_check_ends() {
+    async fn a_request_dropped_mid_check_frees_the_slot_only_when_the_check_ends() {
         let slots = Arc::new(CheckSlots::new(1, Duration::from_secs(60)));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -407,7 +409,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // The client goes away: its request is dropped, the check is not.
+        // The request is dropped; the check it started is not.
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         assert_eq!(slots.free_slots(), 0, "the check still holds its slot");
@@ -423,7 +425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_that_leaves_while_waiting_takes_no_slot() {
+    async fn a_request_dropped_while_waiting_takes_no_slot() {
         let slots = Arc::new(CheckSlots::new(1, Duration::from_secs(60)));
         let held = Arc::clone(&slots.slots).acquire_owned().await.unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
