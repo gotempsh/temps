@@ -500,6 +500,14 @@ pub enum SandboxError {
     #[error("Failed to hash preview password for sandbox {sandbox_id}: {reason}")]
     PasswordHashFailed { sandbox_id: String, reason: String },
 
+    /// Nothing was hashed or saved: every password hashing slot stayed taken
+    /// for the whole wait (`temps_auth::password_hashing`). Retryable, so
+    /// this maps to HTTP 503.
+    #[error(
+        "The preview password of sandbox {sandbox_id} was not set: password hashing stayed saturated for {waited_ms} ms. Nothing was saved; try again"
+    )]
+    PasswordHashingBusy { sandbox_id: String, waited_ms: u64 },
+
     /// Minting the encrypted preview credential failed. This is an internal
     /// crypto/clock failure, never a client validation error.
     #[error("Failed to mint preview grant for sandbox {sandbox_id}: {source}")]

@@ -16,7 +16,10 @@
 //!
 //! Persistence lives in `SandboxService`. This module is pure crypto.
 
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use temps_auth::password_hashing::PasswordHashingError;
+
+use crate::error::SandboxError;
 
 /// Minimum plaintext length we'll accept. Short enough to not annoy users
 /// who just want a shared team password, long enough that online brute force
@@ -59,15 +62,30 @@ pub fn validate(plaintext: &str) -> Result<(), String> {
 
 /// Hash a validated plaintext. Caller is responsible for calling
 /// [`validate`] first — this function trusts its input.
-pub fn hash_password(plaintext: &str) -> Result<HashedPassword, String> {
-    let hash = Argon2::default()
-        .hash_password(plaintext.as_bytes())
-        .map(|h| h.to_string())
-        .map_err(|e| format!("argon2 hash failed: {}", e))?;
+///
+/// The hash runs in the process-wide hashing slots, off the async workers
+/// (`temps_auth::password_hashing`), so it can be refused as busy.
+pub async fn hash_password(plaintext: &str) -> Result<HashedPassword, PasswordHashingError> {
+    let hash = temps_auth::password_hashing::hash_password(plaintext).await?;
     Ok(HashedPassword {
         hash,
         hint: last_four(plaintext),
     })
+}
+
+/// Why hashing the preview password of `sandbox_id` did not produce a hash:
+/// refused for lack of a hashing slot (retryable), or failed.
+pub fn hash_error(sandbox_id: &str, error: PasswordHashingError) -> SandboxError {
+    match error {
+        PasswordHashingError::Busy { waited_ms, .. } => SandboxError::PasswordHashingBusy {
+            sandbox_id: sandbox_id.to_string(),
+            waited_ms,
+        },
+        failed => SandboxError::PasswordHashFailed {
+            sandbox_id: sandbox_id.to_string(),
+            reason: failed.to_string(),
+        },
+    }
 }
 
 /// Verify a plaintext attempt against a stored argon2 PHC hash.
@@ -107,31 +125,66 @@ mod tests {
         assert!(validate(&too_long).is_err());
     }
 
-    #[test]
-    fn hash_round_trip() {
-        let hp = hash_password("correct-horse-battery-staple").expect("hash");
+    #[tokio::test]
+    async fn hash_round_trip() {
+        let hp = hash_password("correct-horse-battery-staple")
+            .await
+            .expect("hash");
         assert!(hp.hash.starts_with("$argon2"));
         assert_eq!(hp.hint.chars().count(), 4);
         assert!(verify_password("correct-horse-battery-staple", &hp.hash).unwrap());
         assert!(!verify_password("wrong-password", &hp.hash).unwrap());
     }
 
-    #[test]
-    fn hash_is_salted() {
+    #[tokio::test]
+    async fn hash_is_salted() {
         // Same plaintext → different hashes (different salts).
-        let a = hash_password("same-input-12345").unwrap();
-        let b = hash_password("same-input-12345").unwrap();
+        let a = hash_password("same-input-12345").await.unwrap();
+        let b = hash_password("same-input-12345").await.unwrap();
         assert_ne!(a.hash, b.hash);
     }
 
-    #[test]
-    fn hint_is_last_four() {
-        let hp = hash_password("abcdefghij").unwrap();
+    #[tokio::test]
+    async fn hint_is_last_four() {
+        let hp = hash_password("abcdefghij").await.unwrap();
         assert_eq!(hp.hint, "ghij");
     }
 
     #[test]
     fn malformed_stored_hash_errors() {
         assert!(verify_password("anything", "not-a-phc-string").is_err());
+    }
+
+    #[test]
+    fn a_refusal_for_lack_of_a_slot_stays_retryable_and_a_failure_does_not() {
+        let busy = hash_error(
+            "sbx_busy",
+            PasswordHashingError::Busy {
+                slots: 2,
+                waited_ms: 10_000,
+            },
+        );
+        assert!(
+            matches!(
+                &busy,
+                SandboxError::PasswordHashingBusy { sandbox_id, waited_ms: 10_000 }
+                    if sandbox_id == "sbx_busy"
+            ),
+            "{busy:?}"
+        );
+        let failed = hash_error(
+            "sbx_failed",
+            PasswordHashingError::Hash {
+                reason: "no entropy".to_string(),
+            },
+        );
+        assert!(
+            matches!(
+                &failed,
+                SandboxError::PasswordHashFailed { sandbox_id, reason }
+                    if sandbox_id == "sbx_failed" && reason.contains("no entropy")
+            ),
+            "{failed:?}"
+        );
     }
 }

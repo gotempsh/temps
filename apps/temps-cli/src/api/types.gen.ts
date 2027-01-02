@@ -64646,6 +64646,10 @@ export type LoginErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); the password was not evaluated, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type LoginResponses = {
@@ -64785,6 +64789,10 @@ export type ChangeRequiredPasswordErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type ChangeRequiredPasswordResponses = {
@@ -64839,6 +64847,10 @@ export type ResetPasswordErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type ResetPasswordResponses = {
@@ -101713,6 +101725,10 @@ export type UpdateEnvironmentSettingsErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * A `password` was sent while too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was saved, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type UpdateEnvironmentSettingsResponses = {
@@ -126415,6 +126431,10 @@ export type CreateUserErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type CreateUserResponses = {
@@ -126532,6 +126552,10 @@ export type SetupMfaErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type SetupMfaResponses = {
@@ -126610,6 +126634,10 @@ export type ChangePasswordSelfErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type ChangePasswordSelfResponses = {
@@ -127063,6 +127091,10 @@ export type ResetUserPasswordErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type ResetUserPasswordResponses = {
@@ -127640,6 +127672,10 @@ export type CreateSandboxErrors = {
      * The project's git connection could not look up the project's repository
      */
     502: ProblemDetails;
+    /**
+     * A `preview_password` was sent while too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was created, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type CreateSandboxError = CreateSandboxErrors[keyof CreateSandboxErrors];
@@ -129001,6 +129037,10 @@ export type SetPreviewPasswordErrors = {
      * Sandbox not found
      */
     404: unknown;
+    /**
+     * Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`
+     */
+    503: unknown;
 };
 
 export type SetPreviewPasswordResponses = {

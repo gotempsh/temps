@@ -1597,7 +1597,8 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
         (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was saved"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "A `password` was sent while too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was saved, retry after `retry_after_seconds`")
     ),
     params(
         ("project_id" = i32, Path, description = "Project ID or slug"),

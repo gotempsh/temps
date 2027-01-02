@@ -132403,6 +132403,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); the password was not evaluated, retry after `retry_after_seconds`"
           }
         },
         "tags": [
@@ -132618,6 +132621,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "tags": [
@@ -132690,6 +132696,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "tags": [
@@ -192528,6 +192537,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "A `password` was sent while too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was saved, retry after `retry_after_seconds`"
           }
         },
         "security": [
@@ -231427,6 +231439,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "security": [
@@ -231572,6 +231587,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "security": [
@@ -231658,6 +231676,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "security": [
@@ -232226,6 +232247,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "security": [
@@ -233005,6 +233029,9 @@
               }
             },
             "description": "The project's git connection could not look up the project's repository"
+          },
+          "503": {
+            "description": "A `preview_password` was sent while too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was created, retry after `retry_after_seconds`"
           }
         },
         "security": [
@@ -235233,6 +235260,9 @@
           },
           "404": {
             "description": "Sandbox not found"
+          },
+          "503": {
+            "description": "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`"
           }
         },
         "security": [

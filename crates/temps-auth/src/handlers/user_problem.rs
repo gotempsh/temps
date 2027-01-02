@@ -145,6 +145,7 @@ impl From<UserServiceError> for Problem {
                     .with_title("Internal Error")
                     .with_detail("An unexpected error occurred. Please try again.")
             }
+            UserServiceError::PasswordHashingBusy { .. } => crate::password_hashing::busy_problem(),
             UserServiceError::Internal(msg) => {
                 error!("Internal error: {}", msg);
                 problem_new(StatusCode::INTERNAL_SERVER_ERROR)

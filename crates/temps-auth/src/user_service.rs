@@ -21,7 +21,7 @@ use temps_entities::user_sign_in_networks;
 use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use totp_rs::{Algorithm, Builder};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 const MAX_USER_EMAIL_BYTES: usize = 254;
 const MAX_USER_NAME_CHARS: usize = 100;
@@ -315,8 +315,33 @@ pub enum UserServiceError {
         reason: String,
     },
 
+    /// Nothing was hashed, verified or changed: every hashing slot stayed
+    /// taken for the whole wait (`crate::password_hashing`). Retryable.
+    #[error("Could not {operation}: password hashing stayed saturated for {waited_ms} ms")]
+    PasswordHashingBusy { operation: String, waited_ms: u64 },
+
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+impl UserServiceError {
+    /// A failure to `operation` ("hash the password for new user ada"): a
+    /// refusal for lack of a hashing slot stays distinguishable (and
+    /// retryable); anything else is the internal error it always was.
+    fn password_hashing(
+        operation: String,
+        error: crate::password_hashing::PasswordHashingError,
+    ) -> Self {
+        match error {
+            crate::password_hashing::PasswordHashingError::Busy { waited_ms, .. } => {
+                UserServiceError::PasswordHashingBusy {
+                    operation,
+                    waited_ms,
+                }
+            }
+            failed => UserServiceError::Internal(format!("Failed to {operation}: {failed}")),
+        }
+    }
 }
 
 impl From<sea_orm::DbErr> for UserServiceError {
@@ -1177,7 +1202,8 @@ impl UserService {
         must_change_password: bool,
         clearance: &Clearance,
     ) -> Result<UserWithRoles, UserServiceError> {
-        let new_user = NewUser::prepare(username, email, password, roles, must_change_password)?;
+        let new_user =
+            NewUser::prepare(username, email, password, roles, must_change_password).await?;
         let transaction = self.db.begin().await?;
         // Creating overwrites nothing an approver read about.
         confirm::<_, UserServiceError>(clearance, &transaction, String::new).await?;
@@ -1204,7 +1230,8 @@ impl UserService {
         email: String,
         role: RoleType,
     ) -> Result<temps_entities::users::Model, UserServiceError> {
-        let (user, _) = NewUser::prepare(username, email, None, vec![role], false)?
+        let (user, _) = NewUser::prepare(username, email, None, vec![role], false)
+            .await?
             .insert_on(conn)
             .await?;
         Ok(user)
@@ -1531,16 +1558,14 @@ impl UserService {
     ) -> Result<(temps_entities::users::Model, String), UserServiceError> {
         let temporary_password = generate_temporary_password();
 
-        use argon2::PasswordHasher;
-        let password_hash = argon2::Argon2::default()
-            .hash_password(temporary_password.as_bytes())
-            .map_err(|e| {
-                UserServiceError::Internal(format!(
-                    "Failed to hash temporary password for user {}: {}",
-                    user_id, e
-                ))
-            })?
-            .to_string();
+        let password_hash = crate::password_hashing::hash_password(&temporary_password)
+            .await
+            .map_err(|error| {
+                UserServiceError::password_hashing(
+                    format!("hash the temporary password for user {user_id}"),
+                    error,
+                )
+            })?;
 
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
@@ -1842,13 +1867,20 @@ impl UserService {
                 );
                 return Err(UserServiceError::InvalidCurrentPassword { user_id });
             }
-            use argon2::PasswordVerifier;
-            let parsed = argon2::PasswordHash::new(hash)
-                .map_err(|_| UserServiceError::InvalidCurrentPassword { user_id })?;
-            if argon2::Argon2::default()
-                .verify_password(provided.as_bytes(), &parsed)
-                .is_err()
+            let current_matches = match crate::password_hashing::verify_password(provided, hash)
+                .await
             {
+                Ok(matches) => matches,
+                // A stored hash that cannot be read matches nothing.
+                Err(crate::password_hashing::PasswordHashingError::UnreadableHash { .. }) => false,
+                Err(error) => {
+                    return Err(UserServiceError::password_hashing(
+                        format!("check the current password of user {user_id}"),
+                        error,
+                    ))
+                }
+            };
+            if !current_matches {
                 warn!(user_id, "MFA enrollment blocked: current password mismatch");
                 return Err(UserServiceError::InvalidCurrentPassword { user_id });
             }
@@ -2200,8 +2232,9 @@ struct NewUser {
 
 impl NewUser {
     /// Check what the caller asked for and hash the password, which takes
-    /// long enough to keep out of the transaction that writes the account.
-    fn prepare(
+    /// long enough to keep out of the transaction that writes the account
+    /// (and off the async workers: it runs in the hashing slots).
+    async fn prepare(
         username: String,
         email: String,
         password: Option<String>,
@@ -2248,19 +2281,14 @@ impl NewUser {
             crate::auth_service::validate_password_complexity(&pwd)
                 .map_err(|e| UserServiceError::Validation(e.to_string()))?;
             debug!("Hashing password with Argon2 for user: {}", username);
-            use argon2::PasswordHasher;
-
-            let argon2 = argon2::Argon2::default();
-            let hash = argon2
-                .hash_password(pwd.as_bytes())
-                .map_err(|e| {
-                    error!(
-                        "Failed to hash password with Argon2 for user {}: {}",
-                        username, e
-                    );
-                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
-                })?
-                .to_string();
+            let hash = crate::password_hashing::hash_password(&pwd)
+                .await
+                .map_err(|error| {
+                    UserServiceError::password_hashing(
+                        format!("hash the password for new user {username}"),
+                        error,
+                    )
+                })?;
             Some(hash)
         } else {
             warn!(

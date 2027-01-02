@@ -94,6 +94,31 @@ pub enum AuthError {
     MfaEnrolmentRequired { user_id: i32 },
     #[error("Session {session_id} of user {user_id} was not used for longer than session_idle_minutes and has ended")]
     SessionIdle { session_id: i32, user_id: i32 },
+    /// Nothing was hashed or changed: every hashing slot stayed taken for
+    /// the whole wait (`crate::password_hashing`). Retryable.
+    #[error(
+        "Password of user {user_id} was not checked or changed: password hashing stayed saturated for {waited_ms} ms"
+    )]
+    PasswordHashingBusy { user_id: i32, waited_ms: u64 },
+}
+
+impl AuthError {
+    /// A failure of password work for `user_id`: a refusal for lack of a
+    /// hashing slot stays distinguishable (and retryable); anything else is
+    /// the internal error it always was.
+    fn password_hashing(
+        user_id: i32,
+        error: crate::password_hashing::PasswordHashingError,
+    ) -> Self {
+        match error {
+            crate::password_hashing::PasswordHashingError::Busy { waited_ms, .. } => {
+                AuthError::PasswordHashingBusy { user_id, waited_ms }
+            }
+            other => AuthError::EncryptionError(format!(
+                "password hash failed for user {user_id}: {other}"
+            )),
+        }
+    }
 }
 
 /// See [`AuthService::sso_second_factor_step`].
@@ -917,12 +942,7 @@ impl AuthService {
         }
 
         // Hash the password
-        let argon2 = argon2::Argon2::default();
-
-        let password_hash = argon2
-            .hash_password(request.password.as_bytes())
-            .map_err(|_| UserAuthError::PasswordHashError)?
-            .to_string();
+        let password_hash = crate::password_hashing::hash_password(&request.password).await?;
 
         // Create the user
         let new_user = temps_entities::users::ActiveModel {
@@ -1019,17 +1039,19 @@ impl AuthService {
             Some(user) => {
                 match crate::login_guard::reserve_attempt(self.db.as_ref(), user.id).await {
                     Ok(admission) => Some(admission),
-                    Err(error) => return Err(refuse_unavailable_guard(error, &request.password)),
+                    Err(error) => {
+                        return Err(refuse_unavailable_guard(error, &request.password).await)
+                    }
                 }
             }
             None => match crate::login_guard::probe_missing_account(self.db.as_ref()).await {
                 Ok(()) => None,
-                Err(error) => return Err(refuse_unavailable_guard(error, &request.password)),
+                Err(error) => return Err(refuse_unavailable_guard(error, &request.password).await),
             },
         };
 
         let Some(user) = found else {
-            verify_against_dummy_hash(&request.password);
+            spend_dummy_verification(&request.password).await?;
             warn!(
                 "Login attempt for non-existent or deleted email: {}",
                 request.email
@@ -1043,7 +1065,7 @@ impl AuthService {
         // out.
         match admission {
             Some(crate::login_guard::Admission::Throttled { until }) => {
-                verify_against_dummy_hash(&request.password);
+                spend_dummy_verification(&request.password).await?;
                 warn!(
                     user_id = user.id,
                     throttled_until = %until.to_rfc3339(),
@@ -1061,25 +1083,26 @@ impl AuthService {
 
         // Check if user has a password (might be GitHub-only user)
         let Some(password_hash) = user.password_hash.as_ref() else {
-            verify_against_dummy_hash(&request.password);
+            spend_dummy_verification(&request.password).await?;
             warn!("Login attempt for user {} with no password hash", user.id);
             return Err(UserAuthError::InvalidCredentials);
         };
 
-        // Verify password - only Argon2 is supported
+        // Verify password - only Argon2 is supported. The hash is parsed
+        // here only to choose the branch; the verification itself (and the
+        // dummy one every other branch runs) goes through the hashing slots,
+        // off the async workers.
         let password_valid = match password_hash
             .starts_with("$argon2")
-            .then(|| argon2::PasswordHash::new(password_hash))
+            .then(|| argon2::PasswordHash::new(password_hash).map(|_| ()))
         {
-            Some(Ok(parsed_hash)) => {
+            Some(Ok(())) => {
                 debug!("Verifying Argon2 password for user {}", user.id);
-                argon2::Argon2::default()
-                    .verify_password(request.password.as_bytes(), &parsed_hash)
-                    .is_ok()
+                crate::password_hashing::verify_password(&request.password, password_hash).await?
             }
             Some(Err(e)) => {
                 error!("Failed to parse Argon2 hash for user {}: {}", user.id, e);
-                verify_against_dummy_hash(&request.password);
+                spend_dummy_verification(&request.password).await?;
                 false
             }
             None => {
@@ -1089,7 +1112,7 @@ impl AuthService {
                     user.id,
                     &password_hash[..std::cmp::min(20, password_hash.len())]
                 );
-                verify_against_dummy_hash(&request.password);
+                spend_dummy_verification(&request.password).await?;
                 false
             }
         };
@@ -1315,11 +1338,11 @@ impl AuthService {
 
                     if user.must_change_password {
                         if let Some(current_hash) = user.password_hash.as_deref() {
-                            let parsed_hash = argon2::PasswordHash::new(current_hash)
-                                .map_err(|_| UserAuthError::PasswordHashError)?;
-                            if argon2::Argon2::default()
-                                .verify_password(request.new_password.as_bytes(), &parsed_hash)
-                                .is_ok()
+                            if crate::password_hashing::verify_password(
+                                &request.new_password,
+                                current_hash,
+                            )
+                            .await?
                             {
                                 return Err(UserAuthError::SamePassword);
                             }
@@ -1327,12 +1350,8 @@ impl AuthService {
                     }
 
                     // Hash new password
-                    let argon2 = argon2::Argon2::default();
-
-                    let password_hash = argon2
-                        .hash_password(request.new_password.as_bytes())
-                        .map_err(|_| UserAuthError::PasswordHashError)?
-                        .to_string();
+                    let password_hash =
+                        crate::password_hashing::hash_password(&request.new_password).await?;
 
                     // Update user password and clear reset token
                     let user_id = user.id;
@@ -1404,20 +1423,18 @@ impl AuthService {
                     }
 
                     if let Some(current_hash) = user.password_hash.as_deref() {
-                        let parsed_hash = argon2::PasswordHash::new(current_hash)
-                            .map_err(|_| UserAuthError::PasswordHashError)?;
-                        if argon2::Argon2::default()
-                            .verify_password(request.new_password.as_bytes(), &parsed_hash)
-                            .is_ok()
+                        if crate::password_hashing::verify_password(
+                            &request.new_password,
+                            current_hash,
+                        )
+                        .await?
                         {
                             return Err(UserAuthError::SamePassword);
                         }
                     }
 
-                    let password_hash = argon2::Argon2::default()
-                        .hash_password(request.new_password.as_bytes())
-                        .map_err(|_| UserAuthError::PasswordHashError)?
-                        .to_string();
+                    let password_hash =
+                        crate::password_hashing::hash_password(&request.new_password).await?;
 
                     let user_id = user.id;
                     let mut user_update: temps_entities::users::ActiveModel = user.into();
@@ -1529,13 +1546,14 @@ impl AuthService {
             );
             return Err(AuthError::InvalidCurrentPassword);
         }
-        use argon2::PasswordVerifier;
-        let parsed = argon2::PasswordHash::new(stored_hash)
-            .map_err(|_| AuthError::InvalidCurrentPassword)?;
-        if argon2::Argon2::default()
-            .verify_password(current_password.as_bytes(), &parsed)
-            .is_err()
-        {
+        let current_matches =
+            match crate::password_hashing::verify_password(current_password, stored_hash).await {
+                Ok(matches) => matches,
+                // A stored hash that cannot be read matches nothing.
+                Err(crate::password_hashing::PasswordHashingError::UnreadableHash { .. }) => false,
+                Err(error) => return Err(AuthError::password_hashing(user_id, error)),
+            };
+        if !current_matches {
             warn!("Password-change re-auth failed for user {}", user_id);
             return Err(AuthError::InvalidCurrentPassword);
         }
@@ -1586,12 +1604,9 @@ impl AuthService {
 
         // 6. Hash + persist. We also bump updated_at; downstream watchers
         // (audit consumers, cache invalidators) key off this.
-        let argon2 = argon2::Argon2::default();
-        use argon2::PasswordHasher;
-        let new_hash = argon2
-            .hash_password(new_password.as_bytes())
-            .map_err(|e| AuthError::EncryptionError(format!("password hash failed: {}", e)))?
-            .to_string();
+        let new_hash = crate::password_hashing::hash_password(new_password)
+            .await
+            .map_err(|error| AuthError::password_hashing(user_id, error))?;
 
         let txn = self
             .db
@@ -2237,9 +2252,10 @@ thread_local! {
 /// Spend the same Argon2 work a real wrong-password check costs, so the
 /// "no such account" / "no password" paths are not measurably faster.
 /// Always rejects.
+///
+/// Runs on the calling thread: a login reaches it through
+/// [`spend_dummy_verification`], never directly.
 fn verify_against_dummy_hash(password: &str) -> bool {
-    #[cfg(test)]
-    DUMMY_VERIFICATIONS.with(|count| count.set(count.get() + 1));
     match argon2::PasswordHash::new(dummy_password_hash()) {
         Ok(parsed) => {
             let _ = argon2::Argon2::default().verify_password(password.as_bytes(), &parsed);
@@ -2249,6 +2265,21 @@ fn verify_against_dummy_hash(password: &str) -> bool {
         }
     }
     false
+}
+
+/// Run [`verify_against_dummy_hash`] the way a real verification runs: in
+/// the hashing slots, off the async workers.
+///
+/// The rejection branches wait for a slot exactly as a real account's
+/// verification does, so under load they queue alike, and when no slot
+/// frees in time they are refused alike (`PasswordHashingBusy`), whether or
+/// not the address has an account.
+async fn spend_dummy_verification(password: &str) -> Result<(), UserAuthError> {
+    #[cfg(test)]
+    DUMMY_VERIFICATIONS.with(|count| count.set(count.get() + 1));
+    let password = password.to_owned();
+    crate::password_hashing::run(move || verify_against_dummy_hash(&password)).await?;
+    Ok(())
 }
 
 /// Minimum time a rejected password login takes.
@@ -2278,7 +2309,7 @@ async fn with_rejection_floor<T, E>(
 ///
 /// The database error is logged and never returned: surfacing it would make
 /// the response say whether the address exists (see `login`).
-fn refuse_unavailable_guard(
+async fn refuse_unavailable_guard(
     error: crate::login_guard::LoginGuardError,
     password: &str,
 ) -> UserAuthError {
@@ -2286,8 +2317,10 @@ fn refuse_unavailable_guard(
         %error,
         "Refusing a password login: the per-account throttle is unavailable"
     );
-    verify_against_dummy_hash(password);
-    UserAuthError::InvalidCredentials
+    match spend_dummy_verification(password).await {
+        Ok(()) => UserAuthError::InvalidCredentials,
+        Err(refused) => refused,
+    }
 }
 
 /// Validate password meets minimum complexity requirements.
@@ -2393,6 +2426,28 @@ pub enum UserAuthError {
     CredentialsChanged { user_id: i32 },
     #[error("New password must differ from the temporary password")]
     SamePassword,
+    /// Nothing was hashed, verified or changed: every hashing slot stayed
+    /// taken for the whole wait (`crate::password_hashing`). Retryable, and
+    /// it says nothing about the account: an address with no account is
+    /// refused the same way.
+    #[error(
+        "Password hashing stayed saturated for {waited_ms} ms; the password was not evaluated"
+    )]
+    PasswordHashingBusy { waited_ms: u64 },
+}
+
+impl From<crate::password_hashing::PasswordHashingError> for UserAuthError {
+    fn from(error: crate::password_hashing::PasswordHashingError) -> Self {
+        match error {
+            crate::password_hashing::PasswordHashingError::Busy { waited_ms, .. } => {
+                UserAuthError::PasswordHashingBusy { waited_ms }
+            }
+            failed => {
+                error!(error = %failed, "Password hashing failed");
+                UserAuthError::PasswordHashError
+            }
+        }
+    }
 }
 
 /// Detect a Postgres unique-constraint violation regardless of the specific
@@ -2454,6 +2509,8 @@ pub struct ResetPasswordRequest {
     pub new_password: String,
 }
 
+#[cfg(test)]
+mod hashing_slots_tests;
 #[cfg(test)]
 mod previous_address_tests;
 

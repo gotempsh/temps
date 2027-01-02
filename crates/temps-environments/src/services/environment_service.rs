@@ -157,6 +157,14 @@ pub enum EnvironmentError {
     #[error(transparent)]
     Clearance(#[from] ClearanceRefused),
 
+    /// Nothing was hashed or saved: every password hashing slot stayed taken
+    /// for the whole wait (`temps_auth::password_hashing`). Retryable.
+    #[error(
+        "The password of environment {environment_id} was not set: password hashing stayed \
+         saturated for {waited_ms} ms. Nothing was saved; try again"
+    )]
+    PasswordHashingBusy { environment_id: i32, waited_ms: u64 },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -295,6 +303,9 @@ impl From<EnvironmentError> for Problem {
                 .title("Environment Has Active Domain Delivery")
                 .detail(error.to_string())
                 .build(),
+            EnvironmentError::PasswordHashingBusy { .. } => {
+                temps_auth::password_hashing::busy_problem()
+            }
             EnvironmentError::Other(_) => {
                 warn!("Environment error: {}", error);
                 temps_core::error_builder::internal_server_error()
@@ -1422,16 +1433,22 @@ impl EnvironmentService {
         }
         let password_hash = match settings.password.as_ref().map(SecretString::expose) {
             Some(password) if !password.is_empty() => {
-                use argon2::{Argon2, PasswordHasher};
-                let hash = Argon2::default()
-                    .hash_password(password.as_bytes())
-                    .map_err(|e| {
-                        EnvironmentError::InvalidInput(format!(
+                // In the shared hashing slots, off the async workers.
+                let hash = temps_auth::password_hashing::hash_password(password)
+                    .await
+                    .map_err(|e| match e {
+                        temps_auth::password_hashing::PasswordHashingError::Busy {
+                            waited_ms,
+                            ..
+                        } => EnvironmentError::PasswordHashingBusy {
+                            environment_id: env_id,
+                            waited_ms,
+                        },
+                        failed => EnvironmentError::InvalidInput(format!(
                             "Failed to hash password for environment {}: {}",
-                            env_id, e
-                        ))
-                    })?
-                    .to_string();
+                            env_id, failed
+                        )),
+                    })?;
                 Some(hash)
             }
             _ => None,
