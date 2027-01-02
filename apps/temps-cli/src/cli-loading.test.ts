@@ -12,6 +12,7 @@ import { Command } from 'commander'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import pkg from '../package.json' with { type: 'json' }
 import { createProgram, loadProgram } from './cli.js'
 import { modulesFor } from './commands/catalog.js'
 import { addListedCommands, describeTopLevel } from './commands/top-level.js'
@@ -214,3 +215,21 @@ describe.skipIf(!node)('the published CLI', () => {
     }
   }, 60_000)
 })
+
+test('the single executable runs away from the package it was built from', async () => {
+  const { scripts } = (await Bun.file(join(src, '..', 'package.json')).json()) as { scripts: Record<string, string> }
+  const dir = mkdtempSync(join(tmpdir(), 'temps-executable-'))
+  try {
+    const file = join(dir, 'temps')
+    const [, ...build] = scripts['build:bin']!.replace('bin/temps', file).split(' ')
+    const built = Bun.spawnSync([process.execPath, ...build], { cwd: join(src, '..') })
+    expect({ code: built.exitCode, stderr: built.exitCode ? built.stderr.toString() : '' }).toEqual({ code: 0, stderr: '' })
+    const run = (...argv: string[]) => Bun.spawnSync([file, ...argv], { cwd: dir, env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: dir } })
+    const version = run('--version')
+    expect({ out: version.stdout.toString().trim(), err: version.stderr.toString() }).toEqual({ out: pkg.version, err: '' })
+    // And finds the commands it loads on demand inside itself.
+    expect(run('projects', '--help').stdout.toString()).toContain('temps projects')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
