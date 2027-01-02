@@ -36,7 +36,7 @@ afterEach(() => {
 const sockets = () => FakeWebSocket.opened
 const online = () => act(() => void window.dispatchEvent(new Event('online')))
 
-function follow(readLogs: () => Response) {
+function follow(readLogs: () => Response | Promise<Response>) {
   mockApi({ 'GET /projects/1/deployments/7/jobs/build/logs': readLogs })
   const client = new QueryClient()
   return renderHook(
@@ -87,6 +87,29 @@ test('a refused build log stops dialing and polling until Retry', async () => {
   answer = () => new Response('')
   act(() => hook.result.current.retry())
   await waitFor(() => expect(sockets()).toHaveLength(2))
+})
+
+test('a late refusal does not close a stream that was let in since', async () => {
+  let answer: (response: Response) => void = () => {}
+  const hook = follow(
+    () => new Promise<Response>((resolve) => (answer = resolve))
+  )
+  act(() => sockets()[0]!.onclose?.())
+  await waitFor(() =>
+    expect(hook.result.current.view.body).toBe('polling-for-output')
+  )
+  await act(() => Bun.sleep(20))
+  online()
+  act(() => sockets()[1]!.onopen?.())
+  await act(async () => {
+    answer(jsonResponse({ title: 'Forbidden' }, 403))
+    await Bun.sleep(50)
+  })
+  expect(hook.result.current.view.body).toBe('waiting-for-output')
+  // Lost again: it is still redialed.
+  act(() => sockets()[1]!.onclose?.())
+  online()
+  expect(sockets()).toHaveLength(3)
 })
 
 test('a bare 404 from a proxy does not end the log of a running build', async () => {

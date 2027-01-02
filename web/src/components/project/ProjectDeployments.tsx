@@ -74,7 +74,7 @@ import {
   Globe,
 } from 'lucide-react'
 import { EmptyPlaceholder } from '@/components/ui/empty-placeholder'
-import { isRefusedRead } from '@/lib/query-retry'
+import { useRefusedRead } from '@/hooks/useRefusedRead'
 import { projectDeploymentsRefetchInterval } from '@/lib/recent-deployments'
 import { reportSubmitFailure } from '@/lib/unhandled-rejections'
 import { unlessHeldForApproval } from '@/lib/approvals'
@@ -138,6 +138,7 @@ export function ProjectDeployments({
     data: deploymentsData,
     isLoading,
     isFetching,
+    dataUpdatedAt,
     error,
     refetch,
   } = useQuery({
@@ -163,6 +164,8 @@ export function ProjectDeployments({
         ? false
         : projectDeploymentsRefetchInterval(query.state.data?.deployments),
   })
+
+  const refused = useRefusedRead({ error, dataUpdatedAt })
 
   const totalPages = deploymentsData
     ? Math.ceil(deploymentsData.total / ITEMS_PER_PAGE)
@@ -842,7 +845,7 @@ export function ProjectDeployments({
     </Dialog>
   )
 
-  if (error && (!deploymentsData || isRefusedRead(error))) {
+  if (error && (!deploymentsData || refused)) {
     return (
       <ErrorAlert
         title="Failed to load deployments"

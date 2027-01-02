@@ -56,7 +56,7 @@ import {
 } from '@/components/ui/tooltip'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { ReadFailure } from '@/components/ui/read-failure'
-import { isRefusedRead } from '@/lib/query-retry'
+import { useRefusedRead } from '@/hooks/useRefusedRead'
 import {
   failedDeploymentImageRef,
   containerSecurityHref,
@@ -1112,6 +1112,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
     data: deployment,
     isLoading,
     isFetching,
+    dataUpdatedAt,
     error,
     refetch,
   } = useQuery({
@@ -1137,6 +1138,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
       return false // Don't refresh for completed (with screenshot), failed, cancelled, or paused deployments
     },
   })
+
+  const refused = useRefusedRead({ error, dataUpdatedAt })
 
   // Whether the platform captures screenshots; off for roles that can't read it
   const screenshotsEnabled = useScreenshotsEnabled()
@@ -1399,7 +1402,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
 
   usePageTitle(`${project.slug} - Deployment ${deploymentId}`)
 
-  if (error && (!deployment || isRefusedRead(error))) {
+  if (error && (!deployment || refused)) {
     return (
       <div className="flex-1 overflow-auto">
         <div className="space-y-6 p-6">
@@ -1748,7 +1751,11 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
 
         {/* Deployment Pipeline — failed stages expose a "Debug with AI" sidebar
           (ADR-023), gated by the user's project access */}
-        <DeploymentStages project={project} deployment={deployment} />
+        <DeploymentStages
+          project={project}
+          deployment={deployment}
+          refreshFailureShown={!!error}
+        />
 
         {/* Captured logs from previous containers (survive teardown) */}
         <DeploymentContainerLogs

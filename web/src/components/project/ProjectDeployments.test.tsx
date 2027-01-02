@@ -114,6 +114,10 @@ test('a server error on refresh is a note too; a lost permission takes the list 
   await refresh(() => jsonResponse({ title: 'Forbidden' }, 403))
   await view.findByText('Failed to load deployments')
   expect(view.queryByRole('list', { name: 'Deployments' })).toBeNull()
+  // An outage after the refusal does not give the list back.
+  await refresh(() => jsonResponse({ title: 'Internal Server Error' }, 500))
+  await act(() => Bun.sleep(20))
+  expect(view.getByText('Failed to load deployments')).toBeTruthy()
 })
 
 test('a failed refresh of an empty list says so', async () => {

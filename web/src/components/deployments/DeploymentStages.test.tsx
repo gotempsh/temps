@@ -95,16 +95,18 @@ test('a failed refresh keeps the stages and the log pane open in one', async () 
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  const view = render(
+  const page = (refreshFailureShown: boolean) => (
     <QueryClientProvider client={client}>
       <AiAssistantContext.Provider value={ASSISTANT}>
         <DeploymentStages
           project={{ id: 1, slug: 'demo', name: 'demo' } as ProjectResponse}
           deployment={{ id: 7 } as DeploymentResponse}
+          refreshFailureShown={refreshFailureShown}
         />
       </AiAssistantContext.Provider>
     </QueryClientProvider>
   )
+  const view = render(page(false))
   fireEvent.click(
     await view.findByRole('button', { name: 'Show logs for Build image' })
   )
@@ -118,6 +120,9 @@ test('a failed refresh keeps the stages and the log pane open in one', async () 
   expect(
     view.getByRole('button', { name: 'Hide logs for Build image' })
   ).toBeTruthy()
+  await view.findByText(/Latest stages unavailable/)
+  view.rerender(page(true))
+  expect(view.queryByText(/Latest stages unavailable/)).toBeNull()
 
   await refreshed(() => jsonResponse({ title: 'Not Found' }, 404))
   await view.findByText(/Error loading deployment stages/)

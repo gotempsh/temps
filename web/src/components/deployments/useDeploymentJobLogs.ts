@@ -6,7 +6,7 @@ import { getDeploymentJobLogsQueryKey } from '@/api/client/@tanstack/react-query
 import { isProxyNotFound } from '@/lib/http-error-status'
 import { isRefusedRead } from '@/lib/query-retry'
 import { createReconnector } from '@/lib/stream-reconnect'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import {
   deriveJobLogView,
@@ -84,6 +84,7 @@ export function useDeploymentJobLogs({
     deployment_id: deploymentId,
     job_id: jobId,
   }
+  const queryClient = useQueryClient()
   const snapshotQuery = useQuery({
     // The phase is part of the key so the transition to `finished` always
     // performs a fresh read of the latest log tail instead of reusing a poll
@@ -197,6 +198,18 @@ export function useDeploymentJobLogs({
         clearConnectTimer()
         reconnector.reset()
         setSocketState('open')
+        // A poll still in flight was asked before this socket was accepted:
+        // a late refusal in it must not close the stream.
+        void queryClient.cancelQueries({
+          queryKey: getDeploymentJobLogsQueryKey({
+            path: {
+              project_id: projectId,
+              deployment_id: deploymentId,
+              job_id: jobId,
+            },
+            query: { tail: snapshotTailLines(phase) },
+          }),
+        })
       }
       target.onmessage = (event) => {
         const raw =
@@ -230,7 +243,7 @@ export function useDeploymentJobLogs({
         socket = null
       }
     }
-  }, [phase, refused, projectId, deploymentId, jobId])
+  }, [phase, refused, projectId, deploymentId, jobId, queryClient])
 
   const snapshot = snapshotQuery.data
   const entries = useMemo(
