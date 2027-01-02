@@ -25,12 +25,16 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::Config;
+use futures::{StreamExt, TryStreamExt};
 use tokio::io::AsyncReadExt;
 use tracing::debug;
 
 const CHUNK_KEY_PREFIX: &str = "build-log-chunks";
 const MAX_CHUNK_PAGE: usize = 1_000;
 const MAX_CHUNK_OBJECT_BYTES: u64 = 1024 * 1024;
+/// Entries of one page fetched at the same time. Each is an object of its
+/// own, and a tail has to read a whole page within its storage budget.
+const MAX_CONCURRENT_CHUNK_READS: usize = 8;
 // Bound cold durable snapshots as well as their response size. Compacted
 // logs use one Range GET instead of this fallback.
 const MAX_TAIL_LIST_PAGES: usize = 32;
@@ -270,18 +274,20 @@ impl S3LogArchive {
     }
 
     /// Tell an object that does not exist from one that could not be read. The
-    /// SDK's error text says neither, and some servers answer a bare 404.
+    /// SDK's error text says neither, and some servers answer a bare 404. A
+    /// missing bucket is a 404 too, and says nothing about the object.
     fn get_object_error(
         &self,
         key: String,
         error: &aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>,
     ) -> LogArchiveStorageError {
         let bucket = self.bucket.clone();
-        if error.as_service_error().is_some_and(|e| e.is_no_such_key())
-            || error
-                .raw_response()
-                .is_some_and(|response| response.status().as_u16() == 404)
-        {
+        let missing = error.as_service_error().is_some_and(|e| e.is_no_such_key())
+            || (error.code() != Some("NoSuchBucket")
+                && error
+                    .raw_response()
+                    .is_some_and(|response| response.status().as_u16() == 404));
+        if missing {
             LogArchiveStorageError::NotFound { bucket, key }
         } else {
             LogArchiveStorageError::Download {
@@ -303,6 +309,35 @@ impl S3LogArchive {
     fn line_from_chunk_key(key: &str) -> Option<u64> {
         key.rsplit('/').next()?.strip_suffix(".jsonl")?.parse().ok()
     }
+
+    async fn download_chunk(
+        &self,
+        line: u64,
+        key: String,
+    ) -> Result<DurableLogChunk, LogArchiveStorageError> {
+        let failed = |reason: String| LogArchiveStorageError::Download {
+            bucket: self.bucket.clone(),
+            key: key.clone(),
+            reason,
+        };
+        let body = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .body
+            .collect()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(DurableLogChunk {
+            line,
+            data: body.into_bytes().to_vec(),
+        })
+    }
+
     async fn recent_chunks_with_budget(
         &self,
         log_id: &str,
@@ -512,37 +547,17 @@ impl LogArchiveStorage for S3LogArchive {
                 reason: error.to_string(),
             })?;
 
-        let mut chunks = Vec::with_capacity(response.contents().len());
-        for object in response.contents() {
-            let Some(key) = object.key() else { continue };
-            let Some(line) = Self::line_from_chunk_key(key) else {
-                continue;
-            };
-            let body = self
-                .client
-                .get_object()
-                .bucket(&self.bucket)
-                .key(key)
-                .send()
-                .await
-                .map_err(|error| LogArchiveStorageError::Download {
-                    bucket: self.bucket.clone(),
-                    key: key.to_string(),
-                    reason: error.to_string(),
-                })?
-                .body
-                .collect()
-                .await
-                .map_err(|error| LogArchiveStorageError::Download {
-                    bucket: self.bucket.clone(),
-                    key: key.to_string(),
-                    reason: error.to_string(),
-                })?;
-            chunks.push(DurableLogChunk {
-                line,
-                data: body.into_bytes().to_vec(),
-            });
-        }
+        let entries: Vec<(u64, String)> = response
+            .contents()
+            .iter()
+            .filter_map(|object| object.key())
+            .filter_map(|key| Some((Self::line_from_chunk_key(key)?, key.to_string())))
+            .collect();
+        let mut chunks: Vec<DurableLogChunk> = futures::stream::iter(entries)
+            .map(|(line, key)| self.download_chunk(line, key))
+            .buffered(MAX_CONCURRENT_CHUNK_READS)
+            .try_collect()
+            .await?;
         chunks.sort_by_key(|chunk| chunk.line);
         Ok(chunks)
     }
@@ -815,16 +830,89 @@ mod tests {
     async fn a_missing_object_is_not_found_and_a_refused_one_is_an_error() {
         let missing = "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: 39\r\nConnection: close\r\n\r\n<Error><Code>NoSuchKey</Code></Error>\r\n";
         let refused = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: 42\r\nConnection: close\r\n\r\n<Error><Code>AccessDenied</Code></Error>\r\n";
-        for (response, not_found) in [(missing, true), (refused, false)] {
+        // A deleted or misspelt bucket must not read as "this log is gone".
+        let no_bucket = "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: 42\r\nConnection: close\r\n\r\n<Error><Code>NoSuchBucket</Code></Error>\r\n";
+        for (response, not_found) in [(missing, true), (refused, false), (no_bucket, false)] {
             let (archive, server) = suffix_test_server(response).await;
-            let error = archive.download_log("log").await.unwrap_err();
-            assert_eq!(
-                matches!(error, LogArchiveStorageError::NotFound { .. }),
-                not_found,
-                "{error}"
-            );
+            let whole = archive.download_log("log").await.unwrap_err();
             server.await.unwrap();
+            let (archive, server) = suffix_test_server(response).await;
+            let suffix = archive.download_log_suffix("log", 4).await.unwrap_err();
+            server.await.unwrap();
+            for error in [whole, suffix] {
+                assert_eq!(
+                    matches!(error, LogArchiveStorageError::NotFound { .. }),
+                    not_found,
+                    "{error}"
+                );
+            }
         }
+    }
+
+    /// Answers entry reads only once `MAX_CONCURRENT_CHUNK_READS` of them are
+    /// open, each with its line number.
+    #[tokio::test]
+    async fn the_entries_of_a_page_are_read_together_and_returned_in_order() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let together = std::sync::Arc::new(tokio::sync::Barrier::new(MAX_CONCURRENT_CHUNK_READS));
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let together = together.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let read = socket.read(&mut buffer).await.unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let body = if request.contains("list-type=2") {
+                        let contents: String = (1..=2 * MAX_CONCURRENT_CHUNK_READS)
+                            .map(|line| format!("<Contents><Key>build-log-chunks/6c6f67/{line:020}.jsonl</Key></Contents>"))
+                            .collect();
+                        format!("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>")
+                    } else {
+                        together.wait().await;
+                        let name = request.split(".jsonl").next().unwrap();
+                        name[name.len() - 20..].to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let archive = S3LogArchive::new(
+            "test-bucket".into(),
+            None,
+            "us-east-1".into(),
+            Some(format!("http://{address}")),
+            "id".into(),
+            "secret".into(),
+            true,
+        );
+        let chunks = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            archive.download_log_chunks("log", 0, 16),
+        )
+        .await
+        .expect("entries must be read together")
+        .unwrap();
+        assert_eq!(chunks.len(), 2 * MAX_CONCURRENT_CHUNK_READS);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let line = index as u64 + 1;
+            assert_eq!(chunk.line, line);
+            assert_eq!(chunk.data, format!("{line:020}").into_bytes());
+        }
+        server.abort();
     }
 
     async fn chunk_budget_test_server(
