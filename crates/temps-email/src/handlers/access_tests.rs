@@ -8,7 +8,7 @@
 //! record was written.
 
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -140,6 +140,7 @@ impl AuditLogger for RecordingAudit {
 pub(super) struct StandIn {
     port: u16,
     connections: Arc<AtomicUsize>,
+    silent: Arc<AtomicBool>,
 }
 
 impl StandIn {
@@ -151,10 +152,13 @@ impl StandIn {
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
         let count = connections.clone();
+        let silent = Arc::new(AtomicBool::new(false));
+        let waits = silent.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 count.fetch_add(1, Ordering::SeqCst);
+                let waits = waits.clone();
                 std::thread::spawn(move || {
                     let mut request = [0_u8; 16384];
                     let mut read = 0;
@@ -177,6 +181,9 @@ impl StandIn {
                         if n == 0 || complete {
                             break;
                         }
+                    }
+                    while waits.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                     let text = String::from_utf8_lossy(&request[..read]);
                     let (kind, body) = if text.contains("Action=CreateTopic") {
@@ -205,7 +212,16 @@ impl StandIn {
                 });
             }
         });
-        Self { port, connections }
+        Self {
+            port,
+            connections,
+            silent,
+        }
+    }
+
+    /// Keep what asks from now on waiting for its answer, or stop that.
+    pub(super) fn keep_waiting(&self, silent: bool) {
+        self.silent.store(silent, Ordering::SeqCst);
     }
 
     pub(super) fn connections(&self) -> usize {
@@ -781,6 +797,7 @@ async fn an_unconfirmed_smtp_domain_is_reported_and_still_sends() {
     let relay = StandIn {
         port,
         connections: accepted.clone(),
+        silent: Arc::default(),
     };
     let provider = env.smtp_provider(&relay).await;
     let domain = env.domain(provider, "mail.example.test", "verified").await;

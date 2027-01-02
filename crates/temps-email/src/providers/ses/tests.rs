@@ -633,6 +633,8 @@ async fn a_send_is_repeated_only_when_it_was_surely_not_made() {
     let forbidden = RetryAction::RetryForbidden;
 
     for (status, action) in [
+        // A success the SDK could not read, for example because it was cut.
+        (200, &forbidden),
         (400, &allowed),
         (429, &allowed),
         (500, &forbidden),

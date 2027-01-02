@@ -759,7 +759,9 @@ impl EmailService {
     ///   touched.
     /// - The provider definitively rejected it, and saving that failed. The
     ///   email goes back under the rejection, through the `sending` claim the
-    ///   attempt took before calling the provider.
+    ///   attempt took before calling the provider, and with what each provider
+    ///   answered: the attempts stored with the claim are still open, and would
+    ///   keep the other providers from sending it.
     ///
     /// A recorded outcome and a claim another resend took over are never
     /// overwritten. Neither is a resend the provider accepted, or may have:
@@ -772,7 +774,7 @@ impl EmailService {
         original_error: Option<String>,
         error: &EmailError,
     ) {
-        let (claim, error_message) = match error {
+        let (claim, error_message, answers) = match error {
             EmailError::DeliveryOutcomeNotRecorded { .. } => {
                 error!(
                     email_id = %email_id,
@@ -782,25 +784,32 @@ impl EmailService {
                 );
                 return;
             }
-            EmailError::DeliveryRejectionNotRecorded { rejection, .. } => {
-                (attempt.current(), format!("Send failed: {rejection}"))
-            }
+            EmailError::DeliveryRejectionNotRecorded { rejection, .. } => (
+                attempt.current(),
+                format!("Send failed: {rejection}"),
+                attempt.answers(),
+            ),
             _ => (
                 attempt.queued,
                 original_error.unwrap_or_else(|| format!("Resend failed: {error}")),
+                None,
             ),
         };
+        let mut released = emails::ActiveModel {
+            status: Set("captured".to_string()),
+            error_message: Set(Some(error_message)),
+            ..Default::default()
+        };
+        if let Some(answers) = answers {
+            answers.apply(&mut released);
+        }
         warn!(email_id = %email_id, error = %error, "Resend failed; returning email to captured");
         let release = RetryConfig::new(OUTCOME_WRITE_ATTEMPTS)
             .with_base_delay(std::time::Duration::from_millis(200))
             .with_max_delay(std::time::Duration::from_secs(1))
             .retry(|| {
                 emails::Entity::update_many()
-                    .col_expr(emails::Column::Status, Expr::value("captured"))
-                    .col_expr(
-                        emails::Column::ErrorMessage,
-                        Expr::value(error_message.clone()),
-                    )
+                    .set(released.clone())
                     .filter(emails::Column::Id.eq(email_id))
                     .filter(emails::Column::Status.eq(claim.status))
                     .filter(emails::Column::SentAt.eq(claim.token))
@@ -1478,6 +1487,7 @@ impl EmailService {
                 reason: "the delivery had no claim on the email".to_string(),
             }),
             Hold::Resend(attempt) => {
+                attempt.answered(record.clone());
                 self.finalize_unfenced_delivery(
                     email_model,
                     outcome,
@@ -2180,10 +2190,12 @@ struct ResendClaim {
 
 /// The claims one resend attempt holds: the `queued` one it starts with and,
 /// each time it is about to call a provider, the `sending` one that replaces
-/// the one before.
+/// the one before. And what came of it.
 struct ResendAttempt {
     queued: ResendClaim,
     sending: std::sync::Mutex<Option<ResendClaim>>,
+    /// What the providers answered, once they did.
+    answers: std::sync::Mutex<Option<DeliveryRecord>>,
 }
 
 impl ResendAttempt {
@@ -2191,7 +2203,22 @@ impl ResendAttempt {
         Self {
             queued,
             sending: std::sync::Mutex::new(None),
+            answers: std::sync::Mutex::new(None),
         }
+    }
+
+    fn answered(&self, record: DeliveryRecord) {
+        *self
+            .answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+    }
+
+    fn answers(&self) -> Option<DeliveryRecord> {
+        self.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The claim it holds now.

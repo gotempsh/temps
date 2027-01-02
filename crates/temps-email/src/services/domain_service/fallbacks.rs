@@ -228,7 +228,9 @@ impl DomainService {
         .await?;
 
         let (status, verification_error, last_verified_at) = Self::resolved_status_fields(&details);
+        let registered_at = fallback.created_at;
         let mut row: email_domain_fallbacks::ActiveModel = fallback.into();
+        row.updated_at = Set(chrono::Utc::now());
         row.status = Set(status);
         row.verification_error = Set(verification_error);
         if last_verified_at.is_some() {
@@ -245,7 +247,12 @@ impl DomainService {
         let transaction = self.db.begin().await?;
         hold_provider(&transaction, &provider).await?;
         let domain = lock_domain(&transaction, domain_id).await?;
-        match row.update(&transaction).await {
+        // Not a registration that replaced the one the provider was asked about.
+        let stored = email_domain_fallbacks::Entity::update(row)
+            .filter(email_domain_fallbacks::Column::CreatedAt.eq(registered_at))
+            .exec(&transaction)
+            .await;
+        match stored {
             Ok(_) => {}
             Err(sea_orm::DbErr::RecordNotUpdated) => {
                 return Err(EmailError::FallbackNotFound {
@@ -263,7 +270,9 @@ impl DomainService {
     }
 
     /// Stop using a fallback provider. `delete_from_provider` also removes the
-    /// domain there; that failing is reported after it was removed here.
+    /// domain there; that failing is reported after it was removed here. Until
+    /// the provider answered, the fallback stays without sending, so that nobody
+    /// registers it again with the domain that is being deleted there.
     pub async fn remove_fallback(
         &self,
         domain_id: i32,
@@ -272,6 +281,13 @@ impl DomainService {
     ) -> Result<(), EmailError> {
         let domain = self.get(domain_id).await?;
         let found = self.fallback(domain_id, provider_id).await?;
+        let mut cleanup = Ok(());
+        if delete_from_provider {
+            self.stop_sending_through(domain_id, provider_id).await?;
+            cleanup = self
+                .delete_fallback_identity(&domain.domain, &found.fallback, &found.provider)
+                .await;
+        }
         let removed = email_domain_fallbacks::Entity::delete_by_id((domain_id, provider_id))
             .exec(self.db.as_ref())
             .await?;
@@ -285,13 +301,36 @@ impl DomainService {
             domain_id,
             provider_id, "Removed a fallback provider from an email domain"
         );
-        if delete_from_provider {
-            self.delete_fallback_identity(&domain.domain, &found.fallback, &found.provider)
-                .await
-                .map_err(|error| EmailError::ProviderCleanupFailed {
-                    domain: domain.domain,
-                    reason: error.to_string(),
-                })?;
+        cleanup.map_err(|error| EmailError::ProviderCleanupFailed {
+            domain: domain.domain,
+            reason: error.to_string(),
+        })
+    }
+
+    async fn stop_sending_through(
+        &self,
+        domain_id: i32,
+        provider_id: i32,
+    ) -> Result<(), EmailError> {
+        let stopped = email_domain_fallbacks::Entity::update_many()
+            .set(email_domain_fallbacks::ActiveModel {
+                status: Set("pending".to_string()),
+                verification_error: Set(Some(
+                    "The domain is being deleted at this provider. Remove it again if this stays"
+                        .to_string(),
+                )),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .filter(email_domain_fallbacks::Column::DomainId.eq(domain_id))
+            .filter(email_domain_fallbacks::Column::ProviderId.eq(provider_id))
+            .exec(self.db.as_ref())
+            .await?;
+        if stopped.rows_affected == 0 {
+            return Err(EmailError::FallbackNotFound {
+                domain_id,
+                provider_id,
+            });
         }
         Ok(())
     }

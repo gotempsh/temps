@@ -527,3 +527,113 @@ test('a list asked for before the order changed does not undo it', async () => {
   await new Promise((resolve) => setTimeout(resolve, 50))
   expect(names()).toEqual(wanted)
 })
+
+test('a provider that is switched off is not said to send once verified', async () => {
+  const inactive = { ...FALLBACK, provider_is_active: false }
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  const warning = spyOn(toast, 'warning').mockImplementation(() => 'id')
+  try {
+    const view = renderDomain({
+      routes: {
+        [`GET ${FALLBACKS}`]: () => jsonResponse([inactive]),
+        [`POST ${FALLBACKS}/9/verify`]: () =>
+          jsonResponse({ ...inactive, status: 'verified' }),
+      },
+    })
+    const row = (await view.findByText('Provider inactive')).closest('li')
+    fireEvent.click(
+      within(row as HTMLElement).getByRole('button', { name: 'Verify DNS' })
+    )
+    await waitFor(() => expect(warning).toHaveBeenCalledTimes(1))
+    expect(warning.mock.calls[0]?.[0]).toBe(
+      'mail.example.com is verified at Backup SES'
+    )
+    expect(success).not.toHaveBeenCalled()
+  } finally {
+    success.mockRestore()
+    warning.mockRestore()
+  }
+})
+
+test('the fallbacks stay when reading them again fails', async () => {
+  let reads = 0
+  const view = renderDomain({
+    routes: {
+      [`GET ${FALLBACKS}`]: () => {
+        reads += 1
+        return reads === 1
+          ? jsonResponse([FALLBACK])
+          : jsonResponse({ title: 'Down', detail: 'Try later' }, 500)
+      },
+      [`POST ${FALLBACKS}/9/verify`]: () => jsonResponse(FALLBACK),
+    },
+  })
+  const row = (await view.findByText('Not sending yet')).closest('li')
+  fireEvent.click(
+    within(row as HTMLElement).getByRole('button', { name: 'Verify DNS' })
+  )
+  await view.findByText('Couldn’t refresh fallback providers')
+  view.getByText('Not sending yet')
+  view.getByText('v=spf1 include:one.example include:two.example ~all')
+})
+
+test('removing a fallback keeps the form of another one', async () => {
+  const scaleway = { ...BACKUP, id: 12, name: 'TEM', provider_type: 'scaleway' }
+  let stored = [FALLBACK]
+  const view = renderDomain({
+    otherProviders: [BACKUP, scaleway],
+    routes: {
+      [`GET ${FALLBACKS}`]: () => jsonResponse(stored),
+      [`DELETE ${FALLBACKS}/9`]: () => {
+        stored = []
+        return new Response(null, { status: 204 })
+      },
+    },
+  })
+  fireEvent.keyDown(
+    await view.findByRole('combobox', { name: 'Provider to fall back to' }),
+    { key: 'ArrowDown' }
+  )
+  fireEvent.click(await view.findByRole('option', { name: 'TEM' }))
+  fireEvent.click(
+    await view.findByLabelText('The domain is already set up at TEM')
+  )
+  fireEvent.change(await view.findByLabelText('Scaleway domain ID'), {
+    target: { value: 'domain-1' },
+  })
+  const row = view.getByText('Not sending yet').closest('li') as HTMLElement
+  fireEvent.click(within(row).getByRole('button', { name: 'Remove' }))
+  const dialog = await view.findByRole('alertdialog')
+  fireEvent.click(within(dialog).getByRole('button', { name: /^Remove/ }))
+  await view.findByText('No fallback provider yet')
+  expect(
+    (view.getByLabelText('Scaleway domain ID') as HTMLInputElement).value
+  ).toBe('domain-1')
+})
+
+test('the sent emails keep their filters when a fallback starts sending', async () => {
+  let fallback = FALLBACK
+  const view = renderDomain({
+    domain: { ...DOMAIN, status: 'pending' },
+    routes: {
+      [`GET ${FALLBACKS}`]: () => jsonResponse([fallback]),
+      [`POST ${FALLBACKS}/9/verify`]: () => {
+        fallback = { ...FALLBACK, status: 'verified' }
+        return jsonResponse(fallback)
+      },
+    },
+  })
+  const row = (await view.findByText('Not sending yet')).closest('li')
+  const filter = view.getByLabelText('Filter by status')
+  const follows = Node.DOCUMENT_POSITION_FOLLOWING
+  expect(
+    (row as HTMLElement).compareDocumentPosition(filter) & follows
+  ).not.toBe(0)
+  fireEvent.click(
+    within(row as HTMLElement).getByRole('button', { name: 'Verify DNS' })
+  )
+  const ready = await view.findByText('Ready')
+  // It moved up, and is still the same list.
+  expect(ready.compareDocumentPosition(filter) & follows).toBe(0)
+  expect(view.getByLabelText('Filter by status')).toBe(filter)
+})

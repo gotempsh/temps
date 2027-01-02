@@ -29,6 +29,10 @@ enum Answer {
     Held(u16),
     /// Read it and cut the connection.
     HangUp,
+    /// Accept it in words nobody can read.
+    Garbled,
+    /// Accept it and cut the connection halfway through the answer.
+    CutShort,
 }
 
 /// Names the recipient, as providers do.
@@ -101,17 +105,20 @@ impl Ses {
                 (status, REFUSAL)
             }
             Answer::HangUp => return,
+            Answer::Garbled => (200, "{not json"),
+            Answer::CutShort => (200, r#"{"MessageId":"#),
         };
         let error = if status == 429 {
             "TooManyRequestsException"
         } else {
             "MessageRejected"
         };
+        let missing = usize::from(matches!(answer, Answer::CutShort)) * 20;
         let response = format!(
             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
              x-amzn-errortype: {error}\r\ncontent-length: {}\r\n\
              connection: close\r\n\r\n{body}",
-            body.len()
+            body.len() + missing
         );
         let _ = stream.write_all(response.as_bytes()).await;
     }
@@ -280,6 +287,8 @@ async fn the_next_provider_sends_what_the_first_refused() {
 async fn an_email_the_first_provider_may_have_sent_is_never_sent_by_another() {
     for (answer, status) in [
         (Answer::HangUp, "delivery_unknown"),
+        (Answer::CutShort, "delivery_unknown"),
+        (Answer::Garbled, "captured"),
         (Answer::Status(500), "captured"),
         (Answer::Status(503), "captured"),
         (Answer::Status(504), "captured"),
@@ -340,6 +349,47 @@ async fn a_fallback_that_may_have_sent_an_email_is_the_only_one_to_send_it_again
     assert_eq!(email.status, "sent");
     assert_eq!(email.provider_id, Some(sender.providers[1].1));
     assert_eq!(sender.handed()[0], first);
+}
+
+/// Temps knows that they refused it, although it could not save that at first.
+#[tokio::test]
+async fn refusals_that_were_hard_to_save_leave_the_email_to_every_provider() {
+    let refusing = [Answer::Status(400), Answer::Status(400)];
+    let Some(sender) = Sender::new(&[&refusing, &refusing]).await else {
+        return;
+    };
+    let email = sender.send().await;
+    assert_eq!(email.status, "captured");
+    sender
+        .run(&format!(
+            "CREATE SEQUENCE saves; \
+             CREATE FUNCTION lose_outcomes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 IF nextval('saves') <= {OUTCOME_WRITE_ATTEMPTS} THEN RAISE 'lost'; END IF; \
+                 RETURN NEW; END $$; \
+             CREATE TRIGGER lose_outcomes BEFORE UPDATE ON emails FOR EACH ROW \
+                 WHEN (NEW.status = 'captured') EXECUTE FUNCTION lose_outcomes()"
+        ))
+        .await;
+    let error = sender.service.resend(email.id).await.unwrap_err();
+    assert!(
+        matches!(error, EmailError::DeliveryRejectionNotRecorded { .. }),
+        "{error:?}"
+    );
+    let email = sender.service.get(email.id).await.unwrap();
+    assert_eq!(email.status, "captured");
+    let refused = [(0, Refused), (1, Refused), (0, Refused), (1, Refused)];
+    assert_eq!(sender.attempts(&email), refused);
+
+    sender
+        .run(&format!(
+            "UPDATE email_providers SET is_active = false WHERE id = {}",
+            sender.providers[1].1
+        ))
+        .await;
+    sender.service.resend(email.id).await.unwrap();
+    let email = sender.service.get(email.id).await.unwrap();
+    assert_eq!(email.status, "sent");
+    assert_eq!(sender.handed(), [3, 2]);
 }
 
 #[tokio::test]

@@ -118,6 +118,15 @@ describe('fallback providers', () => {
     })
     expect(verified.requests).toEqual(['POST /email-domains/31/fallback-providers/4/verify'])
     expect(verified.stdout).toContain('Backup SES can send')
+    const disabled = await run(['verify-fallback', '--id', '31', '--provider-id', '4'], {
+      'POST /email-domains/31/fallback-providers/4/verify': {
+        ...fallback,
+        status: 'verified',
+        provider_is_active: false,
+      },
+    })
+    expect(disabled.stdout).not.toContain('can send')
+    expect(disabled.stderr).toContain('the provider is disabled')
     const removed = await run(['remove-fallback', '--id', '31', '--provider-id', '4', '--yes'], {
       'DELETE /email-domains/31/fallback-providers/4': {},
     })

@@ -55,11 +55,13 @@ impl EmailProviderType {
     }
 }
 
-/// Whether an HTTP `status` that is not a success leaves open that the provider
-/// took the email: an error inside it, or a gateway in front of it, can come
-/// after that, and none of them says which (503 neither). A 4xx refuses it.
+/// Whether an answer with HTTP `status` that Temps could not take as a success
+/// leaves open that the provider took the email. Only a 4xx refuses it. An error
+/// inside the provider, or a gateway in front of it, can come after it took the
+/// email, and none of them says which (503 neither). A success whose body was
+/// cut or unreadable most likely did.
 pub(super) fn answer_leaves_acceptance_open(status: u16) -> bool {
-    status >= 500
+    !(400..500).contains(&status)
 }
 
 /// DNS record verification status

@@ -477,6 +477,13 @@ impl ProviderService {
         if changed_fields.contains(&"credentials".to_string()) {
             Self::invalidate_domain_verification(&txn, id).await?;
         }
+        // A provider verifies a domain in one region at a time.
+        if changed_fields
+            .iter()
+            .any(|field| field == "credentials" || field == "region")
+        {
+            Self::invalidate_fallback_verification(&txn, id).await?;
+        }
 
         txn.commit().await?;
 
@@ -486,10 +493,9 @@ impl ProviderService {
         })
     }
 
-    /// Reset every domain bound to `provider_id`, and every one that falls back
-    /// to it, back to `pending` there, clearing the last-verified timestamp and
-    /// any administrator's confirmation, so it must be verified again before
-    /// Temps will send through this provider. Called after a provider's
+    /// Reset every domain bound to `provider_id` back to `pending`, clearing the
+    /// last-verified timestamp and any administrator's confirmation, so it must
+    /// be verified again before Temps will send through this provider. Called after a provider's
     /// credentials change, in the same transaction as that change, so the
     /// writes commit or roll back together; see the call site for why that's
     /// necessary. The database clears a domain's own confirmation too (trigger
@@ -521,11 +527,28 @@ impl ProviderService {
             .filter(email_domains::Column::Status.ne("pending"))
             .exec(conn)
             .await?;
-        let fallbacks = email_domain_fallbacks::Entity::update_many()
+
+        if reset.rows_affected > 0 {
+            info!(
+                "Reset {} domain(s) for provider {} to pending after credential change",
+                reset.rows_affected, provider_id
+            );
+        }
+
+        Ok(())
+    }
+
+    /// The same for every domain that falls back to `provider_id`.
+    async fn invalidate_fallback_verification(
+        conn: &impl ConnectionTrait,
+        provider_id: i32,
+    ) -> Result<(), EmailError> {
+        let reset = email_domain_fallbacks::Entity::update_many()
             .set(email_domain_fallbacks::ActiveModel {
                 status: Set("pending".to_string()),
                 verification_error: Set(Some(
-                    "Provider credentials changed; domain must be re-verified".to_string(),
+                    "Provider credentials or region changed; domain must be re-verified"
+                        .to_string(),
                 )),
                 last_verified_at: Set(None),
                 trust_confirmed_at: Set(None),
@@ -537,10 +560,11 @@ impl ProviderService {
             .exec(conn)
             .await?;
 
-        if reset.rows_affected + fallbacks.rows_affected > 0 {
+        if reset.rows_affected > 0 {
             info!(
-                "Reset {} domain(s) and {} fallback(s) for provider {} to pending after credential change",
-                reset.rows_affected, fallbacks.rows_affected, provider_id
+                provider_id,
+                fallbacks = reset.rows_affected,
+                "Reset the fallbacks to a changed email provider to pending"
             );
         }
 
@@ -1976,6 +2000,21 @@ mod tests {
         let kept = fallback(verified_domain.id, other.id).await;
         assert_eq!(kept.status, "verified");
         assert!(kept.trust_confirmed_at.is_some());
+
+        // Another region is another place to verify the domain at.
+        service
+            .update(
+                other.id,
+                UpdateProviderRequest {
+                    region: Some("eu-west-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reset = fallback(verified_domain.id, other.id).await;
+        assert_eq!(reset.status, "pending");
+        assert!(reset.trust_confirmed_at.is_none());
 
         let refreshed_pending = email_domains::Entity::find_by_id(pending_domain.id)
             .one(db.db.as_ref())

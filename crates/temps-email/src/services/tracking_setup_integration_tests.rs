@@ -18,7 +18,7 @@ mod tests {
     use crate::providers::ses_test_endpoint;
     use std::sync::Arc;
 
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
     use temps_core::EncryptionService;
     use temps_entities::{email_domains, email_events, email_providers, emails};
     use temps_test_utils::TestDatabase;
@@ -218,6 +218,60 @@ mod tests {
             .unwrap()
             .expect("provider feedback events should be found");
         assert_eq!(last.timestamp(), bounced_at.timestamp());
+    }
+
+    /// The feedback of an email belongs to the provider that sent it, whichever
+    /// the domain uses now.
+    #[tokio::test]
+    async fn last_provider_event_at_follows_the_provider_that_sent_the_email() {
+        let Some(db) = setup_database().await else {
+            return;
+        };
+        let provider_service = Arc::new(ProviderService::new(db.db.clone(), encryption_service()));
+        let setup_service = TrackingSetupService::new(provider_service.clone(), db.db.clone());
+        let own = create_ses_provider(&provider_service, Some(ses_test_endpoint())).await;
+        // It sent an email for the domain and is no fallback of it any more.
+        let former = create_ses_provider(&provider_service, Some(ses_test_endpoint())).await;
+        let domain = email_domains::ActiveModel {
+            provider_id: Set(own.id),
+            domain: Set("tracking-setup.example.com".to_string()),
+            status: Set("verified".to_string()),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let email_id = Uuid::new_v4();
+        emails::ActiveModel {
+            id: Set(email_id),
+            domain_id: Set(Some(domain.id)),
+            provider_id: Set(Some(former.id)),
+            delivery_attempts: Set(Some(serde_json::json!([]))),
+            from_address: Set("sender@tracking-setup.example.com".to_string()),
+            to_addresses: Set(serde_json::json!(["r@example.com"])),
+            subject: Set("Tracking setup test".to_string()),
+            status: Set("sent".to_string()),
+            track_opens: Set(false),
+            track_clicks: Set(false),
+            open_count: Set(0),
+            click_count: Set(0),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        insert_event(db.db.as_ref(), email_id, "delivered", chrono::Utc::now()).await;
+
+        let last = |provider_id| setup_service.last_provider_event_at(provider_id);
+        assert!(last(former.id).await.unwrap().is_some());
+        assert!(last(own.id).await.unwrap().is_none());
+
+        // Deleting it does not hand its feedback to the domain's own.
+        email_providers::Entity::delete_by_id(former.id)
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
+        assert!(last(own.id).await.unwrap().is_none());
     }
 
     // =====================================================================

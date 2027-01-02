@@ -22,6 +22,7 @@ import {
   EmailProviderLogo,
   type EmailProviderType,
 } from '@/components/ui/email-provider-logo'
+import { EmptyState } from '@/components/ui/empty-state'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -35,7 +36,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Button, Callout, Status, type StatusTone } from '@temps-sdk/ds'
-import { ArrowDown, ArrowUp, Plus } from 'lucide-react'
+import { ArrowDown, ArrowUp, Mail, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -101,7 +102,7 @@ function FallbackRow({
   const name = fallback.provider_name
 
   return (
-    <li className="space-y-3 p-3">
+    <li className="space-y-3 py-3 first:pt-0">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <span className="text-sm tabular-nums text-muted-foreground">
           {position + 1}
@@ -321,6 +322,9 @@ export function EmailFallbackProviders({
     refetch,
   } = useFallbackProviders(domainId)
   const refresh = () => queryClient.invalidateQueries({ queryKey })
+  // Counts the providers added here: each gets a new form, and nothing else
+  // empties the one being filled in.
+  const [addedCount, setAddedCount] = useState(0)
 
   const add = useMutation({
     mutationFn: async (body: {
@@ -346,6 +350,7 @@ export function EmailFallbackProviders({
             ? undefined
             : 'It sends once the domain is verified there.',
       })
+      setAddedCount((count) => count + 1)
       void refresh()
     },
     onError: (failure: Error) =>
@@ -394,7 +399,11 @@ export function EmailFallbackProviders({
       return response.data
     },
     onSuccess: (checked) => {
-      if (checked.status === 'verified') {
+      if (checked.status === 'verified' && !checked.provider_is_active) {
+        toast.warning(`${domain} is verified at ${checked.provider_name}`, {
+          description: 'The provider is inactive, so it does not send yet.',
+        })
+      } else if (checked.status === 'verified') {
         toast.success(`${checked.provider_name} can send for ${domain}`)
       } else {
         toast.warning('Not verified yet', {
@@ -448,6 +457,14 @@ export function EmailFallbackProviders({
     (provider) => provider.is_active && !used.has(provider.id)
   )
   const changing = order.isPending || remove.isPending
+  const addProvider = (
+    <Button variant="outline" size="sm" asChild>
+      <Link to="/email/providers/new">
+        <Plus className="mr-2 size-4" />
+        Add provider
+      </Link>
+    </Button>
+  )
 
   return (
     <Card>
@@ -459,10 +476,15 @@ export function EmailFallbackProviders({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {isPending ? (
-          <Skeleton className="h-14 w-full" />
-        ) : error ? (
-          <Callout tone="error" title="Couldn’t load fallback providers">
+        {error && (
+          <Callout
+            tone="error"
+            title={
+              fallbacks
+                ? 'Couldn’t refresh fallback providers'
+                : 'Couldn’t load fallback providers'
+            }
+          >
             <div className="flex items-center justify-between gap-3">
               <span>{error.message}</span>
               <Button
@@ -474,16 +496,12 @@ export function EmailFallbackProviders({
               </Button>
             </div>
           </Callout>
-        ) : (
+        )}
+        {isPending && <Skeleton className="h-14 w-full" />}
+        {fallbacks && (
           <>
-            {fallbacks.length === 0 ? (
-              <div className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-                {available.length === 0
-                  ? 'No other active email provider is configured. Add one, for example SES in another region, to keep sending when this one refuses.'
-                  : 'No fallback provider yet. An email this domain’s provider refuses is kept until you resend it.'}
-              </div>
-            ) : (
-              <ol className="divide-y rounded-md border">
+            {fallbacks.length > 0 ? (
+              <ol className="divide-y">
                 {fallbacks.map((fallback, index) => (
                   <FallbackRow
                     key={fallback.provider_id}
@@ -501,23 +519,32 @@ export function EmailFallbackProviders({
                   />
                 ))}
               </ol>
+            ) : available.length > 0 ? (
+              <EmptyState
+                size="compact"
+                icon={Mail}
+                title="No fallback provider yet"
+                description="An email this domain’s provider refuses is kept until you resend it."
+              />
+            ) : (
+              <EmptyState
+                size="compact"
+                icon={Mail}
+                title="No other active email provider is configured"
+                description="Add one, for example SES in another region, to keep sending when this one refuses."
+                action={addProvider}
+              />
             )}
             {fallbacks.length < MAX_FALLBACK_PROVIDERS &&
               (available.length > 0 ? (
-                // A new form once one was added.
                 <AddFallback
-                  key={fallbacks.length}
+                  key={addedCount}
                   available={available}
                   adding={add.isPending}
                   onAdd={(body) => add.mutate(body)}
                 />
               ) : (
-                <Button variant="outline" size="sm" asChild>
-                  <Link to="/email/providers/new">
-                    <Plus className="mr-2 size-4" />
-                    Add provider
-                  </Link>
-                </Button>
+                fallbacks.length > 0 && addProvider
               ))}
           </>
         )}

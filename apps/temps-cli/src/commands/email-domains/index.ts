@@ -375,6 +375,10 @@ async function verifyFallbackAction(options: FallbackOptions): Promise<void> {
     if (error || !data) throw new Error(getErrorMessage(error) ?? 'The server sent no answer')
     return data
   })
+  if (checked.status === 'verified' && !checked.provider_is_active) {
+    warning(`Email domain ${ids.id} is verified at ${checked.provider_name}, but the provider is disabled, so it does not send yet`)
+    return
+  }
   if (checked.status === 'verified') {
     success(`${checked.provider_name} can send for email domain ${ids.id}`)
     return

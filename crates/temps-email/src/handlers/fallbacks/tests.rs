@@ -5,7 +5,7 @@
 //! the providers.
 
 use axum::http::StatusCode;
-use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder};
+use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder, TransactionTrait};
 use serde_json::{json, Value};
 use temps_authz::{Permission, Role};
 use temps_entities::{email_domain_fallbacks, email_domains};
@@ -296,6 +296,78 @@ async fn a_removed_provider_keeps_the_domain_unless_asked() {
 
 /// Deleting the domain at the provider also stops whoever sends through it
 /// outside Temps, so changing the fallbacks is not enough for it.
+/// Whoever adds it back meanwhile would be left with a domain that is deleted
+/// at the provider and verified here.
+#[tokio::test]
+async fn a_provider_is_not_added_back_while_its_domain_is_being_deleted() {
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    setup.add(setup.other).await;
+    let verified = "UPDATE email_domain_fallbacks SET status = 'verified'";
+    let db = &setup.env.db.db;
+    db.execute_unprepared(verified).await.unwrap();
+
+    setup.aws.keep_waiting(true);
+    let connections = setup.aws.connections();
+    let rest = format!("/{}?delete_from_provider=true", setup.other);
+    let (removed, ()) = tokio::join!(setup.call(Role::Admin, "DELETE", &rest, None), async {
+        let asked = async {
+            while setup.aws.connections() == connections {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), asked)
+            .await
+            .expect("the provider is asked to delete the domain");
+        let stored = setup.stored().await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, "pending");
+        let existing = json!({ "provider_id": setup.other, "existing": true });
+        let (status, _) = setup.call(Role::User, "POST", "", Some(existing)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        setup.aws.keep_waiting(false);
+    });
+    assert_eq!(removed.0, StatusCode::NO_CONTENT);
+    assert!(setup.stored().await.is_empty());
+}
+
+/// What a provider said about a registration says nothing about the one that
+/// replaced it while the answer was on its way.
+#[tokio::test]
+async fn verifying_does_not_verify_a_registration_made_meanwhile() {
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    let relay = StandIn::start();
+    let smtp = setup.env.smtp_provider(&relay).await;
+    setup.add(smtp).await;
+    let replacing = setup.env.db.db.begin().await.unwrap();
+    replacing
+        .execute_unprepared(
+            "SELECT 1 FROM email_domains FOR UPDATE; \
+             DELETE FROM email_domain_fallbacks",
+        )
+        .await
+        .unwrap();
+    let verify = format!("/{smtp}/verify");
+    let mut verifying = Box::pin(setup.call(Role::Admin, "POST", &verify, None));
+    let waits = tokio::time::timeout(std::time::Duration::from_secs(1), &mut verifying).await;
+    assert!(waits.is_err(), "it did not wait: {waits:?}");
+    replacing
+        .execute_unprepared(&format!(
+            "INSERT INTO email_domain_fallbacks (domain_id, provider_id, position, created_at) \
+             VALUES ({}, {smtp}, 0, clock_timestamp())",
+            setup.domain.id
+        ))
+        .await
+        .unwrap();
+    replacing.commit().await.unwrap();
+    let (status, problem) = verifying.await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+    assert_eq!(setup.stored().await[0].status, "pending");
+}
+
 #[tokio::test]
 async fn deleting_a_domain_at_a_fallback_needs_the_permission_to_delete() {
     let Some(setup) = Setup::new().await else {
@@ -346,7 +418,6 @@ async fn an_unknown_domain_or_fallback_is_not_found() {
 /// record still happen, both.
 #[tokio::test]
 async fn a_change_finishes_after_its_client_left() {
-    use sea_orm::TransactionTrait;
     let Some(setup) = Setup::new().await else {
         return;
     };

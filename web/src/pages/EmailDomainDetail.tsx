@@ -101,7 +101,7 @@ import {
 } from 'lucide-react'
 import { EmailsSentList } from '@/components/email/EmailsSentList'
 import { PublicIngressNotice } from '@/components/settings/PublicIngressNotice'
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { problemMessage } from '@/components/email/sharedUtils'
@@ -632,6 +632,7 @@ export function EmailDomainDetail() {
   )
   const canSend = isVerified || fallback !== undefined
   const verdict = domainVerdict(status, isSmtp, fallback !== undefined)
+  const sentEmails = <EmailsSentList key="sent-emails" domainId={domain.id} />
 
   return (
     <>
@@ -807,9 +808,11 @@ export function EmailDomainDetail() {
             )}
 
             {/* What a working domain is for comes first; until it works, the
-                records that make it work do. */}
-            {canSend && <EmailsSentList domainId={domain.id} />}
-
+                records that make it work do. Keyed, so that the list keeps its
+                filters and page when it moves. */}
+            {[
+              canSend && sentEmails,
+              <Fragment key="dns">
             {isSmtp ? (
               <Card>
                 <CardHeader>
@@ -991,14 +994,16 @@ export function EmailDomainDetail() {
               </>
             )}
 
-            <EmailFallbackProviders
-              domainId={domain.id}
-              domain={domain.domain}
-              primary={provider}
-              providers={providers ?? []}
-            />
-
-            {!canSend && <EmailsSentList domainId={domain.id} />}
+              </Fragment>,
+              <EmailFallbackProviders
+                key="fallback-providers"
+                domainId={domain.id}
+                domain={domain.domain}
+                primary={provider}
+                providers={providers ?? []}
+              />,
+              !canSend && sentEmails,
+            ]}
           </>
         }
         aside={
