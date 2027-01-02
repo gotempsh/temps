@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import ReactDOM from 'react-dom/client'
-import { lazy, Suspense } from 'react'
+import { Suspense } from 'react'
 import { ThemeProvider } from '@/components/providers/ThemeProvider'
 import { InitialLoadScreen } from '@/components/layout/InitialLoadScreen'
+import { lazyPage } from '@/lib/lazy-page'
 import './globals.css'
 
-// The entry point mounts the root; it is not a reusable component module.
-// eslint-disable-next-line react-refresh/only-export-components
-const Screen = lazy(() =>
+const Screen = lazyPage(() =>
   import('./App').then((m) => ({ default: m.TempsConsole }))
 )
 

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { ErrorImpact } from '@/components/errors/ErrorImpact'
 import { useServiceGroup } from '@/components/project-groups/ServiceGroupControl'
 import { groupHref, TERMS } from '@/lib/terminology'
 import { RedirectWithQuery } from '@/components/routing/RedirectWithQuery'
@@ -15,22 +14,13 @@ import {
   deployFromImageMutation,
   triggerProjectPipelineMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import {
-  MonitoringProjectOverview,
-  MonitoringProjectHeader,
-} from '@/components/project/MonitoringProjectOverview'
-import { AddProjectHosting } from '@/components/project/AddProjectHosting'
-import { GeneralSettings } from '@/components/project/settings/GeneralSettings'
-import { TelemetrySettings } from '@/components/project/settings/TelemetrySettings'
+import { MonitoringProjectHeader } from '@/components/project/MonitoringProjectOverview'
 import NotFound from '@/components/global/NotFound'
-import { ProjectAnalytics } from '@/components/project/ProjectAnalytics'
 import { RedeploymentModal } from '@/components/deployments/RedeploymentModal'
 import {
   ProjectDeployContext,
   type OpenDeployOptions,
 } from '@/components/project/project-deploy-context'
-import { ProjectDrop } from '@/pages/ProjectDrop'
-import { BuildAndDeployPage } from '@/components/project-frame/BuildAndDeployPage'
 import { ProjectEnvironmentBar } from '@/components/project-frame/ProjectEnvironmentBar'
 import {
   ProjectFrame,
@@ -38,54 +28,17 @@ import {
 } from '@/components/project-frame/ProjectFrame'
 import { PageContainer } from '@/components/layout/PageContainer'
 import {
-  ProjectDeploymentsPage,
-  ProjectEnvironmentsPage,
-  ProjectOverviewPage,
-} from '@/components/project-frame/ProjectPages'
-import { ProjectRevenue } from '@/components/project/ProjectRevenue'
-import { ProjectRuntime } from '@/components/project/ProjectRuntime'
-import { ProjectServices } from '@/components/project/ProjectServices'
-import { ProjectSettings } from '@/components/project/ProjectSettings'
-import { EnvironmentVariablePage } from '@/components/project/settings/EnvironmentVariablePage'
-import { EnvironmentVariablesSettings } from '@/components/project/settings/EnvironmentVariablesSettings'
-import { DomainsSettings } from '@/components/project/settings/DomainsSettings'
-import { ChangeRepositoryPage } from '@/components/project/settings/GitSettings'
-import {
   LegacyProjectRouteRedirect,
   RenamedProjectRouteRedirect,
 } from '@/components/project/LegacyProjectRouteRedirect'
 import { ProjectPageNotFound } from '@/components/project/ProjectPageNotFound'
 import { serviceTemplateDeployOverrides } from '@/lib/template-runtime-defaults'
-import { ProjectSpeedInsights } from '@/components/project/ProjectSpeedInsights'
-import { ProjectStorage } from '@/components/project/ProjectStorage'
-import CronMonitors from './CronMonitors'
-import { EnvironmentWorkflows } from './workflows/EnvironmentWorkflows'
-import { CronJobs, MovedToCheckIns } from './CronJobs'
-import ProjectFeedback from './ProjectFeedback'
-import TelemetryReleases from './TelemetryReleases'
-import ClientOutcomes from './ClientOutcomes'
-import { SourceMapArtifacts, SourceMapCredentials } from './SourceMapArtifacts'
-import { InboundFilters } from '@/components/error-tracking/InboundFilters'
-import { ErrorAttachmentsSettings } from '@/components/error-tracking/ErrorAttachmentsSettings'
-import { OwnershipRulesSettings } from '@/components/error-tracking/OwnershipRulesSettings'
-import { ErrorAutomationSettings } from '@/components/error-tracking/ErrorAutomationSettings'
-import { ProjectMonitors } from '@/components/project/ProjectMonitors'
 import {
   LegacyStatusPageRedirect,
   LegacyStatusPagesRedirect,
 } from '@/components/project/status-pages/ProjectStatusPages'
-import { MonitorDetail } from '@/components/project/MonitorDetail'
-import { ErrorTracking } from '@/components/projects/ErrorTracking'
-import { ErrorTrackingSetup } from '@/components/project/setup/ErrorTrackingSetup'
-import { ReachabilityPage } from './ReachabilityPage'
 import { Confetti } from '@/components/ui/confetti'
 import { Skeleton } from '@/components/ui/skeleton'
-import { SecurityOverview } from './security/SecurityOverview'
-import { ScanDetail } from './security/ScanDetail'
-import { VulnerabilityDetailPage } from './security/VulnerabilityDetailPage'
-
-import { AlertRulesManagement } from '@/components/monitoring/AlertRulesManagement'
-import { AlertRuleForm } from '@/pages/AlertRuleForm'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -105,21 +58,10 @@ import {
   uploadDeployPath,
 } from '@/lib/project-deploy-action'
 import { useAssistantProject } from '@/components/ai/AiAssistantContext'
-import { DeploymentDetails } from '@/pages/DeploymentDetails'
-import { ErrorEventDetail } from './ErrorEventDetail'
-import { ErrorGroupRoute } from './ErrorGroupRoute'
-import { AlertRuleDetail } from './AlertRuleDetail'
-import Observe from './Observe'
-import RequestLogs from './RequestLogs'
-import ProjectAiCrawlers from './ProjectAiCrawlers'
-import Traces from './Traces'
-import LogsList from './LogsList'
-import Metrics from './Metrics'
 import { ProjectTour } from '@/components/project/ProjectTour'
+import { preloadInBackground } from '@/lib/preload-pages'
 import { useFirstDeployment } from '@/hooks/useFirstDeployment'
-import { ProjectAgentActivity } from './AiGateway'
 import { ErrorGroupAutofixRedirect } from '@/components/autofix/ErrorGroupAutofixRedirect'
-import { AutopilotRunDetail } from '@/components/agents/AutopilotRunDetail'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import {
@@ -135,6 +77,66 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ShieldAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { toast } from 'sonner'
+import {
+  ALL_PAGES,
+  AddProjectHosting,
+  AlertRuleDetail,
+  AlertRuleForm,
+  AlertRulesManagement,
+  AutopilotRunDetail,
+  BuildAndDeployPage,
+  ChangeRepositoryPage,
+  ClientOutcomes,
+  CronJobs,
+  CronMonitors,
+  DeploymentDetails,
+  DomainsSettings,
+  EnvironmentVariablePage,
+  EnvironmentVariablesSettings,
+  EnvironmentWorkflows,
+  ErrorAttachmentsSettings,
+  ErrorAutomationSettings,
+  ErrorEventDetail,
+  ErrorGroupRoute,
+  ErrorImpact,
+  ErrorTracking,
+  ErrorTrackingSetup,
+  GeneralSettings,
+  InboundFilters,
+  LogsList,
+  Metrics,
+  MonitorDetail,
+  MonitoringProjectOverview,
+  MovedToCheckIns,
+  Observe,
+  OwnershipRulesSettings,
+  ProjectAgentActivity,
+  ProjectAiCrawlers,
+  ProjectAnalytics,
+  ProjectDeploymentsPage,
+  ProjectDrop,
+  ProjectEnvironmentsPage,
+  ProjectFeedback,
+  ProjectMonitors,
+  ProjectOverviewPage,
+  ProjectRevenue,
+  ProjectRuntime,
+  ProjectServices,
+  ProjectSettings,
+  ProjectSpeedInsights,
+  ProjectStorage,
+  ReachabilityPage,
+  RequestLogs,
+  ScanDetail,
+  SecurityOverview,
+  SourceMapArtifacts,
+  SourceMapCredentials,
+  TelemetryReleases,
+  TelemetrySettings,
+  Traces,
+  VulnerabilityDetailPage,
+  projectPageFor,
+} from './project-pages'
 
 export function ProjectDetail() {
   const { slug } = useParams()
@@ -405,6 +407,16 @@ export function ProjectDetail() {
       return () => clearTimeout(timer)
     }
   }, [showConfetti, searchParams, setSearchParams])
+
+  // The other pages of the service, once this one is on screen.
+  const projectId = project?.id
+  useEffect(() => {
+    if (!projectId) return
+    return preloadInBackground(
+      projectPageFor(window.location.pathname),
+      ALL_PAGES
+    )
+  }, [projectId])
 
   usePageTitle(project?.slug ? `${project.slug}` : '')
 

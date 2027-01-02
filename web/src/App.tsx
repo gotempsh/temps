@@ -33,7 +33,7 @@ import { getCurrentUser } from '@/api/client'
 import { getCurrentUserOptions } from '@/api/client/@tanstack/react-query.gen'
 import { createSessionActivity, watchInput } from '@/lib/session-activity'
 import { WHATS_NEW_URL, useWhatsNewBaseline } from '@/lib/whats-new/seen'
-import { lazy, Suspense, useEffect, type ReactNode } from 'react'
+import { Suspense, useEffect, type ReactNode } from 'react'
 import {
   BrowserRouter,
   Navigate,
@@ -70,6 +70,8 @@ import {
 } from './lib/unhandled-rejections'
 import { announceMutationFailure } from './lib/mutation-error-toast'
 import { shouldRetryQuery } from './lib/query-retry'
+import { lazyPage as lazy } from './lib/lazy-page'
+import { projectPageFor } from './pages/project-pages'
 import { Header } from './components/dashboard/Header'
 import { useVisualViewportFit } from './hooks/useVisualViewportFit'
 import AppSidebar from './components/dashboard/Sidebar'
@@ -101,14 +103,42 @@ import { AuthProvider } from './contexts/AuthContext'
 import { BreadcrumbProvider } from './contexts/BreadcrumbContext'
 import { PlatformAccessProvider } from './contexts/PlatformAccessContext'
 import './globals.css'
-import { MonitoringSettings } from './components/monitoring/MonitoringSettings'
-import { AddNotificationProvider } from './pages/AddNotificationProvider'
-import { EditNotificationProvider } from './pages/EditNotificationProvider'
-import { NotificationRouteForm } from './pages/NotificationRouteForm'
-import { Monitoring } from './pages/Monitoring'
-import { Server } from './pages/Server'
-import { PluginPage } from './pages/plugins/PluginPage'
 // Lazy load all pages
+const PluginPage = lazy(() =>
+  import('./pages/plugins/PluginPage').then((m) => ({
+    default: m.PluginPage,
+  }))
+)
+const Server = lazy(() =>
+  import('./pages/Server').then((m) => ({
+    default: m.Server,
+  }))
+)
+const Monitoring = lazy(() =>
+  import('./pages/Monitoring').then((m) => ({
+    default: m.Monitoring,
+  }))
+)
+const NotificationRouteForm = lazy(() =>
+  import('./pages/NotificationRouteForm').then((m) => ({
+    default: m.NotificationRouteForm,
+  }))
+)
+const EditNotificationProvider = lazy(() =>
+  import('./pages/EditNotificationProvider').then((m) => ({
+    default: m.EditNotificationProvider,
+  }))
+)
+const AddNotificationProvider = lazy(() =>
+  import('./pages/AddNotificationProvider').then((m) => ({
+    default: m.AddNotificationProvider,
+  }))
+)
+const MonitoringSettings = lazy(() =>
+  import('./components/monitoring/MonitoringSettings').then((m) => ({
+    default: m.MonitoringSettings,
+  }))
+)
 const Account = lazy(() =>
   import('./pages/Account').then((m) => ({ default: m.Account }))
 )
@@ -358,11 +388,19 @@ const ImportProject = lazy(() =>
   import('./pages/ImportProject').then((m) => ({ default: m.ImportProject }))
 )
 const Import = lazy(() => import('./pages/Import'))
-const ProjectDetail = lazy(() =>
-  import('./pages/ProjectDetail').then((m) => ({
+const ProjectDetail = lazy(() => {
+  // The page inside the service downloads beside its frame, not after it. The
+  // router has already changed the address by the time this runs.
+  void projectPageFor(window.location.pathname)?.preload()
+  return import('./pages/ProjectDetail').then((m) => ({
     default: m.ProjectDetail,
   }))
-)
+})
+// Opened by its address: start now rather than once the session is checked. A
+// host may import this module on its server, where there is no address.
+if (typeof window !== 'undefined' && projectPageFor(window.location.pathname)) {
+  void ProjectDetail.preload()
+}
 const Settings = lazy(() =>
   import('./pages/Settings').then((m) => ({ default: m.Settings }))
 )
