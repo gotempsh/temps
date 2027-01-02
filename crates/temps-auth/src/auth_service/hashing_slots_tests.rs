@@ -817,6 +817,54 @@ async fn a_sign_in_abandoned_while_waiting_for_a_slot_gives_back_its_attempt() {
     );
 }
 
+/// The give-back of a refused sign-in is written by a task of its own, not by
+/// the request: a client that goes away while the refusal is being prepared
+/// drops the request, and the attempt must still go back, once.
+#[tokio::test]
+async fn a_refusal_dropped_before_its_give_back_is_written_still_gives_back() {
+    use std::future::Future;
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let reserved = super::UnevaluatedAttempt {
+        db: Arc::clone(&db),
+        user_id: 7,
+        reserved: true,
+    };
+    let mut refusing = Box::pin(reserved.refuse(
+        crate::password_hashing::PasswordHashingError::Busy {
+            slots: 1,
+            waited_ms: 40,
+        },
+    ));
+
+    // The request gets as far as asking for the give-back, and is dropped
+    // there, before the write has run.
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(refusing.as_mut().poll(cx))).await;
+    assert!(
+        first.is_pending(),
+        "the refusal waits for the give-back instead of writing it itself"
+    );
+    drop(refusing);
+
+    for _ in 0..400 {
+        if Arc::strong_count(&db) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let statements = statements_of(db);
+    assert_eq!(statements.len(), 1, "{statements:#?}");
+    assert!(statements[0].contains(RELEASE), "{statements:#?}");
+    assert!(statements[0].contains("Int(Some(7))"), "{statements:#?}");
+}
+
 /// A sign-in whose client goes away once the request has its slot is another
 /// matter: the verification runs to its end without the request, so the
 /// password was evaluated and the attempt stays counted. Otherwise a client
