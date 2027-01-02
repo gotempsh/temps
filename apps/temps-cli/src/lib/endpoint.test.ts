@@ -219,8 +219,8 @@ describe('WebSocket streams', () => {
 })
 
 describe('the whole CLI', () => {
-  test('every table registers: no duplicate commands or flags, and every endpoint command has --json', () => {
-    const program = createProgram()
+  test('every table registers: no duplicate commands or flags, and every endpoint command has --json', async () => {
+    const program = await createProgram()
     const walk = (command: Command): Command[] => command.commands.flatMap((c) => [c, ...walk(c)])
     const leaves = walk(program).filter((c) => c.commands.length === 0)
     expect(leaves.length).toBeGreaterThan(1500)

@@ -294,7 +294,7 @@ async function main() {
   const args = parseArgs()
 
   // The same program the CLI runs, so every registered command is documented
-  const program = createProgram()
+  const program = await createProgram()
 
   // Extract command information
   const commands: CommandInfo[] = program.commands

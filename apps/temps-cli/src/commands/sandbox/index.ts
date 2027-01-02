@@ -27,6 +27,9 @@ import {
   resolveProjectIdBySlug,
 } from './workspace-source.js'
 import { shellAction } from './shell.js'
+import { sandboxUrl } from './url.js'
+// `run` imports this module too; both use each other only once a command runs.
+import { pullAction } from '../run/index.js'
 import { registerSandboxRecordingCommands } from './recording.js'
 import { registerSandboxProjectCommand } from './project.js'
 import { registerSandboxPublicAccessCommand } from './public-access.js'
@@ -206,19 +209,6 @@ async function auth(): Promise<SandboxApi> {
   }
   const baseUrl = normalizeApiUrl(config.get('apiUrl'))
   return { baseUrl, apiKey }
-}
-
-/**
- * Build the absolute URL for a sandbox API path.
- *
- * The route is `/v1/sandboxes` — plural. The singular form predates a
- * rename and matches nothing on any current server, so every command in
- * this group was returning 404 against a real instance. The Rust CLI's
- * `sandbox_url` already carried both the fix and the warning; this one
- * did not. Covered by a test below so it can't drift back.
- */
-export function sandboxUrl(baseUrl: string, path: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/v1/sandboxes${path}`
 }
 
 async function apiRequest<T>(
@@ -687,7 +677,6 @@ export function registerSandboxCommands(program: Command): void {
       "Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand). After a sync that stopped while applying, record only that sync; later sandbox changes still pull",
     )
     .action(async (options: { sandbox?: string; markSynced?: boolean }) => {
-      const { pullAction } = await import('../run/index.js')
       await pullAction(options)
     })
 
