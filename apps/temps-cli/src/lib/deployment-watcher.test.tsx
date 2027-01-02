@@ -481,7 +481,9 @@ describe('the rows a line of text is drawn in', () => {
     })
     instance.unmount()
     output.destroy()
-    return (frames.at(-1) ?? '').replace(/\n$/, '').split('\n')
+    // The frame, and not the bare line end Ink adds on unmount when it runs in CI.
+    const frame = frames.find((written) => written.trim() !== '') ?? ''
+    return frame.replace(/\n$/, '').split('\n')
   }
 
   test('a line that fits takes one row, and an empty one too', () => {
