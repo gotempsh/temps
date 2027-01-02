@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { requireAuth, config, credentials } from '../../config/store.js'
+import { openFile } from '../../lib/files.js'
+import { fileForm, isUnreadable } from '../../lib/multipart.js'
 import {
   setupClient,
   client,
@@ -181,21 +183,16 @@ async function uploadCsv(
     throw new Error(`Not a regular file: ${filePath}`)
   }
 
-  const bytes = await readFile(filePath)
-  const arrayBuffer = new ArrayBuffer(bytes.byteLength)
-  new Uint8Array(arrayBuffer).set(bytes)
-
-  const form = new FormData()
-  form.append(
-    'file',
-    new Blob([arrayBuffer], { type: 'text/csv' }),
-    basename(filePath),
-  )
+  const csv = await openFile(filePath)
+  if (!csv) throw new Error(`File does not exist: ${filePath}`)
 
   const res = await fetch(url, {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}` },
-    body: form,
+    body: fileForm(csv, basename(filePath), 'text/csv'),
+  }).catch((error: unknown) => {
+    if (!isUnreadable(error)) throw error
+    throw new Error(`${filePath} changed or could no longer be read while it was uploaded; import it again`, { cause: error })
   })
 
   const text = await res.text()

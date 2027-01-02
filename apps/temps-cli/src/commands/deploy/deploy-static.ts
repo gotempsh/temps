@@ -19,9 +19,12 @@ import {
   failure,
 } from '../../ui/output.js'
 import { existsSync, statSync } from 'node:fs'
-import { readdir, readFile } from 'node:fs/promises'
+import { open, readdir } from 'node:fs/promises'
 import { basename, extname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
+import { fileForm, isUnreadable } from '../../lib/multipart.js'
+import { makeTemporaryDirectory } from '../../lib/temporary-directory.js'
+import { assertArchiveSize, openArchive } from './drop.js'
 import { resolveDeployTarget } from './target.js'
 
 interface DeployStaticOptions {
@@ -87,7 +90,9 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
   // Prepare the file for upload
   startSpinner('Preparing static bundle...')
 
-  let fileData: Buffer
+  let archive: Blob
+  let size: number
+  let cleanup = (): void => {}
   let filename: string
   let contentType: string
 
@@ -95,8 +100,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     if (isDirectory) {
       // Create tar.gz from directory using system tar
       const result = await createTarGzFromDirectory(resolvedPath)
-      fileData = result.data
-      filename = result.filename
+      ;({ archive, size, filename, cleanup } = result)
       contentType = 'application/gzip'
       if (result.skipped.length > 0) {
         info(
@@ -107,15 +111,17 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
       }
     } else {
       // Read existing archive
-      fileData = await readFile(resolvedPath)
+      ;({ archive, size } = await openArchive(resolvedPath))
       filename = basename(resolvedPath)
       contentType = getContentType(resolvedPath)
     }
 
+    assertArchiveSize(size, isDirectory, 'Move large files out of the folder')
     succeedSpinner(
-      `Prepared bundle: ${filename} (${formatFileSize(fileData.length)}) [${contentType}]`
+      `Prepared bundle: ${filename} (${formatFileSize(size)}) [${contentType}]`
     )
   } catch (err) {
+    cleanup()
     failSpinner('Failed to prepare bundle')
     throw err
   }
@@ -129,26 +135,19 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
   try {
     const uploadUrl = `${apiUrl}/projects/${projectId}/upload/static`
 
-    const formData = new FormData()
-    // Convert Buffer to Uint8Array for Blob compatibility
-    const arrayBuffer = new ArrayBuffer(fileData.byteLength)
-    new Uint8Array(arrayBuffer).set(fileData)
-    formData.append(
-      'file',
-      new Blob([arrayBuffer], { type: contentType }),
-      filename
-    )
-    formData.append('metadata', options.metadata || '{}')
-    // Explicitly send content_type as a form field (more reliable than Blob type)
-    formData.append('content_type', contentType)
-
     const uploadResponse = await fetch(uploadUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
       },
-      body: formData,
+      body: fileForm(archive, filename, contentType, {
+        metadata: options.metadata || '{}',
+        // Also as a field: more reliable than the type of the file.
+        content_type: contentType,
+      }),
     })
+    // Following the deployment can take minutes: free the disk space first.
+    cleanup()
 
     if (!uploadResponse.ok) {
       const errorText = await uploadResponse.text()
@@ -237,7 +236,15 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     }
   } catch (err) {
     failSpinner('Deployment failed')
+    if (isUnreadable(err)) {
+      throw new Error(
+        'The archive changed or could no longer be read while it was uploaded. Nothing was deployed; deploy it again',
+        { cause: err }
+      )
+    }
     throw err
+  } finally {
+    cleanup()
   }
 }
 
@@ -361,11 +368,13 @@ export async function collectPublishableFiles(
   return { files, skipped }
 }
 
+/**
+ * Package `dirPath` into an archive file, which is read while it is sent and
+ * never held in memory. `cleanup` deletes it.
+ */
 export async function createTarGzFromDirectory(
   dirPath: string
-): Promise<{ data: Buffer; filename: string; skipped: string[] }> {
-  const dirName = basename(dirPath)
-  const filename = `${dirName}.tar.gz`
+): Promise<{ archive: Blob; size: number; filename: string; skipped: string[]; cleanup: () => void }> {
   const { files, skipped } = await collectPublishableFiles(dirPath)
   if (files.length === 0) {
     throw new Error(
@@ -373,42 +382,51 @@ export async function createTarGzFromDirectory(
     )
   }
 
-  // System tar, fed the file list on stdin (NUL-separated, so any file name
-  // is safe). GNU tar and bsdtar both accept --null -T -.
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
+  const temporary = await makeTemporaryDirectory('temps-static-')
+  try {
+    const path = join(temporary.path, 'bundle.tar.gz')
+    await writeTarGz(path, dirPath, files)
+    const { archive, size } = await openArchive(path)
+    return { archive, size, filename: `${basename(dirPath)}.tar.gz`, skipped, cleanup: temporary.remove }
+  } catch (error) {
+    temporary.remove()
+    throw error
+  }
+}
 
-    // COPYFILE_DISABLE stops macOS tar adding `._name` copies of extended
-    // attributes, which the server would reject as hidden files.
-    const tar = spawn('tar', ['-czf', '-', '-C', dirPath, '--null', '-T', '-'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, COPYFILE_DISABLE: '1' },
-    })
-    tar.stdin.end(files.map((file) => `${file}\0`).join(''))
+/** Write `files` of `dirPath` into a new archive at `path`, with the system's tar. */
+async function writeTarGz(path: string, dirPath: string, files: string[]): Promise<void> {
+  const output = await open(path, 'wx', 0o600)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      // The file list goes in on stdin (NUL-separated, so any file name is
+      // safe). GNU tar and bsdtar both accept --null -T -. The archive comes
+      // out on stdout: GNU tar takes a path such as C:\ for a remote host.
+      // COPYFILE_DISABLE stops macOS tar adding `._name` copies of extended
+      // attributes, which the server would reject as hidden files.
+      const tar = spawn('tar', ['-czf', '-', '-C', dirPath, '--null', '-T', '-'], {
+        stdio: ['pipe', output.fd, 'pipe'],
+        env: { ...process.env, COPYFILE_DISABLE: '1' },
+      })
+      // When tar ends before it has read the list, its exit code says so.
+      tar.stdin!.on('error', () => {})
+      tar.stdin!.end(files.map((file) => `${file}\0`).join(''))
 
-    tar.stdout.on('data', (chunk: Buffer) => {
-      chunks.push(chunk)
-    })
+      let stderr = ''
+      tar.stderr!.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
 
-    let stderr = ''
-    tar.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString()
-    })
+      tar.on('close', (code) => {
+        if (code === 0) resolve()
+        else reject(new Error(`tar command failed with code ${code} while it wrote ${path}: ${stderr}`))
+      })
 
-    tar.on('close', (code) => {
-      if (code === 0) {
-        resolve({
-          data: Buffer.concat(chunks),
-          filename,
-          skipped,
-        })
-      } else {
-        reject(new Error(`tar command failed with code ${code}: ${stderr}`))
-      }
+      tar.on('error', (err) => {
+        reject(new Error(`Failed to spawn tar: ${err.message}`))
+      })
     })
-
-    tar.on('error', (err) => {
-      reject(new Error(`Failed to spawn tar: ${err.message}`))
-    })
-  })
+  } finally {
+    await output.close()
+  }
 }

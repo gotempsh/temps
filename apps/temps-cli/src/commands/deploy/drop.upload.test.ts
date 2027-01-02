@@ -37,6 +37,8 @@ interface Sent {
   bytes: number
   /** The form's file, unless it is large. */
   file?: File
+  /** The names of the form's fields, unless it is large. */
+  fields?: string[]
 }
 
 interface Server {
@@ -61,7 +63,9 @@ async function dropWith(cli: string[], path: string, { isStatic = false, onReque
       sent.push(entry)
       await onRequest?.(name)
       if (request.headers.get('content-type')?.startsWith('multipart/') && Number(request.headers.get('content-length')) < MIB) {
-        entry.file = (await request.formData()).get('file') as File
+        const form = await request.formData()
+        entry.file = form.get('file') as File
+        entry.fields = [...form.keys()]
         entry.bytes = entry.file.size
       } else if (request.body) {
         const reader = request.body.getReader()
@@ -126,6 +130,7 @@ describe.each([
     expect(created!.bytes).toBeGreaterThan(0)
     expect(inspected!.file!.name).toBe('shop.zip')
     expect(inspected!.bytes).toBeLessThan(1_000)
+    expect([inspected!.fields, uploaded!.fields]).toEqual([['file'], ['file']])
     expect(uploaded!.file!.name).toBe('source.zip')
     expect(uploaded!.file!.type).toBe('application/zip')
     expect(uploaded!.bytes).toBeGreaterThan(65_536)
