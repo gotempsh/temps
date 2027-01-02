@@ -2,7 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { buildTeamUpdateBody, parseRole, personQuery, resolveProjectId, resolveTeamId, resolveUserId, slugify } from './index.js'
+import {
+  buildTeamUpdateBody,
+  parseRole,
+  personQuery,
+  resolveProjectId,
+  resolveTeamId,
+  resolveUserId,
+  ROLE_ENFORCEMENT_NOTE,
+  roleChoices,
+  slugify,
+} from './index.js'
 
 describe('slugify', () => {
   test('lowercases and replaces non-alphanumeric runs with a single dash', () => {
@@ -30,6 +40,29 @@ describe('buildTeamUpdateBody', () => {
       description: 'Runs the platform',
     })
     expect(buildTeamUpdateBody({ description: '' })).toEqual({ description: '' })
+  })
+})
+
+describe('roleChoices', () => {
+  const hint = (role: string) => roleChoices().find((choice) => choice.value === role)?.name
+
+  test('says what a deployer can and cannot do with environments and secrets', () => {
+    expect(hint('deployer')).toBe(
+      'deployer — deploy, and create or change environments, env vars and secrets; ' +
+        'cannot delete them, or change settings or domains'
+    )
+  })
+
+  test('says that a viewer changes none of them', () => {
+    expect(hint('viewer')).toBe(
+      'viewer — cannot deploy, or change environments, env vars, secrets, settings or domains'
+    )
+  })
+
+  test('the note names environments and secrets among what roles restrict', () => {
+    expect(ROLE_ENFORCEMENT_NOTE).toContain(
+      'changes to environments, their variables and secrets'
+    )
   })
 })
 

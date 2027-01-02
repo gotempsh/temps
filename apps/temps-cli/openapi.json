@@ -192175,6 +192175,12 @@
           "400": {
             "description": "Cannot delete production environment"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:delete`"
+          },
           "404": {
             "description": "Project or environment not found"
           },
@@ -192554,6 +192560,12 @@
           "400": {
             "description": "Invalid input"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"
+          },
           "404": {
             "description": "Project or environment not found"
           },
@@ -192610,6 +192622,12 @@
         "responses": {
           "204": {
             "description": "Domain deleted successfully"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`"
           },
           "404": {
             "description": "Project, environment, or domain not found"
@@ -192923,6 +192941,12 @@
           "400": {
             "description": "On-demand not enabled for this environment"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write`"
+          },
           "404": {
             "description": "Environment not found"
           },
@@ -192993,6 +193017,12 @@
           },
           "400": {
             "description": "Invalid subdomain or conflict with another environment"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"
           },
           "404": {
             "description": "Project or environment not found"
@@ -193093,6 +193123,12 @@
           },
           "400": {
             "description": "On-demand not enabled for this environment"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write`"
           },
           "404": {
             "description": "Environment not found"
@@ -215327,6 +215363,12 @@
           "400": {
             "description": "Invalid key or value too large"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:create`"
+          },
           "409": {
             "description": "Key already exists in project"
           },
@@ -215373,6 +215415,12 @@
         "responses": {
           "204": {
             "description": "Secret deleted"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:delete`"
           },
           "404": {
             "description": "Secret not found"
@@ -215496,6 +215544,12 @@
           },
           "400": {
             "description": "Value too large or an invalid compose service name"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or the project role does not include `environments:write`"
           },
           "404": {
             "description": "The secret, or a requested environment, was not found in the project"

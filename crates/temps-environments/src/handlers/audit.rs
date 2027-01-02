@@ -4,6 +4,8 @@
 use serde::Serialize;
 use temps_core::{AuditContext, AuditOperation};
 
+use crate::services::CreatedEnvironment;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvironmentVariableValueRevealedAudit {
     pub context: AuditContext,
@@ -198,6 +200,103 @@ pub struct EnvironmentSubdomainUpdatedAudit {
 impl AuditOperation for EnvironmentSubdomainUpdatedAudit {
     fn operation_type(&self) -> String {
         "ENVIRONMENT_SUBDOMAIN_UPDATED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// An environment added to a project, or a deleted one brought back under its
+/// name: either way a branch whose pushes now deploy.
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentCreatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub environment_name: String,
+    pub environment_slug: String,
+    pub branch: Option<String>,
+    /// `ENVIRONMENT_CREATED`, or `ENVIRONMENT_RESTORED` for a deleted one that
+    /// came back with its variables and secrets.
+    #[serde(skip)]
+    pub operation: &'static str,
+    /// The branch a restored environment had when it was deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_branch: Option<String>,
+}
+
+impl EnvironmentCreatedAudit {
+    pub fn new(context: AuditContext, project_id: i32, created: &CreatedEnvironment) -> Self {
+        let environment = &created.environment;
+        let restored = created.restored.as_ref();
+        Self {
+            context,
+            project_id,
+            environment_id: environment.id,
+            environment_name: environment.name.clone(),
+            environment_slug: environment.slug.clone(),
+            branch: environment.branch.clone(),
+            operation: if restored.is_some() {
+                "ENVIRONMENT_RESTORED"
+            } else {
+                "ENVIRONMENT_CREATED"
+            },
+            previous_branch: restored.and_then(|old| old.previous_branch.clone()),
+        }
+    }
+}
+
+impl AuditOperation for EnvironmentCreatedAudit {
+    fn operation_type(&self) -> String {
+        self.operation.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// A public hostname attached to, or removed from, an environment.
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentDomainChangedAudit {
+    pub context: AuditContext,
+    /// `ENVIRONMENT_DOMAIN_ADDED` or `ENVIRONMENT_DOMAIN_DELETED`.
+    #[serde(skip)]
+    pub operation: &'static str,
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub domain_id: i32,
+    pub domain: String,
+}
+
+impl AuditOperation for EnvironmentDomainChangedAudit {
+    fn operation_type(&self) -> String {
+        self.operation.to_string()
     }
 
     fn user_id(&self) -> Option<i32> {

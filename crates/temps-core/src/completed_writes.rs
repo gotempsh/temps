@@ -12,6 +12,8 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 
+use crate::change_approval::ApprovedChange;
+
 /// Middleware that runs every write (any method but `GET`, `HEAD` and
 /// `OPTIONS`) to completion; see [`run_to_completion`].
 pub async fn run_writes_to_completion(request: Request, next: Next) -> Response {
@@ -31,7 +33,15 @@ pub async fn run_writes_to_completion(request: Request, next: Next) -> Response 
 ///
 /// For routes whose handlers finish on their own. A handler that waits for
 /// the client must not be behind it.
+///
+/// An approved change being run stays with its caller. No client can drop it:
+/// the approval runs to completion itself. Only the approval's deadline does,
+/// and a change that went on after it would be made once the approval had
+/// already been recorded as interrupted, and its target checked.
 pub async fn run_to_completion(request: Request, next: Next) -> Response {
+    if request.extensions().get::<ApprovedChange>().is_some() {
+        return next.run(request).await;
+    }
     let running = crate::saves::note_for_caller(next.run(request));
     let running = tracing::Instrument::in_current_span(running);
     match tokio::spawn(running).await {
@@ -92,16 +102,27 @@ mod tests {
 
     /// Whether the record is written when the client leaves after the save.
     async fn records_after_disconnect(layer: Layer, method: Method) -> bool {
+        records_after_drop(layer, method, None).await
+    }
+
+    async fn records_after_drop(
+        layer: Layer,
+        method: Method,
+        approved: Option<ApprovedChange>,
+    ) -> bool {
         let (saved, release, recorded) = (
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
         );
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri("/change")
             .body(Body::empty())
             .unwrap();
+        if let Some(approved) = approved {
+            request.extensions_mut().insert(approved);
+        }
         let mut response = Box::pin(
             router(layer, saved.clone(), release.clone(), recorded.clone()).oneshot(request),
         );
@@ -119,6 +140,15 @@ mod tests {
     #[tokio::test]
     async fn a_write_finishes_after_its_client_disconnects() {
         assert!(records_after_disconnect(Layer::Writes, Method::POST).await);
+    }
+
+    /// Its approval has been recorded as interrupted by then.
+    #[tokio::test]
+    async fn an_approved_change_stops_at_the_deadline_of_its_approval() {
+        for layer in [Layer::Writes, Layer::Everything] {
+            let approved = ApprovedChange::new(7, "environment.restore");
+            assert!(!records_after_drop(layer, Method::POST, Some(approved)).await);
+        }
     }
 
     /// A read holds nothing worth finishing, and stops with its client.
