@@ -19,6 +19,7 @@ import { areasOff } from '@/lib/console-areas/areas'
 import { useConsoleAreas } from '@/lib/console-areas/store'
 import { SETTINGS_AREAS, areaOwnsPath } from '@/lib/server-navigation'
 import { cn } from '@/lib/utils'
+import { useText } from '@/i18n'
 import { AreaOffItems } from './AreaOffItems'
 
 /**
@@ -27,6 +28,7 @@ import { AreaOffItems } from './AreaOffItems'
  * that left an area out is where it is put back, as on the tab strips.
  */
 export function SettingsAddArea() {
+  const t = useText('shell')
   const { pathname } = useLocation()
   const { isMinimal, isMobile, setOpenMobile } = useSidebar()
   const compact = isMinimal && !isMobile
@@ -46,15 +48,15 @@ export function SettingsAddArea() {
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <SidebarMenuButton
-                tooltip={compact ? 'Add' : undefined}
-                aria-label="Add an area"
+                tooltip={compact ? t('add') : undefined}
+                aria-label={t('areas.add')}
                 className={cn(
                   'text-muted-foreground',
                   compact ? 'justify-center' : 'justify-start'
                 )}
               >
                 <Plus aria-hidden="true" />
-                {!compact && <span>Add</span>}
+                {!compact && <span>{t('add')}</span>}
               </SidebarMenuButton>
             </DropdownMenuTrigger>
             <DropdownMenuContent

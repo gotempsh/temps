@@ -18,6 +18,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { isSidebarMenuTooltipVisible } from '@/components/ui/sidebar-tooltip'
+import { useText } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { SidebarContext, useSidebar } from './sidebar-shared'
 
@@ -280,6 +281,7 @@ export const SidebarTrigger = React.forwardRef<
   React.ElementRef<typeof Button>,
   React.ComponentProps<typeof Button>
 >(({ className, onClick, ...props }, ref) => {
+  const t = useText('shell')
   const { toggleSidebar } = useSidebar()
 
   return (
@@ -296,7 +298,7 @@ export const SidebarTrigger = React.forwardRef<
       {...props}
     >
       <PanelLeft />
-      <span className="sr-only">Toggle sidebar</span>
+      <span className="sr-only">{t('sidebar.toggle')}</span>
     </Button>
   )
 })
@@ -307,16 +309,17 @@ export const SidebarRail = React.forwardRef<
   HTMLButtonElement,
   React.ComponentProps<'button'>
 >(({ className, ...props }, ref) => {
+  const t = useText('shell')
   const { toggleSidebar } = useSidebar()
 
   return (
     <button
       ref={ref}
       data-sidebar="rail"
-      aria-label="Toggle sidebar"
+      aria-label={t('sidebar.toggle')}
       tabIndex={-1}
       onClick={toggleSidebar}
-      title="Toggle sidebar"
+      title={t('sidebar.toggle')}
       className={cn(
         'absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-linear after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=left]:-right-4 group-data-[side=right]:left-0 sm:flex',
         'in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize',

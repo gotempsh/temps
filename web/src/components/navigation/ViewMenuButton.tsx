@@ -5,6 +5,7 @@ import { ChevronsUpDown } from 'lucide-react'
 import { useContext, type ComponentType } from 'react'
 import { Button } from '@/components/ui/button'
 import { SidebarContext } from '@/components/ui/sidebar-shared'
+import { useText } from '@/i18n'
 
 /**
  * On a phone, where the sidebar is a drawer: names the view shown and opens
@@ -20,6 +21,7 @@ export function ViewMenuButton({
   title: string
   icon: ComponentType<{ className?: string }>
 }) {
+  const t = useText('shell')
   // A page drawn outside the console's frame has no sidebar to open.
   const sidebar = useContext(SidebarContext)
   if (!sidebar?.isMobile) return null
@@ -27,8 +29,8 @@ export function ViewMenuButton({
     <Button
       type="button"
       variant="outline"
-      aria-label={`${title}. Show all views`}
-      title="Show all views"
+      aria-label={`${title}. ${t('views.all')}`}
+      title={t('views.all')}
       onClick={() => sidebar.setOpenMobile(true)}
       className="mb-3 h-10 w-full justify-start gap-2 px-3"
     >

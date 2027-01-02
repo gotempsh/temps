@@ -14,6 +14,7 @@ import {
 import { ASSISTANT_URL, assistantHref } from '@/lib/assistant-entry'
 import { ASSISTANT_AREA } from '@/lib/server-navigation'
 import { cn } from '@/lib/utils'
+import { useText } from '@/i18n'
 
 /**
  * The assistant's entry, at the top of the sidebar on every page: it opens
@@ -21,6 +22,7 @@ import { cn } from '@/lib/utils'
  * shell as any other page.
  */
 export function AskEntry() {
+  const t = useText('shell')
   const { isMinimal, isMobile } = useSidebar()
   const compact = isMinimal && !isMobile
   // Read again after every navigation: the last chat changes on its page.
@@ -31,7 +33,7 @@ export function AskEntry() {
         <SidebarMenuItem>
           <SidebarMenuButton
             asChild
-            tooltip={compact ? 'Ask' : undefined}
+            tooltip={compact ? t('ask') : undefined}
             className={cn(
               compact ? 'justify-center' : 'justify-start',
               shown && 'bg-sidebar-accent text-sidebar-accent-foreground'
@@ -42,7 +44,7 @@ export function AskEntry() {
               aria-current={shown ? 'page' : undefined}
             >
               <Sparkles />
-              {!compact && <span>Ask</span>}
+              {!compact && <span>{t('ask')}</span>}
               {!compact && (
                 <FeatureMaturityBadge
                   featureKey={ASSISTANT_AREA.featureKey}

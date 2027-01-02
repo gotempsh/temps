@@ -26,6 +26,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { cn } from '@/lib/utils'
+import { useText } from '@/i18n'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
@@ -50,13 +51,14 @@ const STEP_ICONS: Record<string, LucideIcon> = {
   team: Users,
 }
 
+type RecommendationKey =
+  'ai-provider' | 'backups' | 'external-url' | 'dns-auto' | 'alerts'
+
+/** One suggestion; its words are `recommend.<key>.*` in the `setup` texts. */
 interface Recommendation {
-  key: string
+  key: RecommendationKey
   icon: LucideIcon
-  title: string
-  body: string
   href: string
-  cta: string
   tone: 'warning' | 'default'
 }
 
@@ -73,10 +75,7 @@ function buildRecommendations(
       key: 'ai-provider',
       icon: Sparkles,
       tone: 'default',
-      title: 'Enable built-in AI',
-      body: 'Separately connect a model provider for Temps chat, autofix, and AI summaries.',
       href: '/ai-gateway',
-      cta: 'Choose provider',
     })
   }
 
@@ -85,10 +84,7 @@ function buildRecommendations(
       key: 'backups',
       icon: DatabaseBackup,
       tone: 'warning',
-      title: 'Protect your databases',
-      body: 'You have managed databases but no backup schedule — one failure could mean data loss.',
       href: '/backups',
-      cta: 'Schedule backups',
     })
   }
 
@@ -97,10 +93,7 @@ function buildRecommendations(
       key: 'external-url',
       icon: Globe,
       tone: 'default',
-      title: 'Set your external URL',
-      body: 'Deployed apps call Temps, send telemetry and report errors at this address, and OAuth callbacks, webhooks and integrations use it too. Until it is set, apps are given an address that only works on this machine.',
       href: '/settings#external-url',
-      cta: 'Configure',
     })
   }
 
@@ -113,10 +106,7 @@ function buildRecommendations(
       key: 'dns-auto',
       icon: ShieldCheck,
       tone: 'default',
-      title: 'Automate SSL renewals',
-      body: 'Connect a DNS provider so wildcard certificates renew automatically via DNS-01.',
       href: '/dns-providers/add',
-      cta: 'Connect DNS',
     })
   }
 
@@ -125,10 +115,7 @@ function buildRecommendations(
       key: 'alerts',
       icon: Bell,
       tone: 'default',
-      title: 'Never miss a failed deploy',
-      body: 'Wire up Slack, email, or a webhook so you hear about failures before your users do.',
       href: '/settings/notifications',
-      cta: 'Set up alerts',
     })
   }
 
@@ -136,6 +123,7 @@ function buildRecommendations(
 }
 
 export function Setup() {
+  const t = useText('setup')
   const navigate = useNavigate()
   const { setBreadcrumbs } = useBreadcrumbs()
   const {
@@ -150,10 +138,10 @@ export function Setup() {
   const signals = useActivationSignals()
 
   useEffect(() => {
-    setBreadcrumbs([{ label: 'Finish setting up' }])
-  }, [setBreadcrumbs])
+    setBreadcrumbs([{ label: t('title') }])
+  }, [setBreadcrumbs, t])
 
-  usePageTitle('Finish setting up')
+  usePageTitle(t('title'))
 
   const pct = Math.round((completedCount / totalCount) * 100)
   const nextStep = nextIncompleteGettingStartedItem(items)
@@ -167,12 +155,12 @@ export function Setup() {
   return (
     <PageContainer innerClassName="space-y-6">
       <PageHeader
-        title="Finish setting up"
-        description="A few one-time steps to get your platform production-ready."
+        title={t('title')}
+        description={t('description')}
         actions={
           welcomeOpen ? (
             <Button asChild variant="outline" size="sm">
-              <Link to={WELCOME_PATH}>Continue the welcome</Link>
+              <Link to={WELCOME_PATH}>{t('continueWelcome')}</Link>
             </Button>
           ) : undefined
         }
@@ -193,13 +181,13 @@ export function Setup() {
               <PartyPopper className="h-7 w-7 text-emerald-500" />
             </div>
             <div>
-              <p className="text-lg font-semibold">You&apos;re all set</p>
+              <p className="text-lg font-semibold">{t('allDone.title')}</p>
               <p className="text-sm text-muted-foreground mt-1 max-w-sm">
-                Every setup step is complete. Your platform is production-ready.
+                {t('allDone.description')}
               </p>
             </div>
             <Button asChild className="mt-2">
-              <Link to="/projects">Go to projects</Link>
+              <Link to="/projects">{t('allDone.action')}</Link>
             </Button>
           </CardContent>
         </Card>
@@ -218,14 +206,12 @@ export function Setup() {
                   ? () => {
                       try {
                         markHarnessCompleted()
-                        toast.success(
-                          'Harness setup marked as completed in this browser.'
-                        )
+                        toast.success(t('harness.marked'))
                       } catch (error) {
                         toast.error(
                           error instanceof Error
                             ? error.message
-                            : 'Could not save checklist progress.'
+                            : t('harness.markFailed')
                         )
                       }
                     }
@@ -238,7 +224,7 @@ export function Setup() {
             {/* All steps */}
             <section className="lg:col-span-2 space-y-3">
               <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
-                All setup steps
+                {t('allSteps')}
               </h2>
               <Card>
                 <CardContent className="p-2">
@@ -293,33 +279,35 @@ export function Setup() {
                                     'line-through text-muted-foreground'
                                 )}
                               >
-                                {item.label}
+                                {t(`step.${item.key}.title`)}
                               </p>
                               {isNext && (
                                 <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
-                                  Up next
+                                  {t('upNext')}
                                 </span>
                               )}
                             </div>
                             {!item.done && (
                               <p className="text-xs text-muted-foreground mt-0.5">
-                                {item.description}
+                                {t(`step.${item.key}.description`)}
                               </p>
                             )}
                             {!item.done && item.laterReason && (
                               <p className="mt-0.5 text-xs text-muted-foreground">
-                                Left for later: {item.laterReason}
+                                {t('leftForLater', {
+                                  reason: item.laterReason,
+                                })}
                               </p>
                             )}
                           </div>
 
                           {item.done ? (
                             <span className="shrink-0 text-xs font-medium text-success-strong">
-                              Done
+                              {t('done')}
                             </span>
                           ) : (
                             <span className="shrink-0 text-xs text-muted-foreground flex items-center gap-0.5">
-                              {item.cta}
+                              {t(`step.${item.key}.action`)}
                               <ChevronRight className="h-3.5 w-3.5" />
                             </span>
                           )}
@@ -335,7 +323,7 @@ export function Setup() {
             <aside className="space-y-3">
               <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide flex items-center gap-1.5">
                 <Sparkles className="h-3.5 w-3.5" />
-                Recommendations
+                {t('recommendations')}
               </h2>
               {recommendations.length > 0 ? (
                 <div className="space-y-3">
@@ -357,12 +345,14 @@ export function Setup() {
                           <rec.icon className="h-4 w-4" />
                         </div>
                         <div className="min-w-0">
-                          <p className="text-sm font-medium">{rec.title}</p>
+                          <p className="text-sm font-medium">
+                            {t(`recommend.${rec.key}.title`)}
+                          </p>
                           <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
-                            {rec.body}
+                            {t(`recommend.${rec.key}.description`)}
                           </p>
                           <span className="mt-2 inline-flex items-center gap-0.5 text-xs font-medium text-primary">
-                            {rec.cta}
+                            {t(`recommend.${rec.key}.action`)}
                             <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
                           </span>
                         </div>
@@ -375,9 +365,7 @@ export function Setup() {
                   <CardContent className="flex items-start gap-3 p-4">
                     <Lightbulb className="h-4 w-4 shrink-0 text-muted-foreground mt-0.5" />
                     <p className="text-xs text-muted-foreground leading-relaxed">
-                      No recommendations right now — you&apos;re following the
-                      best-practice defaults. New ones appear here as your setup
-                      evolves.
+                      {t('noRecommendations')}
                     </p>
                   </CardContent>
                 </Card>
@@ -406,6 +394,7 @@ function NextStepHero({
   /** Only for a step Temps cannot check itself (the AI harness). */
   onMarkCompleted?: () => void
 }) {
+  const t = useText('setup')
   const Icon = STEP_ICONS[step.key] ?? Sparkles
   return (
     <Card className="overflow-hidden border-primary/20">
@@ -424,13 +413,13 @@ function NextStepHero({
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-medium text-primary">
-                  Continue setup — up next
+                  {t('continueUpNext')}
                 </p>
                 <h2 className="text-lg font-semibold tracking-tight mt-0.5">
-                  {step.label}
+                  {t(`step.${step.key}.title`)}
                 </h2>
                 <p className="text-sm text-muted-foreground mt-1 max-w-xl">
-                  {step.description}
+                  {t(`step.${step.key}.description`)}
                 </p>
               </div>
             </div>
@@ -438,14 +427,14 @@ function NextStepHero({
               {onMarkCompleted && (
                 <Button
                   variant="ghost"
-                  title="Save this checklist acknowledgment for your account in this browser"
+                  title={t('harness.markHint')}
                   onClick={onMarkCompleted}
                 >
-                  Mark as completed
+                  {t('harness.mark')}
                 </Button>
               )}
               <Button size="lg" onClick={onContinue}>
-                {step.cta}
+                {t(`step.${step.key}.action`)}
                 <ArrowRight className="h-4 w-4 ml-1.5" />
               </Button>
             </div>
@@ -459,7 +448,7 @@ function NextStepHero({
               />
             </div>
             <span className="text-xs font-medium tabular-nums text-muted-foreground">
-              {completedCount} of {totalCount} done
+              {t('progress', { done: completedCount, total: totalCount })}
             </span>
           </div>
         </div>

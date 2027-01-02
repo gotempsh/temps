@@ -64,6 +64,7 @@ __pycache__
 !.agents/skills/temps-add-plugin
 !.agents/skills/temps-split-module
 !.agents/skills/temps-land-pr
+!.agents/skills/temps-translate
 skills-lock.json
 
 # MaxMind GeoLite2 databases — do not commit local copies.

@@ -9,6 +9,7 @@ import {
   type AreaOffEntry,
 } from '@/components/console-areas/AreaOffItems'
 import { PageContainer } from '@/components/layout/PageContainer'
+import { useNavLabel, useText } from '@/i18n'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,6 +19,7 @@ import { useConsoleAreas } from '@/lib/console-areas/store'
 import {
   SERVER_ENTITIES,
   SERVER_HOME,
+  SERVER_PAGE,
   SERVER_VIEWS,
   isProjectsView,
   isServerPage,
@@ -148,6 +150,8 @@ export function ServerAreaChrome({ children }: { children: ReactNode }) {
   const { pathname } = useLocation()
   const { area, tab } = resolveServerLocation(pathname)
   const areas = useConsoleAreas()
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   if (!area) return <>{children}</>
   const ownPage = pathname === area.url || tab !== undefined
   if (isProjectsView(area) && ownPage) {
@@ -155,7 +159,7 @@ export function ServerAreaChrome({ children }: { children: ReactNode }) {
     return (
       <Chrome
         width={tab?.width ?? 'full'}
-        label="Projects views"
+        label={t('views.of', { name: navLabel(SERVER_HOME.title) })}
         tabs={viewTabs(views.listed, area, tab)}
         off={views.off}
       >
@@ -168,7 +172,7 @@ export function ServerAreaChrome({ children }: { children: ReactNode }) {
     return (
       <Chrome
         width={tab?.width ?? 'full'}
-        label="Server views"
+        label={t('views.of', { name: navLabel(SERVER_PAGE.title) })}
         tabs={viewTabs(views.listed, area, tab)}
         off={views.off}
       >
@@ -180,7 +184,7 @@ export function ServerAreaChrome({ children }: { children: ReactNode }) {
   return (
     <Chrome
       width={tab.width ?? 'full'}
-      label={`${area.title} pages`}
+      label={t('tabs.of', { name: navLabel(area.title) })}
       tabs={tabsOf(area, tab)}
     >
       {children}

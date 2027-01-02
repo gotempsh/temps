@@ -4,7 +4,7 @@
 import { useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { ExternalLink, FlaskConical, TestTubeDiagonal } from 'lucide-react'
 import { useFeatureMaturity } from '@/hooks/useFeatureMaturity'
-import { BETA_TOOLTIP, EXPERIMENTAL_TOOLTIP } from '@/lib/feature-maturity'
+import { useText } from '@/i18n'
 import { cn } from '@/lib/utils'
 import {
   Popover,
@@ -33,14 +33,17 @@ export function FeatureMaturityBadge({
   compact?: boolean
   className?: string
 }) {
+  const t = useText('shell')
   const { feature } = useFeatureMaturity(featureKey)
   const [open, setOpen] = useState(false)
 
   if (!feature || feature.maturity === 'stable') return null
 
   const experimental = feature.maturity === 'experimental'
-  const label = experimental ? 'Experimental' : 'Beta'
-  const promise = experimental ? EXPERIMENTAL_TOOLTIP : BETA_TOOLTIP
+  const label = experimental ? t('maturity.experimental') : t('maturity.beta')
+  const promise = experimental
+    ? t('maturity.experimentalPromise')
+    : t('maturity.betaPromise')
   const Icon = experimental ? FlaskConical : TestTubeDiagonal
   const tone = experimental
     ? 'text-amber-700 dark:text-amber-400'
@@ -58,7 +61,7 @@ export function FeatureMaturityBadge({
         <span
           role="button"
           tabIndex={0}
-          aria-label={`${label} feature. Show details`}
+          aria-label={t('maturity.show', { label })}
           onClick={toggle}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') toggle(event)
@@ -101,7 +104,7 @@ export function FeatureMaturityBadge({
           rel="noreferrer"
           className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
         >
-          Learn what this means
+          {t('maturity.learnMore')}
           <ExternalLink className="size-3" aria-hidden="true" />
         </a>
       </PopoverContent>

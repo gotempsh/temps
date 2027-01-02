@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { z } from 'zod'
+import type { AreaTranslator } from '@/i18n'
 
 /**
  * Email field for signing in to, or recovering, an account that already
@@ -10,8 +11,9 @@ import { z } from 'zod'
  * in the domain and so refused `admin@localhost`, the administrator that
  * `temps start` creates for a local install.
  */
-export const signInEmailSchema = z
-  .string()
-  .trim()
-  .min(1, 'Enter your email address')
-  .regex(/^[^\s@]+@[^\s@]+$/, 'Please enter a valid email address')
+export const signInEmailSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z
+    .string()
+    .trim()
+    .min(1, t('email.error.empty'))
+    .regex(/^[^\s@]+@[^\s@]+$/, t('email.error.invalid'))

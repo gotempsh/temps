@@ -3,9 +3,12 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { signInEmailSchema } from '@/lib/sign-in-email'
+import { signInEmailSchemaFor } from '@/lib/sign-in-email'
+import { englishText } from '@/test/text'
 
-describe('signInEmailSchema', () => {
+const signInEmailSchema = signInEmailSchemaFor(englishText('auth'))
+
+describe('signInEmailSchemaFor', () => {
   test('accepts the local administrator that temps start creates', () => {
     expect(signInEmailSchema.safeParse('admin@localhost').success).toBe(true)
   })

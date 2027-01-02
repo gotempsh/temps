@@ -10,6 +10,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import { CONSOLE_AREAS_URL } from '@/lib/console-areas/areas'
+import { useNavLabel, useText } from '@/i18n'
 import { switchAreaOn } from './area-actions'
 
 /** A page of an area the menus leave out, as an entry that lists it again. */
@@ -36,11 +37,13 @@ export function AreaOffItems({
   entries: AreaOffEntry[]
   onNavigate?: () => void
 }) {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   const navigate = useNavigate()
   return (
     <>
       <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-        Switched off
+        {t('areas.switchedOff')}
       </DropdownMenuLabel>
       {entries.map((entry) => (
         <DropdownMenuItem
@@ -55,10 +58,10 @@ export function AreaOffItems({
         >
           <entry.icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
           <span className="min-w-0">
-            <span className="block font-medium">{entry.title}</span>
+            <span className="block font-medium">{navLabel(entry.title)}</span>
             {entry.detail && (
               <span className="block text-xs text-muted-foreground">
-                {entry.detail}
+                {navLabel(entry.detail)}
               </span>
             )}
           </span>
@@ -68,7 +71,7 @@ export function AreaOffItems({
       <DropdownMenuItem asChild>
         <Link to={CONSOLE_AREAS_URL} onClick={onNavigate} className="gap-2.5">
           <SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" />
-          Choose areas
+          {t('areas.choose')}
         </Link>
       </DropdownMenuItem>
     </>

@@ -25,14 +25,16 @@ import { useForm } from 'react-hook-form'
 import { SiAuth0, SiGoogle, SiKeycloak, SiOkta } from 'react-icons/si'
 import { Link } from 'react-router'
 import { z } from 'zod'
-import { signInEmailSchema } from '@/lib/sign-in-email'
+import { signInEmailSchemaFor } from '@/lib/sign-in-email'
+import { useText, type AreaTranslator } from '@/i18n'
 
-const loginSchema = z.object({
-  email: signInEmailSchema,
-  password: z.string().min(1, 'Password is required'),
-})
+const loginSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z.object({
+    email: signInEmailSchemaFor(t),
+    password: z.string().min(1, t('password.error.empty')),
+  })
 
-type LoginFormData = z.infer<typeof loginSchema>
+type LoginFormData = z.infer<ReturnType<typeof loginSchemaFor>>
 
 export type OidcProviderOption = {
   /**
@@ -96,11 +98,14 @@ function providerIcon(
  * so the button reads as the console-access handoff it actually is,
  * not an ordinary corporate-IdP SSO button.
  */
-export function providerButtonLabel(provider: OidcProviderOption): string {
+export function providerButtonLabel(
+  t: AreaTranslator<'auth'>,
+  provider: OidcProviderOption
+): string {
   if (provider.template === 'temps_cloud') {
-    return 'Continue with Temps Cloud'
+    return t('sso.continueCloud')
   }
-  return `Sign in with ${provider.name}`
+  return t('sso.signInWith', { provider: provider.name })
 }
 
 interface LoginFormProps {
@@ -134,8 +139,9 @@ export function LoginForm({
   passwordLoginEnabled = true,
   passwordResetAvailable = false,
 }: LoginFormProps) {
+  const t = useText('auth')
   const form = useForm<LoginFormData>({
-    resolver: zodResolver(loginSchema),
+    resolver: zodResolver(loginSchemaFor(t)),
     defaultValues: {
       email: '',
       password: '',
@@ -153,10 +159,8 @@ export function LoginForm({
   return (
     <Card className="w-full max-w-sm">
       <CardHeader>
-        <CardTitle className="text-2xl">Login</CardTitle>
-        <CardDescription>
-          Enter your email and password to access your account
-        </CardDescription>
+        <CardTitle className="text-2xl">{t('login.cardTitle')}</CardTitle>
+        <CardDescription>{t('login.cardDescription')}</CardDescription>
       </CardHeader>
       <CardContent>
         {oidcProviders.length > 0 && (
@@ -177,14 +181,14 @@ export function LoginForm({
                       with the same label would make screen readers
                       say "Keycloak Sign in with Keycloak". */}
                   <Icon className="mr-2 h-4 w-4" aria-hidden="true" />
-                  {providerButtonLabel(provider)}
+                  {providerButtonLabel(t, provider)}
                 </Button>
               )
             })}
             {passwordLoginEnabled && (
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <div className="h-px flex-1 bg-border" />
-                or
+                {t('login.or')}
                 <div className="h-px flex-1 bg-border" />
               </div>
             )}
@@ -192,10 +196,7 @@ export function LoginForm({
         )}
 
         {!passwordLoginEnabled && oidcProviders.length === 0 && (
-          <p className="text-sm text-muted-foreground">
-            Password sign-in is disabled and no SSO provider is configured on
-            this server. Contact your administrator.
-          </p>
+          <p className="text-sm text-muted-foreground">{t('login.noMethod')}</p>
         )}
 
         {passwordLoginEnabled && (
@@ -209,7 +210,7 @@ export function LoginForm({
                 name="email"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Email</FormLabel>
+                    <FormLabel>{t('email.label')}</FormLabel>
                     <FormControl>
                       <Input
                         type="email"
@@ -228,20 +229,20 @@ export function LoginForm({
                 render={({ field }) => (
                   <FormItem>
                     <div className="flex items-center justify-between">
-                      <FormLabel>Password</FormLabel>
+                      <FormLabel>{t('password.label')}</FormLabel>
                       {passwordResetAvailable && (
                         <Link
                           to="/forgot-password"
                           className="text-sm font-medium text-muted-foreground hover:text-foreground"
                         >
-                          Forgot password?
+                          {t('login.forgot')}
                         </Link>
                       )}
                     </div>
                     <FormControl>
                       <Input
                         type="password"
-                        placeholder="Enter your password"
+                        placeholder={t('password.placeholder')}
                         disabled={isLoading}
                         {...field}
                       />
@@ -254,10 +255,10 @@ export function LoginForm({
                 {isLoading ? (
                   <>
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    Signing in...
+                    {t('login.submitting')}
                   </>
                 ) : (
-                  'Sign in'
+                  t('login.submit')
                 )}
               </Button>
             </form>

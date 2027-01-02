@@ -10,11 +10,6 @@ export interface FeatureMaturity {
   docs_path: string
 }
 
-export const BETA_TOOLTIP =
-  'Available for use. The data model and API may change between releases.'
-export const EXPERIMENTAL_TOOLTIP =
-  "Under active development. May change substantially or be removed. Don't build on it yet."
-
 /** Resolve the most specific feature represented by an application route. */
 export function featureKeyForPath(pathname: string): string | undefined {
   const projectRoute = pathname.match(/^\/projects\/[^/]+\/(.*)$/)?.[1] ?? ''

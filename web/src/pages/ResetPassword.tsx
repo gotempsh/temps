@@ -29,33 +29,37 @@ import { Link, useNavigate, useSearchParams } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { LanguageButton } from '@/components/language/LanguageMenu'
+import { useText, type AreaTranslator } from '@/i18n'
 import { cn } from '@/lib/utils'
 import {
   PASSWORD_REQUIREMENTS,
   passwordRequirementResults,
-  passwordSchema,
+  passwordSchemaFor,
 } from '@/lib/password-policy'
 
-const resetPasswordSchema = z
-  .object({
-    newPassword: passwordSchema,
-    confirmPassword: z.string(),
-  })
-  .refine((data) => data.newPassword === data.confirmPassword, {
-    message: 'Passwords do not match',
-    path: ['confirmPassword'],
-  })
+const resetPasswordSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z
+    .object({
+      newPassword: passwordSchemaFor(t),
+      confirmPassword: z.string(),
+    })
+    .refine((data) => data.newPassword === data.confirmPassword, {
+      message: t('password.error.mismatch'),
+      path: ['confirmPassword'],
+    })
 
-type ResetPasswordFormData = z.infer<typeof resetPasswordSchema>
+type ResetPasswordFormData = z.infer<ReturnType<typeof resetPasswordSchemaFor>>
 
 export const ResetPassword = () => {
-  usePageTitle('Reset password')
+  const t = useText('auth')
+  usePageTitle(t('reset.pageTitle'))
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const token = searchParams.get('token') ?? ''
 
   const form = useForm<ResetPasswordFormData>({
-    resolver: zodResolver(resetPasswordSchema),
+    resolver: zodResolver(resetPasswordSchemaFor(t)),
     defaultValues: { newPassword: '', confirmPassword: '' },
   })
   const newPassword = useWatch({ control: form.control, name: 'newPassword' })
@@ -64,9 +68,9 @@ export const ResetPassword = () => {
 
   const resetPassword = useMutation({
     ...resetPasswordMutation(),
-    meta: { errorTitle: 'Password reset failed' },
+    meta: { errorTitle: t('reset.failed') },
     onSuccess: () => {
-      toast.success('Password reset. You can now log in.')
+      toast.success(t('reset.done'))
       // Root renders the login screen when logged out (there is no
       // dedicated /login route — ProtectedLayout shows <Login /> on the
       // unauthenticated root).
@@ -82,15 +86,12 @@ export const ResetPassword = () => {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-background p-4">
+      <LanguageButton className="absolute right-4 top-4" />
       <div className="w-full max-w-sm space-y-6">
         <div className="flex flex-col items-center space-y-6">
           <div className="flex items-center gap-3">
-            <img
-              src="/svg/temps-icon.svg"
-              alt="Temps logo"
-              className="size-12"
-            />
+            <img src="/svg/temps-icon.svg" alt="" className="size-12" />
             <span className="text-2xl font-bold">Temps</span>
           </div>
         </div>
@@ -98,10 +99,8 @@ export const ResetPassword = () => {
         {token ? (
           <Card className="w-full max-w-sm">
             <CardHeader>
-              <CardTitle className="text-2xl">Set a new password</CardTitle>
-              <CardDescription>
-                Choose a strong password you haven&apos;t used before.
-              </CardDescription>
+              <CardTitle className="text-2xl">{t('reset.title')}</CardTitle>
+              <CardDescription>{t('reset.description')}</CardDescription>
             </CardHeader>
             <CardContent>
               <Form {...form}>
@@ -114,11 +113,11 @@ export const ResetPassword = () => {
                     name="newPassword"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>New password</FormLabel>
+                        <FormLabel>{t('password.new')}</FormLabel>
                         <FormControl>
                           <Input
                             type="password"
-                            placeholder="Enter a new password"
+                            placeholder={t('password.newPlaceholder')}
                             autoComplete="new-password"
                             disabled={
                               resetPassword.isPending ||
@@ -128,14 +127,13 @@ export const ResetPassword = () => {
                           />
                         </FormControl>
                         <FormDescription className="sr-only">
-                          Password must meet all complexity requirements listed
-                          below.
+                          {t('password.rulesBelow')}
                         </FormDescription>
                         <FormMessage />
                         <ul
                           role="list"
                           aria-live="polite"
-                          aria-label="Password requirements"
+                          aria-label={t('password.rules')}
                           className="grid gap-1.5 pt-2 sm:grid-cols-2"
                         >
                           {PASSWORD_REQUIREMENTS.map((requirement, index) => {
@@ -168,13 +166,15 @@ export const ResetPassword = () => {
                                     className="h-3.5 w-3.5 shrink-0 stroke-[2]"
                                   />
                                 )}
-                                <span>{requirement.label}</span>
+                                <span>
+                                  {t(`password.rule.${requirement.id}`)}
+                                </span>
                                 <span className="sr-only">
                                   {met
-                                    ? '(Requirement met)'
+                                    ? t('password.met')
                                     : passwordStarted
-                                      ? '(Requirement not met)'
-                                      : '(Requirement not checked)'}
+                                      ? t('password.notMet')
+                                      : t('password.notChecked')}
                                 </span>
                               </li>
                             )
@@ -188,11 +188,11 @@ export const ResetPassword = () => {
                     name="confirmPassword"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>Confirm password</FormLabel>
+                        <FormLabel>{t('password.confirm')}</FormLabel>
                         <FormControl>
                           <Input
                             type="password"
-                            placeholder="Re-enter your new password"
+                            placeholder={t('password.confirmPlaceholder')}
                             autoComplete="new-password"
                             disabled={
                               resetPassword.isPending ||
@@ -215,10 +215,10 @@ export const ResetPassword = () => {
                     {resetPassword.isPending || form.formState.isSubmitting ? (
                       <>
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        Resetting...
+                        {t('reset.submitting')}
                       </>
                     ) : (
-                      'Reset password'
+                      t('reset.submit')
                     )}
                   </Button>
                 </form>
@@ -228,19 +228,20 @@ export const ResetPassword = () => {
         ) : (
           <Card className="w-full max-w-sm">
             <CardHeader>
-              <CardTitle className="text-2xl">Invalid reset link</CardTitle>
+              <CardTitle className="text-2xl">
+                {t('reset.invalidTitle')}
+              </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
               <Alert variant="destructive">
                 <AlertCircle className="h-4 w-4" />
-                <AlertTitle>Missing token</AlertTitle>
+                <AlertTitle>{t('reset.missingToken')}</AlertTitle>
                 <AlertDescription>
-                  This reset link is missing its token. Request a new link and
-                  try again.
+                  {t('reset.missingTokenDetail')}
                 </AlertDescription>
               </Alert>
               <Button asChild variant="outline" className="w-full">
-                <Link to="/forgot-password">Request a new link</Link>
+                <Link to="/forgot-password">{t('reset.requestNew')}</Link>
               </Button>
             </CardContent>
           </Card>
@@ -249,7 +250,7 @@ export const ResetPassword = () => {
         <Button asChild variant="ghost" className="w-full">
           <Link to="/">
             <ArrowLeft className="mr-2 h-4 w-4" />
-            Back to login
+            {t('backToLogin')}
           </Link>
         </Button>
       </div>

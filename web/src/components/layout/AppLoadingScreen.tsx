@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { Skeleton } from '@/components/ui/skeleton'
+import { localeInfo, useLocale } from '@/i18n'
 import { useConsoleExtensions } from '@temps-sdk/console-kit'
 
 const NAV_ROWS = [0, 1, 2, 3, 4, 5, 6]
@@ -13,10 +14,12 @@ const CONTENT_ROWS = [0, 1, 2]
  * they replace it.
  */
 export function PageSkeleton() {
+  // A loading screen cannot wait for texts of its own (`useText`).
+  const { loading } = localeInfo(useLocale().locale)
   return (
     <div
       role="status"
-      aria-label="Loading page"
+      aria-label={loading}
       className="space-y-6 px-4 py-2 sm:px-0"
     >
       <div className="flex items-center justify-between gap-4">
@@ -42,10 +45,11 @@ export function PageSkeleton() {
  */
 export function AppLoadingScreen() {
   const { logoIcon, logoText } = useConsoleExtensions()
+  const { loading } = localeInfo(useLocale().locale)
   return (
     <div
       role="status"
-      aria-label="Loading Temps"
+      aria-label={loading}
       className="flex h-dvh w-full bg-background"
     >
       <aside className="hidden w-64 shrink-0 flex-col gap-6 border-r p-3 md:flex">

@@ -4,6 +4,7 @@
 import { Button } from '@/components/ui/button'
 import { Sparkles } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router'
+import { useText } from '@/i18n'
 import { ASSISTANT_URL, assistantHref } from '@/lib/assistant-entry'
 
 /**
@@ -21,6 +22,7 @@ import { ASSISTANT_URL, assistantHref } from '@/lib/assistant-entry'
  * (ADR-023) so the page being discussed stays visible.
  */
 export function AiAssistantButton() {
+  const t = useText('shell')
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const active = pathname === ASSISTANT_URL
@@ -45,7 +47,7 @@ export function AiAssistantButton() {
       className="h-9 gap-1.5 px-2.5 sm:px-3"
     >
       <Sparkles className="size-4" />
-      Ask
+      {t('ask')}
     </Button>
   )
 }

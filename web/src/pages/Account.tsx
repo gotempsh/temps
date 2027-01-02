@@ -58,8 +58,9 @@ import { cn } from '@/lib/utils'
 import {
   PASSWORD_REQUIREMENTS,
   passwordRequirementResults,
-  passwordSchema as passwordPolicySchema,
+  passwordSchemaFor as passwordPolicySchemaFor,
 } from '@/lib/password-policy'
+import { useText, type AreaTranslator } from '@/i18n'
 
 const formSchema = z.object({
   name: z.string().min(2, 'Name must be at least 2 characters'),
@@ -72,30 +73,31 @@ type FormValues = z.infer<typeof formSchema>
 // Server enforces complexity (>=8 chars, etc.) so we only do the obvious
 // client-side checks: non-empty current, min-8 new, confirm matches, MFA
 // is exactly 6 digits when provided.
-const passwordSchema = z
-  .object({
-    current_password: z.string().min(1, 'Current password is required'),
-    new_password: passwordPolicySchema,
-    confirm_password: z.string().min(1, 'Please confirm your new password'),
-    mfa_code: z
-      .string()
-      .optional()
-      .refine(
-        (v) => !v || /^\d{6}$/.test(v) || v.length >= 8,
-        'Enter a 6-digit TOTP code or a recovery code'
-      ),
-    revoke_other_sessions: z.boolean(),
-  })
-  .refine((data) => data.new_password === data.confirm_password, {
-    message: 'Passwords do not match',
-    path: ['confirm_password'],
-  })
-  .refine((data) => data.new_password !== data.current_password, {
-    message: 'New password must differ from the current one',
-    path: ['new_password'],
-  })
+const passwordSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z
+    .object({
+      current_password: z.string().min(1, 'Current password is required'),
+      new_password: passwordPolicySchemaFor(t),
+      confirm_password: z.string().min(1, 'Please confirm your new password'),
+      mfa_code: z
+        .string()
+        .optional()
+        .refine(
+          (v) => !v || /^\d{6}$/.test(v) || v.length >= 8,
+          'Enter a 6-digit TOTP code or a recovery code'
+        ),
+      revoke_other_sessions: z.boolean(),
+    })
+    .refine((data) => data.new_password === data.confirm_password, {
+      message: 'Passwords do not match',
+      path: ['confirm_password'],
+    })
+    .refine((data) => data.new_password !== data.current_password, {
+      message: 'New password must differ from the current one',
+      path: ['new_password'],
+    })
 
-type PasswordValues = z.infer<typeof passwordSchema>
+type PasswordValues = z.infer<ReturnType<typeof passwordSchemaFor>>
 
 const mfaVerifySchema = z.object({
   code: z.string().length(6, 'Code must be 6 digits'),
@@ -179,13 +181,15 @@ export function Account() {
     },
   })
 
+  // The password rules are worded once, for every page that sets one.
+  const authText = useText('auth')
   // Change-password form. Server requires current_password as the re-auth
   // gate; mfa_code is required iff the account has MFA enabled (we mirror
   // that with a conditional field below). revoke_other_sessions defaults to
   // false to match the backend default — checking it kicks every other
   // session on submit.
   const passwordForm = useForm<PasswordValues>({
-    resolver: zodResolver(passwordSchema),
+    resolver: zodResolver(passwordSchemaFor(authText)),
     defaultValues: {
       current_password: '',
       new_password: '',
@@ -469,7 +473,9 @@ export function Account() {
                             ) : (
                               <Circle className="h-3.5 w-3.5 shrink-0 stroke-[2]" />
                             )}
-                            <span>{requirement.label}</span>
+                            <span>
+                              {authText(`password.rule.${requirement.id}`)}
+                            </span>
                           </li>
                         )
                       })}

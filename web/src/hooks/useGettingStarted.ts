@@ -10,13 +10,23 @@ import { TEMPS_ADDRESS_SETTINGS_PATH } from '@/lib/control-plane-reach'
 
 const DISMISSED_KEY = 'temps_getting_started_dismissed'
 
+export type GettingStartedKey =
+  | 'deploy'
+  | 'ai'
+  | 'git'
+  | 'domain'
+  | 'temps-address'
+  | 'notifications'
+  | 'dns'
+  | 'database'
+  | 'backups'
+  | 'team'
+
+/** One step; its words are `step.<key>.*` in the `setup` texts. */
 export interface GettingStartedItem {
-  key: string
-  label: string
-  description: string
+  key: GettingStartedKey
   done: boolean
   href: string
-  cta: string
   /** Why the welcome flow's matching step was left for later, if it was. */
   laterReason?: string
 }
@@ -48,32 +58,20 @@ export function useGettingStarted() {
     // remain in their existing feature pages.
     {
       key: 'deploy',
-      label: 'Deploy your first app',
-      description:
-        'Choose a starter template, configure your project, and follow its first deployment to a live URL.',
       done: signals.firstDeploySucceeded,
       href: '/projects/new?source=templates',
-      cta: 'Deploy an app',
     },
     {
       key: 'ai',
-      label: 'Connect your AI harness',
-      description:
-        'Create a dedicated admin key, install the Temps skill, and verify access from your harness.',
       done: signals.aiHarnessConfigured || manualHarness.completed,
       href: '/setup/ai',
-      cta: 'Connect harness',
     },
     {
       key: 'git',
-      label: 'Connect a Git provider',
-      description:
-        'Link GitHub, GitLab, or Bitbucket to enable git-push deploys.',
       done: signals.gitConnected,
       // Navigate to the full page rather than a modal — the in-modal
       // GitProviderFlow overflows on smaller viewports (horizontal scroll).
       href: '/git-providers/add',
-      cta: 'Connect Git',
     },
     // Ordered by importance: foundational platform setup that affects every
     // deployment (HTTPS routing, failure alerts, the DNS automation that backs
@@ -81,67 +79,40 @@ export function useGettingStarted() {
     // team collaboration last.
     {
       key: 'domain',
-      label: 'Make your apps reachable',
-      description:
-        'Give apps an address others can open: a wildcard preview domain pointed at this server, or a tunnel that publishes environment hosts.',
       done: signals.appsReachable,
       href: '/settings#preview-domain',
-      cta: 'Set up',
     },
     // What every deployed app is told to call: without a usable address its
     // calls to Temps, its telemetry and its error reports go nowhere.
     {
       key: 'temps-address',
-      label: 'Let your apps reach Temps',
-      description:
-        'Set the address deployed apps use to call Temps, send telemetry and report errors: this machine’s domain or LAN address, not localhost.',
       done: signals.appsReachTemps,
       href: TEMPS_ADDRESS_SETTINGS_PATH,
-      cta: 'Set address',
     },
     {
       key: 'notifications',
-      label: 'Configure notifications',
-      description:
-        'Get alerted on Slack, email, or webhook when deployments fail.',
       done: signals.notificationsConfigured,
       href: '/settings/notifications',
-      cta: 'Set up',
     },
     {
       key: 'dns',
-      label: 'Add a DNS provider',
-      description:
-        'Connect Cloudflare or Route53 for automatic wildcard SSL certificates.',
       done: signals.dnsProviderConnected,
       href: '/dns-providers/add',
-      cta: 'Connect',
     },
     {
       key: 'database',
-      label: 'Add a database',
-      description:
-        'Provision a managed Postgres, Redis, or MongoDB to attach to a service.',
       done: signals.hasDatabase,
       href: '/storage/create',
-      cta: 'Add database',
     },
     {
       key: 'backups',
-      label: 'Set up backups',
-      description:
-        'Schedule automatic backups so your databases are protected.',
       done: signals.backupsConfigured,
       href: '/backups',
-      cta: 'Set up',
     },
     {
       key: 'team',
-      label: 'Invite your team',
-      description: 'Add teammates so they can manage services and deployments.',
       done: signals.teamInvited,
       href: '/settings/users',
-      cta: 'Invite',
     },
   ]
 

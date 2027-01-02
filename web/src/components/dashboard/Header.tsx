@@ -16,6 +16,7 @@ import {
 } from '@/components/project/ServiceIcon'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { featureKeyForPath } from '@/lib/feature-maturity'
+import { useText } from '@/i18n'
 import { useConsoleExtensions } from '@temps-sdk/console-kit'
 import { useQuery } from '@tanstack/react-query'
 import { Check, ChevronsUpDown, Plus } from 'lucide-react'
@@ -52,6 +53,7 @@ export function ProjectSwitcher({
   /** The current project, for its icon beside the label. */
   service?: ServiceIconProps['service']
 }) {
+  const t = useText('shell')
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
   const { data } = useQuery({
@@ -73,7 +75,7 @@ export function ProjectSwitcher({
       <PopoverTrigger asChild>
         <button
           type="button"
-          aria-label={`${label}: switch service`}
+          aria-label={t('switcher.label', { name: label })}
           className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-sm font-normal text-foreground transition-colors hover:bg-accent"
         >
           {service && <ServiceIcon service={service} size="xxs" />}
@@ -90,9 +92,9 @@ export function ProjectSwitcher({
         sideOffset={6}
       >
         <Command>
-          <CommandInput placeholder="Find service…" />
+          <CommandInput placeholder={t('switcher.find')} />
           <CommandList>
-            <CommandEmpty>No services found.</CommandEmpty>
+            <CommandEmpty>{t('switcher.empty')}</CommandEmpty>
             <CommandGroup>
               {projects.map((p) => {
                 const isCurrent = p.slug === currentSlug
@@ -125,7 +127,7 @@ export function ProjectSwitcher({
                 }}
               >
                 <Plus className="size-4" />
-                <span>New service</span>
+                <span>{t('switcher.new')}</span>
               </CommandItem>
             </CommandGroup>
           </CommandList>

@@ -32,10 +32,12 @@ import {
 import { Input } from '@/components/ui/input'
 import { ScrollRegion } from '@/components/ui/scroll-region'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { LanguageButton } from '@/components/language/LanguageMenu'
+import { useText, type AreaTranslator } from '@/i18n'
 import {
   PASSWORD_REQUIREMENTS,
   passwordRequirementResults,
-  passwordSchema,
+  passwordSchemaFor,
 } from '@/lib/password-policy'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation } from '@tanstack/react-query'
@@ -46,28 +48,29 @@ import { useLocation, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
-const requiredPasswordChangeSchema = z
-  .object({
-    newPassword: passwordSchema,
-    confirmPassword: z.string(),
-  })
-  .refine((data) => data.newPassword === data.confirmPassword, {
-    message: 'Passwords do not match',
-    path: ['confirmPassword'],
-  })
+const requiredPasswordChangeSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z
+    .object({
+      newPassword: passwordSchemaFor(t),
+      confirmPassword: z.string(),
+    })
+    .refine((data) => data.newPassword === data.confirmPassword, {
+      message: t('password.error.mismatch'),
+      path: ['confirmPassword'],
+    })
 
 type RequiredPasswordChangeFormData = z.infer<
-  typeof requiredPasswordChangeSchema
+  ReturnType<typeof requiredPasswordChangeSchemaFor>
 >
 
-const mfaCodeSchema = z.object({
-  code: z.string().regex(/^\d{6}$/, 'Enter the 6-digit code'),
-})
+const mfaCodeSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z.object({ code: z.string().regex(/^\d{6}$/, t('mfa.error.sixDigits')) })
 
-type MfaCodeFormData = z.infer<typeof mfaCodeSchema>
+type MfaCodeFormData = z.infer<ReturnType<typeof mfaCodeSchemaFor>>
 
 export function RequiredPasswordChange() {
-  usePageTitle('Choose a new password')
+  const t = useText('auth')
+  usePageTitle(t('required.title'))
   const navigate = useNavigate()
   const { refetch } = useAuth()
   const location = useLocation()
@@ -78,26 +81,26 @@ export function RequiredPasswordChange() {
     resumedSetup ?? null
   )
   const form = useForm<RequiredPasswordChangeFormData>({
-    resolver: zodResolver(requiredPasswordChangeSchema),
+    resolver: zodResolver(requiredPasswordChangeSchemaFor(t)),
     defaultValues: { newPassword: '', confirmPassword: '' },
   })
   const newPassword = useWatch({ control: form.control, name: 'newPassword' })
   const requirementResults = passwordRequirementResults(newPassword)
   const mfaForm = useForm<MfaCodeFormData>({
-    resolver: zodResolver(mfaCodeSchema),
+    resolver: zodResolver(mfaCodeSchemaFor(t)),
     defaultValues: { code: '' },
   })
 
   const changePassword = useMutation({
     ...changeRequiredPasswordMutation(),
-    meta: { errorTitle: 'Password change failed' },
+    meta: { errorTitle: t('required.failed') },
     onSuccess: async (data) => {
       if (data.mfa_enrollment_required && data.mfa_setup) {
         setMfaSetup(data.mfa_setup)
-        toast.success('Password changed. Set up MFA to continue.')
+        toast.success(t('required.changedMfa'))
         return
       }
-      toast.success('Password changed. Log in with your new password.')
+      toast.success(t('required.changed'))
       // The server revoked the session. Refresh auth before entering the
       // sign-in page so cached user data cannot send us into the console.
       await refetch()
@@ -107,9 +110,9 @@ export function RequiredPasswordChange() {
 
   const verifyMfa = useMutation({
     ...verifyMfaChallengeMutation(),
-    meta: { errorTitle: 'MFA verification failed' },
+    meta: { errorTitle: t('mfa.failed') },
     onSuccess: async () => {
-      toast.success('MFA enabled successfully')
+      toast.success(t('mfa.enabled'))
       await refetch()
       goToReturnTo(navigate, consumeReturnTo('/dashboard'))
     },
@@ -123,28 +126,26 @@ export function RequiredPasswordChange() {
 
   if (mfaSetup) {
     return (
-      <div className="flex min-h-dvh flex-col items-center justify-center bg-background p-4">
+      <div className="relative flex min-h-dvh flex-col items-center justify-center bg-background p-4">
+        <LanguageButton className="absolute right-4 top-4" />
         <Card className="w-full max-w-lg">
           <CardHeader>
-            <CardTitle>Secure your administrator account</CardTitle>
-            <CardDescription>
-              Scan this code with an authenticator app, save the recovery codes,
-              then enter the current 6-digit code.
-            </CardDescription>
+            <CardTitle>{t('required.secureTitle')}</CardTitle>
+            <CardDescription>{t('required.secureDescription')}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="flex justify-center">
               <img
                 src={mfaSetup.qr_code}
-                alt="QR code for multi-factor authentication"
+                alt={t('mfa.qr')}
                 className="size-48 rounded-md border bg-white p-2"
               />
             </div>
             <div className="space-y-2 text-sm">
-              <div className="font-medium">Manual setup key</div>
+              <div className="font-medium">{t('mfa.manualKey')}</div>
               <ScrollRegion
                 className="rounded-md bg-muted p-3"
-                regionLabel="Manual setup key, scrollable"
+                regionLabel={t('mfa.manualKeyRegion')}
               >
                 <code className="block w-max font-mono">
                   {mfaSetup.secret_key}
@@ -153,10 +154,8 @@ export function RequiredPasswordChange() {
             </div>
             {mfaSetup.recovery_codes.length > 0 ? (
               <div className="space-y-2 text-sm">
-                <div className="font-medium">Recovery codes</div>
-                <p className="text-muted-foreground">
-                  Store these somewhere safe. Each code can be used once.
-                </p>
+                <div className="font-medium">{t('mfa.recoveryCodes')}</div>
+                <p className="text-muted-foreground">{t('mfa.recoveryHint')}</p>
                 <div className="grid grid-cols-2 gap-2 rounded-md bg-muted p-3 font-mono">
                   {mfaSetup.recovery_codes.map((code) => (
                     <code key={code}>{code}</code>
@@ -165,8 +164,7 @@ export function RequiredPasswordChange() {
               </div>
             ) : (
               <p className="text-sm text-destructive">
-                Recovery codes could not be prepared. Log in again to restart
-                MFA setup before enabling it.
+                {t('mfa.recoveryMissing')}
               </p>
             )}
             <Form {...mfaForm}>
@@ -181,7 +179,7 @@ export function RequiredPasswordChange() {
                   name="code"
                   render={({ field }) => (
                     <FormItem>
-                      <FormLabel>Verification code</FormLabel>
+                      <FormLabel>{t('mfa.codeLabel')}</FormLabel>
                       <FormControl>
                         <Input
                           {...field}
@@ -205,7 +203,7 @@ export function RequiredPasswordChange() {
                   {verifyMfa.isPending && (
                     <Loader2 className="size-4 animate-spin" />
                   )}
-                  Verify and continue
+                  {t('mfa.verifyContinue')}
                 </Button>
               </form>
             </Form>
@@ -216,21 +214,21 @@ export function RequiredPasswordChange() {
   }
 
   return (
-    <div className="flex min-h-dvh flex-col items-center justify-center bg-background p-4">
+    <div className="relative flex min-h-dvh flex-col items-center justify-center bg-background p-4">
+      <LanguageButton className="absolute right-4 top-4" />
       <div className="w-full max-w-md space-y-6">
         <div className="flex items-center justify-center gap-3">
-          <img src="/svg/temps-icon.svg" alt="Temps logo" className="size-12" />
+          <img src="/svg/temps-icon.svg" alt="" className="size-12" />
           <div className="text-2xl font-semibold">Temps</div>
         </div>
 
         <Card>
           <CardHeader>
             <CardTitle className="text-balance text-2xl font-semibold tracking-tight">
-              Choose a new password
+              {t('required.title')}
             </CardTitle>
             <CardDescription className="text-pretty text-base sm:text-sm">
-              Your administrator requires you to replace the temporary password
-              before accessing Temps.
+              {t('required.description')}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -244,18 +242,18 @@ export function RequiredPasswordChange() {
                   name="newPassword"
                   render={({ field }) => (
                     <FormItem>
-                      <FormLabel>New password</FormLabel>
+                      <FormLabel>{t('password.new')}</FormLabel>
                       <FormControl>
                         <Input
                           type="password"
                           autoComplete="new-password"
-                          placeholder="Enter a new password"
+                          placeholder={t('password.newPlaceholder')}
                           disabled={changePassword.isPending}
                           {...field}
                         />
                       </FormControl>
                       <FormDescription>
-                        Meet every requirement below.
+                        {t('required.rulesBelow')}
                       </FormDescription>
                       <FormMessage />
                       <ul role="list" className="grid gap-2 sm:grid-cols-2">
@@ -271,7 +269,7 @@ export function RequiredPasswordChange() {
                               ) : (
                                 <Circle className="size-4 h-lh shrink-0 stroke-muted-foreground" />
                               )}
-                              <div>{requirement.label}</div>
+                              <div>{t(`password.rule.${requirement.id}`)}</div>
                             </li>
                           )
                         })}
@@ -284,12 +282,12 @@ export function RequiredPasswordChange() {
                   name="confirmPassword"
                   render={({ field }) => (
                     <FormItem>
-                      <FormLabel>Confirm new password</FormLabel>
+                      <FormLabel>{t('password.confirmNew')}</FormLabel>
                       <FormControl>
                         <Input
                           type="password"
                           autoComplete="new-password"
-                          placeholder="Re-enter the new password"
+                          placeholder={t('password.confirmPlaceholder')}
                           disabled={changePassword.isPending}
                           {...field}
                         />
@@ -307,8 +305,8 @@ export function RequiredPasswordChange() {
                     <Loader2 className="size-4 shrink-0 animate-spin" />
                   )}
                   {changePassword.isPending
-                    ? 'Changing password…'
-                    : 'Change password'}
+                    ? t('required.submitting')
+                    : t('required.submit')}
                 </Button>
               </form>
             </Form>

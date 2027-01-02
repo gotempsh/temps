@@ -5,14 +5,14 @@ import { describe, expect, test } from 'bun:test'
 import type { GettingStartedItem } from '@/hooks/useGettingStarted'
 import { nextIncompleteGettingStartedItem } from './onboarding-next-step'
 
-function step(key: string, done: boolean): GettingStartedItem {
+function step(
+  key: GettingStartedItem['key'],
+  done: boolean
+): GettingStartedItem {
   return {
     key,
-    label: key,
-    description: `${key} description`,
     done,
     href: `/${key}`,
-    cta: `Open ${key}`,
   }
 }
 

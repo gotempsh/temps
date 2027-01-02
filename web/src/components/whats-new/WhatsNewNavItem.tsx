@@ -8,14 +8,13 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from '@/components/ui/sidebar'
+import { useText } from '@/i18n'
 import {
   WHATS_NEW_URL,
   hasUnseenNotes,
   latestNotedVersion,
   useSeenVersion,
 } from '@/lib/whats-new/seen'
-
-const LABEL = "What's new"
 
 /**
  * The way to the release notes, in the sidebar footer on every page.
@@ -32,24 +31,26 @@ export function WhatsNewNavItem({
 }: {
   latest?: string
 }) {
+  const t = useText('shell')
   const { isMinimal, isMobile } = useSidebar()
   const { pathname } = useLocation()
   const seen = useSeenVersion()
   const compact = isMinimal && !isMobile
   const unread = hasUnseenNotes(latest, seen)
-  const name = unread ? `${LABEL}, unread release notes` : LABEL
+  const label = t('whatsNew.title')
+  const name = unread ? t('whatsNew.unread') : label
 
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
         asChild
-        tooltip={LABEL}
+        tooltip={label}
         isActive={pathname === WHATS_NEW_URL}
         className={compact ? 'justify-center' : 'justify-start'}
       >
         <Link to={WHATS_NEW_URL} aria-label={name} className="relative">
           <Megaphone aria-hidden="true" />
-          {!compact && <span>{LABEL}</span>}
+          {!compact && <span>{label}</span>}
           {unread && (
             <span
               aria-hidden="true"

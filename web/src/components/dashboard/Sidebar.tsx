@@ -46,6 +46,11 @@ import { SettingsAddArea } from '@/components/console-areas/SettingsAddArea'
 import { WhatsNewNavItem } from '@/components/whats-new/WhatsNewNavItem'
 import { EntityTree } from '@/components/navigation/EntityTree'
 import { cn } from '@/lib/utils'
+import {
+  LanguageButton,
+  LanguageSubmenu,
+} from '@/components/language/LanguageMenu'
+import { useNavLabel, useText } from '@/i18n'
 import { type LucideIcon } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation } from 'react-router'
@@ -75,6 +80,7 @@ function NavPlugins({
 }: {
   items: { title: string; url: string; icon: LucideIcon }[]
 }) {
+  const t = useText('shell')
   const location = useLocation()
   const { isMinimal, isMobile } = useSidebar()
 
@@ -87,7 +93,7 @@ function NavPlugins({
       }
     >
       <SidebarGroupLabel className={isMinimal && !isMobile ? 'hidden' : ''}>
-        Installed plugins
+        {t('plugins.installed')}
       </SidebarGroupLabel>
       <SidebarMenu>
         {items.map((item) => {
@@ -129,6 +135,7 @@ function NavPlugins({
 // Styled like Vercel's sidebar Find input: bordered, full-width, with a
 // keyboard-hint badge on the right.
 function NavCommandTrigger() {
+  const t = useText('shell')
   const { isMinimal, isMobile } = useSidebar()
   const compact = isMinimal && !isMobile
   const triggerCommand = () => {
@@ -142,7 +149,7 @@ function NavCommandTrigger() {
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton
-              tooltip="Find (⌘K)"
+              tooltip={t('find.tooltip')}
               onClick={triggerCommand}
               className="justify-center text-muted-foreground hover:text-foreground"
             >
@@ -161,7 +168,7 @@ function NavCommandTrigger() {
         className="flex h-8 w-full items-center gap-2 rounded-md border border-sidebar-border bg-transparent px-2 text-sm text-muted-foreground transition-colors hover:border-sidebar-border/80 hover:bg-sidebar-accent/40 hover:text-foreground"
       >
         <Search className="size-4 shrink-0" />
-        <span className="flex-1 text-left">Find…</span>
+        <span className="flex-1 text-left">{t('find.label')}</span>
         <kbd className="rounded border border-sidebar-border bg-sidebar/60 px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
           ⌘K
         </kbd>
@@ -171,6 +178,8 @@ function NavCommandTrigger() {
 }
 
 export default function AppSidebar() {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   const { isMinimal, isMobile, setOpenMobile } = useSidebar()
   const { platformNavEntries } = usePluginsContext()
   const location = useLocation()
@@ -232,7 +241,8 @@ export default function AppSidebar() {
                 {logoIcon ?? (
                   <img
                     src="/svg/temps-icon.svg"
-                    alt="logo"
+                    // Beside the name it is decoration; alone it is the name.
+                    alt={compact ? 'Temps' : ''}
                     className="size-full"
                   />
                 )}
@@ -269,17 +279,19 @@ export default function AppSidebar() {
             <SidebarMenuItem key={link.id}>
               <SidebarMenuButton
                 asChild
-                tooltip={link.label}
+                tooltip={navLabel(link.label)}
                 className={compact ? 'justify-center' : 'justify-start'}
               >
                 <a
                   href={link.href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  aria-label={`${link.label} (opens in a new tab)`}
+                  aria-label={t('opensInNewTab', {
+                    name: navLabel(link.label),
+                  })}
                 >
                   <link.icon aria-hidden="true" />
-                  {!compact && <span>{link.label}</span>}
+                  {!compact && <span>{navLabel(link.label)}</span>}
                 </a>
               </SidebarMenuButton>
             </SidebarMenuItem>
@@ -317,6 +329,7 @@ function NavSection({
   // specific sibling (`/settings/keys`) in a different section matches.
   siblingUrls?: string[]
 }) {
+  const navLabel = useNavLabel()
   const location = useLocation()
   const { isMinimal, isMobile } = useSidebar()
   const compact = isMinimal && !isMobile
@@ -347,18 +360,19 @@ function NavSection({
     >
       {label && (
         <SidebarGroupLabel className={compact ? 'hidden' : ''}>
-          {label}
+          {navLabel(label)}
         </SidebarGroupLabel>
       )}
       <SidebarMenu>
         {items.map((item) => {
           const isActive =
             item.activeWhen?.(location.pathname) ?? item.url === activeUrl
+          const title = navLabel(item.title)
           return (
             <SidebarMenuItem key={item.id ?? item.url}>
               <SidebarMenuButton
                 asChild
-                tooltip={compact ? item.title : undefined}
+                tooltip={compact ? title : undefined}
                 className={cn(
                   compact ? 'justify-center' : 'justify-start',
                   isActive && 'bg-sidebar-accent text-sidebar-accent-foreground'
@@ -366,7 +380,7 @@ function NavSection({
               >
                 <Link to={item.url}>
                   <item.icon />
-                  {!compact && <span>{item.title}</span>}
+                  {!compact && <span>{title}</span>}
                   {!compact && item.detail && (
                     <span className="ml-auto text-xs tabular-nums text-muted-foreground">
                       {item.detail}
@@ -390,18 +404,19 @@ function NavSection({
 
 /** Light / Dark / System, nested under the account menu. */
 function ThemeSubmenu() {
+  const t = useText('shell')
   const { theme, setTheme } = useTheme()
   const options = [
-    { value: 'light', label: 'Light', icon: Sun },
-    { value: 'dark', label: 'Dark', icon: Moon },
-    { value: 'system', label: 'System', icon: Monitor },
+    { value: 'light', label: t('theme.light'), icon: Sun },
+    { value: 'dark', label: t('theme.dark'), icon: Moon },
+    { value: 'system', label: t('theme.system'), icon: Monitor },
   ] as const
   const current = options.find((o) => o.value === theme) ?? options[2]
   return (
     <DropdownMenuSub>
       <DropdownMenuSubTrigger>
         <current.icon className="mr-2 h-4 w-4" />
-        <span>Appearance</span>
+        <span>{t('theme.title')}</span>
       </DropdownMenuSubTrigger>
       <DropdownMenuSubContent>
         {options.map((o) => (
@@ -417,6 +432,7 @@ function ThemeSubmenu() {
 }
 
 function NavUser() {
+  const t = useText('shell')
   const { user } = useAuth()
   const { isMobile, isMinimal, setOpenMobile } = useSidebar()
   const { logout } = useAuth()
@@ -439,7 +455,7 @@ function NavUser() {
               className="flex-1"
               onClick={() => setOpenMobile(false)}
             >
-              <Link to="/account" aria-label="Open account settings">
+              <Link to="/account" aria-label={t('account.open')}>
                 <Avatar className="h-8 w-8 rounded-lg">
                   <AvatarImage
                     src={user.avatar_url || ''}
@@ -451,20 +467,22 @@ function NavUser() {
                 </Avatar>
                 <div className="grid min-w-0 flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">
-                    {user.username || 'User'}
+                    {user.username || t('account.unnamed')}
                   </span>
                   <span className="truncate text-xs">{user.email}</span>
                 </div>
               </Link>
             </SidebarMenuButton>
+            {/* The sheet's own menu is on top of it, as "Add" in Settings. */}
+            <LanguageButton iconOnly contentClassName="z-[10002]" />
             <button
               type="button"
               onClick={async () => {
                 await logout()
               }}
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-              aria-label="Log out"
-              title="Log out"
+              aria-label={t('account.logOut')}
+              title={t('account.logOut')}
             >
               <LogOut className="h-4 w-4" />
             </button>
@@ -495,7 +513,7 @@ function NavUser() {
               {!isMinimal && (
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">
-                    {user.username || 'User'}
+                    {user.username || t('account.unnamed')}
                   </span>
                   <span className="truncate text-xs">{user.email}</span>
                 </div>
@@ -522,7 +540,7 @@ function NavUser() {
                 </Avatar>
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">
-                    {user.username || 'User'}
+                    {user.username || t('account.unnamed')}
                   </span>
                   <span className="truncate text-xs">{user.email}</span>
                 </div>
@@ -534,13 +552,14 @@ function NavUser() {
               <DropdownMenuItem>
                 <Link to="/account" className="flex items-center">
                   <BadgeCheck className="mr-2 h-4 w-4" />
-                  <span>Account</span>
+                  <span>{t('account.title')}</span>
                 </Link>
               </DropdownMenuItem>
               {/* Appearance lives with the account rather than as a fourth
                   icon in the header — it's a per-user preference you set once,
                   not something you reach for while working. */}
               <ThemeSubmenu />
+              <LanguageSubmenu />
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
             <DropdownMenuItem
@@ -549,7 +568,7 @@ function NavUser() {
               }}
             >
               <LogOut />
-              Log out
+              {t('account.logOut')}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -567,6 +586,7 @@ interface NavProps {
 }
 
 function ExtensionNav({ items }: { items?: ConsoleNavItem[] }) {
+  const navLabel = useNavLabel()
   const location = useLocation()
   const { isMinimal, isMobile } = useSidebar()
   const compact = isMinimal && !isMobile
@@ -592,7 +612,7 @@ function ExtensionNav({ items }: { items?: ConsoleNavItem[] }) {
           className={compact ? '' : 'group-data-[collapsible=icon]:hidden'}
         >
           <SidebarGroupLabel className={compact ? 'hidden' : ''}>
-            {section}
+            {navLabel(section)}
           </SidebarGroupLabel>
           <SidebarMenu>
             {bySection.get(section)!.map((item) => {
@@ -627,6 +647,7 @@ function ExtensionNav({ items }: { items?: ConsoleNavItem[] }) {
 }
 
 function DefaultNav({ pluginItems }: NavProps) {
+  const settingsLabel = useNavLabel()('Settings')
   const { isMinimal, isMobile } = useSidebar()
   const compact = isMinimal && !isMobile
   const location = useLocation()
@@ -642,7 +663,7 @@ function DefaultNav({ pluginItems }: NavProps) {
           <SidebarMenuItem>
             <SidebarMenuButton
               asChild
-              tooltip={compact ? 'Settings' : undefined}
+              tooltip={compact ? settingsLabel : undefined}
               className={cn(
                 compact ? 'justify-center' : 'justify-start',
                 isSettingsSidebarRoute(location.pathname) &&
@@ -651,7 +672,7 @@ function DefaultNav({ pluginItems }: NavProps) {
             >
               <Link to={SETTINGS_OVERVIEW_URL}>
                 <Settings />
-                {!compact && <span>Settings</span>}
+                {!compact && <span>{settingsLabel}</span>}
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>
@@ -668,6 +689,8 @@ const SETTINGS_OVERVIEW_ITEM = {
 }
 
 function SettingsNav({ onBack }: { onBack: () => void }) {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   // The built-in groups, the links extensions add (an identity-provider
   // page from a console extension), and the audit log only for the roles
   // that can read it.
@@ -687,7 +710,11 @@ function SettingsNav({ onBack }: { onBack: () => void }) {
   const setup = setupMenuEntry(useGettingStarted())
   return (
     <>
-      <SwapHeader title="Settings" onBack={onBack} backLabel="Back to menu" />
+      <SwapHeader
+        title={navLabel('Settings')}
+        onBack={onBack}
+        backLabel={t('backToMenu')}
+      />
       <NavSection
         items={
           setup
@@ -743,11 +770,11 @@ function SettingsNav({ onBack }: { onBack: () => void }) {
 function SwapHeader({
   title,
   onBack,
-  backLabel = 'Back',
+  backLabel,
 }: {
   title: string
   onBack: () => void
-  backLabel?: string
+  backLabel: string
 }) {
   const { isMinimal, isMobile } = useSidebar()
   const compact = isMinimal && !isMobile

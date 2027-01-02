@@ -6,8 +6,11 @@ import {
   PASSWORD_REQUIREMENTS,
   generateCompliantPassword,
   passwordRequirementResults,
-  passwordSchema,
+  passwordSchemaFor,
 } from './password-policy'
+import { englishText } from '@/test/text'
+
+const passwordSchema = passwordSchemaFor(englishText('auth'))
 
 describe('password policy', () => {
   test('matches every server-side password requirement', () => {

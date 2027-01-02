@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { AuthContext } from '@/contexts/AuthContext-shared'
+import { useText } from '@/i18n'
 import { useGettingStarted } from './useGettingStarted'
 
 function Probe() {
@@ -70,7 +71,7 @@ function ReachabilityStep() {
   const step = useGettingStarted().items.find((item) => item.key === 'domain')
   return (
     <p>
-      {step?.label}|{step?.href}|{String(step?.done)}
+      {step?.href}|{String(step?.done)}
     </p>
   )
 }
@@ -78,16 +79,15 @@ function ReachabilityStep() {
 test('the reachability step asks for an address, not a wildcard domain', () => {
   const html = renderAs('admin', <ReachabilityStep />)
   // Nothing has answered yet, so it is not done.
-  expect(html).toContain(
-    'Make your apps reachable|/settings#preview-domain|false'
-  )
+  expect(html).toContain('/settings#preview-domain|false')
 })
 
 function DeployStep() {
+  const t = useText('setup')
   const step = useGettingStarted().items.find((item) => item.key === 'deploy')
   return (
     <p>
-      {step?.href}|{step?.description}
+      {step?.href}|{step && t(`step.${step.key}.description`)}
     </p>
   )
 }
@@ -105,7 +105,7 @@ function TempsAddressStep() {
   )
   return (
     <p>
-      {step?.label}|{step?.href}|{step?.cta}|{String(step?.done)}
+      {step?.href}|{String(step?.done)}
     </p>
   )
 }
@@ -113,7 +113,5 @@ function TempsAddressStep() {
 test('the step for the address apps call Temps at links the field that sets it', () => {
   const html = renderAs('admin', <TempsAddressStep />)
   // Nothing has answered yet, so it is not done.
-  expect(html).toContain(
-    'Let your apps reach Temps|/settings#external-url|Set address|false'
-  )
+  expect(html).toContain('/settings#external-url|false')
 })

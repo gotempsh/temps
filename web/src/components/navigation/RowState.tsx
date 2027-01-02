@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { rowStateLabel, rowStateTone, type TreeState } from '@/lib/entity-tree'
+import { rowStateTone, type TreeState } from '@/lib/entity-tree'
 import { cn } from '@/lib/utils'
+import { useText } from '@/i18n'
+import { rowStateText } from './row-state-text'
 
 type Tone = TreeState['tone']
 
@@ -32,14 +34,15 @@ const TEXT: Record<Tone, string> = {
  * `said` and keeps its words.
  */
 export function RowState({ state }: { state: TreeState | undefined }) {
+  const t = useText('shell')
   if (!state) return null
+  const label = rowStateText(t, state)
   if (state.said)
     return (
       <span className="ml-auto shrink-0 text-xs text-muted-foreground">
-        {state.label}
+        {label}
       </span>
     )
-  const label = rowStateLabel(state)
   const tone = rowStateTone(state)
   return (
     <span

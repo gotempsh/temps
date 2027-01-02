@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { activeLocale } from '@/i18n/locale-context'
+import { localeInfo } from '@/i18n/locales'
+
 /**
  * The very first paint, shown while the console's code is still downloading.
  * It can't depend on anything the app loads (no auth, no query client), so it
@@ -13,7 +16,7 @@ export function InitialLoadScreen() {
   return (
     <div
       role="status"
-      aria-label="Loading application"
+      aria-label={localeInfo(activeLocale()).loading}
       className="flex min-h-dvh items-center justify-center bg-background text-foreground"
     >
       <div className="flex flex-col items-center gap-6">

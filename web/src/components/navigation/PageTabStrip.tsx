@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { cn } from '@/lib/utils'
+import { useLocale, useNavLabel, useText } from '@/i18n'
 import { fittingTabs } from './page-tab-fit'
 
 /** One of the pages behind a tab that holds several. */
@@ -61,10 +62,11 @@ const TAB_ACTIVE = 'border-foreground text-foreground'
  * not set up yet, an area switched off).
  */
 export function AddTabTrigger() {
+  const t = useText('shell')
   return (
     <DropdownMenuTrigger className={cn(TAB, 'gap-1.5')}>
       <Plus className="size-4" aria-hidden="true" />
-      Add
+      {t('add')}
     </DropdownMenuTrigger>
   )
 }
@@ -124,23 +126,36 @@ function PageLinks({ pages }: { pages: PageTabPage[] }) {
  */
 export function PageTabStrip({
   label,
-  tabs,
+  tabs: named,
   trailing,
   className,
 }: {
   /** Names the strip for assistive technology, such as "Errors pages". */
   label: string
+  /** Titles the navigation lists hold are shown in the console's language. */
   tabs: PageTab[]
   /** A control after the last tab, such as what else can be added. */
   trailing?: ReactNode
   className?: string
 }) {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
+  const { locale } = useLocale()
+  const tabs = named.map((tab) => ({
+    ...tab,
+    title: navLabel(tab.title),
+    pages: tab.pages?.map((page) => ({
+      ...page,
+      title: navLabel(page.title),
+    })),
+  }))
   const navRef = useRef<HTMLElement>(null)
   const [measured, setMeasured] = useState<Measured>()
   const [available, setAvailable] = useState(0)
   const hasTrailing = Boolean(trailing)
   // What a tab reads decides its width, so a change of it measures again.
   const signature = [
+    locale,
     ...tabs.map((tab) => `${tab.key}:${shownPage(tab)?.key ?? ''}`),
     hasTrailing ? 'trailing' : '',
   ].join('|')
@@ -274,10 +289,10 @@ export function PageTabStrip({
       {rest.length > 0 && (
         <DropdownMenu>
           <DropdownMenuTrigger
-            aria-label={`More ${label}`}
+            aria-label={t('tabs.moreOf', { label })}
             className={cn(TAB, 'gap-1.5')}
           >
-            More
+            {t('tabs.more')}
             <ChevronDown
               className="size-3.5 shrink-0 opacity-70"
               aria-hidden="true"

@@ -15,6 +15,7 @@ import {
 } from '@/components/error'
 import { ThemeProvider } from '@/components/providers/ThemeProvider'
 import { ThemeWrapper } from '@/components/theme/ThemeWrapper'
+import { InitialLoadScreen } from '@/components/layout/InitialLoadScreen'
 import { ProjectsProvider } from '@/contexts/ProjectsContext'
 import { PresetProvider } from '@/contexts/PresetContext'
 import { PluginsProvider } from '@/contexts/PluginsContext'
@@ -34,6 +35,7 @@ import { getCurrentUserOptions } from '@/api/client/@tanstack/react-query.gen'
 import { createSessionActivity, watchInput } from '@/lib/session-activity'
 import { WHATS_NEW_URL, useWhatsNewBaseline } from '@/lib/whats-new/seen'
 import { lazy, Suspense, useEffect, type ReactNode } from 'react'
+import { LocaleProvider, preloadText, withText } from '@/i18n'
 import {
   BrowserRouter,
   Navigate,
@@ -110,10 +112,16 @@ import { Server } from './pages/Server'
 import { PluginPage } from './pages/plugins/PluginPage'
 // Lazy load all pages
 const Account = lazy(() =>
-  import('./pages/Account').then((m) => ({ default: m.Account }))
+  withText(
+    import('./pages/Account').then((m) => ({ default: m.Account })),
+    'auth'
+  )
 )
 const Setup = lazy(() =>
-  import('./pages/Setup').then((m) => ({ default: m.Setup }))
+  withText(
+    import('./pages/Setup').then((m) => ({ default: m.Setup })),
+    'setup'
+  )
 )
 // Loaded on demand: the page's chunk carries the bundled release notes.
 const WhatsNew = lazy(() =>
@@ -238,7 +246,10 @@ const Users = lazy(() =>
   import('./pages/Users').then((m) => ({ default: m.Users }))
 )
 const CreateUser = lazy(() =>
-  import('./pages/CreateUser').then((m) => ({ default: m.CreateUser }))
+  withText(
+    import('./pages/CreateUser').then((m) => ({ default: m.CreateUser })),
+    'auth'
+  )
 )
 const UserDetail = lazy(() =>
   import('./pages/UserDetail').then((m) => ({ default: m.UserDetail }))
@@ -416,18 +427,32 @@ const ApiKeyCreate = lazy(() => import('./pages/ApiKeyCreate'))
 const ApiKeyEdit = lazy(() => import('./pages/ApiKeyEdit'))
 const ApiKeyDetail = lazy(() => import('./pages/ApiKeyDetail'))
 const MfaVerify = lazy(() =>
-  import('./pages/MfaVerify').then((m) => ({ default: m.MfaVerify }))
+  withText(
+    import('./pages/MfaVerify').then((m) => ({ default: m.MfaVerify })),
+    'auth'
+  )
 )
 const ForgotPassword = lazy(() =>
-  import('./pages/ForgotPassword').then((m) => ({ default: m.ForgotPassword }))
+  withText(
+    import('./pages/ForgotPassword').then((m) => ({
+      default: m.ForgotPassword,
+    })),
+    'auth'
+  )
 )
 const ResetPassword = lazy(() =>
-  import('./pages/ResetPassword').then((m) => ({ default: m.ResetPassword }))
+  withText(
+    import('./pages/ResetPassword').then((m) => ({ default: m.ResetPassword })),
+    'auth'
+  )
 )
 const RequiredPasswordChange = lazy(() =>
-  import('./pages/RequiredPasswordChange').then((m) => ({
-    default: m.RequiredPasswordChange,
-  }))
+  withText(
+    import('./pages/RequiredPasswordChange').then((m) => ({
+      default: m.RequiredPasswordChange,
+    })),
+    'auth'
+  )
 )
 const GlobalAnalytics = lazy(
   () => import('./pages/observability/GlobalAnalytics')
@@ -1812,6 +1837,10 @@ const sessionActivity = createSessionActivity({
 })
 client.interceptors.request.use(sessionActivity.mark)
 
+// What surrounds every page, and the sign-in page that may be shown instead,
+// asked for with the code rather than after it.
+preloadText('shell', 'nav', 'auth')
+
 export interface TempsConsoleProps {
   extensions?: ConsoleExtensions
   baseUrl?: string
@@ -1824,13 +1853,6 @@ export const TempsConsole = ({
   client.setConfig({ baseUrl })
 
   useEffect(() => watchInput(sessionActivity), [])
-
-  // Our own HTML shell declares `lang="en"`; an edition that mounts the
-  // console in its own shell may not. The console's text is English, so
-  // declare it unless the host page already chose a language (WCAG 3.1.1).
-  useEffect(() => {
-    if (!document.documentElement.lang) document.documentElement.lang = 'en'
-  }, [])
 
   // An API failure nobody awaited with a `catch` would otherwise end as an
   // "uncaught exception: Object" with nothing on screen.
@@ -1845,11 +1867,17 @@ export const TempsConsole = ({
   return (
     <ThemeProvider defaultTheme="system" enableSystem attribute="class">
       <ThemeWrapper>
-        <QueryClientProvider client={queryClient}>
-          <ConsoleExtensionsProvider extensions={extensions}>
-            <AppContent />
-          </ConsoleExtensionsProvider>
-        </QueryClientProvider>
+        {/* Declares the page's language too (WCAG 3.1.1). */}
+        <LocaleProvider>
+          <QueryClientProvider client={queryClient}>
+            <ConsoleExtensionsProvider extensions={extensions}>
+              {/* Until the texts around every page are here. */}
+              <Suspense fallback={<InitialLoadScreen />}>
+                <AppContent />
+              </Suspense>
+            </ConsoleExtensionsProvider>
+          </QueryClientProvider>
+        </LocaleProvider>
         <Toaster position="top-center" />
       </ThemeWrapper>
     </ThemeProvider>

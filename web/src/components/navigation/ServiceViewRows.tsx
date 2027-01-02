@@ -27,6 +27,7 @@ import { domainState, domainsRowState } from '@/lib/entity-tree'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import { projectRoot } from '@/lib/project-navigation'
 import { scrollElementIntoView } from '@/lib/scroll-to-element'
+import { useNavLabel, useText } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { UnusedViewItems, type EntityView } from './EntityViewTabs'
 import { RowState } from './RowState'
@@ -53,6 +54,8 @@ export function ServiceViewRows({
   service: ServiceRef
   onNavigate: () => void
 }) {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   const { pathname } = useLocation()
   const { listed, unused } = useServiceViews(service)
   const domains = useQuery({
@@ -132,9 +135,9 @@ export function ServiceViewRows({
                 asChild
                 className="w-full text-muted-foreground"
               >
-                <button type="button" aria-label="Add a view">
+                <button type="button" aria-label={t('views.add')}>
                   <Plus aria-hidden="true" />
-                  <span>Add</span>
+                  <span>{t('add')}</span>
                 </button>
               </SidebarMenuSubButton>
             </DropdownMenuTrigger>
@@ -168,7 +171,7 @@ export function ServiceViewRows({
               )}
             >
               <Globe aria-hidden="true" />
-              <span className="shrink-0">Domains</span>
+              <span className="shrink-0">{navLabel('Domains')}</span>
               <RowState
                 state={domainsRowState(
                   reach,
@@ -184,12 +187,13 @@ export function ServiceViewRows({
 }
 
 function CompactViews({ service }: { service: ServiceRef }) {
+  const t = useText('shell')
   const { pathname } = useLocation()
   const { listed, unused } = useServiceViews(service)
   return (
     <>
       <SidebarSeparator />
-      <SidebarMenu aria-label={`${service.slug} views`}>
+      <SidebarMenu aria-label={t('views.of', { name: service.slug })}>
         {listed.map((view) => (
           <SidebarMenuItem key={view.key}>
             <SidebarMenuButton
@@ -214,8 +218,8 @@ function CompactViews({ service }: { service: ServiceRef }) {
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <SidebarMenuButton
-                  tooltip="Add"
-                  aria-label="Add a view"
+                  tooltip={t('add')}
+                  aria-label={t('views.add')}
                   className="justify-center text-muted-foreground"
                 >
                   <Plus aria-hidden="true" />

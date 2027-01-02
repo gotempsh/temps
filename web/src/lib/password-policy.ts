@@ -2,43 +2,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { z } from 'zod'
+import type { AreaTranslator } from '@/i18n'
 
+/** What a password needs; each is named by `password.rule.<id>` in `auth`. */
 export const PASSWORD_REQUIREMENTS = [
   {
     id: 'length',
-    label: '8–128 characters',
     test: (password: string) => password.length >= 8 && password.length <= 128,
   },
   {
     id: 'uppercase',
-    label: 'One uppercase letter',
     test: (password: string) => /[A-Z]/.test(password),
   },
   {
     id: 'lowercase',
-    label: 'One lowercase letter',
     test: (password: string) => /[a-z]/.test(password),
   },
   {
     id: 'number',
-    label: 'One number',
     test: (password: string) => /[0-9]/.test(password),
   },
   {
     id: 'special',
-    label: 'One special character',
     test: (password: string) => /[^a-zA-Z0-9]/.test(password),
   },
 ] as const
 
-export const passwordSchema = z
-  .string()
-  .min(8, 'Password must be at least 8 characters long')
-  .max(128, 'Password must not exceed 128 characters')
-  .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
-  .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
-  .regex(/[0-9]/, 'Password must contain at least one digit')
-  .regex(/[^a-zA-Z0-9]/, 'Password must contain at least one special character')
+/** The password field of a form, its messages in the console's language. */
+export const passwordSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z
+    .string()
+    .min(8, t('password.error.short'))
+    .max(128, t('password.error.long'))
+    .regex(/[A-Z]/, t('password.error.uppercase'))
+    .regex(/[a-z]/, t('password.error.lowercase'))
+    .regex(/[0-9]/, t('password.error.number'))
+    .regex(/[^a-zA-Z0-9]/, t('password.error.special'))
 
 export function passwordRequirementResults(password: string) {
   return PASSWORD_REQUIREMENTS.map((requirement) => ({

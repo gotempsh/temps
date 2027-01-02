@@ -11,6 +11,7 @@ import {
   AddTabTrigger,
   PageTabStrip,
 } from '@/components/navigation/PageTabStrip'
+import { useNavLabel, useText } from '@/i18n'
 import { ViewMenuButton } from '@/components/navigation/ViewMenuButton'
 import {
   DropdownMenu,
@@ -46,6 +47,8 @@ export function ProjectSectionTabs({
   project: { slug: string; source_type?: string | null }
   location: ProjectNavLocation
 }) {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   const [searchParams] = useSearchParams()
   const { pathname } = useLocation()
   const shownUrl = (location.view ?? location.tab).url
@@ -76,12 +79,12 @@ export function ProjectSectionTabs({
   return (
     <>
       <ViewMenuButton
-        title={shown?.title ?? 'Add hosting'}
+        title={navLabel(shown?.title ?? 'Add hosting')}
         icon={shown?.icon ?? Rocket}
       />
       {shown && (
         <PageTabStrip
-          label={`${shown.title} pages`}
+          label={t('tabs.of', { name: navLabel(shown.title) })}
           trailing={
             off.length > 0 && (
               <DropdownMenu>

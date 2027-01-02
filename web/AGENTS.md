@@ -77,6 +77,30 @@ manager is `bun`.
 - After a backend API change, regenerate the SDK with `bun run openapi-ts` against
   a restarted server ([`../AGENTS.md` → OpenAPI clients](../AGENTS.md#openapi-clients)).
 
+## Text and languages
+
+The console is in 10 languages (`src/i18n/locales.ts`). Text a person reads is
+never written in a component: it lives in `src/i18n/locales/<tag>/<area>.json`
+and is read with a hook. Recipe: the
+[`temps-translate`](../.agents/skills/temps-translate/SKILL.md) skill.
+
+- `const t = useText('setup')`, then `t('title')`, `t('progress', { done, total })`;
+  names of pages and menu entries stay English in the navigation lists and are
+  shown through `useNavLabel()`; dates and numbers through `useFormat()`, never
+  `toLocaleString` or a formatter built while rendering.
+- **New or changed text comes with all 10 languages in the same PR**, with the
+  words `src/i18n/glossary.json` fixes. `bun run i18n:check` lists what is
+  missing or stale (the web tests run the same check); after updating the
+  translations of a changed English text, confirm with `bun run i18n:accept`.
+- Pages not converted yet still hold English text. Their count per directory
+  (`scripts/i18n/baseline.json`) may only go down: new text there uses the hook
+  too. `bun run i18n:check --update-baseline` lowers it after a conversion.
+- A lazy page loads its texts with its code
+  (`withText(import('./pages/Setup'), 'setup')`), so it waits once. A skeleton
+  or `Suspense` fallback never calls `useText`: it would wait for itself.
+- In a long table or a log, read `t` once outside the rows and pass it or the
+  finished labels down. Never translate logs, commands, code, identifiers,
+  hostnames or what the user named.
 
 The left/right heading-and-controls layout is reserved for full settings forms.
 Never use `SettingsSection` or `SettingsGroup` as a wrapper for a read-only

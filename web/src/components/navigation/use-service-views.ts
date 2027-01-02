@@ -3,6 +3,7 @@
 
 import { Rocket } from 'lucide-react'
 import { useLocation, useSearchParams } from 'react-router'
+import { useNavLabel } from '@/i18n'
 import { SERVICE_SECTION_AREA, isAreaOn } from '@/lib/console-areas/areas'
 import { useConsoleAreas } from '@/lib/console-areas/store'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
@@ -38,6 +39,7 @@ export function useServiceViews(service: ServiceRef): {
   listed: EntityView[]
   unused: EntityView[]
 } {
+  const navLabel = useNavLabel()
   const { pathname } = useLocation()
   const [searchParams] = useSearchParams()
   // The quick tour points at the views, so each is a row while it runs.
@@ -60,14 +62,15 @@ export function useServiceViews(service: ServiceRef): {
   const areas = useConsoleAreas()
   const views: EntityView[] = projectEntityViewsFor(service).map((item) => {
     const area = SERVICE_SECTION_AREA[item.id]
+    const missing = SERVICE_VIEW_MISSING[item.id]
     return {
       key: item.id,
-      title: item.title,
+      title: navLabel(item.title),
       icon: item.icon,
       to: `${root}/${item.tabs[0].url}${query}`,
       active: item.id === shown?.id,
       inUse: listsAsTab(statuses[item.id]),
-      missing: SERVICE_VIEW_MISSING[item.id],
+      missing: missing && navLabel(missing),
       areaOff: area && !isAreaOn(areas, area) ? area : undefined,
       tour: item.id,
     }
@@ -75,7 +78,7 @@ export function useServiceViews(service: ServiceRef): {
   if (service.source_type === 'external')
     views.push({
       key: 'hosting',
-      title: 'Add hosting',
+      title: navLabel('Add hosting'),
       icon: Rocket,
       to: `${root}/hosting`,
       active: onHosting,

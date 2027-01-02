@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { OIDC_ERROR_MESSAGES, oidcErrorMessage } from './oidc-login-errors'
+import { englishText } from '@/test/text'
+import { oidcErrorMessage } from './oidc-login-errors'
+
+const t = englishText('auth')
 
 /** The codes `login_error_code_for` in `oidc_handler.rs` can send to the login page. */
 async function serverCodes(): Promise<string[]> {
@@ -19,16 +22,18 @@ async function serverCodes(): Promise<string[]> {
 test('every SSO refusal code the server sends has a message of its own', async () => {
   const codes = await serverCodes()
   expect(codes).toContain('link_not_allowed')
-  const missing = codes.filter((code) => !(code in OIDC_ERROR_MESSAGES))
+  const missing = codes.filter((code) => !t.has(`sso.error.${code}`))
   expect(missing).toEqual([])
 })
 
 test('a privileged account refused a link is told how to allow it', () => {
-  expect(oidcErrorMessage('link_not_allowed')).toContain('Allow next link')
-  expect(oidcErrorMessage('identity_mismatch')).toContain('reset your SSO link')
+  expect(oidcErrorMessage(t, 'link_not_allowed')).toContain('Allow next link')
+  expect(oidcErrorMessage(t, 'identity_mismatch')).toContain(
+    'reset your SSO link'
+  )
 })
 
 test('an unknown or missing code falls back to a generic message', () => {
-  expect(oidcErrorMessage('something_new')).toBe('SSO sign-in failed.')
-  expect(oidcErrorMessage(null)).toBe('SSO sign-in failed.')
+  expect(oidcErrorMessage(t, 'something_new')).toBe('SSO sign-in failed.')
+  expect(oidcErrorMessage(t, null)).toBe('SSO sign-in failed.')
 })

@@ -15,11 +15,14 @@ import { toast } from 'sonner'
 import { useNavigate, useSearchParams } from 'react-router'
 import { useAuth } from '@/contexts/AuthContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { LanguageButton } from '@/components/language/LanguageMenu'
+import { useText } from '@/i18n'
 import { oidcErrorMessage } from '@/lib/oidc-login-errors'
 import { consumeReturnTo, goToReturnTo } from '@/lib/return-to'
 
 export const Login = () => {
-  usePageTitle('Login')
+  const t = useText('auth')
+  usePageTitle(t('login.pageTitle'))
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { refetch } = useAuth()
@@ -37,13 +40,13 @@ export const Login = () => {
     // Referer. Translate each known code into a user-facing message
     // here; unknown values fall through to a generic string.
     const reason = searchParams.get('reason')
-    return oidcErrorMessage(reason)
-  }, [searchParams])
+    return oidcErrorMessage(t, reason)
+  }, [searchParams, t])
 
   const login = useMutation({
     ...loginMutation(),
     meta: {
-      errorTitle: 'Login failed',
+      errorTitle: t('login.failed'),
     },
     onSuccess: async (data) => {
       if (data.password_change_required) {
@@ -59,13 +62,13 @@ export const Login = () => {
       }
 
       if (data.mfa_required) {
-        toast.success('Please complete MFA verification')
+        toast.success(t('login.needMfa'))
         navigate('/mfa-verify')
         return
       }
 
       if (data.mfa_enrollment_required && data.mfa_setup) {
-        toast.success('Set up multi-factor authentication to continue')
+        toast.success(t('login.needMfaSetup'))
         navigate('/auth/change-password', {
           replace: true,
           state: { mfaSetup: data.mfa_setup },
@@ -73,7 +76,7 @@ export const Login = () => {
         return
       }
 
-      toast.success('Logged in successfully')
+      toast.success(t('login.done'))
       await queryClient.invalidateQueries({ queryKey: ['getCurrentUser'] })
       await refetch()
       goToReturnTo(navigate, consumeReturnTo('/dashboard'))
@@ -88,23 +91,20 @@ export const Login = () => {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-background p-4">
+      <LanguageButton className="absolute right-4 top-4" />
       <div className="w-full max-w-sm space-y-6">
         <div className="flex flex-col items-center space-y-6">
           <div className="flex items-center gap-3">
-            <img
-              src="/svg/temps-icon.svg"
-              alt="Temps logo"
-              className="size-12"
-            />
+            <img src="/svg/temps-icon.svg" alt="" className="size-12" />
             <span className="text-2xl font-bold">Temps</span>
           </div>
           <div className="flex flex-col space-y-2 text-center">
             <h1 className="text-2xl font-semibold tracking-tight">
-              Welcome back
+              {t('login.title')}
             </h1>
             <p className="text-sm text-muted-foreground">
-              Sign in to your account to continue
+              {t('login.description')}
             </p>
           </div>
         </div>
@@ -112,7 +112,7 @@ export const Login = () => {
         {oidcError && (
           <Alert variant="destructive">
             <AlertCircle className="h-4 w-4" />
-            <AlertTitle>SSO sign-in failed</AlertTitle>
+            <AlertTitle>{t('sso.failed')}</AlertTitle>
             <AlertDescription>{oidcError}</AlertDescription>
           </Alert>
         )}

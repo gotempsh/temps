@@ -48,8 +48,9 @@ import {
   PASSWORD_REQUIREMENTS,
   generateCompliantPassword,
   passwordRequirementResults,
-  passwordSchema,
+  passwordSchemaFor,
 } from '@/lib/password-policy'
+import { useText, type AreaTranslator } from '@/i18n'
 import { Callout } from '@temps-sdk/ds'
 import { problemDetail } from '@/lib/api-problem'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -70,20 +71,22 @@ import { toast } from 'sonner'
 import { z } from 'zod'
 import { reportSubmitFailure } from '@/lib/unhandled-rejections'
 
-const createUserSchema = z.object({
-  name: z.string().min(3, 'Name must be at least 3 characters'),
-  email: z.email('Enter a valid email address'),
-  password: passwordSchema,
-  role: z.enum(['user', 'admin']),
-  mustChangePassword: z.boolean(),
-  teamId: z.string(),
-  teamRole: z.enum(['owner', 'admin', 'deployer', 'viewer']),
-})
+const createUserSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z.object({
+    name: z.string().min(3, 'Name must be at least 3 characters'),
+    email: z.email('Enter a valid email address'),
+    password: passwordSchemaFor(t),
+    role: z.enum(['user', 'admin']),
+    mustChangePassword: z.boolean(),
+    teamId: z.string(),
+    teamRole: z.enum(['owner', 'admin', 'deployer', 'viewer']),
+  })
 
 /** While approvals are on nobody chooses the password of a new account. */
-const createHeldUserSchema = createUserSchema.extend({ password: z.string() })
+const createHeldUserSchemaFor = (t: AreaTranslator<'auth'>) =>
+  createUserSchemaFor(t).extend({ password: z.string() })
 
-type CreateUserFormData = z.infer<typeof createUserSchema>
+type CreateUserFormData = z.infer<ReturnType<typeof createUserSchemaFor>>
 
 const ROLE_OPTIONS = [
   {
@@ -164,9 +167,13 @@ export function CreateUser() {
   const approvals = useQuery({ ...getApprovalsStatusOptions() })
   const approvalsOn = approvals.data?.configured === true
 
+  // The password rules are worded once, for every page that sets one.
+  const authText = useText('auth')
   const form = useForm<CreateUserFormData>({
     resolver: zodResolver(
-      approvalsOn ? createHeldUserSchema : createUserSchema
+      approvalsOn
+        ? createHeldUserSchemaFor(authText)
+        : createUserSchemaFor(authText)
     ),
     defaultValues: {
       name: '',
@@ -448,7 +455,11 @@ export function CreateUser() {
                                   ) : (
                                     <Circle className="size-4 h-lh shrink-0 stroke-muted-foreground" />
                                   )}
-                                  <div>{requirement.label}</div>
+                                  <div>
+                                    {authText(
+                                      `password.rule.${requirement.id}`
+                                    )}
+                                  </div>
                                 </li>
                               )
                             })}

@@ -62,6 +62,7 @@ import { DEFAULT_PROJECT_PAGE_SIZE } from '@/lib/project-list-pagination'
 import { projectRoot } from '@/lib/project-navigation'
 import { SERVER_HOME, SERVER_PAGE } from '@/lib/server-navigation'
 import { groupHref } from '@/lib/terminology'
+import { useNavLabel, useText } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { RowState } from './RowState'
 import { CompactServiceViews, ServiceViewRows } from './ServiceViewRows'
@@ -104,11 +105,14 @@ function Fold({
   onToggle: (open: boolean) => void
   nested?: boolean
 }) {
+  const t = useText('shell')
   return (
     <SidebarMenuAction
       aria-expanded={open}
-      aria-label={open ? `Hide ${name}` : `Show ${name}`}
-      title={open ? 'Hide' : 'Show'}
+      aria-label={
+        open ? t('tree.hideName', { name }) : t('tree.showName', { name })
+      }
+      title={open ? t('tree.hide') : t('tree.show')}
       onClick={() => onToggle(!open)}
       className={cn(nested && 'top-1')}
     >
@@ -161,6 +165,7 @@ function LeafRow({
   pathname: string
   onNavigate: () => void
 }) {
+  const t = useText('shell')
   // With its views listed, the view shown carries the mark; the service
   // only reads as the one opened.
   const opened = leaf.inside && leaf.views !== undefined
@@ -185,7 +190,7 @@ function LeafRow({
       </SidebarMenuSubButton>
       {opened && leaf.views && (
         <SidebarMenuSub
-          aria-label={`${leaf.name} views`}
+          aria-label={t('views.of', { name: leaf.name })}
           className="ml-2 mr-0 pl-2 pr-0"
         >
           <ServiceViewRows service={leaf.views} onNavigate={onNavigate} />
@@ -203,6 +208,7 @@ function RetryRow({
   label: string
   onRetry: () => unknown
 }) {
+  const t = useText('shell')
   return (
     <SidebarMenuSubItem className="flex h-7 items-center gap-2 px-2 text-xs text-muted-foreground">
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -211,7 +217,7 @@ function RetryRow({
         onClick={() => void onRetry()}
         className="shrink-0 rounded-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
       >
-        Retry
+        {t('retry')}
       </button>
     </SidebarMenuSubItem>
   )
@@ -225,6 +231,7 @@ function AddToProject({
   node: Extract<ProjectNode, { kind: 'project' }>
   onNavigate: () => void
 }) {
+  const t = useText('shell')
   return (
     <SidebarMenuSubItem>
       <DropdownMenu>
@@ -235,11 +242,11 @@ function AddToProject({
           >
             <button
               type="button"
-              aria-label={`Add to ${node.name}`}
-              title="Add to this project"
+              aria-label={t('tree.addTo', { name: node.name })}
+              title={t('tree.addToProject')}
             >
               <Plus aria-hidden="true" />
-              <span>Add</span>
+              <span>{t('add')}</span>
             </button>
           </SidebarMenuSubButton>
         </DropdownMenuTrigger>
@@ -254,7 +261,7 @@ function AddToProject({
                 className="size-4 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
-              Service
+              {t('tree.service')}
             </Link>
           </DropdownMenuItem>
           <DropdownMenuItem asChild>
@@ -267,7 +274,7 @@ function AddToProject({
                 className="size-4 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
-              Database
+              {t('tree.database')}
             </Link>
           </DropdownMenuItem>
         </DropdownMenuContent>
@@ -291,6 +298,8 @@ const isCurrentNode = (node: ProjectNode, location: TreeLocation) =>
  * project asks the server nothing.
  */
 export function EntityTree() {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   const { pathname } = useLocation()
   const { isMinimal, isMobile, setOpenMobile } = useSidebar()
   const compact = isMinimal && !isMobile
@@ -428,30 +437,32 @@ export function EntityTree() {
   if (compact)
     return (
       <SidebarGroup className="py-2">
-        <SidebarMenu aria-label="Your server">
+        <SidebarMenu aria-label={t('tree.label')}>
           {[
             {
               ...SERVER_HOME,
               marked: location.branch === 'projects',
             },
             { ...SERVER_PAGE, marked: onServer },
-          ].map((row) => (
-            <SidebarMenuItem key={row.url}>
-              <SidebarMenuButton
-                asChild
-                tooltip={row.title}
-                className={cn('justify-center', row.marked && ACTIVE)}
-              >
-                <Link
-                  to={row.url}
-                  aria-label={row.title}
-                  aria-current={pathname === row.url ? 'page' : undefined}
+          ]
+            .map((row) => ({ ...row, title: navLabel(row.title) }))
+            .map((row) => (
+              <SidebarMenuItem key={row.url}>
+                <SidebarMenuButton
+                  asChild
+                  tooltip={row.title}
+                  className={cn('justify-center', row.marked && ACTIVE)}
                 >
-                  <row.icon />
-                </Link>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          ))}
+                  <Link
+                    to={row.url}
+                    aria-label={row.title}
+                    aria-current={pathname === row.url ? 'page' : undefined}
+                  >
+                    <row.icon />
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            ))}
         </SidebarMenu>
         {location.serviceSlug && (
           <CompactServiceViews slug={location.serviceSlug} />
@@ -476,7 +487,7 @@ export function EntityTree() {
 
   return (
     <SidebarGroup className="py-2">
-      <SidebarMenu aria-label="Your server">
+      <SidebarMenu aria-label={t('tree.label')}>
         <SidebarMenuItem data-branch="projects">
           <SidebarMenuButton
             asChild
@@ -488,16 +499,16 @@ export function EntityTree() {
               onClick={closeOnMobile}
             >
               <SERVER_HOME.icon />
-              <span>{SERVER_HOME.title}</span>
+              <span>{navLabel(SERVER_HOME.title)}</span>
             </Link>
           </SidebarMenuButton>
           <Fold
-            name={SERVER_HOME.title}
+            name={navLabel(SERVER_HOME.title)}
             open={projectsOpen}
             onToggle={(next) => fold.setOpen('tree:projects', next)}
           />
           {projectsOpen && (
-            <SidebarMenuSub aria-label={SERVER_HOME.title}>
+            <SidebarMenuSub aria-label={navLabel(SERVER_HOME.title)}>
               <ProjectRows
                 query={
                   // Projects and the services in none are two lists; both
@@ -510,8 +521,8 @@ export function EntityTree() {
                 all={
                   unlisted
                     ? exactTotal
-                      ? `All projects (${nodes.length})`
-                      : 'All projects'
+                      ? t('tree.allProjectsCount', { count: nodes.length })
+                      : t('tree.allProjects')
                     : undefined
                 }
                 location={location}
@@ -542,7 +553,7 @@ export function EntityTree() {
               onClick={closeOnMobile}
             >
               <SERVER_PAGE.icon />
-              <span>{SERVER_PAGE.title}</span>
+              <span>{navLabel(SERVER_PAGE.title)}</span>
               <RowState
                 state={countedState([
                   ...(serverNodes.data?.nodes ?? []).map((node) =>
@@ -577,6 +588,7 @@ function ProjectChildren({
   leafOf: (service: ServiceNode) => Leaf
   onNavigate: () => void
 }) {
+  const t = useText('shell')
   const url = groupHref(node.slug)
   const services = capRows(
     node.services,
@@ -595,7 +607,7 @@ function ProjectChildren({
       ))}
       {services.more > 0 && (
         <NoteRow to={url} onNavigate={onNavigate}>
-          <span>{`${services.more} more`}</span>
+          <span>{t('tree.more', { count: services.more })}</span>
         </NoteRow>
       )}
       {databases?.databases.map((database) => (
@@ -622,13 +634,13 @@ function ProjectChildren({
       ))}
       {databases?.failed && (
         <RetryRow
-          label="Databases could not be loaded"
+          label={t('tree.databasesFailed')}
           onRetry={databases.refetch}
         />
       )}
       {databases?.truncated && (
         <NoteRow to={`${url}/databases`} onNavigate={onNavigate}>
-          <span>All databases</span>
+          <span>{t('tree.allDatabases')}</span>
         </NoteRow>
       )}
       <AddToProject node={node} onNavigate={onNavigate} />
@@ -663,11 +675,16 @@ function ProjectRows({
   stateOf: (service: ServiceNode) => TreeState | undefined
   onNavigate: () => void
 }) {
+  const t = useText('shell')
+  const navLabel = useNavLabel()
   if (query.isError)
-    return <RetryRow label="Could not be loaded" onRetry={query.refetch} />
+    return <RetryRow label={t('tree.loadFailed')} onRetry={query.refetch} />
   if (query.isPending)
     return (
-      <li aria-busy="true" aria-label={`Loading ${SERVER_HOME.title}`}>
+      <li
+        aria-busy="true"
+        aria-label={t('tree.loading', { name: navLabel(SERVER_HOME.title) })}
+      >
         <SidebarMenuSkeleton className="h-7" />
         <SidebarMenuSkeleton className="h-7" />
       </li>
@@ -676,7 +693,7 @@ function ProjectRows({
     return SERVER_HOME.add ? (
       <NoteRow to={SERVER_HOME.add.href} onNavigate={onNavigate}>
         <Plus />
-        <span>{SERVER_HOME.add.label}</span>
+        <span>{navLabel(SERVER_HOME.add.label)}</span>
       </NoteRow>
     ) : null
   return (
@@ -730,7 +747,7 @@ function ProjectRows({
             />
             {open && (
               <SidebarMenuSub
-                aria-label={`${node.name} contents`}
+                aria-label={t('tree.contents', { name: node.name })}
                 // Flush right, so states line up down the whole tree.
                 className="ml-2 mr-0 pl-2 pr-0"
               >

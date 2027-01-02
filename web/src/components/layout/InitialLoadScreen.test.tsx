@@ -9,7 +9,7 @@ import { InitialLoadScreen } from './InitialLoadScreen'
 test('the first-paint screen announces itself and carries both animations', () => {
   const html = renderToStaticMarkup(<InitialLoadScreen />)
   expect(html).toContain('role="status"')
-  expect(html).toContain('aria-label="Loading application"')
+  expect(html).toContain('aria-label="Loading…"')
   expect(html).toContain('initial-load-mark')
   expect(html).toContain('initial-load-bar')
 })

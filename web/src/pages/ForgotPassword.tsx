@@ -30,17 +30,21 @@ import { AlertCircle, ArrowLeft, Loader2, MailCheck } from 'lucide-react'
 import { useForm } from 'react-hook-form'
 import { Link } from 'react-router'
 import { z } from 'zod'
-import { signInEmailSchema } from '@/lib/sign-in-email'
+import { signInEmailSchemaFor } from '@/lib/sign-in-email'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { LanguageButton } from '@/components/language/LanguageMenu'
+import { useText, type AreaTranslator } from '@/i18n'
 
-const forgotPasswordSchema = z.object({
-  email: signInEmailSchema,
-})
+const forgotPasswordSchemaFor = (t: AreaTranslator<'auth'>) =>
+  z.object({ email: signInEmailSchemaFor(t) })
 
-type ForgotPasswordFormData = z.infer<typeof forgotPasswordSchema>
+type ForgotPasswordFormData = z.infer<
+  ReturnType<typeof forgotPasswordSchemaFor>
+>
 
 export const ForgotPassword = () => {
-  usePageTitle('Forgot password')
+  const t = useText('auth')
+  usePageTitle(t('forgot.pageTitle'))
 
   // The server only offers password reset when an email provider is
   // configured (request_password_reset returns 503 otherwise). Surface
@@ -58,7 +62,7 @@ export const ForgotPassword = () => {
     checkFailed || (emailStatus?.password_reset_available ?? true)
 
   const form = useForm<ForgotPasswordFormData>({
-    resolver: zodResolver(forgotPasswordSchema),
+    resolver: zodResolver(forgotPasswordSchemaFor(t)),
     defaultValues: { email: '' },
   })
 
@@ -68,7 +72,7 @@ export const ForgotPassword = () => {
   // also pre-gate the form on `resetAvailable` so it rarely fires.
   const requestReset = useMutation({
     ...requestPasswordResetMutation(),
-    meta: { errorTitle: 'Could not send reset link' },
+    meta: { errorTitle: t('forgot.failed') },
   })
 
   const handleSubmit = async (data: ForgotPasswordFormData) => {
@@ -76,15 +80,12 @@ export const ForgotPassword = () => {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-background p-4">
+      <LanguageButton className="absolute right-4 top-4" />
       <div className="w-full max-w-sm space-y-6">
         <div className="flex flex-col items-center space-y-6">
           <div className="flex items-center gap-3">
-            <img
-              src="/svg/temps-icon.svg"
-              alt="Temps logo"
-              className="size-12"
-            />
+            <img src="/svg/temps-icon.svg" alt="" className="size-12" />
             <span className="text-2xl font-bold">Temps</span>
           </div>
         </div>
@@ -95,21 +96,23 @@ export const ForgotPassword = () => {
               <div className="mb-2 flex size-10 items-center justify-center rounded-full bg-primary/10">
                 <MailCheck className="size-5 text-primary" />
               </div>
-              <CardTitle className="text-2xl">Check your email</CardTitle>
+              <CardTitle className="text-2xl">
+                {t('forgot.sentTitle')}
+              </CardTitle>
               <CardDescription>
-                If an account exists for{' '}
-                <span className="font-medium text-foreground">
-                  {form.getValues('email')}
-                </span>
-                , we&apos;ve sent a link to reset your password. The link
-                expires in 1 hour.
+                {t.rich('forgot.sent', {
+                  email: form.getValues('email'),
+                  b: (email) => (
+                    <span className="font-medium text-foreground">{email}</span>
+                  ),
+                })}
               </CardDescription>
             </CardHeader>
             <CardContent>
               <Button asChild variant="outline" className="w-full">
                 <Link to="/">
                   <ArrowLeft className="mr-2 h-4 w-4" />
-                  Back to login
+                  {t('backToLogin')}
                 </Link>
               </Button>
             </CardContent>
@@ -117,22 +120,16 @@ export const ForgotPassword = () => {
         ) : (
           <Card className="w-full max-w-sm">
             <CardHeader>
-              <CardTitle className="text-2xl">Forgot password?</CardTitle>
-              <CardDescription>
-                Enter your email and we&apos;ll send you a link to reset your
-                password.
-              </CardDescription>
+              <CardTitle className="text-2xl">{t('forgot.title')}</CardTitle>
+              <CardDescription>{t('forgot.description')}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               {checkFailed && (
                 <Alert>
                   <AlertCircle className="h-4 w-4" />
-                  <AlertTitle>Could not check password reset</AlertTitle>
+                  <AlertTitle>{t('forgot.checkFailed')}</AlertTitle>
                   <AlertDescription className="space-y-2">
-                    <p>
-                      The server could not confirm that reset emails can be sent
-                      right now. Try again in a moment.
-                    </p>
+                    <p>{t('forgot.checkFailedDetail')}</p>
                     <Button
                       type="button"
                       variant="outline"
@@ -140,7 +137,7 @@ export const ForgotPassword = () => {
                       onClick={() => void recheckEmailStatus()}
                       disabled={recheckingEmailStatus}
                     >
-                      Retry
+                      {t('retry')}
                     </Button>
                   </AlertDescription>
                 </Alert>
@@ -149,10 +146,9 @@ export const ForgotPassword = () => {
               {!resetAvailable && (
                 <Alert variant="destructive">
                   <AlertCircle className="h-4 w-4" />
-                  <AlertTitle>Password reset unavailable</AlertTitle>
+                  <AlertTitle>{t('forgot.unavailable')}</AlertTitle>
                   <AlertDescription>
-                    No email provider is configured on this server, so reset
-                    links can&apos;t be sent. Contact your administrator.
+                    {t('forgot.unavailableDetail')}
                   </AlertDescription>
                 </Alert>
               )}
@@ -167,7 +163,7 @@ export const ForgotPassword = () => {
                     name="email"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>Email</FormLabel>
+                        <FormLabel>{t('email.label')}</FormLabel>
                         <FormControl>
                           <Input
                             type="email"
@@ -189,10 +185,10 @@ export const ForgotPassword = () => {
                     {requestReset.isPending ? (
                       <>
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        Sending...
+                        {t('forgot.submitting')}
                       </>
                     ) : (
-                      'Send reset link'
+                      t('forgot.submit')
                     )}
                   </Button>
                 </form>
@@ -201,7 +197,7 @@ export const ForgotPassword = () => {
               <Button asChild variant="ghost" className="w-full">
                 <Link to="/">
                   <ArrowLeft className="mr-2 h-4 w-4" />
-                  Back to login
+                  {t('backToLogin')}
                 </Link>
               </Button>
             </CardContent>

@@ -10,6 +10,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import { AreaOffItems } from '@/components/console-areas/AreaOffItems'
+import { useText } from '@/i18n'
 import { AddTabTrigger, PageTabStrip, type PageTab } from './PageTabStrip'
 
 /** One view of an entity: its deployments, its logs, its settings. */
@@ -36,13 +37,14 @@ export function UnusedViewItems({
   views: EntityView[]
   onNavigate?: () => void
 }) {
+  const t = useText('shell')
   const notSetUp = views.filter((view) => !view.areaOff)
   const switchedOff = views.filter((view) => view.areaOff)
   return (
     <>
       {notSetUp.length > 0 && (
         <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-          Not set up yet
+          {t('views.notSetUp')}
         </DropdownMenuLabel>
       )}
       {notSetUp.map((view) => (

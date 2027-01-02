@@ -2,7 +2,9 @@
   "name": "@temps-sdk/console",
   "private": true,
   "type": "module",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "version": "1.0.0",
   "description": "The Temps console — the full OSS web app, also exported as <TempsConsole> for downstream editions to consume whole.",
   "engines": {
@@ -24,7 +26,9 @@
     "start": "rsbuild preview",
     "preview": "rsbuild preview",
     "_comment:test": "Scoped to src/ so bun's runner does not pick up the Playwright specs under e2e/ -- it matches *.spec.ts too, and those only run under `bun run e2e`.",
-    "test": "bun test src rsbuild.config.test.ts e2e/suites.test.ts",
+    "test": "bun test src scripts rsbuild.config.test.ts e2e/suites.test.ts",
+    "i18n:check": "bun scripts/i18n/cli.ts check",
+    "i18n:accept": "bun scripts/i18n/cli.ts accept",
     "check:react-versions": "node scripts/check-react-versions.mjs",
     "e2e": "playwright test",
     "e2e:ui": "playwright test --ui",
