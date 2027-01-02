@@ -11,6 +11,7 @@ import {
   jobLogPhase,
   JobLogSnapshot,
   JobLogView,
+  MAX_VIEWER_LINES,
   mergeLogEntries,
   parseJobLogContent,
   parseStreamMessage,
@@ -21,6 +22,7 @@ import {
   SOCKET_CONNECT_TIMEOUT_MS,
   SocketState,
 } from './job-log-state'
+import { createLiveLineBatch } from './live-line-batch'
 
 interface UseDeploymentJobLogsArgs {
   projectId: number
@@ -150,6 +152,19 @@ export function useDeploymentJobLogs({
       target.onclose = null
     }
 
+    const batch = createLiveLineBatch<JobLogEntry>(
+      (lines) =>
+        setStreamEntries((previous) =>
+          // The first line on its own: a merge into an empty list keeps the
+          // rest as it came, and a batch can hold repeated or late lines.
+          mergeLogEntries(
+            mergeLogEntries(previous, lines.slice(0, 1)),
+            lines.slice(1)
+          )
+        ),
+      MAX_VIEWER_LINES
+    )
+
     // The socket is unusable: show the HTTP fallback and retry in the
     // background. Detaching first makes the timeout/close/error paths
     // idempotent for a given socket.
@@ -203,9 +218,7 @@ export function useDeploymentJobLogs({
           return
         }
         lastStreamLine = Math.max(lastStreamLine, message.entry.line)
-        setStreamEntries((previous) =>
-          mergeLogEntries(previous, [message.entry])
-        )
+        batch.push(message.entry)
       }
       target.onerror = () => fail(target)
       target.onclose = () => fail(target)
@@ -215,6 +228,7 @@ export function useDeploymentJobLogs({
 
     return () => {
       disposed = true
+      batch.flush()
       // The next live session (if any) starts from a fresh attempt.
       setSocketState('idle')
       clearConnectTimer()

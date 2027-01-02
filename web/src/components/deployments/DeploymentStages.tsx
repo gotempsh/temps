@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { missingLogLines } from './job-log-state'
+import { type JobLogEntry, missingLogLines } from './job-log-state'
 
 import {
   DeploymentJobResponse,
@@ -23,7 +23,6 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useQuery } from '@tanstack/react-query'
-import AnsiToHtml from 'ansi-to-html'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -35,9 +34,10 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { useAiAssistant } from '../ai/AiAssistantContext'
 import { ElapsedTime } from '../global/ElapsedTime'
+import { JobLogLines } from './JobLogLines'
 import {
   JobLogNoticeBar,
   JobLogPlaceholder,
@@ -56,8 +56,9 @@ interface LogViewerProps {
   job: DeploymentJobResponse
 }
 
+const NO_LOGS: JobLogEntry[] = []
+
 function LogViewer({ project, deployment, job }: LogViewerProps) {
-  const scrollAreaRef = useRef<HTMLDivElement>(null)
   const {
     entries: logs,
     view,
@@ -71,74 +72,6 @@ function LogViewer({ project, deployment, job }: LogViewerProps) {
   })
   const [searchQuery, setSearchQuery] = useState('')
   const [activeFilters, setActiveFilters] = useState<Set<string>>(new Set())
-
-  useEffect(() => {
-    if (logs.length > 0 && scrollAreaRef.current) {
-      // Native scroll container (not Radix) so mobile gets two-axis touch
-      // scrolling; keep pinned to the latest line.
-      scrollAreaRef.current.scrollTop = scrollAreaRef.current.scrollHeight
-    }
-  }, [logs])
-
-  // Create ansi converter instance
-  const ansiConverter = useMemo(
-    () =>
-      new AnsiToHtml({
-        fg: 'var(--foreground)',
-        bg: 'var(--muted)',
-        newline: true,
-        escapeXML: true,
-      }),
-    []
-  )
-
-  // Get icon for log level
-  const getLevelIcon = (level: string) => {
-    switch (level.toLowerCase()) {
-      case 'error':
-        return '●'
-      case 'warning':
-      case 'warn':
-        return '●'
-      case 'success':
-        return '●'
-      case 'info':
-        return '●'
-      default:
-        return '●'
-    }
-  }
-
-  // Get color for log level icon
-  const getLevelIconColor = (level: string) => {
-    switch (level.toLowerCase()) {
-      case 'error':
-        return 'text-red-700 dark:text-red-500'
-      case 'warning':
-      case 'warn':
-        return 'text-yellow-700 dark:text-yellow-500'
-      case 'success':
-        return 'text-green-700 dark:text-green-500'
-      case 'info':
-        return 'text-blue-600 dark:text-blue-500'
-      default:
-        return 'text-muted-foreground'
-    }
-  }
-
-  // Format timestamp to show time with milliseconds
-  const formatTimestamp = (timestamp: string) => {
-    try {
-      const date = new Date(timestamp)
-      const hours = date.getHours().toString().padStart(2, '0')
-      const minutes = date.getMinutes().toString().padStart(2, '0')
-      const seconds = date.getSeconds().toString().padStart(2, '0')
-      const milliseconds = date.getMilliseconds().toString().padStart(3, '0')
-      return `${hours}:${minutes}:${seconds}.${milliseconds}`
-    } catch {
-      return timestamp
-    }
-  }
 
   // Calculate log counts by level
   const logCounts = useMemo(() => {
@@ -182,15 +115,14 @@ function LogViewer({ project, deployment, job }: LogViewerProps) {
     return filtered
   }, [logs, activeFilters, searchQuery])
 
-  // Convert plain text logs to copyable string
-  const plainTextLogs = useMemo(() => {
-    return logs
+  // Built when the button is pressed, not for every line that arrives.
+  const plainTextLogs = () =>
+    logs
       .map(
         (log) =>
           `[${log.timestamp}] [${log.level.toUpperCase()}] ${log.message}`
       )
       .join('\n')
-  }, [logs])
 
   const toggleFilter = (level: string) => {
     setActiveFilters((prev) => {
@@ -297,58 +229,23 @@ function LogViewer({ project, deployment, job }: LogViewerProps) {
           <span className="text-xs">Copy</span>
         </CopyButton>
 
-        {/* Native scroll container (not Radix ScrollArea) — Radix only wires
-            up a vertical scrollbar and its display:table viewport blocks
-            horizontal touch scrolling on mobile, so long log lines got
-            clipped with no way to reach them. A plain overflow-auto div gives
-            reliable two-axis touch scrolling. */}
-        <div
-          tabIndex={0}
-          ref={scrollAreaRef}
-          className="h-96 overflow-auto border rounded-md bg-background overscroll-contain"
-        >
-          {/* w-max + min-w-full lets rows grow to the longest line so it can be
-              scrolled to horizontally, while never shrinking below the viewport. */}
-          <div className="text-xs font-mono p-4 w-max min-w-full">
-            {view.body !== 'lines' ? (
+        <JobLogLines
+          logs={view.body === 'lines' ? filteredLogs : NO_LOGS}
+          empty={
+            view.body === 'lines' ? (
+              <div className="text-muted-foreground">
+                No logs match the current filters
+              </div>
+            ) : (
               <JobLogPlaceholder
                 body={view.body}
                 jobStatus={job.status}
                 detail={problemDetail}
                 onRetry={retry}
               />
-            ) : filteredLogs.length === 0 ? (
-              <div className="text-muted-foreground">
-                No logs match the current filters
-              </div>
-            ) : (
-              filteredLogs.map((log) => (
-                <div
-                  key={log.line}
-                  className="flex gap-2 items-start hover:bg-muted/50 leading-relaxed"
-                >
-                  <span className="text-muted-foreground select-none min-w-[3ch] text-right shrink-0">
-                    {log.line}
-                  </span>
-                  <span
-                    className={`min-w-[1ch] shrink-0 ${getLevelIconColor(log.level)}`}
-                  >
-                    {getLevelIcon(log.level)}
-                  </span>
-                  <span
-                    className="whitespace-pre flex-1"
-                    dangerouslySetInnerHTML={{
-                      __html: ansiConverter.toHtml(log.message),
-                    }}
-                  />
-                  <span className="text-muted-foreground text-[10px] whitespace-nowrap shrink-0">
-                    {formatTimestamp(log.timestamp)}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
+            )
+          }
+        />
       </div>
     </div>
   )
