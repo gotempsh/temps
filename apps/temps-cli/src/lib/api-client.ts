@@ -3,6 +3,7 @@
 
 import { client } from '../api/client.gen.js'
 import { config, credentials } from '../config/store.js'
+import { isUnreadable } from './multipart.js'
 import type { UserResponse } from '../api/types.gen.js'
 
 /**
@@ -221,6 +222,14 @@ export function describeApiFailure(
     }
     if (error instanceof Error && error.name === 'AbortError') {
       return error
+    }
+    if (isUnreadable(error)) {
+      return new ApiResponseError(
+        'The file changed or could no longer be read while it was uploaded',
+        undefined,
+        url,
+        { cause: error },
+      )
     }
     if (error instanceof Error) {
       return new ApiResponseError(
