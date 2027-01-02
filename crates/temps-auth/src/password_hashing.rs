@@ -22,8 +22,11 @@
 //!   pool's threads however many requests are waiting.
 //! * **Waiting**: a request waits at most [`MAX_SLOT_WAIT`] for a slot and is
 //!   then refused with [`PasswordHashingError::Busy`], which handlers answer
-//!   with `503` ([`busy_problem`]). Waiting holds no thread, no database
-//!   connection and no hashing memory. Slots are granted in arrival order.
+//!   with `503` ([`busy_problem`]). Waiting holds no thread, no hashing
+//!   memory and no database connection: the two password resets, which hash
+//!   inside the transaction that locks the account's row, take their slot
+//!   before they open it ([`hold_slot`]). Slots are granted in arrival
+//!   order.
 //!
 //! # A slot is never leaked
 //!
@@ -94,14 +97,78 @@ pub fn busy_problem() -> Problem {
         .with_retry_after(BUSY_RETRY_AFTER_SECONDS)
 }
 
+/// A hashing slot taken ahead of the work it is for.
+///
+/// For a caller that must not wait for a slot later on, because by then it
+/// holds something others wait for: the password resets hash inside the
+/// transaction that locks the account's row, so they take their slot first
+/// ([`hold_slot`]) and open the transaction only once they have it. Work
+/// started with a held slot never waits.
+///
+/// The slot is free again once the holder is dropped and the work started
+/// with it has finished, whichever comes last, so a request that goes away
+/// mid-hash still cannot free it early. Run one piece of work at a time: the
+/// slot stands for one hash in flight.
+pub struct HeldSlot {
+    slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    #[cfg(test)]
+    admitted: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HeldSlot {
+    /// Run `work` on the blocking pool, in this slot.
+    pub async fn run<T, F>(&self, work: F) -> Result<T, PasswordHashingError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        #[cfg(test)]
+        self.admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let slot = Arc::clone(&self.slot);
+        tokio::task::spawn_blocking(move || {
+            // Kept until the work has really finished, even if the request
+            // that asked for it is gone by then.
+            let _slot = slot;
+            work()
+        })
+        .await
+        .map_err(|error| PasswordHashingError::Task {
+            reason: error.to_string(),
+        })
+    }
+
+    /// [`hash_password`], in this slot.
+    pub async fn hash_password(&self, password: &str) -> Result<String, PasswordHashingError> {
+        let password = password.to_owned();
+        self.run(move || hash_blocking(password.as_bytes())).await?
+    }
+
+    /// [`verify_password`], in this slot.
+    pub async fn verify_password(
+        &self,
+        password: &str,
+        stored_hash: &str,
+    ) -> Result<bool, PasswordHashingError> {
+        let password = password.to_owned();
+        let stored_hash = stored_hash.to_owned();
+        self.run(move || verify_blocking(password.as_bytes(), &stored_hash))
+            .await?
+    }
+}
+
 /// A bounded number of slots for CPU- and memory-heavy password work.
 pub(crate) struct HashingSlots {
     slots: Arc<Semaphore>,
     slot_count: usize,
     max_wait: Duration,
-    /// How many pieces of work were given a slot.
+    /// How many pieces of work were run in a slot.
     #[cfg(test)]
-    admitted: std::sync::atomic::AtomicUsize,
+    admitted: Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, work is refused as busy once this many were admitted, so a
+    /// test can let one step through and saturate the next.
+    #[cfg(test)]
+    admit_limit: Option<usize>,
 }
 
 impl HashingSlots {
@@ -112,7 +179,19 @@ impl HashingSlots {
             slot_count,
             max_wait,
             #[cfg(test)]
-            admitted: std::sync::atomic::AtomicUsize::new(0),
+            admitted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            admit_limit: None,
+        }
+    }
+
+    /// Slots that admit `limit` pieces of work and refuse the rest as busy,
+    /// as if they had filled up in between.
+    #[cfg(test)]
+    pub(crate) fn admitting_only(slot_count: usize, max_wait: Duration, limit: usize) -> Self {
+        Self {
+            admit_limit: Some(limit),
+            ..Self::new(slot_count, max_wait)
         }
     }
 
@@ -123,6 +202,22 @@ impl HashingSlots {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        self.hold().await?.run(work).await
+    }
+
+    /// Take a slot now, waiting at most `max_wait` for one, for work that
+    /// starts later ([`HeldSlot`]).
+    pub(crate) async fn hold(&self) -> Result<HeldSlot, PasswordHashingError> {
+        #[cfg(test)]
+        if self
+            .admit_limit
+            .is_some_and(|limit| self.admitted() >= limit)
+        {
+            return Err(PasswordHashingError::Busy {
+                slots: self.slot_count,
+                waited_ms: u64::try_from(self.max_wait.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
         let acquire = Arc::clone(&self.slots).acquire_owned();
         let slot = match tokio::time::timeout(self.max_wait, acquire).await {
             Ok(Ok(slot)) => slot,
@@ -143,18 +238,10 @@ impl HashingSlots {
                 });
             }
         };
-        #[cfg(test)]
-        self.admitted
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::task::spawn_blocking(move || {
-            // Held until the work has really finished, even if the request
-            // that asked for it is gone by then.
-            let _slot = slot;
-            work()
-        })
-        .await
-        .map_err(|error| PasswordHashingError::Task {
-            reason: error.to_string(),
+        Ok(HeldSlot {
+            slot: Arc::new(slot),
+            #[cfg(test)]
+            admitted: Arc::clone(&self.admitted),
         })
     }
 
@@ -229,6 +316,16 @@ where
         return slots.run(work).await;
     }
     SHARED_SLOTS.run(work).await
+}
+
+/// Take one of the process-wide slots now, waiting at most
+/// [`MAX_SLOT_WAIT`], for work that starts later. See [`HeldSlot`].
+pub async fn hold_slot() -> Result<HeldSlot, PasswordHashingError> {
+    #[cfg(test)]
+    if let Some(slots) = test_support::slots_of_this_thread() {
+        return slots.hold().await;
+    }
+    SHARED_SLOTS.hold().await
 }
 
 /// Lets a test give the password work of its own thread its own slots, to
@@ -623,6 +720,83 @@ mod tests {
     #[tokio::test]
     async fn a_current_thread_runtime_gets_one_slot_per_core() {
         assert_eq!(runtime_slot_count(), core_count());
+    }
+
+    /// A slot taken ahead is the only one its work needs: both pieces run
+    /// while every other slot is taken, and it is free again afterwards.
+    #[tokio::test]
+    async fn work_in_a_held_slot_does_not_wait_for_another_one() {
+        let slots = HashingSlots::new(2, Duration::from_millis(40));
+        let held = slots.hold().await.unwrap();
+        let _others = slots.occupy();
+        assert_eq!(slots.free_slots(), 0);
+
+        let hash = held.hash_password("held-slot-password").await.unwrap();
+        assert!(held
+            .verify_password("held-slot-password", &hash)
+            .await
+            .unwrap());
+        assert!(!held.verify_password("another", &hash).await.unwrap());
+        assert_eq!(slots.admitted(), 3);
+        assert_eq!(slots.free_slots(), 0, "the held slot is still taken");
+
+        drop(held);
+        assert_eq!(slots.free_slots(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slot_cannot_be_held_when_none_frees_in_time() {
+        let slots = HashingSlots::new(1, Duration::from_millis(40));
+        let _others = slots.occupy();
+        let refused = slots.hold().await;
+        assert!(
+            matches!(
+                refused,
+                Err(PasswordHashingError::Busy {
+                    slots: 1,
+                    waited_ms: 40
+                })
+            ),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    /// The holder going away mid-hash does not free the slot: the work
+    /// still running keeps it until it ends.
+    #[tokio::test]
+    async fn a_held_slot_dropped_mid_work_is_freed_when_the_work_ends() {
+        let slots = Arc::new(HashingSlots::new(1, Duration::from_secs(60)));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let request = {
+            let slots = Arc::clone(&slots);
+            tokio::spawn(async move {
+                let held = slots.hold().await?;
+                held.run(move || {
+                    entered_tx.send(()).ok();
+                    release_rx.recv().ok();
+                })
+                .await
+            })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(slots.free_slots(), 0, "the work still holds the slot");
+
+        release_tx.send(()).unwrap();
+        for _ in 0..200 {
+            if slots.free_slots() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots.free_slots(), 1);
     }
 
     #[test]

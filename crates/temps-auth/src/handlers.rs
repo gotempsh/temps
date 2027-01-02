@@ -3738,10 +3738,17 @@ mod tests {
                 locked_until: None,
                 updated_at: Utc::now(),
             }]])
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
+            // Opening the throttle record, then giving the attempt back.
+            .append_exec_results([
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ])
             .into_connection();
 
         let mut answers = Vec::new();

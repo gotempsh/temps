@@ -83,6 +83,35 @@ fn admitted_account(db: MockDatabase, user: users::Model) -> MockDatabase {
         }]])
 }
 
+/// The same, with the write that gives the attempt back when the password
+/// could not be evaluated.
+fn admitted_then_released(db: MockDatabase, user: users::Model) -> MockDatabase {
+    admitted_account(db, user).append_exec_results([MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    }])
+}
+
+/// Every statement a service ran, as text, once the service is gone.
+fn statements_of(db: Arc<sea_orm::DatabaseConnection>) -> Vec<String> {
+    Arc::try_unwrap(db)
+        .expect("the service must be dropped first")
+        .into_transaction_log()
+        .iter()
+        .map(|transaction| format!("{transaction:?}"))
+        .collect()
+}
+
+fn auth_sharing(db: &Arc<sea_orm::DatabaseConnection>) -> AuthService {
+    AuthService::new(
+        Arc::clone(db),
+        crate::http_test_support::notifications(),
+        crate::mfa_guard::test_support::encryption(),
+    )
+}
+
+const RELEASE: &str = "GREATEST(failed_attempts - 1, 0)";
+
 /// The finding this guards against: with two async workers, sixteen
 /// sign-ins in flight kept every other request waiting, because each worker
 /// spent its time inside Argon2. Any other task must still be picked up at
@@ -288,7 +317,7 @@ async fn saturated_slots_refuse_known_and_unknown_addresses_alike() {
         ),
         (
             "account, wrong password",
-            admitted_account(
+            admitted_then_released(
                 MockDatabase::new(DatabaseBackend::Postgres),
                 account(7, Some(hash.clone())),
             ),
@@ -296,7 +325,7 @@ async fn saturated_slots_refuse_known_and_unknown_addresses_alike() {
         ),
         (
             "account, right password",
-            admitted_account(
+            admitted_then_released(
                 MockDatabase::new(DatabaseBackend::Postgres),
                 account(7, Some(hash.clone())),
             ),
@@ -304,7 +333,7 @@ async fn saturated_slots_refuse_known_and_unknown_addresses_alike() {
         ),
         (
             "account without a password",
-            admitted_account(
+            admitted_then_released(
                 MockDatabase::new(DatabaseBackend::Postgres),
                 account(8, None),
             ),
@@ -330,8 +359,9 @@ async fn saturated_slots_refuse_known_and_unknown_addresses_alike() {
             "{case}: {refused:?}"
         );
         assert!(
-            started.elapsed() >= LOGIN_REJECTION_FLOOR,
-            "{case}: the refusal is held to the same floor as any other"
+            started.elapsed() >= Duration::from_millis(40) + LOGIN_REJECTION_FLOOR,
+            "{case}: the refusal is held to the floor on top of the slot wait, \
+             so the database work that differs between the cases does not show"
         );
     }
     assert_eq!(slots.admitted(), 0, "nothing was hashed while saturated");
@@ -397,6 +427,188 @@ async fn saturated_slots_refuse_a_password_change_without_writing() {
         "{refused:?}"
     );
     assert_eq!(slots.admitted(), 0);
+}
+
+/// A sign-in refused as busy was never evaluated, so the attempt the
+/// throttle reserved for it is given back: retrying the right password
+/// through a saturated server must not end in a lockout. A password that
+/// *was* evaluated and found wrong keeps its count.
+#[tokio::test]
+async fn a_busy_refusal_gives_back_its_reserved_attempt_and_a_wrong_password_does_not() {
+    let slots = Arc::new(HashingSlots::new(1, Duration::from_millis(40)));
+    let _own = use_slots(Arc::clone(&slots));
+    let hash = crate::password_hashing::hash_blocking(PASSWORD.as_bytes()).unwrap();
+
+    // Saturated: the right password for a real account is refused as busy.
+    let held = slots.occupy();
+    let db = Arc::new(
+        admitted_then_released(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            account(7, Some(hash.clone())),
+        )
+        .into_connection(),
+    );
+    let auth = auth_sharing(&db);
+    let refused = auth.login(attempt("user-7@example.test", PASSWORD)).await;
+    assert!(
+        matches!(refused, Err(UserAuthError::PasswordHashingBusy { .. })),
+        "{refused:?}"
+    );
+    drop(auth);
+    let statements = statements_of(db);
+    let released: Vec<&String> = statements
+        .iter()
+        .filter(|statement| statement.contains(RELEASE))
+        .collect();
+    assert_eq!(released.len(), 1, "{statements:#?}");
+    assert!(
+        released[0].contains("locked_until = NULL") && released[0].contains("Int(Some(7))"),
+        "the give-back is for this account and lifts a window this attempt set: {}",
+        released[0]
+    );
+    assert!(
+        statements.last().is_some_and(|last| last.contains(RELEASE)),
+        "the give-back comes after the reservation: {statements:#?}"
+    );
+
+    // An address without an account reserved nothing, so gives nothing back.
+    let db =
+        Arc::new(unknown_address(MockDatabase::new(DatabaseBackend::Postgres)).into_connection());
+    let auth = auth_sharing(&db);
+    let refused = auth.login(attempt("nobody@example.test", PASSWORD)).await;
+    assert!(
+        matches!(refused, Err(UserAuthError::PasswordHashingBusy { .. })),
+        "{refused:?}"
+    );
+    drop(auth);
+    let statements = statements_of(db);
+    assert!(
+        !statements
+            .iter()
+            .any(|statement| statement.contains(RELEASE)),
+        "{statements:#?}"
+    );
+
+    // With a slot free, a wrong password is evaluated and stays counted.
+    drop(held);
+    let db = Arc::new(
+        admitted_account(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            account(7, Some(hash)),
+        )
+        .into_connection(),
+    );
+    let auth = auth_sharing(&db);
+    let refused = auth
+        .login(attempt("user-7@example.test", "Wrong-Password-1!"))
+        .await;
+    assert!(
+        matches!(refused, Err(UserAuthError::InvalidCredentials)),
+        "{refused:?}"
+    );
+    drop(auth);
+    let statements = statements_of(db);
+    assert!(
+        !statements
+            .iter()
+            .any(|statement| statement.contains(RELEASE)),
+        "an evaluated guess keeps its count: {statements:#?}"
+    );
+}
+
+/// A reset hashes inside the transaction that locks the account's row, so
+/// it takes its hashing slot before it opens that transaction. With no slot
+/// to be had it is refused without having touched the database: nothing was
+/// locked, and no connection was kept, while it waited.
+#[tokio::test]
+async fn a_reset_refused_as_busy_never_opened_its_transaction() {
+    let slots = Arc::new(HashingSlots::new(1, Duration::from_millis(40)));
+    let _own = use_slots(Arc::clone(&slots));
+    let _held = slots.occupy();
+
+    for required in [false, true] {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let auth = auth_sharing(&db);
+        let request = super::ResetPasswordRequest {
+            token: "a-reset-token".to_string(),
+            new_password: "Another-Horse-10!".to_string(),
+        };
+        let refused = if required {
+            auth.reset_required_password(request).await
+        } else {
+            auth.reset_password(request).await
+        };
+        assert!(
+            matches!(
+                refused,
+                Err(UserAuthError::PasswordHashingBusy { waited_ms: 40 })
+            ),
+            "required = {required}: {refused:?}"
+        );
+        drop(auth);
+        let statements = statements_of(db);
+        assert!(
+            statements.is_empty(),
+            "required = {required}: {statements:#?}"
+        );
+    }
+    assert_eq!(slots.admitted(), 0);
+}
+
+/// A password change hashes the new password before it asks for the second
+/// factor. If hashing is refused as busy, the answer is "try again" with
+/// nothing spent: the MFA verifier, which uses up a recovery code or a TOTP
+/// step, has not run.
+#[tokio::test]
+async fn a_busy_password_change_has_not_spent_the_mfa_code() {
+    // The current password is verified (one admission); the hash of the new
+    // one then finds the slots saturated.
+    let slots = Arc::new(HashingSlots::admitting_only(
+        1,
+        Duration::from_millis(40),
+        1,
+    ));
+    let _own = use_slots(Arc::clone(&slots));
+    let hash = crate::password_hashing::hash_blocking(PASSWORD.as_bytes()).unwrap();
+    let mut user = account(9, Some(hash));
+    user.mfa_enabled = true;
+
+    // Only the account lookup is scripted: the MFA verifier reads and
+    // writes the database, so it would show in the statements.
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user]])
+            .into_connection(),
+    );
+    let auth = auth_sharing(&db);
+    let refused = auth
+        .change_password_self(
+            9,
+            PASSWORD,
+            "Another-Horse-10!",
+            Some("123456"),
+            false,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(AuthError::PasswordHashingBusy {
+                user_id: 9,
+                waited_ms: 40
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(slots.admitted(), 1, "only the current password was checked");
+    drop(auth);
+    let statements = statements_of(db);
+    assert_eq!(
+        statements.len(),
+        1,
+        "nothing but the account lookup ran: {statements:#?}"
+    );
 }
 
 /// A password change checks the current password in the slots and still

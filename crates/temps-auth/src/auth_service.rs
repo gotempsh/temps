@@ -1003,7 +1003,36 @@ impl AuthService {
         &self,
         request: LoginRequest,
     ) -> Result<temps_entities::users::Model, UserAuthError> {
-        with_rejection_floor(LOGIN_REJECTION_FLOOR, self.authenticate_password(request)).await
+        let started = tokio::time::Instant::now();
+        let result =
+            with_rejection_floor(LOGIN_REJECTION_FLOOR, self.authenticate_password(request)).await;
+        // A login refused for lack of a hashing slot has already waited the
+        // whole slot wait, so the floor above no longer covers the database
+        // work that differs between an address with an account and one
+        // without. Hold it to the same floor on top of that wait.
+        if let Err(UserAuthError::PasswordHashingBusy { waited_ms }) = &result {
+            let waited = std::time::Duration::from_millis(*waited_ms);
+            tokio::time::sleep_until(started + waited + LOGIN_REJECTION_FLOOR).await;
+        }
+        result
+    }
+
+    /// Refuse a login whose password could not be evaluated (no hashing
+    /// slot freed in time, or the hashing task failed), giving back the
+    /// attempt the throttle had reserved for it: nothing was learned about
+    /// the password, so it must not count as a rejected one.
+    ///
+    /// A throttle that cannot be written is logged and the refusal stands:
+    /// the worst case is the count this gives back staying one too high.
+    async fn refuse_unevaluated(
+        &self,
+        user_id: i32,
+        refused: impl Into<UserAuthError>,
+    ) -> UserAuthError {
+        if let Err(error) = crate::login_guard::release_attempt(self.db.as_ref(), user_id).await {
+            error!(user_id, %error, "Failed to give back a password attempt that was never evaluated");
+        }
+        refused.into()
     }
 
     async fn authenticate_password(
@@ -1083,7 +1112,9 @@ impl AuthService {
 
         // Check if user has a password (might be GitHub-only user)
         let Some(password_hash) = user.password_hash.as_ref() else {
-            spend_dummy_verification(&request.password).await?;
+            if let Err(refused) = spend_dummy_verification(&request.password).await {
+                return Err(self.refuse_unevaluated(user.id, refused).await);
+            }
             warn!("Login attempt for user {} with no password hash", user.id);
             return Err(UserAuthError::InvalidCredentials);
         };
@@ -1098,11 +1129,18 @@ impl AuthService {
         {
             Some(Ok(())) => {
                 debug!("Verifying Argon2 password for user {}", user.id);
-                crate::password_hashing::verify_password(&request.password, password_hash).await?
+                match crate::password_hashing::verify_password(&request.password, password_hash)
+                    .await
+                {
+                    Ok(valid) => valid,
+                    Err(refused) => return Err(self.refuse_unevaluated(user.id, refused).await),
+                }
             }
             Some(Err(e)) => {
                 error!("Failed to parse Argon2 hash for user {}: {}", user.id, e);
-                spend_dummy_verification(&request.password).await?;
+                if let Err(refused) = spend_dummy_verification(&request.password).await {
+                    return Err(self.refuse_unevaluated(user.id, refused).await);
+                }
                 false
             }
             None => {
@@ -1112,7 +1150,9 @@ impl AuthService {
                     user.id,
                     &password_hash[..std::cmp::min(20, password_hash.len())]
                 );
-                spend_dummy_verification(&request.password).await?;
+                if let Err(refused) = spend_dummy_verification(&request.password).await {
+                    return Err(self.refuse_unevaluated(user.id, refused).await);
+                }
                 false
             }
         };
@@ -1298,6 +1338,11 @@ impl AuthService {
         // Validate password complexity
         validate_password_complexity(&request.new_password)?;
 
+        // The transaction below locks the account's row and hashes under
+        // that lock. Take the hashing slot first, so nothing waits for one
+        // while holding the lock and a pooled connection.
+        let hashing = crate::password_hashing::hold_slot().await?;
+
         self.db
             .transaction::<_, temps_entities::users::Model, UserAuthError>(|transaction| {
                 Box::pin(async move {
@@ -1338,11 +1383,9 @@ impl AuthService {
 
                     if user.must_change_password {
                         if let Some(current_hash) = user.password_hash.as_deref() {
-                            if crate::password_hashing::verify_password(
-                                &request.new_password,
-                                current_hash,
-                            )
-                            .await?
+                            if hashing
+                                .verify_password(&request.new_password, current_hash)
+                                .await?
                             {
                                 return Err(UserAuthError::SamePassword);
                             }
@@ -1350,8 +1393,7 @@ impl AuthService {
                     }
 
                     // Hash new password
-                    let password_hash =
-                        crate::password_hashing::hash_password(&request.new_password).await?;
+                    let password_hash = hashing.hash_password(&request.new_password).await?;
 
                     // Update user password and clear reset token
                     let user_id = user.id;
@@ -1397,6 +1439,10 @@ impl AuthService {
     ) -> Result<temps_entities::users::Model, UserAuthError> {
         validate_password_complexity(&request.new_password)?;
 
+        // As in `reset_password`: the hashing slot is taken before the row
+        // lock, never waited for under it.
+        let hashing = crate::password_hashing::hold_slot().await?;
+
         self.db
             .transaction::<_, temps_entities::users::Model, UserAuthError>(|transaction| {
                 Box::pin(async move {
@@ -1423,18 +1469,15 @@ impl AuthService {
                     }
 
                     if let Some(current_hash) = user.password_hash.as_deref() {
-                        if crate::password_hashing::verify_password(
-                            &request.new_password,
-                            current_hash,
-                        )
-                        .await?
+                        if hashing
+                            .verify_password(&request.new_password, current_hash)
+                            .await?
                         {
                             return Err(UserAuthError::SamePassword);
                         }
                     }
 
-                    let password_hash =
-                        crate::password_hashing::hash_password(&request.new_password).await?;
+                    let password_hash = hashing.hash_password(&request.new_password).await?;
 
                     let user_id = user.id;
                     let mut user_update: temps_entities::users::ActiveModel = user.into();
@@ -1558,6 +1601,15 @@ impl AuthService {
             return Err(AuthError::InvalidCurrentPassword);
         }
 
+        // Hash the new password now, before the MFA step below. Hashing
+        // waits for a slot and can be refused as busy; refused here, nothing
+        // has been spent yet. After the MFA step it would answer "try again"
+        // with the code already used up (a recovery code for good). The hash
+        // is only stored once every check below has passed.
+        let new_hash = crate::password_hashing::hash_password(new_password)
+            .await
+            .map_err(|error| AuthError::password_hashing(user_id, error))?;
+
         // 3. MFA gate. When the account has MFA, a code must be supplied
         // and accepted by the same verifier used for login (TOTP or
         // recovery code). Recovery codes are single-use; verify_mfa_code
@@ -1602,12 +1654,9 @@ impl AuthService {
         crate::auth_service::validate_password_complexity(new_password)
             .map_err(|e| AuthError::WeakPassword(e.to_string()))?;
 
-        // 6. Hash + persist. We also bump updated_at; downstream watchers
-        // (audit consumers, cache invalidators) key off this.
-        let new_hash = crate::password_hashing::hash_password(new_password)
-            .await
-            .map_err(|error| AuthError::password_hashing(user_id, error))?;
-
+        // 6. Persist the hash computed above. We also bump updated_at;
+        // downstream watchers (audit consumers, cache invalidators) key off
+        // this.
         let txn = self
             .db
             .begin()
