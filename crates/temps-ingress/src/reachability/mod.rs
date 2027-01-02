@@ -38,6 +38,7 @@ pub mod addresses;
 pub mod certificate_check;
 pub mod certificate_methods;
 pub mod compute;
+mod custom_domain_hosts;
 pub mod edge_rules;
 pub mod environment_address;
 pub mod environment_hosts;

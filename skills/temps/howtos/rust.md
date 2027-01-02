@@ -1,5 +1,7 @@
 # Rust observability
 
+Defaults, limits and console screens: <https://temps.sh/docs/deploy-rust.md>.
+
 Preserve the workspace's dependency conventions and feature flags. Explain
 changes to `Cargo.toml` and obtain approval before adding crates.
 

@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render } from '@testing-library/react'
+import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { installBrowserWindow } from '@/test/dom'
@@ -31,18 +31,18 @@ const deployment = (id: number, status: string) => ({
   },
 })
 
-function show(deployments: unknown[]) {
+function show(
+  deployments: unknown[],
+  respond: () => Response = () =>
+    jsonResponse({ deployments, total: deployments.length }),
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+) {
   mockApi({
-    'GET /projects/7/deployments': () =>
-      jsonResponse({ deployments, total: deployments.length }),
+    'GET /projects/7/deployments': () => respond(),
     'GET /projects/7/environments': () => jsonResponse([]),
   })
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <MemoryRouter>
         <ProjectDeployments
           project={
@@ -69,4 +69,69 @@ test('a later deployment is in the list only', async () => {
   const view = show([deployment(2, 'running'), deployment(1, 'completed')])
   await view.findByRole('list', { name: 'Deployments' })
   expect(view.queryByRole('heading', { name: 'Deploying your app' })).toBeNull()
+})
+
+/** A list that loaded, and then whatever `next` answers to a refresh. */
+async function refreshAfterLoad(
+  next: () => Response,
+  loaded = [deployment(2, 'completed')]
+) {
+  let respond = () =>
+    jsonResponse({ deployments: loaded, total: loaded.length })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = show(loaded, () => respond(), client)
+  if (loaded.length > 0) await view.findByRole('list', { name: 'Deployments' })
+  else await view.findByText('No deployments')
+  const refresh = (answer: () => Response) => {
+    respond = answer
+    return act(() => client.refetchQueries())
+  }
+  await refresh(next)
+  return { view, refresh, loaded }
+}
+
+test('a failed refresh keeps the list with a note, which goes when a refresh works', async () => {
+  const { view, refresh, loaded } = await refreshAfterLoad(() => {
+    throw new TypeError('Failed to fetch')
+  })
+  await view.findByText(/Latest deployments unavailable/)
+  expect(view.getByRole('list', { name: 'Deployments' })).toBeTruthy()
+  expect(view.queryByText('Failed to load deployments')).toBeNull()
+
+  await refresh(() => jsonResponse({ deployments: loaded, total: 1 }))
+  await waitFor(() =>
+    expect(view.queryByText(/Latest deployments unavailable/)).toBeNull()
+  )
+})
+
+test('a server error on refresh is a note too; a lost permission takes the list away', async () => {
+  const { view, refresh } = await refreshAfterLoad(() =>
+    jsonResponse({ title: 'Internal Server Error' }, 500)
+  )
+  await view.findByText(/Latest deployments unavailable/)
+  await refresh(() => jsonResponse({ title: 'Forbidden' }, 403))
+  await view.findByText('Failed to load deployments')
+  expect(view.queryByRole('list', { name: 'Deployments' })).toBeNull()
+  // An outage after the refusal does not give the list back.
+  await refresh(() => jsonResponse({ title: 'Internal Server Error' }, 500))
+  await act(() => Bun.sleep(20))
+  expect(view.getByText('Failed to load deployments')).toBeTruthy()
+})
+
+test('a failed refresh of an empty list says so', async () => {
+  const { view } = await refreshAfterLoad(() => {
+    throw new TypeError('Failed to fetch')
+  }, [])
+  await view.findByText(/Latest deployments unavailable/)
+  expect(view.getByText('No deployments')).toBeTruthy()
+})
+
+test('a list that never loaded shows the error, not an empty list', async () => {
+  const view = show([], () => {
+    throw new TypeError('Failed to fetch')
+  })
+  await view.findByText('Failed to load deployments')
+  expect(view.queryByText(/Latest deployments unavailable/)).toBeNull()
 })

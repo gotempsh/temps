@@ -26,12 +26,16 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo } from 'react'
+import { useEffect } from 'react'
 import { failureStageLabel } from '@/lib/deployment-failure-guidance'
 import { canRollbackTo } from '@/lib/deployment-rollback'
 import { deploymentSourceSummary } from '@/lib/deployment-source-summary'
+import { isActiveDeploymentStatus } from '@/lib/recent-deployments'
 import { TimeAgo } from '../utils/TimeAgo'
 import { DeploymentStatusBadge } from './DeploymentStatusBadge'
+
+/** How often a row asks about a deployment that is still in progress. */
+const ROW_POLL_MS = 2000
 
 interface DeploymentCompactRowProps {
   deployment: DeploymentResponse
@@ -52,45 +56,36 @@ export default function DeploymentCompactRow({
   onDeploymentUpdate,
   projectSourceType,
 }: DeploymentCompactRowProps) {
-  const { refetch, data: refreshedDeployment } = useQuery({
+  const inProgress = isActiveDeploymentStatus(initialDeployment.status)
+  const { data: refreshedDeployment } = useQuery({
     ...getDeploymentOptions({
       path: {
         deployment_id: initialDeployment.id,
         project_id: initialDeployment.project_id,
       },
     }),
-    enabled:
-      initialDeployment.status !== 'completed' &&
-      initialDeployment.status !== 'failed' &&
-      initialDeployment.status !== 'stopped' &&
-      initialDeployment.status !== 'cancelled',
+    enabled: inProgress,
+    // React Query pauses an interval in a hidden tab; the focus refetch brings
+    // the row up to date as soon as the tab is shown again.
+    refetchInterval: (query) =>
+      isActiveDeploymentStatus(
+        query.state.data?.status ?? initialDeployment.status
+      )
+        ? ROW_POLL_MS
+        : false,
+    refetchOnWindowFocus: true,
   })
 
-  const deployment = useMemo(
-    () => refreshedDeployment ?? initialDeployment,
-    [refreshedDeployment, initialDeployment]
-  )
+  // Once the list says the deployment is over, nothing refreshes the row's own
+  // copy any more, so the list's is the newer one.
+  const deployment = inProgress
+    ? (refreshedDeployment ?? initialDeployment)
+    : initialDeployment
   const source = deploymentSourceSummary(deployment, projectSourceType)
 
-  const pollDeployment = useCallback(async () => {
-    const { data } = await refetch()
-    if (data && onDeploymentUpdate) onDeploymentUpdate(data)
-  }, [refetch, onDeploymentUpdate])
-
   useEffect(() => {
-    let intervalId: ReturnType<typeof setInterval> | undefined
-    if (
-      deployment.status !== 'completed' &&
-      deployment.status !== 'failed' &&
-      deployment.status !== 'stopped' &&
-      deployment.status !== 'cancelled'
-    ) {
-      intervalId = setInterval(pollDeployment, 2000)
-    }
-    return () => {
-      if (intervalId) clearInterval(intervalId)
-    }
-  }, [deployment.status, pollDeployment])
+    if (refreshedDeployment) onDeploymentUpdate?.(refreshedDeployment)
+  }, [refreshedDeployment, onDeploymentUpdate])
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_28px] items-start gap-x-3 gap-y-2 p-4 sm:grid-cols-[minmax(0,1fr)_auto_28px]">

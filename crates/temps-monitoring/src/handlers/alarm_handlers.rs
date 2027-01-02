@@ -36,8 +36,8 @@ use tracing::error;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::alarm_service::{
-    AlarmAgeBuckets, AlarmFilters, AlarmService, AlarmSummary, AlarmType, BulkAlarmAction,
-    BulkAlarmOutcome, BulkAlarmSelector, MAX_BULK_ALARM_UPDATE,
+    AlarmAgeBuckets, AlarmFilters, AlarmNotificationState, AlarmService, AlarmSummary, AlarmType,
+    BulkAlarmAction, BulkAlarmOutcome, BulkAlarmSelector, MAX_BULK_ALARM_UPDATE,
 };
 
 // ---------------------------------------------------------------------------
@@ -91,6 +91,71 @@ pub struct AlarmResponse {
     pub created_at: String,
     /// ISO-8601 UTC timestamp when the row was last updated.
     pub updated_at: String,
+    /// Whether the alarm's latest notification reached anybody. Absent when
+    /// it had none: kept off the notification channels, resolved before it
+    /// was sent, or raised before Temps kept track of it.
+    pub notification: Option<AlarmNotificationResponse>,
+}
+
+/// What became of the latest notification of an alarm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AlarmNotificationResponse {
+    /// What it announces: `fired`, `raised` (the severity of an open alarm)
+    /// or `resolved`.
+    pub kind: String,
+    /// `pending`: not delivered yet, and sent again at `next_attempt_at`.
+    /// `delivered`: a destination accepted it. `failed`: every attempt
+    /// failed, so nobody was told. `no_destination`: no enabled destination
+    /// is selected for it. `throttled`: held back as a repeat of a similar
+    /// notification.
+    pub status: String,
+    /// Attempts made.
+    pub attempts: i32,
+    /// When it is sent next, while `pending`.
+    pub next_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why it has not been delivered.
+    pub reason: Option<String>,
+    /// When it was delivered or given up.
+    pub settled_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<AlarmNotificationState> for AlarmNotificationResponse {
+    fn from(state: AlarmNotificationState) -> Self {
+        Self {
+            kind: state.kind,
+            status: state.status,
+            attempts: state.attempts,
+            next_attempt_at: state.next_attempt_at,
+            reason: state.last_error,
+            settled_at: state.settled_at,
+        }
+    }
+}
+
+/// `alarms` with what became of their notifications. The alarms are listed
+/// without it when that cannot be read.
+async fn with_notifications(
+    service: &AlarmService,
+    alarms: Vec<temps_entities::alarms::Model>,
+) -> Vec<AlarmResponse> {
+    let ids: Vec<i32> = alarms.iter().map(|alarm| alarm.id).collect();
+    let mut states = service
+        .notification_states(&ids)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "Failed to read the notifications of the listed alarms");
+            Default::default()
+        });
+    alarms
+        .into_iter()
+        .map(|alarm| {
+            let notification = states.remove(&alarm.id).map(Into::into);
+            AlarmResponse {
+                notification,
+                ..alarm.into()
+            }
+        })
+        .collect()
 }
 
 impl From<temps_entities::alarms::Model> for AlarmResponse {
@@ -115,6 +180,7 @@ impl From<temps_entities::alarms::Model> for AlarmResponse {
             silenced_until: m.silenced_until.map(|t| t.to_rfc3339()),
             created_at: m.created_at.to_rfc3339(),
             updated_at: m.updated_at.to_rfc3339(),
+            notification: None,
         }
     }
 }
@@ -699,7 +765,7 @@ pub async fn list_project_alarms(
     let effective_page_size = std::cmp::min(page_size, 100);
 
     Ok(Json(AlarmListResponse {
-        items: items.into_iter().map(AlarmResponse::from).collect(),
+        items: with_notifications(&state.alarm_service, items).await,
         total,
         page,
         page_size: effective_page_size,
@@ -1109,7 +1175,7 @@ pub async fn list_system_alarms(
     let effective_page_size = std::cmp::min(page_size, 100);
 
     Ok(Json(AlarmListResponse {
-        items: items.into_iter().map(AlarmResponse::from).collect(),
+        items: with_notifications(&state.alarm_service, items).await,
         total,
         page,
         page_size: effective_page_size,
@@ -1459,6 +1525,7 @@ pub fn configure_routes() -> Router<Arc<AlarmAppState>> {
     ),
     components(schemas(
         AlarmResponse,
+        AlarmNotificationResponse,
         AlarmListResponse,
         AlarmSummaryResponse,
         AlarmAgeBucketsResponse,
@@ -2175,6 +2242,40 @@ mod tests {
         assert_eq!(body["by_type"]["container_crash"], 2);
         assert!(body["since"].as_str().unwrap().ends_with('Z'), "{body}");
     }
+
+    /// An alarm nobody was told of says so wherever alarms are listed.
+    #[tokio::test]
+    async fn listed_alarms_say_what_became_of_their_notification() {
+        for uri in ["/projects/1/alarms", "/system/alarms"] {
+            let state = maplit::btreemap! {
+                "alarm_id" => sea_orm::Value::Int(Some(2)),
+                "kind" => "fired".into(),
+                "status" => "failed".into(),
+                "attempts" => sea_orm::Value::Int(Some(10)),
+                "next_attempt_at" => sea_orm::Value::ChronoDateTimeUtc(None),
+                "last_error" => "No destination accepted it".into(),
+                "settled_at" => Utc::now().into(),
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(2)),
+                }]])
+                .append_query_results([[sample_alarm(2), sample_alarm(1)]])
+                .append_query_results([[state]])
+                .into_connection();
+            let (status, body) = get(db, Some(session(temps_authz::Role::Admin)), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let alarms = body["items"].as_array().unwrap();
+            assert_eq!(alarms[0]["notification"]["status"], "failed", "{uri}");
+            assert_eq!(alarms[0]["notification"]["attempts"], 10, "{uri}");
+            assert_eq!(
+                alarms[0]["notification"]["reason"], "No destination accepted it",
+                "{uri}"
+            );
+            assert!(alarms[1].get("notification").is_none_or(|n| n.is_null()));
+        }
+    }
+
     /// #2435: `page_size=0` used to panic the paginator (a 503 at the proxy).
     /// It is served as the smallest page and reported as such.
     #[tokio::test]

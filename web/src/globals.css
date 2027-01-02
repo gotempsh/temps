@@ -1,9 +1,10 @@
 /* SPDX-FileCopyrightText: 2024-2026 Temps Contributors */
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 
-/* Import Google Fonts - Geist (Vercel's font family) */
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@100..900&display=swap');
-@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@100..900&display=swap');
+/* Geist and Geist Mono come from the console's own origin. Never `@import` a
+   stylesheet from another host here: it blocks the first paint for as long as
+   that host takes to answer or fail. */
+@import './fonts/geist/geist.css';
 
 @import 'tailwindcss';
 @plugin '@tailwindcss/typography';

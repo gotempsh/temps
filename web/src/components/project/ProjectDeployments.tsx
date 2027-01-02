@@ -34,6 +34,7 @@ import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { KeyboardShortcut } from '@/components/ui/keyboard-shortcut'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { ReadFailure } from '@/components/ui/read-failure'
 import {
   historicalImageRuntime,
   serviceTemplateDeployOverrides,
@@ -73,6 +74,7 @@ import {
   Globe,
 } from 'lucide-react'
 import { EmptyPlaceholder } from '@/components/ui/empty-placeholder'
+import { useRefusedRead } from '@/hooks/useRefusedRead'
 import { projectDeploymentsRefetchInterval } from '@/lib/recent-deployments'
 import { reportSubmitFailure } from '@/lib/unhandled-rejections'
 import { unlessHeldForApproval } from '@/lib/approvals'
@@ -136,6 +138,7 @@ export function ProjectDeployments({
     data: deploymentsData,
     isLoading,
     isFetching,
+    dataUpdatedAt,
     error,
     refetch,
   } = useQuery({
@@ -161,6 +164,8 @@ export function ProjectDeployments({
         ? false
         : projectDeploymentsRefetchInterval(query.state.data?.deployments),
   })
+
+  const refused = useRefusedRead({ error, dataUpdatedAt })
 
   const totalPages = deploymentsData
     ? Math.ceil(deploymentsData.total / ITEMS_PER_PAGE)
@@ -840,7 +845,7 @@ export function ProjectDeployments({
     </Dialog>
   )
 
-  if (error) {
+  if (error && (!deploymentsData || refused)) {
     return (
       <ErrorAlert
         title="Failed to load deployments"
@@ -880,34 +885,51 @@ export function ProjectDeployments({
     )
   }
 
+  const refreshFailure = error && (
+    <div className="mb-3">
+      <ReadFailure
+        resource="Latest deployments"
+        error={error}
+        cached
+        onRetry={() => void refetch()}
+        retrying={isFetching}
+        routeLevel
+      />
+    </div>
+  )
+
   if (!deploymentsData?.deployments.length && project.hosting === 'external') {
     return (
-      <EmptyPlaceholder
-        className="border-2 border-dashed"
-        icon={Globe}
-        title="Runs outside Temps"
-        description="This app is hosted elsewhere, so Temps does not deploy it. Its analytics, errors and traces arrive through an ingest key."
-        action={
-          <div className="flex flex-wrap justify-center gap-2">
-            <Button asChild>
-              <Link to={`/projects/${project.slug}/analytics`}>
-                Set up analytics
-              </Link>
-            </Button>
-            <Button asChild variant="outline">
-              <Link to={`/projects/${project.slug}/settings/delivery`}>
-                Let Temps host it
-              </Link>
-            </Button>
-          </div>
-        }
-      />
+      <>
+        {refreshFailure}
+        <EmptyPlaceholder
+          className="border-2 border-dashed"
+          icon={Globe}
+          title="Runs outside Temps"
+          description="This app is hosted elsewhere, so Temps does not deploy it. Its analytics, errors and traces arrive through an ingest key."
+          action={
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button asChild>
+                <Link to={`/projects/${project.slug}/analytics`}>
+                  Set up analytics
+                </Link>
+              </Button>
+              <Button asChild variant="outline">
+                <Link to={`/projects/${project.slug}/settings/delivery`}>
+                  Let Temps host it
+                </Link>
+              </Button>
+            </div>
+          }
+        />
+      </>
     )
   }
 
   if (!deploymentsData?.deployments.length) {
     return (
       <>
+        {refreshFailure}
         <EmptyPlaceholder
           className="border-2 border-dashed"
           icon={PlusIcon}
@@ -1013,6 +1035,7 @@ export function ProjectDeployments({
           />
         }
       />
+      {refreshFailure}
       <FirstDeployment project={project} environmentId={environmentId} />
 
       <ul aria-label="Deployments" className="space-y-3">

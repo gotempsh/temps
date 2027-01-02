@@ -3,7 +3,8 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { sandboxUrl, toSandboxView } from './index.js'
+import { toSandboxView } from './index.js'
+import { sandboxUrl } from './url.js'
 import { PassThrough } from 'node:stream'
 import {
   decodeChunkedBody,

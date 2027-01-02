@@ -7,9 +7,11 @@ repos:
     hooks:
       - id: check-yaml
       - id: trailing-whitespace
+        # Preserve the fonts' upstream licence text byte-for-byte.
+        exclude: ^web/src/fonts/.*/OFL\.txt$
       - id: end-of-file-fixer
-        # Preserve the pinned upstream catalog byte-for-byte.
-        exclude: ^crates/temps-credential-checks/catalog/gitleaks\.toml$
+        # Preserve the pinned upstream catalog and licence text byte-for-byte.
+        exclude: ^(crates/temps-credential-checks/catalog/gitleaks\.toml|web/src/fonts/.*/OFL\.txt)$
   - repo: https://github.com/crate-ci/typos
     rev: v1.38.1
     hooks:

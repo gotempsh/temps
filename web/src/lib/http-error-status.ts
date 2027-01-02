@@ -80,6 +80,23 @@ export function attachHttpStatus<TError>(
   return error
 }
 
+/** Problem documents made up here because the answer had none of its own. */
+const withoutServerProblem = new WeakSet<object>()
+
+/**
+ * A 404 that did not come from Temps, which always explains itself in JSON.
+ * It is what a reverse proxy answers while the server behind it restarts, so
+ * it says nothing about the record that was asked for.
+ */
+export function isProxyNotFound(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    httpStatusOf(error) === 404 &&
+    withoutServerProblem.has(error)
+  )
+}
+
 /** What the generated client throws when the body is empty or not JSON. */
 function isNonJsonBody(error: unknown): error is string | null | undefined {
   return error === '' || error == null || typeof error === 'string'
@@ -127,9 +144,11 @@ export function problemFromNonJsonBody(
     text.length > 0 &&
     text.length <= MAX_PLAIN_TEXT_DETAIL &&
     !text.includes('<')
-  return {
+  const problem = {
     status,
     title: CLIENT_ERROR_TITLES[status] ?? `HTTP ${status}`,
     ...(isPlainText ? { detail: text } : {}),
   }
+  withoutServerProblem.add(problem)
+  return problem
 }

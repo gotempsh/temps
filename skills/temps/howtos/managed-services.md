@@ -1,5 +1,13 @@
 # Managed databases, caches, and object storage
 
+Defaults, limits and console screens:
+<https://temps.sh/docs/set-up-managed-services.md>,
+<https://temps.sh/docs/managed-postgresql.md>,
+<https://temps.sh/docs/managed-mariadb.md>,
+<https://temps.sh/docs/managed-mongodb.md>,
+<https://temps.sh/docs/managed-redis.md>,
+<https://temps.sh/docs/managed-s3-rustfs.md>.
+
 Use [the services reference](../references/commands/services.md) for lifecycle
 operations and [the data reference](../references/commands/data.md) for bounded,
 read-only inspection.
