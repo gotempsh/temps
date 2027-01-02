@@ -19,6 +19,14 @@ import {
   controlPlaneReachWarningLines,
   type ControlPlaneReach,
 } from './control-plane-reach.js'
+import {
+  DEPLOYMENT_FAILURE_STATUSES as FAILURE_STATUSES,
+  DEPLOYMENT_TERMINAL_STATUSES as TERMINAL_STATUSES,
+  jobHasStarted,
+  jobIsFinal,
+  splitLogLines,
+  toMs,
+} from './deployment-logs.js'
 
 interface DeploymentEnvironment {
   id: number
@@ -110,20 +118,20 @@ export function markDeploymentResult(result: Pick<WatchDeploymentResult, 'succes
   if (!result.success) markFailed(result.statusUnknown ? EXIT_OUTCOME_UNKNOWN : EXIT_FAILURE)
 }
 
-interface JobState {
+export interface JobState {
   job: DeploymentJobResponse
+  /** The last lines of the job's log, one entry per line shown. */
   logs: LogEntry[]
-  lastLogLine: number
+  /** The log was read after it could no longer grow: it is not read again. */
+  logsRead?: boolean
+  /** How many entries the next read of the log asks for. */
+  logTail?: number
 }
 
-// `stopped` is where the server leaves a deployment that was superseded
-// mid-flight (a rollback or a newer deploy stopped it): it never went live,
-// so watching it ends as a failure instead of waiting out the timeout.
-const FAILURE_STATUSES = ['failed', 'error', 'cancelled', 'stopped']
-const SUCCESS_STATUSES = ['success', 'completed', 'deployed']
-const TERMINAL_STATUSES = [...SUCCESS_STATUSES, ...FAILURE_STATUSES]
 const FAILED_JOB_STATUSES = ['failure', 'cancelled']
 const REQUEST_TIMEOUT_MS = 30_000
+/** The most log lines shown under a job, and the most entries ever asked for. */
+const WATCH_LOG_LINES = 10
 
 /** The answer's own explanation: a Problem's `detail`, or the start of the body. */
 function apiError(status: number, body: string): string {
@@ -146,20 +154,6 @@ function statusUnknownLines(status: number): string[] {
     )
   }
   return lines
-}
-
-/**
- * A job timestamp in milliseconds, or `undefined` when it cannot be read.
- * The API sends ISO 8601; older servers sent epoch seconds or milliseconds.
- */
-function toMs(timestamp: string | number): number | undefined {
-  const ms =
-    typeof timestamp === 'string'
-      ? Date.parse(timestamp)
-      : timestamp < 946684800000
-        ? timestamp * 1000
-        : timestamp
-  return Number.isFinite(ms) ? ms : undefined
 }
 
 /** `1m 5s` from start to end (or to now); empty when either is unreadable. */
@@ -248,9 +242,26 @@ function LogEntryRow({ entry }: { entry: LogEntry }) {
 
   return (
     <Box marginLeft={4}>
-      <Text color={color}>{icon} {message}</Text>
+      <Text color={color} wrap="truncate-end">{icon} {message}</Text>
     </Box>
   )
+}
+
+/**
+ * The last `max` lines of a job's log, one entry per line shown. A log entry
+ * can hold many lines (a build step's output arrives in chunks of dozens):
+ * showing whole entries would push the jobs off the screen.
+ */
+export function lastLogLines(logs: LogEntry[], max: number): LogEntry[] {
+  const lines: LogEntry[] = []
+  for (let index = logs.length - 1; index >= 0 && lines.length < max; index--) {
+    const entry = logs[index]!
+    const parts = entry.message.split('\n').filter((part) => part.trim() !== '')
+    for (let part = parts.length - 1; part >= 0 && lines.length < max; part--) {
+      lines.unshift({ ...entry, message: parts[part]! })
+    }
+  }
+  return lines
 }
 
 // Job row component
@@ -263,7 +274,7 @@ function JobRow({ jobState, isFinished }: { jobState: JobState; isFinished?: boo
   const statusColor = getStatusColor(job.status)
   // Show fewer logs when finished to keep output compact
   const maxLogs = isFinished ? 3 : (job.status === 'running' ? 10 : 5)
-  const recentLogs = logs.slice(-maxLogs)
+  const recentLogs = lastLogLines(logs, maxLogs)
 
   return (
     <Box flexDirection="column" marginLeft={2}>
@@ -313,6 +324,108 @@ export async function fetchControlPlaneReach(
   } catch {
     return null
   }
+}
+
+/** One read of the deployment (`''`) or of something below it (`'/jobs'`). */
+type ReadDeployment = (path?: string) => Promise<Response>
+
+/**
+ * The entries at the end of a job's log, or `null` when the answer holds
+ * more of them than the `asked` ones: the server is too old to know `tail`
+ * and sent the whole log.
+ */
+function parseLogTail(text: string, asked: number): LogEntry[] | null {
+  const lines = splitLogLines(text)
+  if (lines.length > asked) return null
+  const entries: LogEntry[] = []
+  for (const line of lines) {
+    try {
+      const entry = JSON.parse(line) as Partial<LogEntry> | null
+      if (typeof entry?.message !== 'string') continue
+      entries.push({ ...entry, message: entry.message, level: typeof entry.level === 'string' ? entry.level : 'info' } as LogEntry)
+    } catch { /* skip malformed log lines */ }
+  }
+  return entries
+}
+
+/**
+ * The lines to show once `entries`, the last `asked` of a log, were read, and
+ * how many entries to ask for the next time.
+ *
+ * An entry can hold one line or a hundred, and only {@link WATCH_LOG_LINES}
+ * lines are shown: the read asks for as many entries as it took to fill them
+ * the last time, and one more, instead of always asking for the most. The
+ * lines `shown` before that are older than the entries read stay above them,
+ * so reading fewer entries does not make the lines shown come and go.
+ */
+export function mergeLogTail(shown: LogEntry[], entries: LogEntry[], asked: number): { lines: LogEntry[]; ask: number } {
+  if (entries.length === 0) return { lines: shown, ask: asked }
+  const fresh = lastLogLines(entries, WATCH_LOG_LINES)
+  const first = entries[0]!.line
+  // Without line numbers nothing says which lines are older: start over.
+  const numbered = entries.every((entry) => typeof entry.line === 'number')
+  const older = numbered ? shown.filter((line) => typeof line.line === 'number' && line.line < first) : []
+  const lines = [...older, ...fresh].slice(-WATCH_LOG_LINES)
+  if (!numbered) return { lines, ask: WATCH_LOG_LINES }
+  const filled = fresh.length >= WATCH_LOG_LINES
+  const ask = filled ? new Set(fresh.map((line) => line.line)).size + 1 : Math.max(asked, entries.length) * 2
+  return { lines, ask: Math.min(WATCH_LOG_LINES, ask) }
+}
+
+/**
+ * The deployment's jobs as the server has them now. With `logs.wanted`, each
+ * job that has begun also gets the end of its log: only the entries that
+ * hold the lines shown, asked for by the job's `job_id`, while the job runs
+ * and once more after it ended. A job that ended without a log is not asked again, and a
+ * server that sends whole logs instead of their end is not asked for any
+ * more of them (`logs.wanted` is turned off).
+ */
+export async function readJobStates(
+  read: ReadDeployment,
+  current: Map<string, JobState>,
+  logs: { wanted: boolean },
+): Promise<Map<string, JobState>> {
+  const jobsRes = await read('/jobs')
+
+  if (!jobsRes.ok) return current
+
+  const jobsData = (await jobsRes.json()) as { jobs: DeploymentJobResponse[] }
+  const jobs = jobsData.jobs || []
+  jobs.sort((a, b) => a.id - b.id)
+
+  const next = new Map(current)
+
+  for (const job of jobs) {
+    let state: JobState = { ...(next.get(job.job_id) ?? { logs: [] }), job }
+
+    if (logs.wanted && !state.logsRead && jobHasStarted(job.status)) {
+      // Decided before the read: a job that had ended when the read began
+      // was read to the end of its log.
+      const ended = jobIsFinal(job.status)
+      const asked = state.logTail ?? WATCH_LOG_LINES
+      try {
+        const logsRes = await read(`/jobs/${encodeURIComponent(job.job_id)}/logs?tail=${asked}`)
+
+        if (logsRes.ok) {
+          const tail = parseLogTail(await logsRes.text(), asked)
+          if (tail === null) {
+            logs.wanted = false
+            state = { ...state, logs: [] }
+          } else {
+            const { lines, ask } = mergeLogTail(state.logs, tail, asked)
+            state = { ...state, logs: lines, logsRead: ended, logTail: ask }
+          }
+        } else if (isRefusedStatus(logsRes.status)) {
+          // No log, or no right to read it: asking again changes nothing.
+          state = { ...state, logsRead: true }
+        }
+      } catch { /* the next poll reads it again */ }
+    }
+
+    next.set(job.job_id, state)
+  }
+
+  return next
 }
 
 // Main deployment watcher component
@@ -370,59 +483,6 @@ export function DeploymentWatcher({
     })
   }, [apiUrl, apiKey, projectId, deploymentId, startTime, timeoutSecs])
 
-  // Fetch jobs helper
-  const fetchJobs = useCallback(async (currentJobStates: Map<string, JobState>): Promise<Map<string, JobState>> => {
-    const jobsRes = await read('/jobs')
-
-    if (!jobsRes.ok) return currentJobStates
-
-    const jobsData = (await jobsRes.json()) as { jobs: DeploymentJobResponse[] }
-    const jobs = jobsData.jobs || []
-    jobs.sort((a, b) => a.id - b.id)
-
-    const newJobStates = new Map(currentJobStates)
-
-    for (const job of jobs) {
-      let state = newJobStates.get(job.job_id)
-      if (!state) {
-        state = { job, logs: [], lastLogLine: 0 }
-      } else {
-        state = { ...state, job }
-      }
-
-      // Fetch logs for jobs that have started
-      if (job.status !== 'pending' && job.status !== 'queued') {
-        try {
-          const logsRes = await read(`/jobs/${job.id}/logs`)
-
-          if (logsRes.ok) {
-            const logsText = await logsRes.text()
-            if (logsText.trim()) {
-              const newLogs: LogEntry[] = []
-              for (const line of logsText.trim().split('\n')) {
-                if (!line.trim()) continue
-                try {
-                  const entry = JSON.parse(line) as LogEntry
-                  if (entry.line > state.lastLogLine) {
-                    newLogs.push(entry)
-                    state.lastLogLine = entry.line
-                  }
-                } catch { /* skip malformed log lines */ }
-              }
-              if (newLogs.length > 0) {
-                state = { ...state, logs: [...state.logs, ...newLogs] }
-              }
-            }
-          }
-        } catch { /* skip log fetch errors */ }
-      }
-
-      newJobStates.set(job.job_id, state)
-    }
-
-    return newJobStates
-  }, [read])
-
   // Main polling effect
   useEffect(() => {
     let cancelled = false
@@ -432,6 +492,8 @@ export function DeploymentWatcher({
     // that did not.
     let answered = false
     let unread = ''
+    // Turned off for good by a server that cannot send the end of a log.
+    const logs = { wanted: true }
 
     async function poll() {
       while (!cancelled && Date.now() - startTime < timeoutMs) {
@@ -459,10 +521,19 @@ export function DeploymentWatcher({
             }
           }
 
+          const terminal = dep !== null && TERMINAL_STATUSES.includes(dep.status)
+          // Asked while the final job states are read, not after: whether
+          // the app can reach Temps at the address it was given. An older
+          // server has no answer, which prints nothing.
+          const reach = terminal && dep && !FAILURE_STATUSES.includes(dep.status) && !staticFiles
+            ? fetchControlPlaneReach(apiUrl, apiKey)
+            : null
+
           // 2. Always fetch jobs (so final states are captured)
           // Optional job details must not hide a terminal deployment status.
+          // Their logs are shown only while the deployment is going.
           try {
-            latestJobStates = await fetchJobs(latestJobStates)
+            latestJobStates = await readJobStates(read, latestJobStates, terminal ? { wanted: false } : logs)
           } catch (err) {
             setError(`Unable to fetch deployment jobs: ${err instanceof Error ? err.message : String(err)}`)
           }
@@ -481,12 +552,8 @@ export function DeploymentWatcher({
               return
             }
 
-            // Success — deployment is in a terminal success state. Before
-            // saying so, ask whether the app can reach Temps at the address
-            // it was given; an older server has no answer, which prints nothing.
-            if (!staticFiles) {
-              setControlPlaneReach(await fetchControlPlaneReach(apiUrl, apiKey))
-            }
+            // Success — deployment is in a terminal success state.
+            if (reach) setControlPlaneReach(await reach)
             setResult({ success: true, deployment: dep })
             return
           }

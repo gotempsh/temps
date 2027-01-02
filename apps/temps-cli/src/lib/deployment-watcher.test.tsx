@@ -4,21 +4,23 @@
 import { describe, expect, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { render } from 'ink'
-import { DeploymentWatcher, fetchControlPlaneReach, formatDuration } from './deployment-watcher.js'
+import { DeploymentWatcher, fetchControlPlaneReach, formatDuration, lastLogLines, mergeLogTail, readJobStates, type JobState } from './deployment-watcher.js'
 
 type Answer = () => Response | Promise<Response>
 
-async function watch(response: Answer, jobs: Answer = () => Response.json({ jobs: [] }), timeoutSecs = 4) {
+async function watch(response: Answer, jobs: Answer = () => Response.json({ jobs: [] }), timeoutSecs = 4, logs?: (path: string) => Response) {
   const paths: string[] = []
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
     fetch(request) {
-      const path = new URL(request.url).pathname
-      paths.push(path)
+      const url = new URL(request.url)
+      const path = url.pathname
+      paths.push(path + url.search)
       expect(request.headers.get('authorization')).toBe('Bearer test-token')
       if (path === '/api/projects/7/deployments/42') return response()
       if (path === '/api/projects/7/deployments/42/jobs') return jobs()
+      if (logs && path.endsWith('/logs')) return logs(path)
       return new Response('Unexpected route', { status: 404 })
     },
   })
@@ -119,6 +121,232 @@ describe('deployment watcher HTTP polling', () => {
       expect(attempts).toBe(2)
     })
   }
+})
+
+/** A structured log line as the server writes it. */
+const logLine = (line: number, message: string, level = 'info') =>
+  JSON.stringify({ level, message, timestamp: '2026-06-01T12:00:00Z', line })
+
+describe('deployment watcher job logs', () => {
+  const jobsOf = (...statuses: string[]) =>
+    statuses.map((status, index) => ({ id: 900 + index, job_id: `job_${index}`, name: `Job ${index}`, status, log_id: `log-${index}` }))
+
+  /** `readJobStates` against canned answers, with the paths it asked for. */
+  function reader(jobs: () => object[], logs: (path: string) => Response | Promise<Response>) {
+    const paths: string[] = []
+    const read = async (path = '') => {
+      paths.push(path)
+      return path === '/jobs' ? Response.json({ jobs: jobs() }) : logs(path)
+    }
+    return { read, paths }
+  }
+
+  test('asks for the end of the log of each job that began, by its job_id', async () => {
+    const { read, paths } = reader(
+      () => jobsOf('success', 'running', 'pending', 'waiting'),
+      () => new Response(`${logLine(1, 'one')}\n${logLine(2, 'two')}\n`),
+    )
+    const states = await readJobStates(read, new Map(), { wanted: true })
+
+    // Never the numeric id (900, 901): the log is kept under the job_id.
+    expect(paths).toEqual(['/jobs', '/jobs/job_0/logs?tail=10', '/jobs/job_1/logs?tail=10'])
+    expect(states.get('job_1')?.logs.map((entry) => entry.message)).toEqual(['one', 'two'])
+    expect(states.get('job_2')?.logs).toEqual([])
+    expect([...states.keys()]).toEqual(['job_0', 'job_1', 'job_2', 'job_3'])
+  })
+
+  test('shows the new end of a running log at every poll, without repeating a line', async () => {
+    const written = [logLine(1, 'one')]
+    const { read } = reader(() => jobsOf('running'), () => new Response(written.slice(-10).join('\n')))
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    for (let line = 2; line <= 25; line++) written.push(logLine(line, `line ${line}`))
+    states = await readJobStates(read, states, logs)
+
+    expect(states.get('job_0')?.logs.map((entry) => entry.line)).toEqual([16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+  })
+
+  test('reads the log of a job once more after it ended, then leaves it', async () => {
+    let status = 'running'
+    const { read, paths } = reader(() => jobsOf(status), () => new Response(logLine(1, 'done')))
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    status = 'success'
+    states = await readJobStates(read, states, logs)
+    states = await readJobStates(read, states, logs)
+    states = await readJobStates(read, states, logs)
+
+    expect(paths.filter((path) => path.includes('/logs'))).toHaveLength(2)
+    expect(states.get('job_0')?.logs.map((entry) => entry.message)).toEqual(['done'])
+    expect(states.get('job_0')?.job.status).toBe('success')
+  })
+
+  test('a job that ended without a log is asked once, not at every poll', async () => {
+    const { read, paths } = reader(() => jobsOf('success'), () => new Response('Job Logs Not Found', { status: 404 }))
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    states = await readJobStates(read, states, logs)
+    states = await readJobStates(read, states, logs)
+
+    expect(paths.filter((path) => path.includes('/logs'))).toEqual(['/jobs/job_0/logs?tail=10'])
+    expect(states.get('job_0')?.logs).toEqual([])
+  })
+
+  test('a failed read keeps the lines already shown and is tried again', async () => {
+    const answers: Array<() => Response> = [
+      () => new Response(logLine(1, 'one')),
+      () => new Response('database is down', { status: 500 }),
+      () => {
+        throw new Error('connection reset')
+      },
+      () => new Response(`${logLine(1, 'one')}\n${logLine(2, 'two')}`),
+    ]
+    const { read, paths } = reader(() => jobsOf('running'), () => answers.shift()!())
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    states = await readJobStates(read, states, logs)
+    expect(states.get('job_0')?.logs.map((entry) => entry.message)).toEqual(['one'])
+    states = await readJobStates(read, states, logs)
+    expect(states.get('job_0')?.logs.map((entry) => entry.message)).toEqual(['one'])
+    states = await readJobStates(read, states, logs)
+
+    expect(states.get('job_0')?.logs.map((entry) => entry.message)).toEqual(['one', 'two'])
+    expect(paths.filter((path) => path.includes('/logs'))).toHaveLength(4)
+  })
+
+  test('a server that sends the whole log instead of its end is not asked again', async () => {
+    const whole = Array.from({ length: 5000 }, (_, index) => logLine(index + 1, `line ${index + 1}`)).join('\n')
+    const { read, paths } = reader(() => jobsOf('running', 'running'), () => new Response(whole))
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    states = await readJobStates(read, states, logs)
+    states = await readJobStates(read, states, logs)
+
+    expect(logs.wanted).toBe(false)
+    expect(paths.filter((path) => path.includes('/logs'))).toEqual(['/jobs/job_0/logs?tail=10'])
+    expect(states.get('job_0')?.logs).toEqual([])
+  })
+
+  test('reads no log at all when none is wanted', async () => {
+    const { read, paths } = reader(() => jobsOf('success', 'running'), () => new Response(logLine(1, 'one')))
+    const states = await readJobStates(read, new Map(), { wanted: false })
+    expect(paths).toEqual(['/jobs'])
+    expect(states.get('job_1')?.job.status).toBe('running')
+  })
+
+  test('skips what is not a log entry instead of failing the poll', async () => {
+    const { read } = reader(
+      () => jobsOf('running'),
+      () => new Response(['not json', 'null', '{"line":3}', JSON.stringify({ message: 'no level', line: 4 }), logLine(5, 'fine', 'error')].join('\n')),
+    )
+    const states = await readJobStates(read, new Map(), { wanted: true })
+    expect(states.get('job_0')?.logs).toMatchObject([
+      { message: 'no level', level: 'info' },
+      { message: 'fine', level: 'error' },
+    ])
+  })
+
+  test('a watched deployment reads logs while it runs and none once it ended', async () => {
+    let polls = 0
+    const { result, paths } = await watch(
+      () => Response.json({ id: 42, status: ++polls < 2 ? 'running' : 'completed' }),
+      () => Response.json({ jobs: [{ id: 901, job_id: 'build_image', name: 'Build', status: 'running', log_id: 'x' }, { id: 902, job_id: 'deploy_container', name: 'Deploy', status: 'pending', log_id: 'y' }] }),
+      8,
+      () => new Response(logLine(1, 'Building')),
+    )
+    expect(result.success).toBe(true)
+    expect(paths.filter((path) => !path.endsWith('/control-plane-reach'))).toEqual([
+      '/api/projects/7/deployments/42',
+      '/api/projects/7/deployments/42/jobs',
+      '/api/projects/7/deployments/42/jobs/build_image/logs?tail=10',
+      '/api/projects/7/deployments/42',
+      '/api/projects/7/deployments/42/jobs',
+    ])
+  }, 15_000)
+})
+
+describe('how many log entries the watcher asks for', () => {
+  const shownAs = (lines: JobState['logs']) => lines.map((line) => `${line.line}: ${line.message}`)
+  /** An entry holding `lines` lines of build output, as one chunk. */
+  const chunk = (line: number, lines: number): JobState['logs'][number] => ({
+    level: 'info',
+    message: Array.from({ length: lines }, (_, index) => `out ${line}.${index + 1}`).join('\n') + '\n',
+    timestamp: '2026-06-01T12:00:00Z',
+    line,
+  })
+
+  test('as few as filled the lines shown the last time, and one more', () => {
+    // Ten entries of sixty lines each: the last one alone fills the ten lines.
+    const { lines, ask } = mergeLogTail([], Array.from({ length: 10 }, (_, index) => chunk(index + 1, 60)), 10)
+    expect(ask).toBe(2)
+    expect(shownAs(lines)).toEqual(Array.from({ length: 10 }, (_, index) => `10: out 10.${index + 51}`))
+    // One line per entry: all ten are needed.
+    expect(mergeLogTail([], Array.from({ length: 10 }, (_, index) => chunk(index + 1, 1)), 10).ask).toBe(10)
+  })
+
+  test('the lines shown stay when the entries read hold fewer lines, and more are asked for', () => {
+    const shown = mergeLogTail([], [chunk(40, 60)], 10).lines
+    const { lines, ask } = mergeLogTail(shown, [chunk(41, 1), chunk(42, 1)], 2)
+    expect(shownAs(lines)).toEqual([
+      ...Array.from({ length: 8 }, (_, index) => `40: out 40.${index + 53}`),
+      '41: out 41.1',
+      '42: out 42.1',
+    ])
+    expect(ask).toBe(4)
+    expect(mergeLogTail(lines, [chunk(42, 1)], 8).ask).toBe(10)
+  })
+
+  test('an entry read again is not shown twice', () => {
+    const shown = mergeLogTail([], [chunk(40, 4)], 10).lines
+    const { lines } = mergeLogTail(shown, [chunk(40, 4), chunk(41, 2)], 10)
+    expect(shownAs(lines)).toEqual(['40: out 40.1', '40: out 40.2', '40: out 40.3', '40: out 40.4', '41: out 41.1', '41: out 41.2'])
+  })
+
+  test('an empty answer keeps what is shown', () => {
+    const shown = mergeLogTail([], [chunk(1, 3)], 10).lines
+    expect(mergeLogTail(shown, [], 4)).toEqual({ lines: shown, ask: 4 })
+  })
+
+  test('entries without a line number replace what is shown and ask for the most again', () => {
+    const shown = mergeLogTail([], [chunk(1, 3)], 10).lines
+    const plain = { level: 'info', message: 'plain', timestamp: '' } as JobState['logs'][number]
+    expect(mergeLogTail(shown, [plain], 2)).toEqual({ lines: [plain], ask: 10 })
+  })
+
+  test('the next read of a log made of large entries asks for two of them, not ten', async () => {
+    const written = Array.from({ length: 12 }, (_, index) => JSON.stringify(chunk(index + 1, 75)))
+    const paths: string[] = []
+    const read = async (path = '') => {
+      paths.push(path)
+      if (path === '/jobs') return Response.json({ jobs: [{ id: 900, job_id: 'build_image', name: 'Build', status: 'running', log_id: 'x' }] })
+      const tail = Number(new URL(`http://x${path}`).searchParams.get('tail'))
+      return new Response(written.slice(-tail).join('\n'))
+    }
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    written.push(JSON.stringify(chunk(13, 75)))
+    states = await readJobStates(read, states, logs)
+
+    expect(paths.filter((path) => path.includes('/logs'))).toEqual(['/jobs/build_image/logs?tail=10', '/jobs/build_image/logs?tail=2'])
+    expect(shownAs(states.get('build_image')!.logs)).toEqual(Array.from({ length: 10 }, (_, index) => `13: out 13.${index + 66}`))
+    expect(logs.wanted).toBe(true)
+  })
+})
+
+describe('lastLogLines', () => {
+  const at = (message: string, level = 'info'): JobState['logs'][number] => ({ level, message, timestamp: '2026-06-01T12:00:00Z', line: 1 })
+
+  test('shows the last lines, not the last entries: one entry can hold many lines', () => {
+    const chunk = Array.from({ length: 60 }, (_, index) => `compiling ${index + 1}`).join('\n')
+    const lines = lastLogLines([at('Building'), at(`${chunk}\n`), at('[DONE] build\n', 'success')], 5)
+    expect(lines.map((line) => line.message)).toEqual(['compiling 57', 'compiling 58', 'compiling 59', 'compiling 60', '[DONE] build'])
+    expect(lines.map((line) => line.level)).toEqual(['info', 'info', 'info', 'info', 'success'])
+  })
+
+  test('keeps short logs whole and drops blank lines', () => {
+    expect(lastLogLines([at('one'), at('\n\n'), at('two\n')], 10).map((line) => line.message)).toEqual(['one', 'two'])
+    expect(lastLogLines([], 10)).toEqual([])
+  })
 })
 
 /** What the watcher wrote once the deployment `body` describes was over. */
