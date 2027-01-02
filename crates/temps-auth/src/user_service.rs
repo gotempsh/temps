@@ -7,8 +7,8 @@ use chrono::Utc;
 use qrcode::QrCode;
 use rand::RngExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, JoinType,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1094,33 +1094,50 @@ impl UserService {
         }
 
         let users = query.all(self.db.as_ref()).await?;
-        let mut users_with_roles = Vec::new();
+        let mut roles_by_user = self.roles_by_user(include_deleted).await?;
 
-        for user in users {
-            // Get roles for each user
-            let user_role_entries = temps_entities::user_roles::Entity::find()
-                .filter(temps_entities::user_roles::Column::UserId.eq(user.id))
-                .all(self.db.as_ref())
-                .await?;
-
-            let mut roles = Vec::new();
-            for user_role_entry in user_role_entries {
-                if let Some(role) =
-                    temps_entities::roles::Entity::find_by_id(user_role_entry.role_id)
-                        .one(self.db.as_ref())
-                        .await?
-                {
-                    roles.push(role.into());
-                }
-            }
-
-            users_with_roles.push(UserWithRoles {
+        Ok(users
+            .into_iter()
+            .map(|user| UserWithRoles {
+                roles: roles_by_user.remove(&user.id).unwrap_or_default(),
                 user: user.into(),
-                roles,
-            });
+            })
+            .collect())
+    }
+
+    /// The roles of every user [`Self::get_all_users`] lists, in the order
+    /// they were assigned, read in one statement however many users there are.
+    ///
+    /// The users are selected by a join, not by a list of their ids: a
+    /// PostgreSQL statement takes at most 65,535 parameters.
+    async fn roles_by_user(
+        &self,
+        include_deleted: bool,
+    ) -> Result<HashMap<i32, Vec<ServiceRole>>, UserServiceError> {
+        let mut query = temps_entities::user_roles::Entity::find()
+            .find_also_related(temps_entities::roles::Entity)
+            .order_by_asc(temps_entities::user_roles::Column::Id);
+
+        if !include_deleted {
+            query = query
+                .join(
+                    JoinType::InnerJoin,
+                    temps_entities::user_roles::Relation::User.def(),
+                )
+                .filter(temps_entities::users::Column::DeletedAt.is_null());
         }
 
-        Ok(users_with_roles)
+        let mut roles_by_user: HashMap<i32, Vec<ServiceRole>> = HashMap::new();
+        for (assignment, role) in query.all(self.db.as_ref()).await? {
+            if let Some(role) = role {
+                roles_by_user
+                    .entry(assignment.user_id)
+                    .or_default()
+                    .push(role.into());
+            }
+        }
+
+        Ok(roles_by_user)
     }
 
     pub async fn get_role_by_type(
@@ -4321,6 +4338,186 @@ mod tests {
             .await
             .unwrap()
             .expect("user still exists")
+    }
+
+    /// The users list as it was read before one statement fetched every role:
+    /// one statement per user and one per assigned role. What
+    /// [`UserService::get_all_users`] returns must not differ from it.
+    async fn users_read_one_by_one(
+        db: &DatabaseConnection,
+        include_deleted: bool,
+    ) -> Vec<UserWithRoles> {
+        let mut query = temps_entities::users::Entity::find()
+            .filter(temps_entities::users::Column::Id.ne(0))
+            .order_by_desc(temps_entities::users::Column::CreatedAt);
+        if !include_deleted {
+            query = query.filter(temps_entities::users::Column::DeletedAt.is_null());
+        }
+
+        let mut users = Vec::new();
+        for user in query.all(db).await.unwrap() {
+            let mut roles = Vec::new();
+            for assignment in temps_entities::user_roles::Entity::find()
+                .filter(temps_entities::user_roles::Column::UserId.eq(user.id))
+                .all(db)
+                .await
+                .unwrap()
+            {
+                let role = temps_entities::roles::Entity::find_by_id(assignment.role_id)
+                    .one(db)
+                    .await
+                    .unwrap();
+                roles.extend(role.map(ServiceRole::from));
+            }
+            users.push(UserWithRoles {
+                user: user.into(),
+                roles,
+            });
+        }
+        users
+    }
+
+    /// Users `first..=last`, each created an hour after the one before, with
+    /// the "user" role.
+    async fn insert_users(db: &temps_test_utils::TestDatabase, first: i32, last: i32) {
+        db.execute_sql(&format!(
+            "INSERT INTO users (id, name, email, email_verified, mfa_enabled, created_at, updated_at) \
+             SELECT i, 'User ' || i, 'user-' || i || '@example.test', true, false, \
+                    now() - interval '90 days' + i * interval '1 hour', now() \
+             FROM generate_series({first}, {last}) i"
+        ))
+        .await
+        .unwrap();
+        db.execute_sql(&format!(
+            "INSERT INTO user_roles (user_id, role_id, created_at, updated_at) \
+             SELECT i, (SELECT id FROM roles WHERE name = 'user'), now(), now() \
+             FROM generate_series({first}, {last}) i"
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_users_list_takes_the_same_statements_however_many_users_there_are() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        user_service_with_roles(&db).await;
+
+        let statements = Arc::new(AtomicUsize::new(0));
+        let mut counted = sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(
+            db.db.get_postgres_connection_pool().clone(),
+        );
+        let counter = statements.clone();
+        counted.set_metric_callback(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let service = UserService::new(
+            Arc::new(counted),
+            crate::mfa_guard::test_support::encryption(),
+        );
+
+        let mut existing = 0;
+        for users in [1, 10, 100] {
+            insert_users(&db, 1000 + existing + 1, 1000 + users).await;
+            existing = users;
+            for include_deleted in [false, true] {
+                statements.store(0, Ordering::SeqCst);
+                let listed = service.get_all_users(include_deleted).await.unwrap();
+                assert_eq!(listed.len(), users as usize);
+                assert!(listed.iter().all(|user| user.roles.len() == 1));
+                assert_eq!(
+                    statements.load(Ordering::SeqCst),
+                    2,
+                    "statements for {users} users, include_deleted: {include_deleted}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_users_list_is_the_one_read_user_by_user() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        insert_users(&db, 1001, 1006).await;
+        // 0 is the system user, which is never listed, with or without roles.
+        // 1001 keeps one role. 1002 has none. 1003 has a second one, and 1004
+        // the same role twice, which no constraint prevents. 1005 is deleted
+        // and keeps its role; 1006 is deleted and has none.
+        db.execute_sql(
+            "INSERT INTO users (id, name, email, email_verified, mfa_enabled, created_at, updated_at) \
+             VALUES (0, 'System', 'system@example.test', true, false, now(), now()) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .await
+        .unwrap();
+        db.execute_sql(
+            "INSERT INTO user_roles (user_id, role_id, created_at, updated_at) \
+             SELECT user_id, (SELECT id FROM roles WHERE name = role), now(), now() \
+             FROM (VALUES (0, 'admin'), (1003, 'admin'), (1004, 'user')) added (user_id, role)",
+        )
+        .await
+        .unwrap();
+        db.execute_sql("DELETE FROM user_roles WHERE user_id IN (1002, 1006)")
+            .await
+            .unwrap();
+        db.execute_sql("UPDATE users SET deleted_at = now() WHERE id IN (1005, 1006)")
+            .await
+            .unwrap();
+
+        for (include_deleted, expected) in [
+            (
+                false,
+                vec![
+                    (1004, vec!["user", "user"]),
+                    (1003, vec!["user", "admin"]),
+                    (1002, vec![]),
+                    (1001, vec!["user"]),
+                ],
+            ),
+            (
+                true,
+                vec![
+                    (1006, vec![]),
+                    (1005, vec!["user"]),
+                    (1004, vec!["user", "user"]),
+                    (1003, vec!["user", "admin"]),
+                    (1002, vec![]),
+                    (1001, vec!["user"]),
+                ],
+            ),
+        ] {
+            let listed = service.get_all_users(include_deleted).await.unwrap();
+            let names: Vec<(i32, Vec<&str>)> = listed
+                .iter()
+                .map(|user| {
+                    let roles = user.roles.iter().map(|role| role.name.as_str()).collect();
+                    (user.user.id, roles)
+                })
+                .collect();
+            assert_eq!(names, expected, "include_deleted: {include_deleted}");
+            assert_eq!(
+                serde_json::to_value(&listed).unwrap(),
+                serde_json::to_value(users_read_one_by_one(&db.db, include_deleted).await).unwrap(),
+                "include_deleted: {include_deleted}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_users_list_whose_roles_cannot_be_read_is_an_error_not_users_without_roles() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user(false, None)]])
+            .append_query_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let service = UserService::new(Arc::new(db), crate::mfa_guard::test_support::encryption());
+
+        let error = service.get_all_users(false).await.unwrap_err();
+        assert!(error.to_string().contains("connection reset"), "{error:?}");
     }
 
     /// Reproduces #2448: `PATCH /api/users/{id}` (and `/users/me`, which
