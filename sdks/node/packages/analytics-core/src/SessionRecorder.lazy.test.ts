@@ -208,6 +208,26 @@ describe("while the library is downloading", () => {
     expect(inits()).toHaveLength(1);
   });
 
+  it("hiding a tab that was opened in the background and then shown wins too", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const held = holdLibrary();
+    const recorder = newRecorder();
+    for (const state of ["visible", "hidden"] as const) {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    held.resolve();
+    await settle();
+    expect(recordCalls).toHaveLength(0);
+    expect(recorder.isPaused()).toBe(true);
+  });
+
+  it("a tab opened in the background still records, as it always did", async () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    newRecorder();
+    await vi.waitFor(() => expect(recordCalls).toHaveLength(1));
+  });
+
   it("stopping and starting again still records, in one session", async () => {
     const held = holdLibrary();
     const recorder = newRecorder();

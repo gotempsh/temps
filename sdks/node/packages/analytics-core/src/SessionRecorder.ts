@@ -169,6 +169,8 @@ export class SessionRecorder {
   private lastSendAttempt: number = 0;
   private isSending: boolean = false;
   private starting: boolean = false;
+  /** The tab was hidden, and not shown again, since the pending start began. */
+  private hiddenWhileStarting: boolean = false;
   /**
    * Bumped by every `stopRecording`. `startRecording` captures it before
    * awaiting the replay library and session init, and re-checks after each: a
@@ -529,7 +531,7 @@ export class SessionRecorder {
 
     this.starting = true;
     const generation = this.stopGeneration;
-    const startedHidden = document.visibilityState === "hidden";
+    this.hiddenWhileStarting = false;
     const superseded = (): boolean =>
       this.stopGeneration !== generation || this.stopFn !== null || !this.enabled;
     try {
@@ -542,7 +544,7 @@ export class SessionRecorder {
       if (!library || superseded() || !this.shouldRecord()) return;
       // Hidden while it waited: there was no recorder to pause yet, so start
       // paused. Coming back to the tab resumes it.
-      if (this.pauseOnHidden && !startedHidden && document.visibilityState === "hidden") {
+      if (this.hiddenWhileStarting) {
         this.paused = true;
         return;
       }
@@ -673,6 +675,7 @@ export class SessionRecorder {
 
   private handleVisibilityChange = (): void => {
     if (!this.pauseOnHidden) return;
+    this.hiddenWhileStarting = this.starting && document.visibilityState === "hidden";
     if (document.visibilityState === "hidden") {
       this.pauseRecording();
     } else {
