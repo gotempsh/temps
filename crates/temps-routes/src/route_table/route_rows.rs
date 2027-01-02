@@ -18,13 +18,14 @@
 
 use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, IntoSimpleExpr, QueryFilter,
-    QueryOrder, Select,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    FromQueryResult, IntoSimpleExpr, QueryFilter, QueryOrder, QueryTrait, Select,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use temps_entities::{deployment_containers, deployments, environments, projects};
+use tracing::warn;
 
 /// `column = ANY(<ids>)`, with the ids bound as one text parameter.
 ///
@@ -44,6 +45,33 @@ fn id_in<C: ColumnTrait>(column: C, ids: &[i32]) -> SimpleExpr {
         "$1 = ANY(string_to_array($2, ',')::int4[])",
         [column.into_simple_expr(), Expr::val(list).into()],
     )
+}
+
+/// Run `query` and decode its rows one at a time.
+///
+/// A statement that fails is an error. A row that cannot be decoded (a value
+/// written by a newer release, say) is left out and logged: read on its own,
+/// as these rows used to be, such a row was dropped, and only that row. Its
+/// id is then remembered as having no row.
+async fn decodable_rows<E: EntityTrait>(
+    db: &DatabaseConnection,
+    query: Select<E>,
+    table: &'static str,
+) -> Result<Vec<E::Model>, DbErr> {
+    let results = db.query_all(query.build(db.get_database_backend())).await?;
+    let mut rows = Vec::with_capacity(results.len());
+    for result in &results {
+        match E::Model::from_query_result(result, "") {
+            Ok(row) => rows.push(row),
+            Err(error) => warn!(
+                table,
+                id = result.try_get::<i32>("", "id").ok(),
+                %error,
+                "Left a row that could not be decoded out of the route table"
+            ),
+        }
+    }
+    Ok(rows)
 }
 
 /// The ids in `ids` that `read` has no answer for yet, each once, in order.
@@ -141,11 +169,10 @@ impl RouteRows {
         if ids.is_empty() || !self.set_reads_enabled() {
             return Ok(());
         }
-        let rows = environments::Entity::find()
+        let query = environments::Entity::find()
             .filter(id_in(environments::Column::Id, &ids))
-            .filter(environments::Column::DeletedAt.is_null())
-            .all(db)
-            .await?;
+            .filter(environments::Column::DeletedAt.is_null());
+        let rows = decodable_rows(db, query, "environments").await?;
         self.environments
             .extend(ids.into_iter().map(|id| (id, None)));
         for row in rows {
@@ -165,10 +192,8 @@ impl RouteRows {
         if ids.is_empty() || !self.set_reads_enabled() {
             return Ok(());
         }
-        let rows = deployments::Entity::find()
-            .filter(id_in(deployments::Column::Id, &ids))
-            .all(db)
-            .await?;
+        let query = deployments::Entity::find().filter(id_in(deployments::Column::Id, &ids));
+        let rows = decodable_rows(db, query, "deployments").await?;
         self.deployments
             .extend(ids.into_iter().map(|id| (id, None)));
         for row in rows {
@@ -187,10 +212,8 @@ impl RouteRows {
         if ids.is_empty() || !self.set_reads_enabled() {
             return Ok(());
         }
-        let rows = projects::Entity::find()
-            .filter(id_in(projects::Column::Id, &ids))
-            .all(db)
-            .await?;
+        let query = projects::Entity::find().filter(id_in(projects::Column::Id, &ids));
+        let rows = decodable_rows(db, query, "projects").await?;
         self.projects.extend(ids.into_iter().map(|id| (id, None)));
         for row in rows {
             self.projects.insert(row.id, Some(Arc::new(row)));
@@ -374,7 +397,8 @@ mod tests {
     };
     use super::*;
     use sea_orm::{
-        ActiveModelBehavior, ActiveModelTrait, Database, DatabaseBackend, MockDatabase, Set, Value,
+        ActiveModelBehavior, ActiveModelTrait, Database, DatabaseBackend, IntoMockRow,
+        MockDatabase, Set, Statement, Value,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -484,6 +508,32 @@ mod tests {
             statement.values.as_ref().map(|values| values.0.clone()),
             Some(vec![Value::from("2,3,5")])
         );
+    }
+
+    #[tokio::test]
+    async fn a_row_that_cannot_be_decoded_is_left_out_and_the_others_are_read() {
+        // The second row has no column but its id, as a row holding a value
+        // this build does not know would fail to decode.
+        let undecodable = BTreeMap::from([("id", Value::from(2))]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![
+                deployment_row(1, "completed").into_mock_row(),
+                undecodable.into_mock_row(),
+                deployment_row(3, "completed").into_mock_row(),
+            ]])
+            .into_connection();
+        let mut rows = RouteRows::default();
+
+        rows.read_deployments(&db, [1, 2, 3])
+            .await
+            .expect("one bad row must not fail the set read");
+
+        assert_eq!(rows.deployment(&db, 1).await.map(|row| row.id), Some(1));
+        assert_eq!(rows.deployment(&db, 3).await.map(|row| row.id), Some(3));
+        // Dropped, as its own read dropped it, and not read again.
+        assert!(rows.deployment(&db, 2).await.is_none());
+        assert_eq!(rows.per_row_reads(), 0);
+        assert_eq!(statements(db).len(), 1);
     }
 
     #[tokio::test]
@@ -1359,6 +1409,41 @@ mod tests {
             table["owned"].contains("undeployed.apps.example.com"),
             "{}",
             table["owned"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_project_that_cannot_be_decoded_costs_what_it_cost_before_and_no_other_route(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(database) = database_or_skip().await else {
+            return Ok(());
+        };
+        let db = database.db.as_ref();
+        set_preview_domain(db).await?;
+        let newer = seed_plain_app(db, "newer").await?;
+        seed_plain_app(db, "steady").await?;
+        // A framework this build does not know, as a newer release could
+        // have written it before a rollback.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET preset = $1 WHERE id = $2",
+            [
+                Value::from("from-a-newer-release"),
+                Value::from(newer.project.id),
+            ],
+        ))
+        .await?;
+
+        let per_row = rebuild(&database.db, true).await?;
+        let set = rebuild(&database.db, false).await?;
+
+        assert_eq!(set.table, per_row.table);
+        assert_eq!(set.per_row_reads, 0);
+        assert!(
+            set.table.contains_key("route steady.apps.example.com"),
+            "{:#?}",
+            set.table
         );
         Ok(())
     }
