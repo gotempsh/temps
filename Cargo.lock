@@ -15315,6 +15315,7 @@ dependencies = [
  "temps-migrations",
  "temps-presets",
  "temps-providers",
+ "temps-schema",
  "temps-shield",
  "temps-test-utils",
  "temps-workload",

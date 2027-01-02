@@ -13,11 +13,20 @@
 //! | `backup` | `backups` (+ `external_service_backups`) | Scoped through every producer service. Control-plane backups have no service link and are visible to instance administrators only. |
 //! | `autofix` | `agent_runs` where `trigger_type = 'autofixer'` | |
 //!
-//! The four sources are merged with a single `UNION ALL` statement so the
-//! result can be ordered and paginated in the database (`created_at DESC`,
-//! then the stable entry id). Rows are restricted to a recency window
+//! The sources are merged with a single `UNION ALL` statement so the result
+//! can be ordered and paginated in the database (`created_at DESC`, then the
+//! stable entry id). Rows are restricted to a recency window
 //! ([`OPERATIONS_RECENCY_WINDOW_DAYS`]) plus active work and pending reviews,
 //! which bounds terminal history regardless of how long the instance has run.
+//!
+//! The console polls this feed from every open tab, so a request must not
+//! cost more as an account's history grows. Each source is therefore split
+//! into [`Slice`]s that filter on the *raw* state and time columns, which an
+//! index can answer, instead of on the normalised status computed for every
+//! row; and each slice is ordered and cut to the requested page before the
+//! union. The indexes are built after boot
+//! (`maintenance/operations_feed_indexes.rs` in `temps-schema`); without them
+//! the result is the same, only slower.
 //!
 //! Every user-controlled value (window start, project ids, hidden project ids,
 //! kind, limit, offset) is a bound parameter. The only text interpolated into
@@ -140,6 +149,11 @@ impl OperationStatus {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 
+    /// Whether the operation is paused until a person acts on it.
+    const fn is_waiting(self) -> bool {
+        matches!(self, Self::Waiting)
+    }
+
     fn parse(value: &str) -> Option<Self> {
         ALL_STATUSES
             .iter()
@@ -170,6 +184,26 @@ pub enum OperationStatusFilter {
     /// Everything in the window.
     #[default]
     All,
+}
+
+/// A disjoint part of a source. Together the three hold every row of the
+/// feed: unfinished work of any age, and finished work inside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slice {
+    Active,
+    Waiting,
+    Finished,
+}
+
+impl OperationStatusFilter {
+    const fn slices(self) -> &'static [Slice] {
+        match self {
+            OperationStatusFilter::Running => &[Slice::Active],
+            OperationStatusFilter::Waiting => &[Slice::Waiting],
+            OperationStatusFilter::Finished => &[Slice::Finished],
+            OperationStatusFilter::All => &[Slice::Active, Slice::Waiting, Slice::Finished],
+        }
+    }
 }
 
 /// One state table: every raw state a source table is known to write, and the
@@ -279,11 +313,12 @@ impl StateMap {
         sql
     }
 
-    /// Raw states retained regardless of age: active work and human review.
-    fn unfinished_states_sql(&self) -> String {
+    /// The raw states whose normalised status satisfies `predicate`, as a
+    /// list of SQL literals. Empty when the source has no such state.
+    fn states_sql(&self, predicate: fn(OperationStatus) -> bool) -> String {
         self.entries
             .iter()
-            .filter(|(_, status)| !status.is_finished())
+            .filter(|(_, status)| predicate(*status))
             .map(|(state, _)| format!("'{state}'"))
             .collect::<Vec<_>>()
             .join(", ")
@@ -488,13 +523,14 @@ pub struct OperationsPage {
     pub running_count: u64,
 }
 
-/// A ready-to-run pair of statements sharing one parameter list prefix.
+/// The statements that answer one request.
 #[derive(Debug, Clone)]
 pub(crate) struct BuiltOperationsQuery {
-    pub page_sql: String,
-    pub page_values: Vec<Value>,
     pub count_sql: String,
     pub count_values: Vec<Value>,
+    /// `None` when no source the caller can read has a state in the requested
+    /// slice (only autofix runs wait for review), so the page is empty.
+    pub page: Option<(String, Vec<Value>)>,
 }
 
 /// Collects bound values and hands out `$n` placeholders.
@@ -509,15 +545,80 @@ impl Params {
     }
 }
 
-/// Columns every union branch emits, in order. Each branch must produce the
-/// same column list with compatible types.
-const SELECT_COLUMNS: &str = "op_id, kind, status, raw_state, project_id, project_slug, \
-     environment_id, environment_name, deployment_id, service_id, service_name, backup_id, \
-     backup_uuid, s3_source_id, restore_run_id, agent_run_id, phase, mode, target_service_name, \
-     failure_reason, created_at, started_at, finished_at, triggered_by_user_id, \
-     related_deployment_id, branch_ref, commit_sha";
+/// One source of the feed, split so that it can be counted without computing
+/// the columns or joins only a listed row needs.
+struct SourceSql {
+    states: &'static StateMap,
+    state_column: &'static str,
+    time_column: &'static str,
+    /// The select list. Every source emits the same columns, in the same
+    /// order, with compatible types.
+    columns: String,
+    /// What the columns are read from.
+    from: String,
+    /// The tables that decide which rows are in the feed. Leaves out joins
+    /// that match at most one row and only add columns.
+    count_from: String,
+    /// Visibility and filters, without the slice.
+    conditions: Vec<String>,
+}
 
-/// Build the page and count statements.
+impl SourceSql {
+    /// The `WHERE` clause selecting `slice`, or `None` when the source has no
+    /// state in it. Every state column is `NOT NULL`, and an unlisted state
+    /// is finished ([`StateMap::fallback`]), so `NOT IN` keeps it.
+    fn where_slice(&self, slice: Slice, window: &str) -> Option<String> {
+        let (state, time) = (self.state_column, self.time_column);
+        let states_in = |predicate| {
+            let states = self.states.states_sql(predicate);
+            (!states.is_empty()).then(|| format!("{state} IN ({states})"))
+        };
+        let slice = match slice {
+            Slice::Active => states_in(OperationStatus::is_active)?,
+            Slice::Waiting => states_in(OperationStatus::is_waiting)?,
+            Slice::Finished => format!(
+                "{time} >= {window} AND {state} NOT IN ({})",
+                self.states.states_sql(|status| !status.is_finished())
+            ),
+        };
+        let conditions: Vec<&str> = std::iter::once(slice.as_str())
+            .chain(self.conditions.iter().map(String::as_str))
+            .collect();
+        Some(format!("WHERE {}", conditions.join(" AND ")))
+    }
+
+    fn count_sql(&self, slice: Slice, window: &str) -> Option<String> {
+        let filter = self.where_slice(slice, window)?;
+        Some(format!(
+            "(SELECT COUNT(*) FROM {} {filter})",
+            self.count_from
+        ))
+    }
+
+    /// The newest `limit` rows of `slice`, in feed order.
+    fn page_sql(&self, slice: Slice, window: &str, limit: &str) -> Option<String> {
+        let filter = self.where_slice(slice, window)?;
+        Some(format!(
+            "(SELECT {} FROM {} {filter} ORDER BY created_at DESC, op_id DESC LIMIT {limit})",
+            self.columns, self.from
+        ))
+    }
+}
+
+/// How many operations `sources` hold in `slice`, as one SQL expression.
+fn count_slice_sql(sources: &[SourceSql], slice: Slice, window: &str) -> String {
+    let counts: Vec<String> = sources
+        .iter()
+        .filter_map(|source| source.count_sql(slice, window))
+        .collect();
+    if counts.is_empty() {
+        "0::bigint".to_string()
+    } else {
+        counts.join(" + ")
+    }
+}
+
+/// Build the count and page statements.
 pub(crate) fn build_operations_query(
     query: &OperationsQuery,
     scope: &OperationsScope,
@@ -525,12 +626,13 @@ pub(crate) fn build_operations_query(
     window_start: DateTime<Utc>,
 ) -> Result<Option<BuiltOperationsQuery>, OperationsError> {
     let offset = query.offset()?;
-    let sources = included_sources(query.kind, access);
-    if sources.is_empty() {
+    let included = included_sources(query.kind, access);
+    if included.is_empty() {
         return Ok(None);
     }
 
     let mut params = Params { values: Vec::new() };
+    // Unused, and harmless, when the request lists no finished work.
     let window = params.push(window_start);
 
     let hidden_list = match scope {
@@ -548,7 +650,12 @@ pub(crate) fn build_operations_query(
         _ => None,
     };
     let filter_project = query.project_id.map(|id| params.push(id));
-    let filter_kind = query.kind.map(|kind| params.push(kind.as_str()));
+    // Only `deployments` holds more than one kind; for every other source
+    // `included_sources` has already applied the filter.
+    let deployment_kind = query
+        .kind
+        .filter(|kind| kind.source() == OperationSource::Deployments)
+        .map(|kind| params.push(kind.as_str()));
 
     let filters = ProjectFilters {
         scope,
@@ -557,56 +664,69 @@ pub(crate) fn build_operations_query(
         filter_project: filter_project.as_deref(),
     };
 
-    let branches: Vec<String> = sources
+    let sources: Vec<SourceSql> = included
         .iter()
         .map(|source| match source {
-            OperationSource::Deployments => deployments_branch(&window, &filters),
-            OperationSource::RestoreRuns => restore_branch(&window, &filters),
-            OperationSource::Backups => backups_branch(&window, &filters),
-            OperationSource::AutofixRuns => autofix_branch(&window, &filters),
+            OperationSource::Deployments => {
+                deployments_source(&filters, deployment_kind.as_deref())
+            }
+            OperationSource::RestoreRuns => restore_source(&filters),
+            OperationSource::Backups => backups_source(&filters),
+            OperationSource::AutofixRuns => autofix_source(&filters),
         })
         .collect();
 
-    let kind_filter = match &filter_kind {
-        Some(placeholder) => format!(" WHERE u.kind = {placeholder}"),
-        None => String::new(),
-    };
-    let cte = format!(
-        "WITH ops AS (SELECT * FROM ({}) u{kind_filter})",
-        branches.join(" UNION ALL ")
-    );
-
-    let status_filter = match query.status {
-        OperationStatusFilter::All => "TRUE".to_string(),
-        OperationStatusFilter::Running => {
-            format!("status IN ({})", statuses_sql(OperationStatus::is_active))
-        }
-        OperationStatusFilter::Waiting => "status = 'waiting'".to_string(),
-        OperationStatusFilter::Finished => {
-            format!("status IN ({})", statuses_sql(OperationStatus::is_finished))
-        }
-    };
-
+    // `running_count` is reported whatever the status filter is. The badge
+    // asks for exactly that slice, so there it is counted once; without
+    // `MATERIALIZED` the planner would inline it and count again.
+    let total = query
+        .status
+        .slices()
+        .iter()
+        .map(|slice| match slice {
+            Slice::Active => "active.n".to_string(),
+            Slice::Waiting | Slice::Finished => count_slice_sql(&sources, *slice, &window),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
     let count_sql = format!(
-        "{cte} SELECT COUNT(*) FILTER (WHERE {status_filter}) AS total, \
-         COUNT(*) FILTER (WHERE status IN ({})) AS running_count FROM ops",
-        statuses_sql(OperationStatus::is_active)
+        "WITH active AS MATERIALIZED (SELECT {} AS n) \
+         SELECT {total} AS total, active.n AS running_count FROM active",
+        count_slice_sql(&sources, Slice::Active, &window)
     );
     let count_values = params.values.clone();
 
-    let limit =
-        params.push(i64::try_from(query.page_size).unwrap_or(OPERATIONS_MAX_PAGE_SIZE as i64));
+    // A row on the requested page is among the newest `offset + page_size` of
+    // its own slice, so no slice has to hand over more than that.
+    let page_size = i64::try_from(query.page_size).unwrap_or(OPERATIONS_MAX_PAGE_SIZE as i64);
+    let slice_limit = params.push(offset.saturating_add(page_size));
+    let limit = params.push(page_size);
     let offset = params.push(offset);
-    let page_sql = format!(
-        "{cte} SELECT {SELECT_COLUMNS} FROM ops WHERE {status_filter} \
-         ORDER BY created_at DESC, op_id DESC LIMIT {limit} OFFSET {offset}"
-    );
+    let slices: Vec<String> = sources
+        .iter()
+        .flat_map(|source| {
+            query
+                .status
+                .slices()
+                .iter()
+                .filter_map(|slice| source.page_sql(*slice, &window, &slice_limit))
+        })
+        .collect();
+    let page = (!slices.is_empty()).then(|| {
+        (
+            format!(
+                "SELECT * FROM ({}) ops ORDER BY created_at DESC, op_id DESC \
+                 LIMIT {limit} OFFSET {offset}",
+                slices.join(" UNION ALL ")
+            ),
+            params.values,
+        )
+    });
 
     Ok(Some(BuiltOperationsQuery {
-        page_sql,
-        page_values: params.values,
         count_sql,
         count_values,
+        page,
     }))
 }
 
@@ -624,15 +744,6 @@ fn included_sources(
     .filter(|(source, allowed)| *allowed && kind.is_none_or(|kind| kind.source() == *source))
     .map(|(source, _)| source)
     .collect()
-}
-
-fn statuses_sql(predicate: fn(OperationStatus) -> bool) -> String {
-    ALL_STATUSES
-        .iter()
-        .filter(|status| predicate(**status))
-        .map(|status| format!("'{}'", status.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Placeholders for the project restrictions, shared by every branch.
@@ -751,18 +862,13 @@ fn linked_service_sql(service_column: &str, extra: &str) -> String {
     )
 }
 
-fn where_clause(base: Vec<String>, extra: Vec<String>) -> String {
-    let all: Vec<String> = base.into_iter().chain(extra).collect();
-    format!("WHERE {}", all.join(" AND "))
-}
-
 /// `int` from a JSON text value only when it is all digits, so a malformed
 /// value can never fail the whole query on a cast.
 fn json_int(expr: &str) -> String {
     format!("CASE WHEN ({expr}) ~ '^[0-9]{{1,9}}$' THEN ({expr})::int END")
 }
 
-fn deployments_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
+fn deployments_source(filters: &ProjectFilters<'_>, kind: Option<&str>) -> SourceSql {
     let status = DEPLOYMENT_STATES.case_sql("d.state");
     let related = format!(
         "COALESCE({}, {})",
@@ -771,12 +877,16 @@ fn deployments_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
     );
     let failure =
         format!("CASE WHEN ({status}) IN ('failed', 'cancelled') THEN d.cancelled_reason END");
-    let base = vec![format!(
-        "(d.created_at >= {window} OR d.state IN ({}))",
-        DEPLOYMENT_STATES.unfinished_states_sql()
-    )];
-    format!(
-        "SELECT 'deployment:' || d.id::text AS op_id, {DEPLOYMENT_KIND_SQL} AS kind, \
+    let mut conditions = filters.direct("d.project_id");
+    if let Some(kind) = kind {
+        conditions.push(format!("({DEPLOYMENT_KIND_SQL}) = {kind}"));
+    }
+    SourceSql {
+        states: &DEPLOYMENT_STATES,
+        state_column: "d.state",
+        time_column: "d.created_at",
+        columns: format!(
+            "'deployment:' || d.id::text AS op_id, {DEPLOYMENT_KIND_SQL} AS kind, \
          {status} AS status, d.state AS raw_state, d.project_id AS project_id, \
          p.slug AS project_slug, d.environment_id AS environment_id, \
          e.name AS environment_name, d.id AS deployment_id, NULL::int AS service_id, \
@@ -787,13 +897,17 @@ fn deployments_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
          d.finished_at AS finished_at, NULL::int AS triggered_by_user_id, \
          CASE WHEN d.promoted_from_deployment_id IS NOT NULL \
            THEN d.promoted_from_deployment_id ELSE {related} END AS related_deployment_id, \
-         d.branch_ref AS branch_ref, d.commit_sha AS commit_sha \
-         FROM deployments d \
+         d.branch_ref AS branch_ref, d.commit_sha AS commit_sha"
+        ),
+        from: "deployments d \
          JOIN projects p ON p.id = d.project_id AND p.is_deleted = false \
-         LEFT JOIN environments e ON e.id = d.environment_id \
-         {}",
-        where_clause(base, filters.direct("d.project_id"))
-    )
+         LEFT JOIN environments e ON e.id = d.environment_id"
+            .to_string(),
+        count_from: "deployments d \
+             JOIN projects p ON p.id = d.project_id AND p.is_deleted = false"
+            .to_string(),
+        conditions,
+    }
 }
 
 /// Project id/slug for a service-scoped row: only when the service is linked
@@ -807,14 +921,14 @@ fn sole_project_join(service_column: &str) -> String {
     )
 }
 
-fn restore_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
+fn restore_source(filters: &ProjectFilters<'_>) -> SourceSql {
     let status = RESTORE_STATES.case_sql("r.status");
-    let base = vec![format!(
-        "(r.created_at >= {window} OR r.status IN ({}))",
-        RESTORE_STATES.unfinished_states_sql()
-    )];
-    format!(
-        "SELECT 'restore:' || r.id::text AS op_id, 'restore' AS kind, {status} AS status, \
+    SourceSql {
+        states: &RESTORE_STATES,
+        state_column: "r.status",
+        time_column: "r.created_at",
+        columns: format!(
+            "'restore:' || r.id::text AS op_id, 'restore' AS kind, {status} AS status, \
          r.status AS raw_state, p.id AS project_id, p.slug AS project_slug, \
          NULL::int AS environment_id, NULL::text AS environment_name, NULL::int AS deployment_id, \
          r.source_service_id AS service_id, es.name AS service_name, \
@@ -824,13 +938,16 @@ fn restore_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
          CASE WHEN ({status}) IN ('failed', 'cancelled') THEN r.error_message END AS failure_reason, \
          r.created_at AS created_at, r.started_at AS started_at, r.finished_at AS finished_at, \
          NULLIF(r.created_by, 0) AS triggered_by_user_id, NULL::int AS related_deployment_id, \
-         NULL::text AS branch_ref, NULL::text AS commit_sha \
-         FROM restore_runs r \
-         LEFT JOIN external_services es ON es.id = r.source_service_id \
-         {} {}",
-        sole_project_join("r.source_service_id"),
-        where_clause(base, restore_visibility(filters))
-    )
+         NULL::text AS branch_ref, NULL::text AS commit_sha"
+        ),
+        from: format!(
+            "restore_runs r \
+         LEFT JOIN external_services es ON es.id = r.source_service_id {}",
+            sole_project_join("r.source_service_id")
+        ),
+        count_from: "restore_runs r".to_string(),
+        conditions: restore_visibility(filters),
+    }
 }
 
 /// Visibility of a restore row. `r.source_service_id` is the service being
@@ -847,14 +964,24 @@ fn restore_visibility(filters: &ProjectFilters<'_>) -> Vec<String> {
     conditions
 }
 
-fn backups_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
+fn backups_source(filters: &ProjectFilters<'_>) -> SourceSql {
     let status = BACKUP_STATES.case_sql("b.state");
-    let base = vec![format!(
-        "(b.started_at >= {window} OR b.state IN ({}))",
-        BACKUP_STATES.unfinished_states_sql()
-    )];
-    format!(
-        "SELECT 'backup:' || b.id::text AS op_id, 'backup' AS kind, {status} AS status, \
+    // The row shows, and is scoped by, the backup's first producer.
+    let producer = "LEFT JOIN LATERAL (SELECT x.service_id, x.service_name_snapshot \
+         FROM external_service_backups x WHERE x.backup_id = b.id ORDER BY x.id LIMIT 1) esb ON true";
+    let conditions = backup_visibility(filters);
+    // An unrestricted count never looks at the producer.
+    let count_from = if conditions.is_empty() {
+        "backups b".to_string()
+    } else {
+        format!("backups b {producer}")
+    };
+    SourceSql {
+        states: &BACKUP_STATES,
+        state_column: "b.state",
+        time_column: "b.started_at",
+        columns: format!(
+            "'backup:' || b.id::text AS op_id, 'backup' AS kind, {status} AS status, \
          b.state AS raw_state, p.id AS project_id, p.slug AS project_slug, \
          NULL::int AS environment_id, NULL::text AS environment_name, NULL::int AS deployment_id, \
          esb.service_id AS service_id, COALESCE(es.name, esb.service_name_snapshot) AS service_name, \
@@ -864,15 +991,16 @@ fn backups_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
          CASE WHEN ({status}) IN ('failed', 'cancelled') THEN b.error_message END AS failure_reason, \
          b.started_at AS created_at, b.started_at AS started_at, b.finished_at AS finished_at, \
          NULLIF(b.created_by, 0) AS triggered_by_user_id, NULL::int AS related_deployment_id, \
-         NULL::text AS branch_ref, NULL::text AS commit_sha \
-         FROM backups b \
-         LEFT JOIN LATERAL (SELECT x.service_id, x.service_name_snapshot \
-           FROM external_service_backups x WHERE x.backup_id = b.id ORDER BY x.id LIMIT 1) esb ON true \
-         LEFT JOIN external_services es ON es.id = esb.service_id \
-         {} {}",
-        sole_project_join("esb.service_id"),
-        where_clause(base, backup_visibility(filters))
-    )
+         NULL::text AS branch_ref, NULL::text AS commit_sha"
+        ),
+        from: format!(
+            "backups b {producer} \
+         LEFT JOIN external_services es ON es.id = esb.service_id {}",
+            sole_project_join("esb.service_id")
+        ),
+        count_from,
+        conditions,
+    }
 }
 
 /// Visibility of a backup row. The row displays its first producer only, but
@@ -884,17 +1012,16 @@ fn backup_visibility(filters: &ProjectFilters<'_>) -> Vec<String> {
     conditions
 }
 
-fn autofix_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
+fn autofix_source(filters: &ProjectFilters<'_>) -> SourceSql {
     let status = AUTOFIX_STATES.case_sql("ar.status");
-    let base = vec![
-        "ar.trigger_type = 'autofixer'".to_string(),
-        format!(
-            "(ar.created_at >= {window} OR ar.status IN ({}))",
-            AUTOFIX_STATES.unfinished_states_sql()
-        ),
-    ];
-    format!(
-        "SELECT 'autofix:' || ar.id::text AS op_id, 'autofix' AS kind, {status} AS status, \
+    let mut conditions = vec!["ar.trigger_type = 'autofixer'".to_string()];
+    conditions.extend(filters.direct("ar.project_id"));
+    SourceSql {
+        states: &AUTOFIX_STATES,
+        state_column: "ar.status",
+        time_column: "ar.created_at",
+        columns: format!(
+            "'autofix:' || ar.id::text AS op_id, 'autofix' AS kind, {status} AS status, \
          ar.status AS raw_state, ar.project_id AS project_id, p.slug AS project_slug, \
          NULL::int AS environment_id, NULL::text AS environment_name, \
          ar.preview_deployment_id AS deployment_id, NULL::int AS service_id, \
@@ -904,12 +1031,16 @@ fn autofix_branch(window: &str, filters: &ProjectFilters<'_>) -> String {
          CASE WHEN ({status}) IN ('failed', 'cancelled') THEN ar.error_message END AS failure_reason, \
          ar.created_at AS created_at, ar.started_at AS started_at, ar.completed_at AS finished_at, \
          ar.triggered_by_user_id AS triggered_by_user_id, NULL::int AS related_deployment_id, \
-         NULL::text AS branch_ref, NULL::text AS commit_sha \
-         FROM agent_runs ar \
-         JOIN projects p ON p.id = ar.project_id AND p.is_deleted = false \
-         {}",
-        where_clause(base, filters.direct("ar.project_id"))
-    )
+         NULL::text AS branch_ref, NULL::text AS commit_sha"
+        ),
+        from: "agent_runs ar \
+         JOIN projects p ON p.id = ar.project_id AND p.is_deleted = false"
+            .to_string(),
+        count_from: "agent_runs ar \
+             JOIN projects p ON p.id = ar.project_id AND p.is_deleted = false"
+            .to_string(),
+        conditions,
+    }
 }
 
 /// Raw row of the derived union.
@@ -1125,6 +1256,18 @@ impl OperationsService {
         access: OperationSourceAccess,
     ) -> Result<OperationsPage, OperationsError> {
         let window_start = Utc::now() - Duration::days(OPERATIONS_RECENCY_WINDOW_DAYS);
+        self.list_operations_since(query, scope, access, window_start)
+            .await
+    }
+
+    /// [`Self::list_operations`] with an explicit start of the recency window.
+    async fn list_operations_since(
+        &self,
+        query: &OperationsQuery,
+        scope: &OperationsScope,
+        access: OperationSourceAccess,
+        window_start: DateTime<Utc>,
+    ) -> Result<OperationsPage, OperationsError> {
         let Some(built) = build_operations_query(query, scope, access, window_start)? else {
             return Ok(OperationsPage {
                 operations: Vec::new(),
@@ -1151,10 +1294,23 @@ impl OperationsService {
             .map(|row| (row.total.max(0) as u64, row.running_count.max(0) as u64))
             .unwrap_or((0, 0));
 
+        // Nothing running is the badge's usual answer, and a page past the
+        // end has no rows either: both are settled by the count.
+        let page = built
+            .page
+            .filter(|_| query.offset().is_ok_and(|offset| (offset as u64) < total));
+        let Some((page_sql, page_values)) = page else {
+            return Ok(OperationsPage {
+                operations: Vec::new(),
+                total,
+                running_count,
+            });
+        };
+
         let rows = OperationRow::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            built.page_sql,
-            built.page_values,
+            page_sql,
+            page_values,
         ))
         .all(self.db.as_ref())
         .await
@@ -1185,6 +1341,11 @@ impl OperationsService {
 }
 
 #[cfg(test)]
+mod equivalence_tests;
+#[cfg(test)]
+mod plan_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1204,14 +1365,29 @@ mod tests {
         Utc::now() - Duration::days(OPERATIONS_RECENCY_WINDOW_DAYS)
     }
 
+    /// Both statements of a request that lists rows.
+    struct Built {
+        count_sql: String,
+        count_values: Vec<Value>,
+        page_sql: String,
+        page_values: Vec<Value>,
+    }
+
     fn built(
         query: &OperationsQuery,
         scope: &OperationsScope,
         access: OperationSourceAccess,
-    ) -> BuiltOperationsQuery {
-        build_operations_query(query, scope, access, window())
+    ) -> Built {
+        let built = build_operations_query(query, scope, access, window())
             .expect("query builds")
-            .expect("at least one source is included")
+            .expect("at least one source is included");
+        let (page_sql, page_values) = built.page.expect("a source has the requested states");
+        Built {
+            count_sql: built.count_sql,
+            count_values: built.count_values,
+            page_sql,
+            page_values,
+        }
     }
 
     fn row(kind: &str, status: &str, raw_state: &str) -> OperationRow {
@@ -1431,7 +1607,7 @@ mod tests {
         let built = built(&query, &OperationsScope::Instance, all_access());
         let expected_offset = i64::try_from((temps_core::config::MAX_PAGE - 1) * 100)
             .expect("the largest clamped offset fits in i64");
-        assert_eq!(built.page_values[2], Value::from(expected_offset));
+        assert_eq!(built.page_values[3], Value::from(expected_offset));
     }
 
     #[test]
@@ -1462,12 +1638,15 @@ mod tests {
         let query = OperationsQuery::normalize(Some(3), Some(25), None, None, None);
         let built = built(&query, &OperationsScope::Instance, all_access());
 
-        // $1 window, $2 limit, $3 offset — nothing else to bind for an admin.
-        assert_eq!(built.page_values.len(), 3);
+        // $1 window, $2 rows each slice hands over, $3 limit, $4 offset:
+        // nothing else to bind for an admin.
+        assert_eq!(built.page_values.len(), 4);
         assert_eq!(built.count_values.len(), 1);
-        assert_eq!(built.page_values[1], Value::from(25_i64));
-        assert_eq!(built.page_values[2], Value::from(50_i64));
-        assert!(built.page_sql.contains("LIMIT $2 OFFSET $3"));
+        // Any row of page 3 is among the newest 75 of its own slice.
+        assert_eq!(built.page_values[1], Value::from(75_i64));
+        assert_eq!(built.page_values[2], Value::from(25_i64));
+        assert_eq!(built.page_values[3], Value::from(50_i64));
+        assert!(built.page_sql.contains("LIMIT $3 OFFSET $4"));
         assert!(built
             .page_sql
             .contains("ORDER BY created_at DESC, op_id DESC"));
@@ -1479,7 +1658,16 @@ mod tests {
         ] {
             assert!(built.page_sql.contains(table), "{table}");
         }
-        assert_eq!(built.page_sql.matches("UNION ALL").count(), 3);
+        // Every source has active and finished work; only autofix runs wait.
+        assert_eq!(built.page_sql.matches("UNION ALL").count(), 8);
+        assert_eq!(
+            built
+                .page_sql
+                .matches("ORDER BY created_at DESC, op_id DESC LIMIT $2)")
+                .count(),
+            9,
+            "every slice is cut to the page before the union"
+        );
         assert!(built.count_sql.contains("running_count"));
         assert!(!built.count_sql.contains("OFFSET"));
     }
@@ -1498,7 +1686,6 @@ mod tests {
         };
         let built = built(&query, &scope, all_access());
 
-        assert!(!built.page_sql.contains("u.kind = 'rollback'"));
         for literal in ["918273", "645546", "424242"] {
             assert!(!built.page_sql.contains(literal), "{literal} must be bound");
             assert!(
@@ -1506,16 +1693,17 @@ mod tests {
                 "{literal} must be bound"
             );
         }
-        // window, two hidden ids, project filter, kind filter (+ limit/offset)
+        // window, two hidden ids, project filter, kind filter
+        // (+ slice limit, limit, offset)
         assert_eq!(built.count_values.len(), 5);
-        assert_eq!(built.page_values.len(), 7);
+        assert_eq!(built.page_values.len(), 8);
         assert_eq!(built.count_values[1], Value::from(918_273_i32));
         assert_eq!(built.count_values[2], Value::from(645_546_i32));
         assert_eq!(built.count_values[3], Value::from(424_242_i32));
         assert_eq!(built.count_values[4], Value::from("rollback"));
         assert!(built.page_sql.contains("d.project_id NOT IN ($2, $3)"));
         assert!(built.page_sql.contains("d.project_id = $4"));
-        assert!(built.page_sql.contains("u.kind = $5"));
+        assert!(built.page_sql.contains("ELSE 'deployment' END) = $5"));
         // A rollback lives in the deployments table only.
         assert!(!built.page_sql.contains("FROM restore_runs"));
         assert!(!built.page_sql.contains("FROM agent_runs"));
@@ -1628,8 +1816,21 @@ mod tests {
             None,
             None,
         );
-        let sql = built(&running, &OperationsScope::Instance, all_access()).page_sql;
-        assert!(sql.contains("WHERE status IN ('queued', 'running')"));
+        let sql = built(&running, &OperationsScope::Instance, all_access());
+        // The raw states are filtered, not the computed status, and work in
+        // flight has no age limit.
+        for statement in [&sql.page_sql, &sql.count_sql] {
+            assert!(statement.contains(
+                "WHERE d.state IN ('pending', 'creating', 'running', 'in_progress', 'built', 'ready', 'deploying')"
+            ));
+            assert!(statement.contains("WHERE b.state IN ('pending', 'running')"));
+            assert!(!statement.contains(">="), "{statement}");
+        }
+        // The badge's total is its running count, so it is counted once.
+        assert!(sql
+            .count_sql
+            .ends_with("SELECT active.n AS total, active.n AS running_count FROM active"));
+        assert_eq!(sql.count_sql.matches("COUNT(*)").count(), 4);
 
         let waiting = OperationsQuery::normalize(
             None,
@@ -1639,13 +1840,11 @@ mod tests {
             None,
         );
         let query = built(&waiting, &OperationsScope::Instance, all_access());
-        assert!(query.page_sql.contains("WHERE status = 'waiting'"));
         assert!(query
-            .count_sql
-            .contains("COUNT(*) FILTER (WHERE status = 'waiting') AS total"));
-        assert!(query
-            .count_sql
-            .contains("COUNT(*) FILTER (WHERE status IN ('queued', 'running')) AS running_count"));
+            .page_sql
+            .contains("WHERE ar.status IN ('analyzed', 'fix_ready')"));
+        assert!(!query.page_sql.contains("FROM deployments"));
+        assert!(query.count_sql.contains("active.n AS running_count"));
 
         let finished = OperationsQuery::normalize(
             None,
@@ -1655,7 +1854,42 @@ mod tests {
             None,
         );
         let sql = built(&finished, &OperationsScope::Instance, all_access()).page_sql;
-        assert!(sql.contains("WHERE status IN ('succeeded', 'failed', 'cancelled')"));
+        assert!(sql.contains("WHERE b.started_at >= $1 AND b.state NOT IN ('pending', 'running')"));
+    }
+
+    #[test]
+    fn a_source_without_waiting_states_is_counted_but_lists_nothing() {
+        let query = OperationsQuery::normalize(
+            None,
+            None,
+            Some(OperationStatusFilter::Waiting),
+            Some(OperationKind::Backup),
+            None,
+        );
+        let built =
+            build_operations_query(&query, &OperationsScope::Instance, all_access(), window())
+                .expect("builds")
+                .expect("backups are included");
+        assert!(built.page.is_none());
+        assert!(built
+            .count_sql
+            .ends_with("SELECT 0::bigint AS total, active.n AS running_count FROM active"));
+        assert!(built.count_sql.contains("FROM backups b WHERE b.state IN"));
+    }
+
+    /// A source whose unlisted states were unfinished would lose them: the
+    /// finished slice keeps them with `NOT IN`, and no other slice asks.
+    #[test]
+    fn unknown_states_are_finished_for_every_source() {
+        for map in [
+            &DEPLOYMENT_STATES,
+            &RESTORE_STATES,
+            &BACKUP_STATES,
+            &AUTOFIX_STATES,
+        ] {
+            assert!(map.fallback.is_finished());
+            assert!(!map.states_sql(|status| !status.is_finished()).is_empty());
+        }
     }
 
     #[test]
@@ -1688,9 +1922,12 @@ mod tests {
     fn recency_window_keeps_active_rows() {
         let sql = built_sql_for(&OperationsScope::Instance);
         assert!(sql.contains(
-            "(d.created_at >= $1 OR d.state IN ('pending', 'creating', 'running', 'in_progress', 'built', 'ready', 'deploying'))"
+            "WHERE d.state IN ('pending', 'creating', 'running', 'in_progress', 'built', 'ready', 'deploying') ORDER BY"
         ));
-        assert!(sql.contains("(b.started_at >= $1 OR b.state IN ('pending', 'running'))"));
+        assert!(sql.contains(
+            "WHERE d.created_at >= $1 AND d.state NOT IN ('pending', 'creating', 'running', 'in_progress', 'built', 'ready', 'deploying')"
+        ));
+        assert!(sql.contains("WHERE b.state IN ('pending', 'running') ORDER BY"));
         assert!(sql.contains("ar.trigger_type = 'autofixer'"));
     }
 
