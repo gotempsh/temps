@@ -131,7 +131,9 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
 
-    use super::super::storage_cleanup_tests::{build_service, row, unique_data_root, FakeProvider};
+    use super::super::storage_cleanup_tests::{
+        build_service, row, shared_drive, unique_data_root, FakeProvider,
+    };
     use super::super::tests::preview_test_service_with_db;
     use super::*;
 
@@ -182,6 +184,13 @@ mod tests {
             .with_workload_sources(WorkloadSources::gated_by(Arc::new(
                 move |_: WorkloadSourceScope, sources: &[WorkloadSource]| gate(sources),
             )));
+        let drives = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![shared_drive()]])
+            .into_connection();
+        service.set_drives(Arc::new(temps_workload_drives::DriveService::new(
+            Arc::new(drives),
+            Arc::new(temps_core::EncryptionService::new_from_password("drives")),
+        )));
         let outcome = service.create_sandbox(1, request).await;
         let _ = std::fs::remove_dir_all(&data_root);
         outcome
@@ -246,6 +255,31 @@ mod tests {
                 "chosen by the operator: {chosen_by_operator}"
             );
         }
+    }
+
+    /// Drives decide the backend as well, and each backend has its own
+    /// default image: asked without them, the answer is another backend's.
+    #[tokio::test]
+    async fn the_default_image_is_asked_for_with_the_drives_of_the_sandbox() {
+        let provider = provider_with_default(false);
+        let asked = provider.default_image_drives.clone();
+        let _ = create_on(
+            provider,
+            |_| GateDecision::Allow,
+            CreateSandboxRequest {
+                drives: vec![temps_workload_drives::RequestedAttachment {
+                    drive: "shared".to_string(),
+                    mount_path: None,
+                    read_only: false,
+                }],
+                ..CreateSandboxRequest::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            *asked.lock().expect("default image drives"),
+            [["shared".to_string()]]
+        );
     }
 
     /// Not knowing which image would run is not permission to run it.

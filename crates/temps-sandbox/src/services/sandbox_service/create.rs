@@ -313,7 +313,9 @@ impl SandboxService {
             None
         } else {
             let placed = SandboxCreateConfig {
-                drives: Vec::new(),
+                // They decide the backend as well: not every one can mount
+                // drives.
+                drives: drive_mounts.clone(),
                 node_id,
                 owner_user_id: None,
                 run_id: 0,

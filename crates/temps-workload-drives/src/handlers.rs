@@ -455,6 +455,9 @@ impl From<DriveError> for Problem {
                 problem(StatusCode::BAD_REQUEST, "Too Many Drives")
             }
             DriveError::NoSource => problem(StatusCode::BAD_REQUEST, "No S3 Source Configured"),
+            DriveError::NoUsableSource => {
+                problem(StatusCode::BAD_REQUEST, "No S3 Source Can Hold A Drive")
+            }
             DriveError::AmbiguousSource => problem(StatusCode::BAD_REQUEST, "S3 Source Not Chosen"),
             DriveError::UnsupportedSource { .. } => {
                 problem(StatusCode::BAD_REQUEST, "S3 Source Cannot Hold A Drive")

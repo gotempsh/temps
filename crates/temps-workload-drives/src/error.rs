@@ -49,6 +49,11 @@ pub enum DriveError {
     NoSource,
 
     #[error(
+        "no S3 source here can hold a drive: each is managed by Temps Cloud or uses a temporary credential. Add an S3 source with a long-lived access key"
+    )]
+    NoUsableSource,
+
+    #[error(
         "several S3 sources exist and none is the default; pass s3_source_id to say which one holds the drive"
     )]
     AmbiguousSource,

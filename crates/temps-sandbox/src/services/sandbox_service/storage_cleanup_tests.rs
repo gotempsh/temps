@@ -82,6 +82,8 @@ pub(super) struct FakeProvider {
     /// The image it says it runs when none is named. Without one it does not
     /// say, like a provider that knows nothing of the question.
     pub(super) default_image: Option<temps_sandbox_providers::DefaultImage>,
+    /// The drives of each sandbox it was asked about the default image of.
+    pub(super) default_image_drives: Arc<Mutex<Vec<Vec<String>>>>,
     /// The image each `create` named.
     pub(super) created_images: Arc<Mutex<Vec<Option<String>>>>,
 }
@@ -113,6 +115,7 @@ impl FakeProvider {
             backends: None,
             execs: Arc::new(Mutex::new(Vec::new())),
             default_image: None,
+            default_image_drives: Arc::new(Mutex::new(Vec::new())),
             created_images: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -140,8 +143,12 @@ impl SandboxProvider for FakeProvider {
 
     async fn default_image(
         &self,
-        _config: &SandboxCreateConfig,
+        config: &SandboxCreateConfig,
     ) -> Result<Option<temps_sandbox_providers::DefaultImage>, AgentError> {
+        self.default_image_drives
+            .lock()
+            .expect("default image drives")
+            .push(config.drives.iter().map(|d| d.name.clone()).collect());
         self.default_image
             .clone()
             .map(Some)
@@ -1426,6 +1433,20 @@ async fn resume_boots_a_running_row_whose_vm_is_down() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// User 1's drive `shared`.
+pub(super) fn shared_drive() -> temps_entities::drives::Model {
+    temps_entities::drives::Model {
+        id: 7,
+        public_id: "drv_7".to_string(),
+        name: "shared".to_string(),
+        user_id: Some(1),
+        s3_source_id: 1,
+        prefix: "drives/drv_7".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
 /// A drive service over a database that answers one attachment query with
 /// one drive, and with no node runtime: nothing can be mounted.
 fn drives_that_cannot_be_mounted() -> Arc<temps_workload_drives::DriveService> {
@@ -1439,16 +1460,7 @@ fn drives_that_cannot_be_mounted() -> Arc<temps_workload_drives::DriveService> {
         read_only: false,
         created_at: now,
     };
-    let drive = temps_entities::drives::Model {
-        id: 7,
-        public_id: "drv_7".to_string(),
-        name: "shared".to_string(),
-        user_id: Some(1),
-        s3_source_id: 1,
-        prefix: "drives/drv_7".to_string(),
-        created_at: now,
-        updated_at: now,
-    };
+    let drive = shared_drive();
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![(attachment, drive)]])
         .into_connection();

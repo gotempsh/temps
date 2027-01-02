@@ -344,9 +344,8 @@ impl DriveHost {
             .await
             .map_err(io("create mount point", &mount_point))?;
         move_strays_aside(id, &mount_point, root).await?;
-        // Nothing may be written under the mount point while it is not
-        // mounted: it would stay on this node and vanish behind the mount.
-        set_mode(&mount_point, 0o555).map_err(io("restrict mount point", &mount_point))?;
+        let beneath = open_for_mounting(&mount_point, is_root())
+            .map_err(io("prepare mount point", &mount_point))?;
 
         let log = root.join("run").join(format!("{id}.log"));
         let control = root.join("run").join(format!("{id}.rc"));
@@ -372,13 +371,28 @@ impl DriveHost {
             // Its own process group: a signal sent to this process's group
             // (a terminal's Ctrl-C) must not take the mounts down with it.
             .process_group(0);
-        let mut child = command.spawn().map_err(|e| DriveError::MountFailed {
-            drive_id: id,
-            name: spec.name.clone(),
-            reason: format!("start {}: {e}", Self::mounter(root).display()),
-        })?;
+        let started = command.spawn();
+        let mut child = match started {
+            Ok(child) => child,
+            Err(error) => {
+                restrict_beneath(&beneath, id);
+                return Err(DriveError::MountFailed {
+                    drive_id: id,
+                    name: spec.name.clone(),
+                    reason: format!("start {}: {error}", Self::mounter(root).display()),
+                });
+            }
+        };
 
-        if let Err(reason) = await_mount(&mut child, &mount_point, &log).await {
+        let mounted = match await_mount(&mut child, &mount_point, &log).await {
+            Ok(true) if bucket_is_missing(&Self::mounter(root), &spec.source, root).await => {
+                Err(format!("bucket '{}' does not exist", spec.source.bucket))
+            }
+            mounted => mounted,
+        };
+        restrict_beneath(&beneath, id);
+        drop(beneath);
+        if let Err(reason) = mounted {
             // Nothing of a failed attempt stays: its mount would look like
             // the drive, and its mounter would hold the cache.
             let _ = child.start_kill();
@@ -579,6 +593,18 @@ fn unavailable_reason(capability: &DriveHostCapability) -> String {
     }
 }
 
+/// The drive's folder, as the mounter names it.
+fn remote_of(source: &DriveSource) -> String {
+    if source.prefix.is_empty() {
+        format!("drive:{}", source.bucket)
+    } else {
+        // The trailing slash says it is a directory: without it the mounter
+        // first asks for an object of this name, and takes a refusal (a wrong
+        // key) for a file.
+        format!("drive:{}/{}/", source.bucket, source.prefix)
+    }
+}
+
 /// The mounter's command line. Never holds the credential: that travels in
 /// the environment ([`mounter_env`]).
 fn mount_args(
@@ -589,11 +615,7 @@ fn mount_args(
     control: &Path,
     owner: DriveOwner,
 ) -> Vec<OsString> {
-    let remote = if source.prefix.is_empty() {
-        format!("drive:{}", source.bucket)
-    } else {
-        format!("drive:{}/{}", source.bucket, source.prefix)
-    };
+    let remote = remote_of(source);
     let mut args: Vec<OsString> = vec!["mount".into(), remote.into(), mount_point.into()];
     let flag = |args: &mut Vec<OsString>, name: &str, value: &dyn AsRef<std::ffi::OsStr>| {
         args.push(name.into());
@@ -764,14 +786,14 @@ fn answered(answer: std::io::Result<()>) -> MountState {
     }
 }
 
-/// Waits until a mounter just started has mounted the drive and can list it.
-/// `Err` is why it did not. A new mount must reach the bucket once: a wrong
+/// Waits until a mounter just started has mounted the drive and can list it,
+/// and says whether the drive is empty. `Err` is why it did not. A new mount must reach the bucket once: a wrong
 /// credential would otherwise show a sandbox a drive that fails every read.
 async fn await_mount(
     child: &mut tokio::process::Child,
     mount_point: &Path,
     log: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let deadline = tokio::time::Instant::now() + MOUNT_TIMEOUT;
     loop {
         if mount_state(mount_point).await == MountState::Healthy {
@@ -791,8 +813,16 @@ async fn await_mount(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    match tokio::time::timeout_at(deadline, tokio::fs::read_dir(mount_point)).await {
-        Ok(Ok(_)) => Ok(()),
+    let listed = mount_point.to_path_buf();
+    let listing = tokio::task::spawn_blocking(move || is_empty(std::fs::read_dir(listed)?));
+    let listing = async {
+        match listing.await {
+            Ok(listing) => listing,
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    };
+    match tokio::time::timeout_at(deadline, listing).await {
+        Ok(Ok(empty)) => Ok(empty),
         Ok(Err(error)) => Err(format!(
             "its bucket could not be listed ({error}): {}",
             log_tail(log).await
@@ -802,6 +832,58 @@ async fn await_mount(
             MOUNT_TIMEOUT.as_secs(),
             log_tail(log).await
         )),
+    }
+}
+
+/// Whether a directory is empty, or why it cannot be listed. Opening it
+/// proves nothing: a mounter reports a bucket it cannot list on the first
+/// entry that is read.
+fn is_empty<T>(mut entries: impl Iterator<Item = std::io::Result<T>>) -> std::io::Result<bool> {
+    Ok(entries.next().transpose()?.is_none())
+}
+
+/// What the mounter exits with when asked to list a folder that is not there.
+/// In a bucket that exists, a folder without objects is listed as empty, so
+/// this means the bucket.
+const EXIT_DIRECTORY_NOT_FOUND: i32 = 3;
+
+/// Whether the drive's bucket does not exist. A mount shows such a bucket as
+/// an empty drive and accepts files that can never be uploaded. Anything but
+/// a clear answer is "no": the mount itself has just been listed.
+async fn bucket_is_missing(mounter: &Path, source: &DriveSource, root: &Path) -> bool {
+    let status = Command::new(mounter)
+        .args(["lsf", "--max-depth", "1"])
+        .arg(remote_of(source))
+        .env_clear()
+        .envs(mounter_env(source, root))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(HEALTH_TIMEOUT, status).await {
+        Ok(Ok(status)) => status.code() == Some(EXIT_DIRECTORY_NOT_FOUND),
+        _ => false,
+    }
+}
+
+/// The mode of a mount point nothing is mounted on. Nothing may be written
+/// there: it would stay on this node and vanish behind the mount.
+const BENEATH_MODE: u32 = 0o555;
+
+/// Opens the directory a drive is about to be mounted on. `fusermount3` lets
+/// a user other than root mount only on a directory they can write to, so for
+/// them it is writable until [`restrict_beneath`], which needs this handle:
+/// once mounted, the path names the drive and no longer the directory.
+fn open_for_mounting(mount_point: &Path, root: bool) -> std::io::Result<std::fs::File> {
+    let directory = std::fs::File::open(mount_point)?;
+    set_mode_of(&directory, if root { BENEATH_MODE } else { 0o755 })?;
+    Ok(directory)
+}
+
+fn restrict_beneath(directory: &std::fs::File, drive_id: i64) {
+    if let Err(error) = set_mode_of(directory, BENEATH_MODE) {
+        warn!(drive_id, %error, "the directory under a drive's mount could not be made read-only");
     }
 }
 
@@ -1170,6 +1252,11 @@ async fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     set_mode(path, 0o600)
 }
 
+fn set_mode_of(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -1317,7 +1404,7 @@ mod tests {
             &args[..3],
             [
                 "mount",
-                "drive:bucket/drives/drv_1",
+                "drive:bucket/drives/drv_1/",
                 "/data/drives/mounts/7"
             ]
         );
@@ -1765,6 +1852,75 @@ mod tests {
         std::fs::create_dir(real.join("drives")).unwrap();
         assert_eq!(resolved_root(&link), real.join("drives"));
         assert!(resolved_root(Path::new("relative")).is_absolute());
+    }
+
+    #[test]
+    fn a_listing_that_fails_on_its_first_entry_is_a_failure() {
+        let refused = || Err::<(), _>(std::io::Error::from_raw_os_error(libc::EIO));
+        let error = is_empty([refused()].into_iter()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(is_empty(std::iter::empty::<std::io::Result<()>>()).unwrap());
+        assert!(!is_empty([Ok(()), refused()].into_iter()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_the_mounters_not_found_answer_says_the_bucket_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = |code: i32| {
+            let program = dir.path().join(format!("mounter-{code}"));
+            std::fs::write(&program, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            set_mode(&program, 0o700).unwrap();
+            program
+        };
+        for (code, missing) in [(0, false), (1, false), (3, true)] {
+            let mounter = answers(code);
+            // A test running beside this one can hold the file it just wrote
+            // open for writing for a moment, and it cannot run until then.
+            let mut ran = false;
+            for _ in 0..50 {
+                if std::process::Command::new(&mounter).status().is_ok() {
+                    ran = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(ran, "the stand-in never ran");
+            assert_eq!(
+                bucket_is_missing(&mounter, &source(), dir.path()).await,
+                missing,
+                "exit {code}"
+            );
+        }
+        // No answer at all is not "missing".
+        assert!(!bucket_is_missing(&dir.path().join("none"), &source(), dir.path()).await);
+    }
+
+    #[test]
+    fn a_mount_point_is_writable_only_while_a_non_root_server_mounts_on_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let mount_point = dir.path().join("7");
+        std::fs::create_dir(&mount_point).unwrap();
+
+        drop(open_for_mounting(&mount_point, true).unwrap());
+        assert_eq!(mode(&mount_point), 0o555);
+
+        let beneath = open_for_mounting(&mount_point, false).unwrap();
+        assert_eq!(mode(&mount_point), 0o755);
+        // What a mount does to the path: it now names something else, whose
+        // mode is not this server's to change.
+        let covered = dir.path().join("covered");
+        std::fs::rename(&mount_point, &covered).unwrap();
+        std::fs::create_dir(&mount_point).unwrap();
+        set_mode(&mount_point, 0o700).unwrap();
+        restrict_beneath(&beneath, 7);
+        assert_eq!(mode(&covered), 0o555);
+        assert_eq!(mode(&mount_point), 0o700);
+
+        // And again when the drive is mounted the next time.
+        drop(open_for_mounting(&covered, false).unwrap());
+        assert_eq!(mode(&covered), 0o755);
     }
 
     #[test]

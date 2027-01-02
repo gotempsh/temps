@@ -221,6 +221,9 @@ impl DriveService {
             .all(self.db.as_ref())
             .await
             .map_err(DriveError::db("listing S3 sources"))?;
+        if sources.is_empty() {
+            return Err(DriveError::NoSource);
+        }
         sources.retain(|source| usable_source(source).is_ok());
         if sources.len() > 1 {
             sources.retain(|source| source.is_default);
@@ -228,7 +231,7 @@ impl DriveService {
                 return Err(DriveError::AmbiguousSource);
             }
         }
-        sources.pop().ok_or(DriveError::NoSource)
+        sources.pop().ok_or(DriveError::NoUsableSource)
     }
 
     pub async fn list(
@@ -911,11 +914,7 @@ impl DriveService {
             )
         } else if !sources.iter().any(|source| usable_source(source).is_ok()) {
             (
-                Some(
-                    "no S3 source here can hold a drive: each is managed by Temps Cloud or uses a \
-                     temporary credential. Add an S3 source with a long-lived access key"
-                        .to_string(),
-                ),
+                Some(DriveError::NoUsableSource.to_string()),
                 Some(SOURCES_SETUP_PATH.to_string()),
             )
         } else if !host.available {

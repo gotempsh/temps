@@ -299,6 +299,13 @@ async fn the_source_must_exist_be_chosen_and_hold_a_lasting_credential() {
     // ...and is not a candidate: the other one is now the only choice.
     let only = rig.service.create(1, "d2", None).await.unwrap();
     assert_eq!(only.s3_source_id, second.id);
+
+    // With none left that can, the caller is not told to add a first one.
+    rig.set_source(second.id, "managed_by_cloud = true").await;
+    assert!(matches!(
+        rig.service.create(1, "d3", None).await,
+        Err(DriveError::NoUsableSource)
+    ));
 }
 
 #[tokio::test]
