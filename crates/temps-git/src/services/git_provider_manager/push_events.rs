@@ -320,6 +320,7 @@ impl GitProviderManager {
                 target_environment_id: None,
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
+                yields_to_newer: false,
                 commits: commits.clone(),
                 clearance: temps_core::QueuedClearance::Settled,
             };

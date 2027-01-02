@@ -574,6 +574,7 @@ impl ProjectService {
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             commits: Vec::new(),
             clearance: clearance.queued(|| project.built_from()),
         };

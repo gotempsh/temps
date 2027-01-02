@@ -343,6 +343,28 @@ describe('worker health in the environment bar', () => {
     ).toMatchObject({ tone: 'warn', label: 'Degraded' })
   })
 
+  test('an app with no web port is not called unreachable', () => {
+    const unreachable = {
+      kind: 'not_reachable' as const,
+      reason: 'No address points at it.',
+      canFix: true,
+    }
+    const environment = { sleeping: false, current_deployment_id: 1 }
+    expect(
+      withReachability(
+        environmentLiveStatus(environment, {
+          monitorStatus: 'not_applicable',
+          runtimeStatus: null,
+        }),
+        unreachable
+      )
+    ).toMatchObject({ tone: 'ok', label: 'Live' })
+    // A website is, also when nothing monitors it.
+    expect(
+      withReachability(environmentLiveStatus(environment), unreachable)
+    ).toMatchObject({ tone: 'warn', label: 'Not reachable' })
+  })
+
   test('a container that is down or restarting outranks runtime health that does not report it', () => {
     const live = { sleeping: false, current_deployment_id: 1 }
     for (const monitorStatus of ['not_applicable', 'no_address']) {

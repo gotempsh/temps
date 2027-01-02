@@ -45,6 +45,7 @@ mod job_registry;
 mod recorded_failure;
 mod superseded_cleanup;
 
+pub(crate) use abandoned_cleanup::SETTLE_SECS as ABANDONED_SETTLE_SECS;
 pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
 pub use superseded_cleanup::{
     SupersededCleanupPass, MAX_ENVIRONMENTS_PER_PASS, SUPERSEDED_CLEANUP_SETTLE_SECS,
@@ -549,6 +550,8 @@ pub struct WorkflowExecutionService {
     /// This host's egress recorder, when it has one: a deployment of an
     /// environment that records starts its local replicas through it.
     pub(crate) egress_recorder: OnceCell<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// How an environment's public ports change hands (ADR-143).
+    pub(crate) public_ports: OnceCell<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on every image a deployment starts.
     pub(crate) image_admission: OnceCell<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
     /// ADR-055 Phase 5: the unified scheduler's inputs, for `shadow` and
@@ -627,6 +630,7 @@ impl WorkflowExecutionService {
             source_map_service: OnceCell::new(),
             node_scheduler: OnceCell::new(),
             egress_recorder: OnceCell::new(),
+            public_ports: OnceCell::new(),
             image_admission: OnceCell::new(),
             workload_placement: OnceCell::new(),
             workload_plane: OnceCell::new(),
@@ -789,8 +793,26 @@ impl WorkflowExecutionService {
         self.container_deployer.clone()
     }
 
-    /// Execute the workflow for a deployment using its job records
+    /// Execute the workflow for a deployment using its job records, and then
+    /// settle the public ports it took over: opened by the new version, or
+    /// given back to the one it stopped.
     pub async fn execute_deployment_workflow(
+        &self,
+        deployment_id: i32,
+    ) -> Result<(), WorkflowExecutionError> {
+        let result = self.run_deployment_workflow(deployment_id).await;
+        if let Some(rollout) = self.public_ports.get() {
+            rollout
+                .finish(
+                    deployment_id,
+                    result.as_ref().err().map(ToString::to_string),
+                )
+                .await;
+        }
+        result
+    }
+
+    async fn run_deployment_workflow(
         &self,
         deployment_id: i32,
     ) -> Result<(), WorkflowExecutionError> {

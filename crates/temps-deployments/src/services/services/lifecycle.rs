@@ -142,9 +142,13 @@ impl DeploymentService {
         }
 
         // Update deployment state to "stopped"
+        let environment_id = deployment.environment_id;
         let mut active_deployment: deployments::ActiveModel = deployment.into();
         active_deployment.state = Set("stopped".to_string());
         active_deployment.update(self.db.as_ref()).await?;
+        if let Some(rollout) = self.public_ports.get() {
+            rollout.torn_down(environment_id).await;
+        }
 
         Ok(())
     }
@@ -218,16 +222,32 @@ impl DeploymentService {
             );
             return Ok(());
         }
-        self.deployer_for_node(container.node_id)
+        match self
+            .deployer_for_node(container.node_id)
             .await?
             .stop_container_with_grace(&container.container_id, grace)
             .await
-            .map_err(|e| DeploymentError::ContainerOperation {
+        {
+            Ok(()) => Ok(()),
+            // Removed outside Temps: there is nothing left to stop, and
+            // nothing a later attempt could find.
+            Err(temps_deployer::DeployerError::ContainerNotFound(reason)) => {
+                warn!(
+                    deployment_id = container.deployment_id,
+                    container_id = container.container_id,
+                    node_id = container.node_id,
+                    "Container to tear down no longer exists on its node: {}",
+                    reason
+                );
+                Ok(())
+            }
+            Err(error) => Err(DeploymentError::ContainerOperation {
                 container_id: container.container_id.clone(),
                 operation: "stop",
                 location: container_location(container.node_id),
-                reason: e.to_string(),
-            })
+                reason: error.to_string(),
+            }),
+        }
     }
 
     /// The deployer of the node running `container`, with a failure to reach
@@ -422,6 +442,13 @@ impl DeploymentService {
         let grace = environment_stop_grace(self.db.as_ref(), env_id).await;
         let ceiling = teardown_budget(ENVIRONMENT_TEARDOWN_STOP_TIMEOUT, grace);
         let mut write_failure = None;
+        // A container that may still run may still publish its public ports,
+        // so it keeps its row, and the environment its ports (ADR-143).
+        let holds_ports = match self.public_ports.get() {
+            Some(rollout) => rollout.stops_first(env_id).await.unwrap_or(true),
+            None => false,
+        };
+        let mut may_still_run = false;
 
         // Stop all containers for all deployments
         for deployment in &deployments {
@@ -462,6 +489,10 @@ impl DeploymentService {
                             "Failed to stop container {} during teardown: {} (continuing)",
                             container.container_id, e
                         );
+                        if holds_ports {
+                            may_still_run = true;
+                            continue;
+                        }
                     }
                     Err(_) => {
                         warn!(
@@ -469,6 +500,10 @@ impl DeploymentService {
                             container.container_id,
                             ceiling.as_secs()
                         );
+                        if holds_ports {
+                            may_still_run = true;
+                            continue;
+                        }
                         // Its workload may not have been retired yet: keep the
                         // row of a plane replica (or of one that cannot be
                         // classified) so a later cleanup retires it.
@@ -510,6 +545,9 @@ impl DeploymentService {
             let mut active_deployment: deployments::ActiveModel = deployment.into();
             active_deployment.state = Set("stopped".to_string());
             active_deployment.update(self.db.as_ref()).await?;
+        }
+        if let Some(rollout) = self.public_ports.get().filter(|_| !may_still_run) {
+            rollout.torn_down(env_id).await;
         }
 
         Ok(())

@@ -386,6 +386,12 @@ export function ComposeSecuritySettings({
                               <p className="mt-1 text-xs text-muted-foreground">
                                 When disabled: {check.consequence}
                               </p>
+                              {check.id === 'published_ports' ? (
+                                <p className="mt-1 text-xs text-muted-foreground">
+                                  To open one port, keep this on and use Public
+                                  ports in the environment’s settings.
+                                </p>
+                              ) : null}
                             </TableCell>
                             <TableCell className="text-right">
                               <Switch

@@ -18,12 +18,16 @@ use temps_providers::externalsvc::port_util::is_port_conflict_error;
 use crate::services::image_check::{
     check_image, explained_when_slow, ImageCheckError, ImageUse, DEPLOYMENT_CHECK_TIMEOUT,
 };
+use crate::services::public_ports::FormerPorts;
 use crate::services::NodeAssignment;
 
 /// What the create call needs, decided before anything exists on a host.
 struct PreparedReplica {
     request: DeployRequest,
     container_port: Option<u16>,
+    /// The first TCP port it publishes publicly (ADR-143).
+    public_tcp: Option<PortMapping>,
+    closes_tcp: bool,
     health: HealthCheckConfig,
     /// Node name recorded in the ADR 045 audit and in operator messages.
     node_name: String,
@@ -36,6 +40,9 @@ struct CreatedReplica<'a> {
     assignment: &'a NodeAssignment,
     result: DeployResult,
     container_port: Option<u16>,
+    public_tcp: Option<PortMapping>,
+    /// A public TCP port of the version before is closed by this one.
+    closes_tcp: bool,
 }
 
 /// How often a starting replica is polled during its first seconds.
@@ -183,12 +190,14 @@ fn replica_labels(context: &WorkflowContext, service_name: &str) -> HashMap<Stri
 /// How many host ports a local replica tries before its deployment fails.
 const LOCAL_HOST_PORT_ATTEMPTS: u32 = 3;
 
-/// Whether this request names a host port, rather than letting Docker pick one.
+/// Whether this request names a host port, rather than letting Docker pick
+/// one. A public port does not count: it is the one that was claimed, and no
+/// other will do.
 fn has_a_picked_host_port(request: &DeployRequest) -> bool {
     request
         .port_mappings
         .iter()
-        .any(|mapping| mapping.host_port != 0)
+        .any(|mapping| mapping.host_port != 0 && !mapping.is_public())
 }
 
 /// Where the control plane reaches a replica: a remote node through its
@@ -215,6 +224,22 @@ fn replica_url(
             host_port,
             path,
         )
+    }
+}
+
+/// Where a `tcp` check finds a port that is only published publicly: next to
+/// the container when this process shares its network, and otherwise on the
+/// address of the server it is published on, never on loopback.
+fn public_tcp_address(
+    assignment: &NodeAssignment,
+    container_name: &str,
+    public: &PortMapping,
+) -> String {
+    match &public.host_ip {
+        Some(address) if !(assignment.is_local() && temps_core::DeploymentMode::is_docker()) => {
+            format!("{address}:{}", public.host_port)
+        }
+        _ => format!("{container_name}:{}", public.container_port),
     }
 }
 
@@ -319,6 +344,8 @@ impl DeployImageJob {
         let PreparedReplica {
             request,
             container_port,
+            public_tcp,
+            closes_tcp,
             health,
             node_name,
         } = self
@@ -335,12 +362,17 @@ impl DeployImageJob {
             .require_non_root_image(image_store, &request.image_name, &node_name, context)
             .await?;
 
+        // Last before the create: whatever can fail without touching the
+        // running version has passed.
+        self.stop_previous_version(context).await?;
         let replica = CreatedReplica {
             context,
             deployer,
             assignment,
             result: self.create_tracked_container(request, deployer).await?,
             container_port,
+            public_tcp,
+            closes_tcp,
         };
 
         if let Some(checked) = &checked_image {
@@ -401,12 +433,57 @@ impl DeployImageJob {
 
         let log_path = std::env::temp_dir().join(format!("deploy_{}.log", self.job_id));
         let health = self.resolve_replica_health(context)?;
+        let public_ports = self.claimed_public_ports(context, assignment).await?;
+        let closing = match &self.public_ports {
+            Some(rollout) => rollout
+                .closing_tcp(context.environment_id)
+                .await
+                .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?,
+            None => Vec::new(),
+        };
+        let closes_tcp = !closing.is_empty();
+        // One that is being closed is no more where the app answers HTTP than
+        // it was while it was open.
+        let claimed: Vec<u16> = public_ports
+            .iter()
+            .filter(|port| matches!(port.protocol, Protocol::Tcp))
+            .map(|port| port.container_port)
+            .chain(closing)
+            .collect();
+        let former = match &self.public_ports {
+            Some(rollout) => rollout
+                .former_ports(context.environment_id, context.deployment_id)
+                .await
+                .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?,
+            None => FormerPorts::default(),
+        };
         let container_port = self
-            .resolve_replica_container_port(image_tag, context, assignment)
+            .resolve_web_port(image_tag, context, assignment, claimed, &former)
             .await?;
-        let port_mappings = self
+        if let (Some(port), true, "http") = (
+            self.config.configured_port,
+            !public_ports.is_empty(),
+            health.kind(true),
+        ) {
+            self.log(
+                context,
+                format!(
+                    "This deployment also has to answer HTTP on port {port}, because that is the \
+                     port in the service's settings. If it serves no web page, clear the port \
+                     under Port and health check"
+                ),
+            )
+            .await?;
+        }
+        let mut port_mappings = self
             .replica_port_mappings(context, assignment, container_port)
             .await?;
+        let public_tcp = public_ports
+            .iter()
+            .find(|port| matches!(port.protocol, Protocol::Tcp))
+            .cloned();
+        // After the app's own, which is the one the route uses.
+        port_mappings.extend(public_ports);
         let resource_limits = self.replica_resource_limits();
         let (node_name, node_id) = replica_node_identity(assignment);
         let mut environment_vars = self
@@ -495,6 +572,8 @@ impl DeployImageJob {
         Ok(PreparedReplica {
             request,
             container_port,
+            public_tcp,
+            closes_tcp,
             health,
             node_name,
         })
@@ -587,12 +666,17 @@ impl DeployImageJob {
         image_tag: &str,
         context: &WorkflowContext,
         assignment: &NodeAssignment,
+        claimed: &[u16],
     ) -> Result<Option<u16>, WorkflowError> {
         if self.config.configured_port.is_some() || assignment.is_local() {
-            return Ok(self.resolve_container_port(image_tag, context).await);
+            return Ok(self
+                .resolve_container_port(image_tag, context, claimed)
+                .await);
         }
         let Some(node_id) = assignment.node_id() else {
-            return Ok(self.resolve_container_port(image_tag, context).await);
+            return Ok(self
+                .resolve_container_port(image_tag, context, claimed)
+                .await);
         };
         let remote = self.remote_deployer_for_node_id(node_id).await?;
         let image = remote.inspect_image(image_tag).await.map_err(|error| {
@@ -601,9 +685,167 @@ impl DeployImageJob {
             ))
         })?;
         Ok(match image.config {
-            Some(config) => config.exposed_ports.into_iter().min(),
+            Some(config) => config
+                .exposed_ports
+                .into_iter()
+                .filter(|port| !claimed.contains(port))
+                .min(),
             None => Some(self.config.port as u16), // Compatibility with older agents.
         })
+    }
+
+    /// Where the app answers HTTP, if it does: not on a port that is public
+    /// (`claimed`), nor on one that was until it was removed. The image still
+    /// has that one in its `EXPOSE`, and a game does not turn into a website
+    /// because its port was closed.
+    async fn resolve_web_port(
+        &self,
+        image_tag: &str,
+        context: &WorkflowContext,
+        assignment: &NodeAssignment,
+        claimed: Vec<u16>,
+        former: &FormerPorts,
+    ) -> Result<Option<u16>, WorkflowError> {
+        let not_web = [claimed.as_slice(), former.public_tcp.as_slice()].concat();
+        let port = self
+            .resolve_replica_container_port(image_tag, context, assignment, &not_web)
+            .await?;
+        let removed: Vec<String> = former
+            .public_tcp
+            .iter()
+            .filter(|port| !claimed.contains(port))
+            .map(u16::to_string)
+            .collect();
+        if port.is_some() || removed.is_empty() {
+            return Ok(port);
+        }
+        if former.had_web_port {
+            // A website would lose its route, so what is left is its port.
+            return self
+                .resolve_replica_container_port(image_tag, context, assignment, &claimed)
+                .await;
+        }
+        self.log(
+            context,
+            format!(
+                "No web port: container port {} was public until it was removed, so it is not \
+                 used for HTTP. If the app serves a website on it, set the port under Port and \
+                 health check",
+                removed.join(", ")
+            ),
+        )
+        .await?;
+        Ok(None)
+    }
+
+    /// The bindings of the public ports this environment holds (ADR-143).
+    async fn claimed_public_ports(
+        &self,
+        context: &WorkflowContext,
+        assignment: &NodeAssignment,
+    ) -> Result<Vec<PortMapping>, WorkflowError> {
+        let Some(rollout) = &self.public_ports else {
+            return Ok(Vec::new());
+        };
+        let claimed = rollout
+            .take_up(context.environment_id, context.deployment_id)
+            .await
+            .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?;
+        if !claimed.is_empty() {
+            // Now, while the running version has not been stopped.
+            if let Some(blocker) = crate::services::public_ports::publishing_blocker(
+                self.config.workload_mode,
+                self.config.replicas,
+            ) {
+                return Err(WorkflowError::JobExecutionFailed(blocker));
+            }
+        }
+        let mut mappings = Vec::with_capacity(claimed.len());
+        for port in claimed {
+            // The environment is pinned to the server its ports are on, and
+            // the scheduler honours that. Publishing anywhere else would take
+            // a port nobody checked.
+            if port.node_id != assignment.node_id() {
+                let (node_name, node_id) = replica_node_identity(assignment);
+                return Err(WorkflowError::JobExecutionFailed(format!(
+                    "Public port {} is held on server {}, but this deployment was placed on \
+                     '{node_name}' (id={node_id}). Pin the environment to the server that holds \
+                     its ports, or remove them",
+                    port.public_port,
+                    port.node_id.unwrap_or(temps_core::CONTROL_PLANE_NODE_ID),
+                )));
+            }
+            self.log(
+                context,
+                format!(
+                    "🌐 Publishing {} port {} → container port {} ({})",
+                    port.transport.as_str().to_uppercase(),
+                    port.public_port,
+                    port.container_port,
+                    port.name
+                ),
+            )
+            .await?;
+            mappings.push(crate::services::public_ports::port_mapping(&port));
+        }
+        Ok(mappings)
+    }
+
+    /// Stops the version that runs when the environment holds a public port:
+    /// two containers cannot publish one port. It is started again when this
+    /// deployment fails.
+    async fn stop_previous_version(&self, context: &WorkflowContext) -> Result<(), WorkflowError> {
+        let Some(rollout) = &self.public_ports else {
+            return Ok(());
+        };
+        let failed = |error: crate::services::public_ports::RolloutError| {
+            WorkflowError::JobExecutionFailed(format!(
+                "Could not free the environment's public ports: {error}"
+            ))
+        };
+        if !rollout
+            .stops_first(context.environment_id)
+            .await
+            .map_err(failed)?
+        {
+            return Ok(());
+        }
+        let stopping = rollout
+            .begin_stop(context.environment_id, context.deployment_id)
+            .await
+            .map_err(failed)?;
+        let names = stopping.names();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let grace = rollout.stop_grace(context.environment_id).await;
+        self.log(
+            context,
+            format!(
+                "⏸️  Stopping the running version first, because two containers cannot share a \
+                 public port: {}. It has {}s to save and exit",
+                names.join(", "),
+                grace.as_secs()
+            ),
+        )
+        .await?;
+        let killed = stopping.stop(grace).await.map_err(failed)?;
+        if killed.is_empty() {
+            return self
+                .log(context, "The running version stopped".to_string())
+                .await;
+        }
+        self.log_at(
+            context,
+            LogLevel::Warning,
+            format!(
+                "⚠️  {} did not exit within {}s and was killed: data it had not saved may be \
+                 lost. Raise the environment's stop timeout if it needs longer",
+                killed.join(", "),
+                grace.as_secs()
+            ),
+        )
+        .await
     }
 
     /// Publish the container port. For local deployments, allocate a port on
@@ -1044,7 +1286,7 @@ impl DeployImageJob {
                          another port"
                     );
                     for mapping in &mut request.port_mappings {
-                        if mapping.host_port != 0 {
+                        if mapping.host_port != 0 && !mapping.is_public() {
                             mapping.host_port = host_port;
                         }
                     }
@@ -1443,7 +1685,31 @@ impl DeployImageJob {
     ) -> Result<(), WorkflowError> {
         let effective_health_path = self.effective_replica_health_path(health_check_override);
         let kind = health.kind(replica.container_port.is_some());
-        if matches!(kind, "http" | "tcp") && replica.container_port.is_none() {
+        // A game whose only TCP port is public has no route, and still a port
+        // that a `tcp` check can knock on.
+        let listens =
+            replica.container_port.is_some() || (kind == "tcp" && replica.public_tcp.is_some());
+        if kind == "tcp" && !listens && self.may_run_without_a_port(replica).await? {
+            // Failing here would bring back the version that has the port
+            // open, and later ones, which cannot all be edited first: a
+            // rollback, or a move away from a server that is down.
+            self.log(
+                replica.context,
+                "health.type: tcp has no port left to connect to, because the public one was \
+                 removed: checking that the container stays up instead. Set health.type: process \
+                 to make that the check"
+                    .to_string(),
+            )
+            .await?;
+            let health = HealthCheckConfig {
+                probe_type: Some("process".to_string()),
+                ..health.clone()
+            };
+            return self
+                .probe_replica_without_http(replica, &health, clock)
+                .await;
+        }
+        if matches!(kind, "http" | "tcp") && !listens {
             return Err(WorkflowError::JobValidationFailed(format!("health.type: {kind} requires a declared port; for a background worker set health.type: process")));
         }
         if kind != "http" {
@@ -1461,22 +1727,54 @@ impl DeployImageJob {
         }
     }
 
+    /// Whether a `tcp` check without a port is what removing a public port
+    /// leaves behind. A worker that never had one still fails, and so does a
+    /// website that forgot to declare its own: it would lose its route.
+    async fn may_run_without_a_port(
+        &self,
+        replica: &CreatedReplica<'_>,
+    ) -> Result<bool, WorkflowError> {
+        if replica.closes_tcp {
+            return Ok(true);
+        }
+        let Some(rollout) = &self.public_ports else {
+            return Ok(false);
+        };
+        rollout
+            .former_ports(
+                replica.context.environment_id,
+                replica.context.deployment_id,
+            )
+            .await
+            .map(|former| former.only_public())
+            .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))
+    }
+
     async fn probe_replica_without_http(
         &self,
         replica: &CreatedReplica<'_>,
         health: &HealthCheckConfig,
         clock: &StartupClock,
     ) -> Result<(), WorkflowError> {
-        let address = replica.container_port.map(|port| {
-            let url = replica_url(
+        let address = match (replica.container_port, &replica.public_tcp) {
+            (Some(port), _) => {
+                let url = replica_url(
+                    replica.assignment,
+                    &replica.result.container_name,
+                    port,
+                    replica.result.host_port,
+                    None,
+                );
+                Some(url.trim_start_matches("http://").to_string())
+            }
+            // Only when asked for: without a route the default is `process`.
+            (None, Some(public)) if health.kind(false) == "tcp" => Some(public_tcp_address(
                 replica.assignment,
                 &replica.result.container_name,
-                port,
-                replica.result.host_port,
-                None,
-            );
-            url.trim_start_matches("http://").to_string()
-        });
+                public,
+            )),
+            (None, _) => None,
+        };
         let mut observed_exit_code = None;
         if let Err(error) = wait_for_non_http_probe_observing(
             replica.deployer.as_ref(),

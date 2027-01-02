@@ -62,6 +62,12 @@ fn route_binding_for_service<'a>(
         .or_else(|| bindings.first())
 }
 
+/// Whether no service of the stack publishes a web port: a game server with
+/// only public ports, or a queue worker. `0` is a service without one.
+fn has_no_web_port(container_ports: &[i32]) -> bool {
+    container_ports.iter().all(|port| *port <= 0)
+}
+
 /// Every published TCP port of a Compose service, one entry per container
 /// port. Persisted so each public route can reach its own host mapping.
 fn published_port_bindings(
@@ -239,6 +245,9 @@ pub struct DeployComposeJob {
     /// Explicit public service/target selections. These disambiguate services
     /// that publish multiple ports (for example GitLab HTTP and SSH).
     public_ports: Vec<ComposePublicPort>,
+    /// Hands over the TCP and UDP ports the environment claimed (ADR-143),
+    /// which are not the routed ones above.
+    claimed_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// Job ID of the download_repo job (to read repo_dir from context)
     download_job_id: String,
     log_id: Option<String>,
@@ -302,6 +311,7 @@ pub struct DeployComposeJobBuilder {
     image_admission: Option<Arc<dyn ImageAdmission>>,
     workload_sources: WorkloadSources,
     public_ports: Vec<ComposePublicPort>,
+    claimed_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     environment_vars: HashMap<String, String>,
     secrets: HashMap<String, String>,
     secret_compose_services: HashMap<String, Vec<String>>,
@@ -344,6 +354,7 @@ impl DeployComposeJobBuilder {
             image_admission: None,
             workload_sources: WorkloadSources::default(),
             public_ports: Vec::new(),
+            claimed_ports: None,
             environment_vars: HashMap::new(),
             secrets: HashMap::new(),
             secret_compose_services: HashMap::new(),
@@ -472,6 +483,14 @@ impl DeployComposeJobBuilder {
         self.public_ports = ports;
         self
     }
+
+    pub(crate) fn claimed_ports(
+        mut self,
+        rollout: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
+    ) -> Self {
+        self.claimed_ports = rollout;
+        self
+    }
     pub fn download_job_id(mut self, id: String) -> Self {
         self.download_job_id = Some(id);
         self
@@ -536,6 +555,7 @@ impl DeployComposeJobBuilder {
             image_admission: self.image_admission,
             workload_sources: self.workload_sources,
             public_ports: self.public_ports,
+            claimed_ports: self.claimed_ports,
             environment_vars: self.environment_vars,
             secrets: self.secrets,
             secret_compose_services: self.secret_compose_services,
@@ -885,11 +905,7 @@ impl DeployComposeJob {
                 deployment_id: Set(self.deployment_id),
                 container_id: Set(service.container_id.clone()),
                 container_name: Set(service.container_name.clone()),
-                container_port: Set(Some(
-                    binding
-                        .map(|port| i32::from(port.container_port))
-                        .unwrap_or(0),
-                )),
+                container_port: Set(binding.map(|port| i32::from(port.container_port))),
                 host_port: Set(binding.map(|port| i32::from(port.host_port))),
                 port_bindings: Set(Some(published_port_bindings(&service.ports))),
                 image_name: Set(Some(service.image_name.clone())),
@@ -977,6 +993,100 @@ impl DeployComposeJob {
                     .unwrap_or_else(|| "ok".to_string())
             ))),
         }
+    }
+
+    /// The public ports this stack publishes, recorded as this deployment's.
+    /// Asked while the running stack is still up.
+    async fn take_up_claimed_ports(
+        &self,
+    ) -> Result<temps_deployer::compose::ClaimedPorts, WorkflowError> {
+        let failed = |reason: String| {
+            WorkflowError::JobExecutionFailed(format!(
+                "Cannot publish the environment's public ports: {reason}"
+            ))
+        };
+        let Some(rollout) = &self.claimed_ports else {
+            return Ok(Default::default());
+        };
+        let claims = rollout
+            .take_up(self.environment_id, self.deployment_id)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if claims.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut ports = Vec::with_capacity(claims.len());
+        for claim in claims {
+            let what = format!(
+                "{} port {}",
+                claim.transport.as_str().to_uppercase(),
+                claim.public_port
+            );
+            if claim.node_id != self.host.node_id() {
+                return Err(failed(format!(
+                    "{what} is held on server {}, but this stack runs on {}. Remove the port and \
+                     add it again there",
+                    claim.node_id.unwrap_or(temps_core::CONTROL_PLANE_NODE_ID),
+                    self.host.describe()
+                )));
+            }
+            let service = claim.service_name.ok_or_else(|| {
+                failed(format!(
+                    "{what} names no Compose service. Remove it and add it again for the service \
+                     that listens on port {}",
+                    claim.container_port
+                ))
+            })?;
+            self.log_line(
+                LogLevel::Info,
+                &format!(
+                    "🌐 Publishing {what} → port {} of service '{service}' ({})",
+                    claim.container_port, claim.name
+                ),
+            )
+            .await;
+            ports.push(temps_deployer::compose::ClaimedPort {
+                service,
+                protocol: claim.transport.as_str().to_string(),
+                container_port: claim.container_port,
+                public_port: claim.public_port,
+                address: claim.publish_address,
+            });
+        }
+        let stop_timeout_seconds = rollout
+            .configured_stop_timeout(self.environment_id)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(temps_deployer::compose::ClaimedPorts {
+            ports,
+            stop_timeout_seconds,
+        })
+    }
+
+    /// An environment that was an image before it was a stack has a container
+    /// that holds its public ports, which stopping the stack leaves running.
+    async fn stop_previous_containers(&self) -> Result<(), String> {
+        let Some(rollout) = &self.claimed_ports else {
+            return Ok(());
+        };
+        let freed = async {
+            if !rollout.stops_first(self.environment_id).await? {
+                return Ok(());
+            }
+            let stopping = rollout
+                .begin_stop(self.environment_id, self.deployment_id)
+                .await?;
+            if stopping.names().is_empty() {
+                return Ok(());
+            }
+            let grace = rollout.stop_grace(self.environment_id).await;
+            stopping.stop(grace).await.map(drop)
+        };
+        freed
+            .await
+            .map_err(|error: crate::services::public_ports::RolloutError| {
+                format!("Could not free the environment's public ports: {error}")
+            })
     }
 
     /// Stop the running stack to make way for this attempt's. Its containers and
@@ -2083,6 +2193,8 @@ impl DeployComposeJob {
             )
             .await?;
 
+        let claimed = self.take_up_claimed_ports().await?;
+
         // Build the deploy request here so it is available to prepare_and_pull
         // BEFORE teardown. This is required for pull latency to fall outside the
         // downtime window (see below).
@@ -2107,6 +2219,7 @@ impl DeployComposeJob {
                 .iter()
                 .map(|port| port.service.clone())
                 .collect(),
+            public_ports: claimed,
             output_sink: self.compose_output_sink(),
         };
 
@@ -2211,6 +2324,11 @@ impl DeployComposeJob {
             // may be what was lost.
             return Err(self
                 .fail_after_stopping(&project_name, &previous_records, error_msg)
+                .await);
+        }
+        if let Err(error) = self.stop_previous_containers().await {
+            return Err(self
+                .fail_after_stopping(&project_name, &previous_records, error)
                 .await);
         }
 
@@ -2585,6 +2703,11 @@ impl DeployComposeJob {
         context.set_output("deploy_container", "host_ports", &host_ports)?;
         context.set_output("deploy_container", "host_port", host_ports[0])?;
         context.set_output("deploy_container", "container_port", main_port)?;
+        context.set_output(
+            "deploy_container",
+            "portless",
+            has_no_web_port(&container_ports),
+        )?;
         context.set_output(
             "deploy_container",
             "node_ids",

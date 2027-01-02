@@ -161,6 +161,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [140](./140-pull-based-image-deployments.md) | An environment can follow an image in a registry | Proposed |  |
 | [141](./141-key-providers-protect-the-data-keys.md) | Key providers protect the data keys | Accepted |  |
 | [142](./142-own-reader-for-sentrys-wire-format.md) | Our own reader for Sentry's wire format | Accepted |  |
+| [143](./143-public-tcp-and-udp-ports.md) | Public TCP and UDP ports for deployments | Accepted |  |
 
 ## Supporting documents
 

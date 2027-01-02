@@ -761,6 +761,9 @@ pub struct DeployImageJob {
     /// This host's egress recorder, told about a steered replica as soon as
     /// it is created so its first connection already finds it.
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The environment's claimed public ports, and the previous container's
+    /// place in handing them over (ADR-143).
+    public_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on the image, asked before every create.
     image_admission: Option<Arc<dyn ImageAdmission>>,
     /// ADR-055: set for `shadow`/`enforce` environments only.
@@ -1664,6 +1667,7 @@ impl DeployImageJob {
             container_deployer,
             node_scheduler: None,
             egress_recorder: None,
+            public_ports: None,
             image_admission: None,
             workload_plane: None,
             log_id: None,
@@ -1742,6 +1746,14 @@ impl DeployImageJob {
 
     pub fn with_node_scheduler(mut self, scheduler: Arc<crate::services::NodeScheduler>) -> Self {
         self.node_scheduler = Some(scheduler);
+        self
+    }
+
+    pub(crate) fn with_public_ports(
+        mut self,
+        rollout: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
+    ) -> Self {
+        self.public_ports = rollout;
         self
     }
 
@@ -3255,10 +3267,15 @@ impl DeployImageJob {
     ///
     /// This method inspects the built image and extracts exposed ports, but
     /// only when neither scope explicitly configures a port.
+    /// `claimed` are the container's own TCP ports that have a public port
+    /// (ADR-143). A game's port is in its `EXPOSE` too, and is not where it
+    /// answers HTTP, so those are not guessed from; a configured port is
+    /// taken as it is.
     async fn resolve_container_port(
         &self,
         image_tag: &str,
         context: &WorkflowContext,
+        claimed: &[u16],
     ) -> Option<u16> {
         if let Some(configured) = self.config.configured_port {
             let _ = self
@@ -3278,7 +3295,11 @@ impl DeployImageJob {
         // no copy of the image to inspect, and a failed local inspection would
         // otherwise silently fall back to a port the image does not listen on.
         if let Some(config) = self.recorded_image_config(context) {
-            return match config.exposed_ports.first() {
+            return match config
+                .exposed_ports
+                .iter()
+                .find(|port| !claimed.contains(port))
+            {
                 Some(port) => {
                     let _ = self
                         .log(
@@ -3298,7 +3319,10 @@ impl DeployImageJob {
         // No explicit override — try to inspect the image and get exposed ports
         match bollard::Docker::connect_with_local_defaults() {
             Ok(docker) => {
-                match crate::utils::docker_inspect::get_primary_port(&docker, image_tag).await {
+                match crate::utils::docker_inspect::get_exposed_ports(&docker, image_tag)
+                    .await
+                    .map(|ports| ports.into_iter().find(|port| !claimed.contains(port)))
+                {
                     Ok(Some(port)) => {
                         let _ = self
                             .log(
@@ -4549,6 +4573,15 @@ impl WorkflowTask for DeployImageJob {
             context.set_output(&self.job_id, "health_check_path", effective)?;
         }
 
+        // Before the ports that are being closed are gone.
+        let public_tcp_ports = match &self.public_ports {
+            Some(rollout) => rollout
+                .public_tcp_ports(context.environment_id, context.deployment_id)
+                .await
+                .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))?,
+            None => Vec::new(),
+        };
+
         // Deploy the image (logs written in real-time)
         let deployment_output = match self
             .deploy_image(&image_output, &context, health_override)
@@ -4587,13 +4620,18 @@ impl WorkflowTask for DeployImageJob {
         let effective_probe = repository_probe
             .or_else(|| self.config.health.clone())
             .unwrap_or_default();
-        let runtime_revision = crate::services::runtime_health::EffectiveProbeRevision::resolve(
+        let mut runtime_revision = crate::services::runtime_health::EffectiveProbeRevision::resolve(
             &effective_probe,
             deployment_output.container_port,
             effective_health_path.as_deref(),
             probe_source,
             self.config.replicas,
         );
+        // A port the settings name as the web port is one, public or not.
+        runtime_revision.public_tcp_ports = public_tcp_ports
+            .into_iter()
+            .filter(|port| Some(*port) != deployment_output.container_port)
+            .collect();
         context.set_output(&self.job_id, "runtime_health_revision", runtime_revision)?;
 
         // Set typed job outputs
@@ -5085,6 +5123,9 @@ pub struct DeployImageJobBuilder {
     config: DeploymentJobConfig,
     node_scheduler: Option<Arc<crate::services::NodeScheduler>>,
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The environment's claimed public ports, and the previous container's
+    /// place in handing them over (ADR-143).
+    public_ports: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on the image, asked before every create.
     image_admission: Option<Arc<dyn ImageAdmission>>,
     workload_plane: Option<WorkloadPlaneDeploy>,
@@ -5183,6 +5224,7 @@ impl DeployImageJobBuilder {
             },
             node_scheduler: None,
             egress_recorder: None,
+            public_ports: None,
             image_admission: None,
             workload_plane: None,
             log_id: None,
@@ -5506,6 +5548,16 @@ impl DeployImageJobBuilder {
         self
     }
 
+    /// How the environment's public ports change hands (ADR-143). Without
+    /// it, a deployment publishes none.
+    pub(crate) fn public_ports(
+        mut self,
+        rollout: Option<Arc<crate::services::public_ports::PublicPortRollout>>,
+    ) -> Self {
+        self.public_ports = rollout;
+        self
+    }
+
     /// Set this host's egress recorder, which a steered replica is
     /// announced to when it is created.
     pub fn egress_recorder(
@@ -5590,6 +5642,7 @@ impl DeployImageJobBuilder {
         }
         job = job
             .with_egress_recorder(self.egress_recorder)
+            .with_public_ports(self.public_ports)
             .with_image_admission(self.image_admission);
         if let Some(workload_plane) = self.workload_plane {
             job = job.with_workload_plane(workload_plane);

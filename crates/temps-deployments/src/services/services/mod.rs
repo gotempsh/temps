@@ -119,6 +119,8 @@ struct PipelineTriggerOptions {
     recovery_of_deployment_id: Option<i32>,
     /// The deployment whose running workload is moved to another node.
     continues_deployment_id: Option<i32>,
+    /// See [`temps_core::GitPushEventJob::yields_to_newer`].
+    yields_to_newer: bool,
     /// What the approval gate answered, for the queue's consumer to confirm.
     clearance: temps_core::QueuedClearance,
 }
@@ -201,6 +203,8 @@ pub struct DeploymentService {
     /// replacement replicas would start unrecorded in an environment that
     /// records its outbound connections.
     egress_recorder: std::sync::OnceLock<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// Hands an environment's public ports to a rolled-back or promoted image.
+    public_ports: std::sync::OnceLock<Arc<crate::services::public_ports::PublicPortRollout>>,
     /// The optional last check on images, shared with the workflow path: a
     /// promotion or rollback starts containers without a workflow.
     image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
@@ -261,10 +265,18 @@ impl DeploymentService {
             workflow_planner: std::sync::OnceLock::new(),
             workload_plane: std::sync::OnceLock::new(),
             egress_recorder: std::sync::OnceLock::new(),
+            public_ports: std::sync::OnceLock::new(),
             image_admission: std::sync::OnceLock::new(),
             workload_sources: temps_core::WorkloadSources::default(),
             exit: temps_core::HandoffGates::standalone(),
         }
+    }
+
+    pub(crate) fn set_public_ports(
+        &self,
+        rollout: Arc<crate::services::public_ports::PublicPortRollout>,
+    ) {
+        let _ = self.public_ports.set(rollout);
     }
 
     /// Set this host's egress recorder (see the field docs).

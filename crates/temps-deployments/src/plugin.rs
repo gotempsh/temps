@@ -313,6 +313,8 @@ impl TempsPlugin for DeploymentsPlugin {
             // phase two.
             RequiredService::of::<temps_workload_egress::EgressRecordingService>(),
             RequiredService::of::<temps_workload_egress::local::LocalEgressRecorder>(),
+            // Likewise for public TCP and UDP ports (`WorkloadPortsPlugin`).
+            RequiredService::of::<temps_workload_ports::PublicPortService>(),
             // Registered by startup before any plugin.
             RequiredService::of::<temps_core::CredentialLimitsSlot>(),
         ]
@@ -1165,6 +1167,34 @@ impl TempsPlugin for DeploymentsPlugin {
             ))
             .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
+            // ADR-143: environments can hold public TCP and UDP ports.
+            let public_ports =
+                std::sync::Arc::new(crate::services::public_ports::PublicPortRollout::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    context.require_service::<temps_workload_ports::PublicPortService>(),
+                    context.require_service::<dyn temps_deployer::ContainerDeployer>(),
+                    context.require_service::<temps_config::ConfigService>(),
+                    context.require_service::<temps_core::EncryptionService>(),
+                    context.require_service::<dyn temps_core::JobQueue>(),
+                ));
+            context
+                .require_service::<WorkflowExecutionService>()
+                .set_public_ports(public_ports.clone());
+            context
+                .require_service::<DeploymentService>()
+                .set_public_ports(public_ports);
+            context
+                .require_service::<temps_workload_ports::PublicPortService>()
+                .register(Arc::new(
+                    crate::services::public_ports::EnvironmentPortsAdapter::new(
+                        context.require_service::<sea_orm::DatabaseConnection>(),
+                        context.require_service::<DeploymentService>(),
+                        temps_core::policy_or_default(
+                            context.get_service::<temps_core::LocalWorkloadPolicy>(),
+                        )
+                        .local_workloads_enabled(),
+                    ),
+                ));
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
             // from a plugin implementing manual approvals) can actually be
@@ -1825,6 +1855,19 @@ impl TempsPlugin for DeploymentsPlugin {
                         context.get_service::<dyn temps_core::ProjectAccessChecker>(),
                 },
             )))
+            // Public TCP and UDP ports of an environment (ADR-143).
+            .merge(handlers::public_ports::routes().with_state(Arc::new(
+                handlers::public_ports::EnvironmentPublicPortsAppState {
+                    service: Arc::new(crate::services::public_ports::EnvironmentPublicPorts::new(
+                        context.require_service::<sea_orm::DatabaseConnection>(),
+                        context.require_service::<temps_workload_ports::PublicPortService>(),
+                        context.require_service::<dyn temps_deployer::ImageBuilder>(),
+                    )),
+                    audit_service: context.require_service::<dyn temps_core::AuditLogger>(),
+                    project_access_checker:
+                        context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+                },
+            )))
             // How the environment's deployments receive credentials (ADR-137).
             .merge(handlers::credential_delivery::routes().with_state(Arc::new(
                 handlers::credential_delivery::CredentialDeliveryAppState {
@@ -1900,6 +1943,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 compose_placement_schema,
                 <handlers::topology::TopologyApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::egress_recording::EnvironmentEgressApiDoc as UtoimaOpenApi>::openapi(),
+                <handlers::public_ports::EnvironmentPublicPortsApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::credential_delivery::CredentialDeliveryApiDoc as UtoimaOpenApi>::openapi(
                 ),
             ],

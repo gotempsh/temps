@@ -36,6 +36,7 @@ import { registerEnvironmentWorkloadCommands } from './workload.js'
 import { registerEnvironmentCredentialDeliveryCommands } from './credential-delivery.js'
 import { registerEnvironmentRecordingCommands } from './recording.js'
 import { registerEnvironmentImageSourceCommands } from './image-source.js'
+import { registerEnvironmentPortsCommands } from './ports.js'
 import { addValueSourceOptions, resolveValueSource, valueSourceInput, type ValueSourceIO } from '../../lib/value-source.js'
 
 const SET_VAR_EXAMPLES = `
@@ -233,6 +234,7 @@ export function registerEnvironmentsCommands(program: Command): void {
   registerEnvironmentWorkloadCommands(environments)
   registerEnvironmentRecordingCommands(environments)
   registerEnvironmentImageSourceCommands(environments)
+  registerEnvironmentPortsCommands(environments)
   registerEnvironmentCredentialDeliveryCommands(environments)
 
   // Cron jobs subcommand

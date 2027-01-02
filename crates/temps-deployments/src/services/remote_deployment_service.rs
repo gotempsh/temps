@@ -10,6 +10,7 @@
 //! This service enables Git-less deployments where builds happen externally
 //! (CI/CD pipelines, local machines, etc.) and only the final artifacts are deployed.
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, Set,
@@ -17,7 +18,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::UtcDateTime;
-use temps_entities::{environments, external_images, projects, static_bundles};
+use temps_entities::{deployments, environments, external_images, projects, static_bundles};
 use thiserror::Error;
 use tracing::{debug, info};
 use utoipa::ToSchema;
@@ -33,6 +34,16 @@ pub enum RemoteDeploymentError {
 
     #[error("External image {image_id} not found in project {project_id}")]
     ImageNotFound { project_id: i32, image_id: i32 },
+
+    #[error(
+        "Image {image_ref} was not uploaded to environment {environment_id} of project \
+         {project_id}. Upload it there first"
+    )]
+    UploadedImageNotFound {
+        project_id: i32,
+        environment_id: i32,
+        image_ref: String,
+    },
 
     #[error("Static bundle {bundle_id} not found in project {project_id}")]
     BundleNotFound { project_id: i32, bundle_id: i32 },
@@ -232,6 +243,34 @@ impl RemoteDeploymentService {
             });
         }
         Ok(environment)
+    }
+
+    /// The ID of `image_ref`, the name Temps gave an uploaded image, as
+    /// recorded when this environment deployed it. `None` for an upload from
+    /// before IDs were recorded. No registry has such an image, and another
+    /// environment's is not this one's to run.
+    pub async fn uploaded_image_id(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        image_ref: &str,
+    ) -> Result<Option<String>, RemoteDeploymentError> {
+        deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .filter(deployments::Column::ImageName.eq(image_ref))
+            .filter(Expr::cust(
+                "(deployments.metadata->>'imageUploadedLocally')::boolean",
+            ))
+            .order_by_desc(deployments::Column::Id)
+            .one(self.db.as_ref())
+            .await?
+            .map(|deployment| deployment.metadata.unwrap_or_default().uploaded_image_id)
+            .ok_or_else(|| RemoteDeploymentError::UploadedImageNotFound {
+                project_id,
+                environment_id,
+                image_ref: image_ref.to_string(),
+            })
     }
 
     /// Record on `project` that a deployment of it was just created, for
@@ -528,6 +567,77 @@ impl RemoteDeploymentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An uploaded image is run again by the name Temps gave it, only where
+    /// it was uploaded, and not because something else has that name.
+    #[tokio::test]
+    async fn an_uploaded_image_is_found_only_in_its_own_environment() {
+        use temps_entities::deployments::DeploymentMetadata;
+        const IMAGE: &str = "temps.internal/project-1/environment-1/upload-a:immutable";
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable, skipping uploaded image test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("uploaded image database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, uploaded) =
+            crate::services::services::tests::setup_test_data(&db)
+                .await
+                .unwrap();
+        let service = RemoteDeploymentService::new(db.clone());
+        let found = |project_id: i32, environment_id: i32| {
+            service.uploaded_image_id(project_id, environment_id, IMAGE)
+        };
+        let record = |id: i32, uploaded_locally: bool, image_id: Option<&str>| {
+            let image_id = image_id.map(str::to_string);
+            let db = db.clone();
+            async move {
+                deployments::ActiveModel {
+                    id: Set(id),
+                    image_name: Set(Some(IMAGE.to_string())),
+                    metadata: Set(Some(DeploymentMetadata {
+                        external_image_ref: Some(IMAGE.to_string()),
+                        image_uploaded_locally: uploaded_locally,
+                        uploaded_image_id: image_id,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }
+                .update(db.as_ref())
+                .await
+                .unwrap();
+            }
+        };
+
+        // Somebody typed the name of an image that was never uploaded.
+        record(uploaded.id, false, None).await;
+        let error = found(project.id, environment.id).await.unwrap_err();
+        assert!(error.to_string().contains(IMAGE), "{error}");
+
+        record(uploaded.id, true, Some("sha256:0f3c9a")).await;
+        assert_eq!(
+            found(project.id, environment.id).await.unwrap().as_deref(),
+            Some("sha256:0f3c9a")
+        );
+        for (project_id, environment_id) in [
+            (project.id, environment.id + 1),
+            (project.id + 1, environment.id),
+        ] {
+            assert!(matches!(
+                found(project_id, environment_id).await,
+                Err(RemoteDeploymentError::UploadedImageNotFound { .. })
+            ));
+        }
+
+        // One from before IDs were recorded still runs.
+        record(uploaded.id, true, None).await;
+        assert_eq!(found(project.id, environment.id).await.unwrap(), None);
+    }
 
     /// #2435: `page_size=0` reached the sea-orm paginator and panicked. Both
     /// lists now serve the smallest page instead.

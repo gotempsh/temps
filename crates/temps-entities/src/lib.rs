@@ -422,6 +422,11 @@ pub mod external_service_workload_mode;
 // ADR-055 Phase 9: volumes for deployments; backups as jobs
 pub mod workload_volume_attachments;
 pub mod workload_volumes;
+
+// ADR-143: public TCP and UDP ports
+pub mod public_port_handovers;
+pub mod public_port_pools;
+pub mod workload_public_ports;
 // ADR-055 Phase 10: functions
 pub mod functions;
 // ADR-055 Phase 10: Firecracker for deployments

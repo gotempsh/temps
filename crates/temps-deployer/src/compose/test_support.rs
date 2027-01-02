@@ -24,6 +24,7 @@ pub(super) fn secrets_test_request(
     secrets: HashMap<String, String>,
 ) -> ComposeDeployRequest {
     ComposeDeployRequest {
+        public_ports: Default::default(),
         output_sink: None,
         project_name: project_name.to_string(),
         compose_content: compose_content.to_string(),

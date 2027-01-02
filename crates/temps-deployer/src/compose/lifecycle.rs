@@ -22,8 +22,13 @@ use super::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, info, warn};
 
-const DOWN: [&str; 4] = ["down", "--remove-orphans", "--timeout", "30"];
-const STOP_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+const DOWN: [&str; 2] = ["down", "--remove-orphans"];
+
+/// How long a command that stops the stack may take, when its containers get
+/// `stop_timeout` to stop.
+fn stop_command_timeout(stop_timeout: std::time::Duration) -> std::time::Duration {
+    stop_timeout + std::time::Duration::from_secs(5)
+}
 
 impl ComposeExecutor {
     /// Serialize prepare → teardown → start → compensation for one Compose
@@ -108,6 +113,7 @@ impl ComposeExecutor {
         // the actionable `DockerUnavailable` instead of a raw CLI failure
         // after files are already written to disk.
         self.require_docker()?;
+        self.ensure_public_ports_allowed(&request.project_name, &request.public_ports)?;
         // Docker Engine and the Compose CLI plugin are separate packages on
         // Linux. Probe the exact isolated CLI environment used by every later
         // command before writing files, building images, or allowing the
@@ -272,6 +278,8 @@ impl ComposeExecutor {
             .await?;
         self.write_labels_override(&mut inputs, request, &on_stop_labels(&resolved_model)?)
             .await?;
+        self.write_public_ports_override(&mut inputs, request, &resolved_model)
+            .await?;
         inputs.providers = providers(&resolved_model)?;
 
         self.recheck_old_places(&project_name, generation, &StackState::Running)
@@ -384,6 +392,7 @@ impl ComposeExecutor {
                 &redact_values,
                 request.ready_timeout.unwrap_or(COMPOSE_READY_TIMEOUT),
                 &expectations,
+                &request.public_ports,
             )
             .await
         {
@@ -397,7 +406,7 @@ impl ComposeExecutor {
         // would make an exited migration container the stack's "main"
         // container and a target for routing and monitoring.
         let containers = self
-            .discover_containers(&project_name)
+            .discover_containers(&project_name, &request.public_ports)
             .await
             .map_err(|error| Box::new(ComposeDeployFailure::without_containers(error)))?;
         let containers: Vec<ComposeServiceResult> = containers
@@ -513,7 +522,7 @@ impl ComposeExecutor {
                 return;
             }
         }
-        if let Err(error) = Self::compose_down(project_name).await {
+        if let Err(error) = self.compose_down(project_name).await {
             // `docker compose up` replaces what is left, or says why not.
             warn!(project = %project_name, %error, "Could not remove the networks of the previous Compose stack");
         }
@@ -521,12 +530,16 @@ impl ComposeExecutor {
 
     /// `docker compose down` without `--volumes`: removes containers and
     /// networks, keeps volumes.
-    async fn compose_down(project_name: &str) -> Result<(), ComposeError> {
+    async fn compose_down(&self, project_name: &str) -> Result<(), ComposeError> {
+        let stop_timeout = self.stack_stop_timeout(project_name).await;
         let mut command = Self::compose_project_command(project_name);
-        command.args(DOWN).kill_on_drop(true);
+        command
+            .args(DOWN)
+            .args(["--timeout", &stop_timeout.as_secs().to_string()])
+            .kill_on_drop(true);
         let output = Self::bounded_command_output(
             command,
-            STOP_COMMAND_TIMEOUT,
+            stop_command_timeout(stop_timeout),
             project_name,
             "docker compose down",
         )
@@ -599,7 +612,11 @@ impl ComposeExecutor {
     ) -> Result<(), ComposeError> {
         // First, because a hook can need the secrets its container mounts.
         if self.docker_available() {
-            self.run_stop_hooks(project_name, &DOWN).await;
+            let seconds = self.stack_stop_timeout(project_name).await.as_secs();
+            let seconds = seconds.to_string();
+            let [down, orphans] = DOWN;
+            self.run_stop_hooks(project_name, &[down, orphans, "--timeout", &seconds])
+                .await;
         }
         // Only delete the plaintext secret files when this teardown is the last
         // step — i.e. the deploy attempt is over and nothing downstream will
@@ -641,7 +658,7 @@ impl ComposeExecutor {
             return Ok(());
         }
 
-        Self::compose_down(project_name).await?;
+        self.compose_down(project_name).await?;
 
         if remove_secrets {
             self.prune_file_generations_or_defer(project_name, None)
@@ -662,7 +679,15 @@ impl ComposeExecutor {
 
         let project_dir = self.project_dir(project_name);
 
-        let down = ["down", "--remove-orphans", "--volumes", "--timeout", "30"];
+        let stop_timeout = self.stack_stop_timeout(project_name).await;
+        let seconds = stop_timeout.as_secs().to_string();
+        let down = [
+            "down",
+            "--remove-orphans",
+            "--volumes",
+            "--timeout",
+            &seconds,
+        ];
         // First, because a hook can need the secrets its container mounts.
         self.run_stop_hooks(project_name, &down).await;
 
@@ -678,7 +703,7 @@ impl ComposeExecutor {
             command.args(down);
             let output = Self::bounded_command_output(
                 command,
-                STOP_COMMAND_TIMEOUT,
+                stop_command_timeout(stop_timeout),
                 project_name,
                 "docker compose destroy",
             )
@@ -847,13 +872,15 @@ impl ComposeExecutor {
         // Fail before spawning `docker compose stop`.
         self.require_docker()?;
 
-        let stop = ["stop", "--timeout", "30"];
+        let stop_timeout = self.stack_stop_timeout(project_name).await;
+        let seconds = stop_timeout.as_secs().to_string();
+        let stop = ["stop", "--timeout", &seconds];
         self.run_stop_hooks(project_name, &stop).await;
         let mut command = Self::compose_project_command(project_name);
         command.args(stop);
         let output = Self::bounded_command_output(
             command,
-            STOP_COMMAND_TIMEOUT,
+            stop_command_timeout(stop_timeout),
             project_name,
             "docker compose stop",
         )

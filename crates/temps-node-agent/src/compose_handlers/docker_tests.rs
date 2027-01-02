@@ -108,6 +108,7 @@ impl Worker {
         write_files(checkout.path(), &[("docker-compose.yml", compose)]);
         let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
         let request = ComposeDeployRequest {
+            public_ports: Default::default(),
             output_sink: Some(ComposeOutputSink(Arc::new({
                 let lines = lines.clone();
                 move |batch| {

@@ -21,6 +21,7 @@ const ENV_OVERRIDE: &str = "docker-compose.temps-env.yml";
 const NETWORK_OVERRIDE: &str = "docker-compose.temps-network.yml";
 pub(super) const USER_OVERRIDE: &str = "docker-compose.temps-override.yml";
 const LABELS_OVERRIDE: &str = "docker-compose.temps-labels.yml";
+const PUBLIC_PORTS_OVERRIDE: &str = "docker-compose.temps-ports.yml";
 const SECURITY_OVERRIDE: &str = "docker-compose.temps-security.yml";
 
 /// The Compose files Temps generates, in the order `docker compose` gets them.
@@ -36,6 +37,7 @@ pub(crate) const RESERVED_GENERATED_COMPOSE_FILES: &[&str] = &[
     USER_OVERRIDE,
     LABELS_OVERRIDE,
     SECURITY_OVERRIDE,
+    PUBLIC_PORTS_OVERRIDE,
     TEMPS_SECRETS_OVERRIDE,
 ];
 
@@ -558,6 +560,28 @@ impl ComposeExecutor {
         inputs.set_override(LABELS_OVERRIDE, &content).await
     }
 
+    pub(super) async fn write_public_ports_override(
+        &self,
+        inputs: &mut ComposeInputs,
+        request: &ComposeDeployRequest,
+        resolved_model: &YamlValue,
+    ) -> Result<(), ComposeError> {
+        let content = if request.public_ports.ports.is_empty() {
+            String::new()
+        } else {
+            let model = serde_json::to_value(resolved_model).map_err(|error| {
+                ComposeError::InvalidComposeYaml {
+                    compose_source: "resolved configuration".to_string(),
+                    reason: error.to_string(),
+                }
+            })?;
+            request
+                .public_ports
+                .compose_override(&request.project_name, &model)?
+        };
+        inputs.set_override(PUBLIC_PORTS_OVERRIDE, &content).await
+    }
+
     pub(super) async fn write_security_override(
         &self,
         inputs: &mut ComposeInputs,
@@ -571,7 +595,7 @@ impl ComposeExecutor {
         let restart_defaults = Self::restart_defaults(
             &request.compose_content,
             request.compose_override.as_deref(),
-            &request.routed_services,
+            &request.long_running_services(),
         );
         let security_content = self.generate_security_override_with_image_init(
             &request.compose_content,

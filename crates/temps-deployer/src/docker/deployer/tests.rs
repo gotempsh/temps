@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod public_ports;
+
 /// Only Docker's 404 reports a container as gone. Callers record
 /// `ContainerNotFound` as confirmed removal, so any other inspect failure
 /// has to stay an error.

@@ -13056,6 +13056,7 @@ dependencies = [
  "temps-workload-activator",
  "temps-workload-egress",
  "temps-workload-plane",
+ "temps-workload-ports",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
@@ -13488,6 +13489,7 @@ dependencies = [
  "temps-registry-logins",
  "temps-runtime-health",
  "temps-screenshots",
+ "temps-shield",
  "temps-teams",
  "temps-test-containers",
  "temps-test-utils",
@@ -13499,6 +13501,7 @@ dependencies = [
  "temps-workload-env",
  "temps-workload-netpol",
  "temps-workload-plane",
+ "temps-workload-ports",
  "temps-workload-volumes",
  "testcontainers",
  "thiserror 2.0.21",
@@ -16606,6 +16609,29 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "temps-workload-ports"
+version = "0.1.0-beta.71"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "temps-authz",
+ "temps-core",
+ "temps-entities",
+ "temps-host-policy",
+ "temps-test-utils",
+ "temps-workload",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
 ]
 
 [[package]]

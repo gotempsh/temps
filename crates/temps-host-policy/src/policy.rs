@@ -39,16 +39,20 @@ pub enum HostCapability {
     NodeSshEnrollment,
     /// Replacing the binary from the console.
     SelfUpdate,
+    /// Publishing a claimed TCP or UDP port of a container on this host's
+    /// own address, outside the proxy (ADR-143).
+    PublicPorts,
 }
 
 impl HostCapability {
     /// Every capability, in the order the catalog lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Sandboxes,
         Self::ContainerExec,
         Self::ExternalPlugins,
         Self::NodeSshEnrollment,
         Self::SelfUpdate,
+        Self::PublicPorts,
     ];
 
     /// The name used in the policy file, the API and the heartbeat.
@@ -59,6 +63,7 @@ impl HostCapability {
             Self::ExternalPlugins => "external_plugins",
             Self::NodeSshEnrollment => "node_ssh_enrollment",
             Self::SelfUpdate => "self_update",
+            Self::PublicPorts => "public_ports",
         }
     }
 
@@ -78,6 +83,7 @@ impl HostCapability {
             Self::ExternalPlugins => "External plugins",
             Self::NodeSshEnrollment => "Adding a server over SSH",
             Self::SelfUpdate => "Updating Temps from the console",
+            Self::PublicPorts => "Public TCP and UDP ports",
         }
     }
 
@@ -91,6 +97,7 @@ impl HostCapability {
             }
             Self::NodeSshEnrollment => "adding a server by logging in to it over SSH",
             Self::SelfUpdate => "replacing the Temps binary from the console",
+            Self::PublicPorts => "publishing a container's TCP or UDP port on this host",
         }
     }
 
@@ -104,7 +111,10 @@ impl HostCapability {
     /// `true` for it here.
     pub const fn is_enforced(self) -> bool {
         match self {
-            Self::SelfUpdate | Self::NodeSshEnrollment | Self::ContainerExec => true,
+            Self::SelfUpdate
+            | Self::NodeSshEnrollment
+            | Self::ContainerExec
+            | Self::PublicPorts => true,
             Self::Sandboxes | Self::ExternalPlugins => false,
         }
     }
@@ -454,13 +464,21 @@ impl HostPolicy {
     }
 
     /// Whether this host denies `capability`.
+    ///
+    /// A host that pins the `published_ports` Compose check denies
+    /// [`HostCapability::PublicPorts`] too: its file already says that no
+    /// project opens a port on it, and was written before claims existed.
     pub fn denies(&self, capability: HostCapability) -> bool {
         self.denied.contains(&capability)
+            || (capability == HostCapability::PublicPorts
+                && self.compose_pins.pins(ComposeSecurityCheck::PublishedPorts))
     }
 
     /// The denied capabilities, in catalog order.
     pub fn denied_capabilities(&self) -> impl Iterator<Item = HostCapability> + '_ {
-        self.denied.iter().copied()
+        HostCapability::ALL
+            .into_iter()
+            .filter(|capability| self.denies(*capability))
     }
 
     /// The Compose checks this host pins.
@@ -586,8 +604,7 @@ impl HostPolicy {
             process,
             source = %source,
             denied_capabilities = %self
-                .denied
-                .iter()
+                .denied_capabilities()
                 .map(|capability| capability.as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
@@ -624,10 +641,10 @@ impl HostPolicy {
             HostPolicySource::Unrestricted => out.push_str("Host policy: none\n"),
         }
         out.push_str("\nDenied capabilities:\n");
-        if self.denied.is_empty() {
+        if self.denied_capabilities().next().is_none() {
             out.push_str("  (none)\n");
         }
-        for capability in &self.denied {
+        for capability in self.denied_capabilities() {
             out.push_str(&format!(
                 "  {:<20} refuses {}\n",
                 capability.as_str(),
@@ -738,6 +755,29 @@ mod tests {
         }
         assert_eq!(HostCapability::from_name("sandbox"), None);
         assert_eq!(HostCapability::from_name("Sandboxes"), None);
+    }
+
+    #[test]
+    fn pinning_published_ports_also_denies_public_ports() {
+        for pins in [
+            ComposePins::All,
+            ComposePins::Checks([ComposeSecurityCheck::PublishedPorts].into()),
+        ] {
+            let host = HostPolicy::from_denials([], pins);
+            assert!(host
+                .ensure_allowed(HostCapability::PublicPorts, "worker-1")
+                .is_err());
+            assert!(host
+                .denied_capabilities()
+                .any(|capability| capability == HostCapability::PublicPorts));
+            assert!(host.render().contains("public_ports"), "{}", host.render());
+            assert!(!host.denies(HostCapability::ContainerExec));
+        }
+        let other = HostPolicy::from_denials(
+            [],
+            ComposePins::Checks([ComposeSecurityCheck::Privileged].into()),
+        );
+        assert!(!other.denies(HostCapability::PublicPorts));
     }
 
     #[test]

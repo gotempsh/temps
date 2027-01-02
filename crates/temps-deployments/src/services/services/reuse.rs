@@ -615,6 +615,7 @@ impl DeploymentService {
                 self.egress_recorder.get().map(Arc::as_ref),
             ))
             .egress_recorder(self.egress_recorder.get().cloned())
+            .public_ports(self.public_ports.get().cloned())
             .image_admission(self.image_admission.get().cloned());
         // And its credential delivery: a promoted or rolled-back image's
         // replicas receive credentials the way a fresh deployment's would.

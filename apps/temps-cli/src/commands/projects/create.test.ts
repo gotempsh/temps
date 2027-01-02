@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { parseRepoPath } from './create.js'
+import { parseManualPort, parseRepoPath } from './create.js'
 
 describe('parseRepoPath', () => {
   test('splits a simple owner/name pair', () => {
@@ -27,5 +27,18 @@ describe('parseRepoPath', () => {
 
   test('rejects a trailing slash (empty name)', () => {
     expect(parseRepoPath('myorg/')).toBeNull()
+  })
+})
+
+describe('parseManualPort', () => {
+  test('takes a port, or none for an app without a web page', () => {
+    expect(parseManualPort('8080')).toEqual({ port: 8080 })
+    expect(parseManualPort('none')).toEqual({})
+  })
+
+  test('refuses anything else', () => {
+    for (const value of ['0', '65536', '80abc', '', 'None ']) {
+      expect(parseManualPort(value)).toBeNull()
+    }
   })
 })

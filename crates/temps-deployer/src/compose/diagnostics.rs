@@ -804,6 +804,7 @@ mod tests {
 
     fn test_deploy_request_for_redaction() -> ComposeDeployRequest {
         ComposeDeployRequest {
+            public_ports: Default::default(),
             project_name: "temps-1-1".to_string(),
             compose_content: "services: {}\n".to_string(),
             env_content: None,

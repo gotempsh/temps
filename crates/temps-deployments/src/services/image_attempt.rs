@@ -422,6 +422,7 @@ mod tests {
             command: None,
             recovery_of_deployment_id: None,
             continues_deployment_id: None,
+            yields_to_newer: false,
             docker_socket_authorized: false,
             image_automation: Some(trigger.clone()),
         };
@@ -456,7 +457,10 @@ mod tests {
             Ok(DeploymentCreationOutcome::Duplicate { deployment_id, .. }) => {
                 panic!("expected a deployment, got a duplicate of {deployment_id}")
             }
-            Ok(DeploymentCreationOutcome::StaleRecovery { .. }) => {
+            Ok(
+                DeploymentCreationOutcome::StaleRecovery { .. }
+                | DeploymentCreationOutcome::Yielded { .. },
+            ) => {
                 panic!("expected a deployment, got a stale recovery")
             }
             Err(error) => panic!("expected a deployment, got: {error}"),
@@ -1315,6 +1319,7 @@ mod tests {
             command: None,
             recovery_of_deployment_id,
             continues_deployment_id: None,
+            yields_to_newer: false,
             docker_socket_authorized: false,
             image_automation,
         };

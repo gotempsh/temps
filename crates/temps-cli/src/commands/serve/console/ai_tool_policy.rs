@@ -336,6 +336,8 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "admin_update_node_public_ingress_settings",
             "list_peers",
             "set_node_mode",
+            // Which of a server's ports projects may open to the internet.
+            "update_public_port_pool",
         ],
     ),
     (
@@ -547,6 +549,13 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "an image source deploys whatever its registry serves from then on, with no person confirming each deployment; what an environment follows is a standing decision an operator makes in the console or CLI, so a prompt injection cannot point an environment at an image of its choosing",
         &["put_image_source", "delete_image_source", "sync_image_source"],
+    ),
+    (
+        "opens or closes a port that clients reach without the proxy, so without sign-in, IP rules, rate limits or Shield, and the deployment that applies it disconnects everyone connected (ADR-143); a person decides in the console or CLI, so a prompt injection can neither expose a container nor take one offline",
+        &[
+            "create_environment_public_port",
+            "delete_environment_public_port",
+        ],
     ),
     (
         "decides whether an environment's credentials are container environment variables or files only; a prompt injection must not be able to move them back into the environment",

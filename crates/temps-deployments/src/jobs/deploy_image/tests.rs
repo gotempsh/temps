@@ -1915,7 +1915,7 @@ async fn test_resolve_container_port_prefers_explicit_override_over_image_detect
     let context = crate::test_utils::create_test_context("run-1".to_string(), 1, 1, 1);
 
     let port = job
-        .resolve_container_port("temps-test-nonexistent-image:latest", &context)
+        .resolve_container_port("temps-test-nonexistent-image:latest", &context, &[])
         .await;
 
     assert_eq!(port, Some(9090));
@@ -1947,7 +1947,7 @@ async fn test_resolve_container_port_falls_back_to_default_without_override() {
     let context = crate::test_utils::create_test_context("run-1".to_string(), 1, 1, 1);
 
     let port = job
-        .resolve_container_port("temps-test-nonexistent-image:latest", &context)
+        .resolve_container_port("temps-test-nonexistent-image:latest", &context, &[])
         .await;
 
     assert_eq!(port, Some(4000));
@@ -1996,7 +1996,7 @@ async fn test_resolve_container_port_uses_the_config_recorded_by_the_build_node(
     let context = context_with_built_config(vec![8080, 9000]);
 
     let port = job
-        .resolve_container_port("temps-test-nonexistent-image:latest", &context)
+        .resolve_container_port("temps-test-nonexistent-image:latest", &context, &[])
         .await;
 
     assert_eq!(port, Some(8080));
@@ -2010,7 +2010,7 @@ async fn test_resolve_container_port_is_portless_when_node_reports_no_expose() {
     let context = context_with_built_config(Vec::new());
 
     let port = job
-        .resolve_container_port("temps-test-nonexistent-image:latest", &context)
+        .resolve_container_port("temps-test-nonexistent-image:latest", &context, &[])
         .await;
 
     assert_eq!(port, None);
@@ -2023,7 +2023,7 @@ async fn test_resolve_container_port_override_wins_over_recorded_config() {
     let context = context_with_built_config(vec![8080]);
 
     let port = job
-        .resolve_container_port("temps-test-nonexistent-image:latest", &context)
+        .resolve_container_port("temps-test-nonexistent-image:latest", &context, &[])
         .await;
 
     assert_eq!(port, Some(9090));
@@ -2061,7 +2061,7 @@ async fn test_resolve_container_port_uses_the_config_of_a_reused_worker_build() 
     .with_reused_worker_build(reused);
     let context = crate::test_utils::create_test_context("run-1".to_string(), 1, 1, 1);
 
-    let port = job.resolve_container_port("app:1", &context).await;
+    let port = job.resolve_container_port("app:1", &context, &[]).await;
 
     assert_eq!(port, Some(8080));
 }

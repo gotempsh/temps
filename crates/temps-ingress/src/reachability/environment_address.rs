@@ -459,25 +459,12 @@ impl EnvironmentAddressService {
     }
 
     /// A deployment with containers none of which declares a port, and no
-    /// static files: a background worker nobody opens.
+    /// static files: a background worker nobody opens. Containers that are
+    /// gone count too: a deployment that stops the running version first, as
+    /// Compose does, leaves the environment's current one with none for a few
+    /// seconds, and it did not become a website in them.
     async fn is_portless(&self, deployment_id: i32) -> Result<bool, ReachabilityError> {
-        let db = self.reachability.deps.db.as_ref();
-        let static_dir = deployments::Entity::find_by_id(deployment_id)
-            .one(db)
-            .await?
-            .and_then(|d| d.static_dir_location);
-        if static_dir.is_some() {
-            return Ok(false);
-        }
-        let ports: Vec<Option<i32>> = deployment_containers::Entity::find()
-            .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
-            .filter(deployment_containers::Column::DeletedAt.is_null())
-            .select_only()
-            .column(deployment_containers::Column::ContainerPort)
-            .into_tuple::<Option<i32>>()
-            .all(db)
-            .await?;
-        Ok(!ports.is_empty() && ports.iter().all(Option::is_none))
+        is_portless(self.reachability.deps.db.as_ref(), deployment_id).await
     }
 
     /// Open or close the environment's notification episode (D5.4).
@@ -510,6 +497,27 @@ impl EnvironmentAddressService {
             );
         }
     }
+}
+
+async fn is_portless(
+    db: &sea_orm::DatabaseConnection,
+    deployment_id: i32,
+) -> Result<bool, ReachabilityError> {
+    let static_dir = deployments::Entity::find_by_id(deployment_id)
+        .one(db)
+        .await?
+        .and_then(|d| d.static_dir_location);
+    if static_dir.is_some() {
+        return Ok(false);
+    }
+    let ports: Vec<Option<i32>> = deployment_containers::Entity::find()
+        .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+        .select_only()
+        .column(deployment_containers::Column::ContainerPort)
+        .into_tuple::<Option<i32>>()
+        .all(db)
+        .await?;
+    Ok(!ports.is_empty() && ports.iter().all(Option::is_none))
 }
 
 fn notification(project_id: i32, warning: &ReachabilityWarning) -> NotificationData {
@@ -889,5 +897,100 @@ mod tests {
             !data.bypass_throttling,
             "the episode decides, not the caller"
         );
+    }
+
+    /// A redeployment that stops the running version first leaves the current
+    /// deployment without a live container until the new one is promoted. A
+    /// game server must not read as a website nobody can reach in between.
+    #[tokio::test]
+    async fn a_deployment_without_a_web_port_stays_one_while_it_is_replaced() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{environments, projects};
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!("Docker/Postgres unavailable; skipping web port test: {error}");
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("Arena".into()),
+            repo_name: Set("arena".into()),
+            repo_owner: Set("owner".into()),
+            slug: Set("arena".into()),
+            preset: Set(temps_entities::preset::Preset::DockerCompose),
+            directory: Set("/".into()),
+            main_branch: Set("main".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let environment = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".into()),
+            slug: Set("production".into()),
+            subdomain: Set("arena-production".into()),
+            host: Set(String::new()),
+            upstreams: Set(Default::default()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("environment");
+
+        // (container port, removed, no web port)
+        let cases = [
+            (Some(None), false, true),
+            (Some(None), true, true),
+            (Some(Some(3000)), false, false),
+            (Some(Some(3000)), true, false),
+            // Nothing recorded says nothing about a port.
+            (None, false, false),
+        ];
+        for (index, (container, removed, expected)) in cases.into_iter().enumerate() {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                slug: Set(format!("arena-{index}")),
+                state: Set("completed".into()),
+                metadata: Set(Some(deployments::DeploymentMetadata::default())),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("deployment");
+            if let Some(port) = container {
+                deployment_containers::ActiveModel {
+                    deployment_id: Set(deployment.id),
+                    container_id: Set(format!("container-{index}")),
+                    container_name: Set(format!("container-{index}")),
+                    container_port: Set(port),
+                    created_at: Set(now),
+                    deployed_at: Set(now),
+                    deleted_at: Set(removed.then_some(now)),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("container");
+            }
+            assert_eq!(
+                is_portless(db.as_ref(), deployment.id)
+                    .await
+                    .expect("web port"),
+                expected,
+                "container {container:?}, removed: {removed}"
+            );
+        }
     }
 }

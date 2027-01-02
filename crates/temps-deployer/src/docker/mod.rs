@@ -38,6 +38,7 @@ mod static_archive;
 mod test_support;
 
 pub use build_limits::BuildResourceLimits;
+pub(crate) use deployer::stop_request_client;
 pub use image_builder::possible_build_args;
 pub(crate) use static_archive::unpack_static_archive_stream;
 
@@ -155,6 +156,8 @@ pub struct DockerRuntime {
     /// [`Self::with_host_bind_slot`] when the address can move at runtime;
     /// always read through [`Self::current_host_bind_address`].
     host_bind_address: SharedHostBindAddress,
+    /// Whether this host may publish claimed public ports (ADR-143).
+    public_ports: temps_core::public_ports::PublicPortsHost,
     /// Optional secondary network for multi-host overlay (e.g. "temps-overlay").
     /// When set, every container is additionally connected to this network
     /// after creation. Skipped silently when the network doesn't exist —

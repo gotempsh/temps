@@ -439,6 +439,10 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // OtelPlugin (where records are stored) and NetworkPolicyPlugin
         // (which nodes can record), both optional to it.
         || Box::new(temps_workload_egress::WorkloadEgressPlugin::new()),
+        // Public TCP and UDP ports, once for every workload kind (ADR-143):
+        // the service environments register with in their second phase. Off
+        // unless the host sets `TEMPS_PUBLIC_PORTS_ENABLED`.
+        || Box::new(temps_workload_ports::WorkloadPortsPlugin::new()),
     ]);
 
     Ok(skipped_plugins)
@@ -590,6 +594,7 @@ mod tests {
         "external-plugins",
         "network-policy",
         "workload-egress",
+        "workload-ports",
     ];
 
     /// One `{ present: false }` row: the stateless identity table is absent.

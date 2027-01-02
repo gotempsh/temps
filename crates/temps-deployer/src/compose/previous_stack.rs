@@ -23,10 +23,9 @@ use tracing::{info, warn};
 
 use super::bind_sources::previous::{StackState, CONTAINER_LIST_TIMEOUT};
 use super::bind_sources::{storage_error, COMPOSE_FILES_DIR};
+use super::public_ports::{stop_timeout_of, STOP_TIMEOUT};
 use super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
-
-/// How long a container gets to stop, as `docker compose down` gives it.
-const STOP_TIMEOUT_SECONDS: i32 = 30;
+use crate::docker::stop_request_client;
 
 /// How long the containers others wait for get to become healthy again.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -88,6 +87,13 @@ struct StoppedContainer {
     ran: bool,
     /// The containers that have to be healthy before it starts.
     after: Vec<String>,
+    /// How long it gets to stop.
+    #[serde(default = "default_stop_timeout")]
+    stop_timeout: Duration,
+}
+
+fn default_stop_timeout() -> Duration {
+    STOP_TIMEOUT
 }
 
 /// A volume a deployment is about to change.
@@ -199,10 +205,10 @@ impl ComposeExecutor {
         let docker = self.require_docker()?;
         for level in levels {
             let stops = level.iter().map(|container| {
-                let docker = docker.clone();
+                let docker = stop_request_client(&docker, container.stop_timeout);
                 async move {
                     let options = bollard::query_parameters::StopContainerOptions {
-                        t: Some(STOP_TIMEOUT_SECONDS),
+                        t: i32::try_from(container.stop_timeout.as_secs()).ok(),
                         signal: None,
                     };
                     docker
@@ -651,6 +657,7 @@ fn stop_order(
                 name,
                 ran: container.state == Some(State::RUNNING),
                 after,
+                stop_timeout: stop_timeout_of(container.labels.as_ref()),
             };
             Some((stopped, service, needs))
         })
@@ -783,6 +790,40 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Docker answers a stop once the container has exited, which for a game
+    /// saving its world can be long after any other request would be given up.
+    #[tokio::test]
+    async fn a_stop_may_take_longer_than_any_other_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+        // One second stands in for the two minutes of the real client.
+        let docker =
+            bollard::Docker::connect_with_http(&url, 1, bollard::API_DEFAULT_VERSION).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let executor =
+            ComposeExecutor::new(std::sync::Arc::new(docker), directory.path().to_path_buf());
+        let game = StoppedContainer {
+            id: "game".to_string(),
+            name: "game".to_string(),
+            ran: true,
+            after: Vec::new(),
+            stop_timeout: Duration::from_secs(600),
+        };
+        executor
+            .stop_containers("temps-1-2", &[vec![game]])
+            .await
+            .expect("it is still saving, not stuck");
     }
 
     /// A Docker API that answers every request with `body`.

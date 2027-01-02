@@ -213,6 +213,7 @@ impl FromJobRecord for DeployImageJob {
             service.egress_recorder.get().map(std::sync::Arc::as_ref),
         ))
         .egress_recorder(service.egress_recorder.get().cloned())
+        .public_ports(service.public_ports.get().cloned())
         .image_admission(service.image_admission.get().cloned())
         // The environment's own choice, read now so it applies to this
         // deployment's replicas whichever host or runtime creates them.

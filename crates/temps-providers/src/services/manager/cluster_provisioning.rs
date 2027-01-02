@@ -1876,7 +1876,10 @@ async fn precreate_cluster_members(
     transaction
         .execute(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            format!("SELECT pg_advisory_xact_lock({CLUSTER_PORT_LOCK_KEY})"),
+            format!(
+                "SELECT pg_advisory_xact_lock({})",
+                service_members::PORT_LOCK_KEY
+            ),
         ))
         .await?;
     if replace_existing {
@@ -1898,7 +1901,7 @@ async fn precreate_cluster_members(
         ExternalServiceError::ClusterPortsUnavailable {
             service_id,
             reason: format!(
-                "every {}-port block from {} to {} is held by another cluster's members",
+                "every {}-port block from {} to {} is held by another cluster's members or a public port",
                 CLUSTER_PORT_BLOCK_SIZE,
                 CLUSTER_PORT_RANGE_START,
                 u16::MAX

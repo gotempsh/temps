@@ -3,14 +3,37 @@
 
 //! The write that cancels a deployment a newer one supersedes.
 
-use sea_orm::{sea_query::Expr, ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{
+    sea_query::Expr, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect,
+};
 use temps_entities::deployments;
 use tracing::info;
 
 /// States a newer deployment for the same environment supersedes. Read by
 /// the query that finds the deployments and again by the write that cancels
 /// each of them.
-pub(super) const SUPERSEDABLE_STATES: [&str; 4] = ["pending", "running", "deploying", "built"];
+pub(crate) const SUPERSEDABLE_STATES: [&str; 4] = ["pending", "running", "deploying", "built"];
+
+/// The latest deployment of the environment that is under way and was made
+/// after `deployment_id`: one that any other new deployment would cancel.
+pub(crate) async fn newer_under_way<C: ConnectionTrait>(
+    conn: &C,
+    environment_id: i32,
+    deployment_id: i32,
+) -> Result<Option<i32>, DbErr> {
+    deployments::Entity::find()
+        .select_only()
+        .column(deployments::Column::Id)
+        .filter(deployments::Column::EnvironmentId.eq(environment_id))
+        .filter(deployments::Column::Id.gt(deployment_id))
+        .filter(deployments::Column::State.is_in(SUPERSEDABLE_STATES))
+        .order_by_desc(deployments::Column::Id)
+        .limit(1)
+        .into_tuple()
+        .one(conn)
+        .await
+}
 
 /// Cancel `deployment_id` as superseded if it is still in flight, and say
 /// whether it was.

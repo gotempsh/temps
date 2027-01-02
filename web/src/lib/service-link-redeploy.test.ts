@@ -191,6 +191,35 @@ describe('redeployCurrentDeployments', () => {
     ])
   })
 
+  test('runs an uploaded image again as a new deployment, not a rollback', async () => {
+    // The settings changed since apply only to a new deployment.
+    const image = 'temps.internal/project-7/environment-1/upload-a:immutable'
+    const { api, calls } = fakeApi({
+      10: deployment(10, 1, {
+        metadata: {
+          deploymentSourceType: 'docker_image',
+          externalImageRef: image,
+          imageUploadedLocally: true,
+          uploadedImageId: 'sha256:0f3c9a',
+        },
+      } as Partial<DeploymentResponse>),
+    })
+    const outcomes = await redeployCurrentDeployments(
+      7,
+      'git',
+      [env(1, 'production', 10)],
+      api
+    )
+    expect(calls.map((call) => call.fn)).toEqual(['image'])
+    expect(calls[0].options).toMatchObject({
+      path: { project_id: 7, environment_id: 1 },
+      body: { image_ref: image },
+    })
+    expect(outcomes).toEqual([
+      { environment: 'production', skipped: undefined },
+    ])
+  })
+
   test('reports deployments that cannot be rebuilt instead of failing', async () => {
     const { api, calls } = fakeApi({
       10: deployment(10, 1, {

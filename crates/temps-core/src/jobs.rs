@@ -61,6 +61,12 @@ pub struct GitPushEventJob {
     /// for a push or a request, and in a job queued before this field existed.
     #[serde(default)]
     pub continues_deployment_id: Option<i32>,
+    /// Create nothing once a newer deployment of the environment is under way,
+    /// or the one this repeats (`continues_deployment_id`) no longer serves.
+    /// Any other deployment cancels the ones under way and takes their place,
+    /// which one that only repeats the running version must not do to a push.
+    #[serde(default)]
+    pub yields_to_newer: bool,
     /// The commits the push carried, newest last, when the provider's webhook
     /// lists them. Error tracking reads their messages for "Fixes SLUG-12".
     /// Empty for manual triggers and for providers that list none.
@@ -181,6 +187,9 @@ pub struct DeployImageRequestedJob {
     /// this field existed.
     #[serde(default)]
     pub continues_deployment_id: Option<i32>,
+    /// See [`GitPushEventJob::yields_to_newer`].
+    #[serde(default)]
+    pub yields_to_newer: bool,
     /// Whether the principal that asked for this deployment was allowed to
     /// deploy a project holding host Docker access (ADR 045).
     ///
@@ -214,6 +223,10 @@ pub struct RedeploySourceBundleRequestedJob {
     /// See [`GitPushEventJob::recovery_of_deployment_id`].
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// See [`GitPushEventJob::yields_to_newer`]; the one it repeats is
+    /// `source_deployment_id`.
+    #[serde(default)]
+    pub yields_to_newer: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

@@ -667,6 +667,14 @@ impl ServeCommand {
             self.host_policy.as_deref(),
             "temps serve",
         )?;
+        // ADR-143: whether this host may publish ports to the internet. A
+        // value that is not a boolean stops the server rather than being read
+        // as off.
+        temps_core::public_ports::init_process(
+            host_policy.denies(temps_host_policy::HostCapability::PublicPorts),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .log_startup("temps serve");
         // Only this process's own sources: the server never adopts another
         // service definition's URL. Missing, this lists what was checked.
         let database_url = crate::database_url_source::resolve_database_url(

@@ -440,6 +440,16 @@ export async function create(options: CreateOptions): Promise<void> {
   }
 }
 
+/**
+ * `--port` of a manual service: a port, or `none` for an app that serves no
+ * web page. `null` when it is neither.
+ */
+export function parseManualPort(value: string): { port?: number } | null {
+  if (value === 'none') return {}
+  const port = Number(value)
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? { port } : null
+}
+
 /** Provider slug the public-repository API knows for a clone URL, or null for other hosts. */
 export function publicRepoProvider(gitUrl: string): 'github' | 'gitlab' | null {
   let host: string
@@ -631,15 +641,15 @@ async function createManualProject(
     }
 
     // Step 3: Application port
-    let port: number
+    let port: number | undefined
     if (options.port) {
-      const parsed = parseInt(options.port, 10)
-      if (isNaN(parsed) || parsed < 1 || parsed > 65535) {
-        error(`Invalid --port "${options.port}". Must be a number between 1 and 65535.`)
+      const parsed = parseManualPort(options.port)
+      if (!parsed) {
+        error(`Invalid --port "${options.port}". Must be a number between 1 and 65535, or "none".`)
         return
       }
-      port = parsed
-      info(`Using port: ${port}`)
+      port = parsed.port
+      info(port ? `Using port: ${port}` : 'No web port is set: only one the image declares is used')
     } else if (skipPrompts) {
       port = 3000
     } else {

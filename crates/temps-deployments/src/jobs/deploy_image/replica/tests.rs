@@ -80,6 +80,7 @@ impl temps_deployer::ImageBuilder for ImageWithEnv {
             working_dir: None,
             config: self.0.clone().map(|env| temps_deployer::ImageConfig {
                 exposed_ports: Vec::new(),
+                exposed_udp_ports: Vec::new(),
                 user: None,
                 user_omitted: false,
                 env,
@@ -1802,6 +1803,273 @@ async fn a_port_probe_on_a_portless_worker_is_refused_and_stays_tracked() {
         other => panic!("expected JobValidationFailed, got {other:?}"),
     }
     assert_tracked_and_removable(&job, &context, &deployer).await;
+}
+
+/// A game server with no HTTP port: its only TCP port is a public one
+/// (ADR-143), on the address of the server it runs on.
+#[tokio::test]
+async fn a_tcp_probe_knocks_on_a_port_that_is_only_public() {
+    let health = HealthCheckConfig {
+        probe_type: Some("tcp".to_string()),
+        ..Default::default()
+    };
+    let job = builder()
+        .configured_port(None)
+        .build(Arc::new(ScriptedDeployer::default()));
+    let job = job.unwrap();
+    let context = context_writing_to(&Arc::default());
+    let deployer: Arc<dyn ContainerDeployer> = Arc::new(ScriptedDeployer::inspecting([state(
+        DeployerContainerStatus::Running,
+    )]));
+    let assignment = remote_on("10.0.0.9");
+    let replica = |host_port| CreatedReplica {
+        context: &context,
+        deployer: &deployer,
+        assignment: &assignment,
+        result: DeployResult {
+            container_id: CONTAINER_ID.to_string(),
+            container_name: "web".to_string(),
+            container_port: 0,
+            host_port: 0,
+            status: DeployerContainerStatus::Running,
+            docker_socket_mounted: false,
+        },
+        container_port: None,
+        public_tcp: Some(PortMapping {
+            host_port,
+            container_port: 25565,
+            protocol: Protocol::Tcp,
+            host_ip: Some("127.0.0.1".to_string()),
+        }),
+        closes_tcp: false,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open = listener.local_addr().unwrap().port();
+    let clock = StartupClock::start(Duration::from_secs(5));
+    job.wait_for_replica_ready(&replica(open), &health, None, &clock)
+        .await
+        .unwrap();
+
+    let clock = StartupClock::start(Duration::from_secs(1));
+    let error = job
+        .wait_for_replica_ready(&replica(closed_port().await), &health, None, &clock)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("health.type: tcp"), "{error}");
+}
+
+/// Removing the last public port: a deployment that failed here would bring
+/// back the version that has it open.
+#[tokio::test]
+async fn a_tcp_probe_does_not_keep_the_port_it_used_open() {
+    let health = HealthCheckConfig {
+        probe_type: Some("tcp".to_string()),
+        stable_for: 1,
+        ..Default::default()
+    };
+    let job = builder()
+        .configured_port(None)
+        .build(Arc::new(ScriptedDeployer::default()))
+        .unwrap();
+    let writer = Arc::new(RecordingLogWriter::default());
+    let context = context_writing_to(&writer);
+    let assignment = NodeAssignment::Local;
+    for (closes_tcp, status, ready) in [
+        (true, DeployerContainerStatus::Running, true),
+        (true, DeployerContainerStatus::Exited, false),
+        (false, DeployerContainerStatus::Running, false),
+    ] {
+        let deployer: Arc<dyn ContainerDeployer> =
+            Arc::new(ScriptedDeployer::inspecting([state(status.clone())]));
+        let replica = CreatedReplica {
+            context: &context,
+            deployer: &deployer,
+            assignment: &assignment,
+            result: DeployResult {
+                container_id: CONTAINER_ID.to_string(),
+                container_name: "web".to_string(),
+                container_port: 0,
+                host_port: 0,
+                status: status.clone(),
+                docker_socket_mounted: false,
+            },
+            container_port: None,
+            public_tcp: None,
+            closes_tcp,
+        };
+        let clock = StartupClock::start(Duration::from_secs(5));
+        let result = job
+            .wait_for_replica_ready(&replica, &health, None, &clock)
+            .await;
+        assert_eq!(result.is_ok(), ready, "{closes_tcp} {status:?}: {result:?}");
+    }
+    let lines = writer.lines.lock().unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("no port left to")),
+        "{lines:?}"
+    );
+}
+
+/// After the port is gone: a rollback or a failover runs the same image with
+/// the same setting, and nobody can edit it first. A worker that never had a
+/// public port still fails, and so does a website that forgot to declare its
+/// own: it would lose its route.
+#[tokio::test]
+async fn a_tcp_probe_without_a_port_passes_only_after_a_public_one_was_removed() {
+    use std::collections::BTreeMap;
+    for (was_public, last_port, ready) in [
+        (true, None, true),
+        (true, Some(3000), false),
+        (false, None, false),
+    ] {
+        let now = chrono::Utc::now();
+        let last: temps_entities::deployments::Model = serde_json::from_value(serde_json::json!({
+            "id": 6, "project_id": 2, "environment_id": 3, "slug": "last", "state": "completed",
+            "created_at": now, "updated_at": now, "docker_socket_mounted": false,
+        }))
+        .unwrap();
+        let port = BTreeMap::from([("container_port", sea_orm::Value::Int(last_port))]);
+        let public = BTreeMap::from([("port", sea_orm::Value::Int(Some(7777)))]);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![last]])
+                .append_query_results([if was_public { vec![public] } else { vec![] }])
+                .append_query_results([vec![port]])
+                .into_connection(),
+        );
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://test:test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let (queue, _jobs) =
+            temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(1);
+        let rollout = crate::services::public_ports::PublicPortRollout::new(
+            db.clone(),
+            Arc::new(temps_workload_ports::PublicPortService::new(
+                db.clone(),
+                Default::default(),
+                temps_host_policy::LocalHostPolicy::unrestricted(),
+            )),
+            Arc::new(ScriptedDeployer::default()),
+            Arc::new(temps_config::ConfigService::new(
+                Arc::new(server_config),
+                db,
+            )),
+            Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap()),
+            queue,
+        );
+        let job = builder()
+            .configured_port(None)
+            .public_ports(Some(Arc::new(rollout)))
+            .build(Arc::new(ScriptedDeployer::default()))
+            .unwrap();
+        let deployer: Arc<dyn ContainerDeployer> = Arc::new(ScriptedDeployer::inspecting([state(
+            DeployerContainerStatus::Running,
+        )]));
+        let context = context_writing_to(&Arc::default());
+        let replica = CreatedReplica {
+            context: &context,
+            deployer: &deployer,
+            assignment: &NodeAssignment::Local,
+            result: DeployResult {
+                container_id: CONTAINER_ID.to_string(),
+                container_name: "web".to_string(),
+                container_port: 0,
+                host_port: 0,
+                status: DeployerContainerStatus::Running,
+                docker_socket_mounted: false,
+            },
+            container_port: None,
+            public_tcp: None,
+            closes_tcp: false,
+        };
+        let health = HealthCheckConfig {
+            probe_type: Some("tcp".to_string()),
+            stable_for: 1,
+            ..Default::default()
+        };
+        let clock = StartupClock::start(Duration::from_secs(5));
+        let result = job
+            .wait_for_replica_ready(&replica, &health, None, &clock)
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            ready,
+            "{was_public} {last_port:?}: {result:?}"
+        );
+    }
+}
+
+/// The image of a game has its port in `EXPOSE`, also after the public port
+/// is removed. Taken for a web port, the game would be asked for HTTP and
+/// fail, or get a route it cannot serve.
+#[tokio::test]
+async fn a_port_that_was_public_does_not_become_the_web_port() {
+    let game = FormerPorts {
+        public_tcp: vec![7777],
+        had_web_port: false,
+    };
+    let website = FormerPorts {
+        had_web_port: true,
+        ..game.clone()
+    };
+    let job = |configured: Option<u16>| {
+        builder()
+            .configured_port(configured)
+            .build(Arc::new(ScriptedDeployer::default()))
+            .unwrap()
+    };
+    for (former, exposed, claimed, configured, expected) in [
+        (&game, vec![7777], vec![], None, None),
+        // Public again: it is the claim that says so.
+        (&game, vec![7777], vec![7777], None, None),
+        // It serves a website there after all, and its settings say so.
+        (&game, vec![7777], vec![], Some(7777), Some(7777)),
+        (&game, vec![7777, 8080], vec![], None, Some(8080)),
+        // Whichever the image lists first.
+        (&website, vec![7777, 3000], vec![], None, Some(3000)),
+        // Losing its route is worse than guessing its port.
+        (&website, vec![7777], vec![], None, Some(7777)),
+        (&website, vec![7777], vec![7777], None, None),
+        (
+            &FormerPorts::default(),
+            vec![7777],
+            vec![],
+            None,
+            Some(7777),
+        ),
+    ] {
+        let writer = Arc::new(RecordingLogWriter::default());
+        let mut context = context_writing_to(&writer);
+        context
+            .set_output(
+                "build",
+                "image_config",
+                crate::jobs::build_image::BuiltImageConfig {
+                    exposed_ports: exposed.clone(),
+                    working_dir: None,
+                    user: None,
+                    entrypoint: Vec::new(),
+                },
+            )
+            .unwrap();
+        let case = format!("{former:?} {exposed:?} {claimed:?} {configured:?}");
+        let explained = expected.is_none() && claimed.is_empty();
+        let port = job(configured)
+            .resolve_web_port("app:1", &context, &NodeAssignment::Local, claimed, former)
+            .await
+            .unwrap();
+        assert_eq!(port, expected, "{case}");
+        let lines = writer.lines.lock().unwrap();
+        assert_eq!(
+            lines.iter().any(|line| line.contains("7777 was public")),
+            explained,
+            "{case}: {lines:?}"
+        );
+    }
 }
 
 #[tokio::test]

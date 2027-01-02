@@ -84,6 +84,7 @@ impl DockerRuntime {
             overlay_peers: None,
             secrets_root,
             docker_socket_grant: DockerSocketGrant::default(),
+            public_ports: temps_core::public_ports::process_host(),
             build_limits: Arc::new(LiveBuildLimits::default()),
             builds_started: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             daemon_is_local: docker_host_is_local(docker_host.as_deref()),
@@ -368,6 +369,13 @@ impl DockerRuntime {
     /// which never creates a container from a `DeployRequest`.
     pub fn with_docker_socket_grant(mut self, grant: DockerSocketGrant) -> Self {
         self.docker_socket_grant = grant;
+        self
+    }
+
+    /// Publish claimed public ports as `host` says instead of as this process
+    /// read at startup.
+    pub fn with_public_ports(mut self, host: temps_core::public_ports::PublicPortsHost) -> Self {
+        self.public_ports = host;
         self
     }
 

@@ -87,6 +87,8 @@ pub mod direct_dial;
 pub mod metadata_egress;
 pub mod platform;
 pub mod plugin;
+#[cfg(test)]
+mod public_port_client;
 pub mod readiness;
 pub mod remote;
 pub mod replica_aware;
@@ -288,6 +290,14 @@ pub enum DeployerError {
     HostPolicyDenied {
         #[source]
         source: temps_host_policy::HostPolicyDenied,
+    },
+    /// A container asked for public ports on a host that publishes none.
+    #[error("Container {container_name} needs public port {ports}, but {source}")]
+    PublicPortsRefused {
+        container_name: String,
+        ports: String,
+        #[source]
+        source: temps_core::public_ports::PublicPortsRefused,
     },
     #[error("Exec in container {container_id} failed: {reason}")]
     ExecFailed {
@@ -838,9 +848,13 @@ pub const MAX_IMAGE_CONFIG_USER_BYTES: usize = 256;
 /// of the image to learn which port it listens on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ImageConfig {
-    /// Ports from `EXPOSE`, sorted ascending, without protocol.
+    /// TCP ports from `EXPOSE`, sorted ascending.
     #[serde(default)]
     pub exposed_ports: Vec<u16>,
+    /// UDP ports from `EXPOSE`, sorted ascending. An app's HTTP port is never
+    /// one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_udp_ports: Vec<u16>,
     /// `USER`, when the image sets one.
     #[serde(default)]
     pub user: Option<String>,
@@ -868,20 +882,30 @@ impl ImageConfig {
         env: &[String],
         entrypoint: &[String],
     ) -> Self {
-        let mut exposed_ports: Vec<u16> = exposed
-            .iter()
-            .filter_map(|spec| spec.split('/').next()?.parse::<u16>().ok())
-            .collect();
-        exposed_ports.sort_unstable();
-        exposed_ports.dedup();
-        exposed_ports.truncate(MAX_IMAGE_CONFIG_PORTS);
+        // `8080` alone is TCP, as Docker reads it.
+        let ports_of = |wanted: &str| {
+            let mut ports: Vec<u16> = exposed
+                .iter()
+                .filter_map(|spec| {
+                    let (port, protocol) = spec.split_once('/').unwrap_or((spec, "tcp"));
+                    protocol
+                        .eq_ignore_ascii_case(wanted)
+                        .then(|| port.parse::<u16>().ok())?
+                })
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            ports.truncate(MAX_IMAGE_CONFIG_PORTS);
+            ports
+        };
 
         let user = user.map(str::trim).filter(|user| !user.is_empty());
         let user_omitted = user.is_some_and(|user| user.len() > MAX_IMAGE_CONFIG_USER_BYTES);
         let user = user.filter(|_| !user_omitted).map(str::to_string);
 
         Self {
-            exposed_ports,
+            exposed_ports: ports_of("tcp"),
+            exposed_udp_ports: ports_of("udp"),
             user,
             user_omitted,
             env: bounded_strings(
@@ -1092,6 +1116,19 @@ pub struct PortMapping {
     /// public interface directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip: Option<String>,
+}
+
+impl PortMapping {
+    /// Whether this is a claimed public port (ADR-143): a fixed port on an
+    /// address other machines reach. An app's own port never is: it is on
+    /// loopback, or on a worker's private address with a port Docker picks.
+    pub fn is_public(&self) -> bool {
+        self.host_port != 0
+            && self.host_ip.as_deref().is_some_and(|ip| {
+                ip.parse::<std::net::IpAddr>()
+                    .map_or(true, |ip| !ip.is_loopback())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2309,7 +2346,9 @@ mod tests {
             &[
                 "8080/tcp".to_string(),
                 "80/tcp".to_string(),
-                "8080/udp".to_string(),
+                "8080/tcp".to_string(),
+                "9000".to_string(),
+                "7777/udp".to_string(),
                 "not-a-port/tcp".to_string(),
                 "70000/tcp".to_string(),
             ],
@@ -2317,7 +2356,12 @@ mod tests {
             &["A=1".to_string()],
             &["/app/server".to_string()],
         );
-        assert_eq!(config.exposed_ports, vec![80, 8080]);
+        assert_eq!(config.exposed_ports, vec![80, 8080, 9000]);
+        assert_eq!(
+            config.exposed_udp_ports,
+            vec![7777],
+            "a UDP port is never taken for the app's HTTP port"
+        );
         assert_eq!(config.user.as_deref(), Some("app"));
         assert_eq!(config.env, vec!["A=1".to_string()]);
         assert_eq!(config.entrypoint, vec!["/app/server".to_string()]);

@@ -39,14 +39,17 @@ pub enum RedeploySource {
 }
 
 impl DeploymentService {
-    /// Redeploy the exact workload affected by node drain or failover.
+    /// Recreate the containers of `deployment_id`, which serves the
+    /// environment now, from what it was built from. Creates nothing when a
+    /// newer deployment is under way: that one replaces them anyway, and must
+    /// not lose its place to a repetition of the version before it.
     pub async fn redeploy_environment(
         &self,
         project_id: i32,
         environment_id: i32,
         deployment_id: i32,
     ) -> Result<(), DeploymentError> {
-        self.redeploy_environment_inner(project_id, environment_id, deployment_id, None)
+        self.redeploy_environment_inner(project_id, environment_id, deployment_id, None, true)
             .await
     }
 
@@ -64,6 +67,7 @@ impl DeploymentService {
             environment_id,
             deployment_id,
             Some(deployment_id),
+            false,
         )
         .await
     }
@@ -288,8 +292,15 @@ impl DeploymentService {
         deployment_id: i32,
         source: RedeploySource,
     ) -> Result<(), DeploymentError> {
-        self.dispatch_redeploy(project_id, environment_id, deployment_id, None, source)
-            .await
+        self.dispatch_redeploy(
+            project_id,
+            environment_id,
+            deployment_id,
+            None,
+            false,
+            source,
+        )
+        .await
     }
 
     async fn redeploy_environment_inner(
@@ -298,6 +309,7 @@ impl DeploymentService {
         environment_id: i32,
         deployment_id: i32,
         recovery_of_deployment_id: Option<i32>,
+        yields_to_newer: bool,
     ) -> Result<(), DeploymentError> {
         let source = self
             .plan_redeploys(&[(project_id, environment_id, deployment_id)])
@@ -313,6 +325,7 @@ impl DeploymentService {
             environment_id,
             deployment_id,
             recovery_of_deployment_id,
+            yields_to_newer,
             source,
         )
         .await
@@ -332,6 +345,7 @@ impl DeploymentService {
             environment_id,
             deployment_id,
             Some(deployment_id),
+            false,
             source,
         )
         .await
@@ -343,6 +357,7 @@ impl DeploymentService {
         environment_id: i32,
         deployment_id: i32,
         recovery_of_deployment_id: Option<i32>,
+        yields_to_newer: bool,
         source: RedeploySource,
     ) -> Result<(), DeploymentError> {
         match source {
@@ -359,6 +374,7 @@ impl DeploymentService {
                     command,
                     recovery_of_deployment_id,
                     Some(deployment_id),
+                    yields_to_newer,
                     // ADR 045: node drain and failover redeploy the workload
                     // that is already there, from the deployment's own stored
                     // image and command. No caller-chosen input, and refusing
@@ -382,6 +398,7 @@ impl DeploymentService {
                             environment_id,
                             source_deployment_id: deployment_id,
                             recovery_of_deployment_id,
+                            yields_to_newer,
                         },
                     ))
                     .await
@@ -408,6 +425,7 @@ impl DeploymentService {
                         rollback_from_deployment_id: None,
                         recovery_of_deployment_id,
                         continues_deployment_id: Some(deployment_id),
+                        yields_to_newer,
                         // Temps moves what already runs there.
                         clearance: temps_core::QueuedClearance::Settled,
                     },

@@ -12171,6 +12171,40 @@ export type CreateProviderRequest = {
     provider_type: string;
 };
 
+/**
+ * A port to open.
+ */
+export type CreatePublicPortRequest = {
+    /**
+     * Required as `true` when `unprotected_by` is not empty.
+     */
+    acknowledge_unprotected?: boolean;
+    /**
+     * Where the process listens in its container.
+     */
+    container_port: number;
+    /**
+     * A label, such as `game` or `query`: 1 to 32 letters, digits, `-`, `_`.
+     */
+    name: string;
+    /**
+     * The server to open it on; `0` is the control plane. Only for an
+     * environment that is not tied to a server yet (`can_choose_server`),
+     * which it then is.
+     */
+    node_id?: number | null;
+    /**
+     * What clients dial. Left out, the container's port when it is free in
+     * the pool, and otherwise the lowest free one.
+     */
+    public_port?: number | null;
+    /**
+     * The Compose service that listens. Optional when the stack has one.
+     */
+    service_name?: string | null;
+    transport: PublicPortProtocolChoice;
+};
+
 export type CreateRegistryLoginRequest = {
     /**
      * Defaults to true
@@ -12681,6 +12715,13 @@ export type CreatedLogIngestKeyResponse = LogIngestKeyResponse & {
      * The full key. Shown once; only its hash is stored.
      */
     key: string;
+};
+
+export type CreatedPublicPorts = {
+    /**
+     * One per transport.
+     */
+    ports: Array<PublicPort>;
 };
 
 /**
@@ -24026,9 +24067,14 @@ export type ImageConfig = {
      */
     env?: Array<string>;
     /**
-     * Ports from `EXPOSE`, sorted ascending, without protocol.
+     * TCP ports from `EXPOSE`, sorted ascending.
      */
     exposed_ports?: Array<number>;
+    /**
+     * UDP ports from `EXPOSE`, sorted ascending. An app's HTTP port is never
+     * one of these.
+     */
+    exposed_udp_ports?: Array<number>;
     /**
      * `USER`, when the image sets one.
      */
@@ -33811,6 +33857,14 @@ export type PortMapping = {
 };
 
 /**
+ * An inclusive range of ports; `start` equals `end` for a single one.
+ */
+export type PortRange = {
+    end: number;
+    start: number;
+};
+
+/**
  * What the next deployment would do to one linked database.
  */
 export type PostgresLoginDatabasePreview = {
@@ -36813,6 +36867,108 @@ export type PublicMaintenance = {
 export type PublicMaintenanceStatus = 'scheduled' | 'in_progress';
 
 /**
+ * One claimed port.
+ */
+export type PublicPort = {
+    /**
+     * What to give clients: `host:port`.
+     */
+    address: string;
+    container_port: number;
+    created_at: string;
+    id: number;
+    name: string;
+    public_port: number;
+    /**
+     * The Compose service; `null` for an image deployment.
+     */
+    service_name?: string | null;
+    state: PublicPortStatus;
+    /**
+     * Why it failed, or is still closing.
+     */
+    state_reason?: string | null;
+    transport: PublicPortProtocol;
+};
+
+/**
+ * A setting that stops the environment from having a public port.
+ */
+export type PublicPortBlocker = {
+    /**
+     * `replicas`, `on_demand`, `preview`, `several_servers` or `workload`.
+     */
+    code: string;
+    message: string;
+};
+
+/**
+ * A port in use on a server, and by whom.
+ */
+export type PublicPortInUse = {
+    environment_id?: number | null;
+    environment_name?: string | null;
+    id: number;
+    name: string;
+    project_id: number;
+    project_name: string;
+    project_slug: string;
+    public_port: number;
+    state: PublicPortStatus;
+    transport: PublicPortProtocol;
+};
+
+/**
+ * One server's pool.
+ */
+export type PublicPortPool = {
+    capability: PublicPortsCapability;
+    /**
+     * The address in effect: the one set, or the server's own.
+     */
+    effective_publish_address?: string | null;
+    /**
+     * The ports this server uses for outgoing connections, which a pool
+     * cannot hold.
+     */
+    ephemeral_range: PortRange;
+    name: string;
+    /**
+     * `0` is the control plane.
+     */
+    node_id: number;
+    ports: Array<PublicPortInUse>;
+    /**
+     * What clients are given, when one was set.
+     */
+    public_address?: string | null;
+    /**
+     * The local address ports are published on, when one was set.
+     */
+    publish_address?: string | null;
+    /**
+     * Empty: no port is open for projects.
+     */
+    ranges: Array<PortRange>;
+    /**
+     * Changes with every save. Send it back with a change, which is then
+     * refused if somebody else saved one in between.
+     */
+    revision: number;
+};
+
+export type PublicPortPoolsResponse = {
+    /**
+     * Every server that runs workloads, the control plane first.
+     */
+    servers: Array<PublicPortPool>;
+};
+
+export type PublicPortProtocol = 'tcp' | 'udp';
+
+export type PublicPortProtocolChoice = 'tcp' | 'udp' | 'both';
+
+/**
  * One port's public surface.
  */
 export type PublicPortRule = {
@@ -36830,6 +36986,84 @@ export type PublicPortRule = {
      * The port inside the workload this rule is about, 1-65535.
      */
     port: number;
+};
+
+export type PublicPortServer = {
+    name: string;
+    /**
+     * `0` is the control plane.
+     */
+    node_id: number;
+    /**
+     * The ports it gives out.
+     */
+    pool: Array<PortRange>;
+    /**
+     * What clients dial. `null` when no address is known.
+     */
+    public_address?: string | null;
+    /**
+     * Whether an administrator set `public_address`. If not, it is the
+     * server's own address, which on many clouds is not the public one.
+     */
+    public_address_configured: boolean;
+};
+
+export type PublicPortService = {
+    /**
+     * The Compose service; `null` for an image deployment.
+     */
+    name?: string | null;
+    suggested_ports: Array<SuggestedPublicPort>;
+};
+
+export type PublicPortStatus = 'pending' | 'active' | 'failed' | 'releasing';
+
+/**
+ * Whether ports can be claimed now and, if not, what is missing.
+ */
+export type PublicPortsCapability = {
+    configured: boolean;
+    reason?: string | null;
+    /**
+     * `turned_off`, `no_workloads`, `denied_by_host_policy`, `no_pool` or
+     * `no_address`.
+     */
+    reason_code?: string | null;
+    /**
+     * The console page that fixes it. Only for callers who can use it, and
+     * only when the console can fix it at all.
+     */
+    setup_path?: string | null;
+};
+
+/**
+ * An environment's public ports and whether it can have more.
+ */
+export type PublicPortsResponse = {
+    blockers: Array<PublicPortBlocker>;
+    /**
+     * Whether a first claim may choose another server than `server`.
+     */
+    can_choose_server: boolean;
+    capability: PublicPortsCapability;
+    /**
+     * Whether it is a Docker Compose stack, whose claims name a service.
+     */
+    compose: boolean;
+    ports: Array<PublicPort>;
+    server: PublicPortServer;
+    services: Array<PublicPortService>;
+    /**
+     * How long the running process gets to save and exit when it is
+     * replaced.
+     */
+    stop_timeout_seconds: number;
+    /**
+     * Protections that are on and do not apply to a public port. When not
+     * empty, a claim has to acknowledge them.
+     */
+    unprotected_by: Array<string>;
 };
 
 /**
@@ -38315,6 +38549,18 @@ export type RemoveNodeResponse = {
 export type RemovedImageName = {
     image_id: string;
     name: string;
+};
+
+/**
+ * What removing a port did.
+ */
+export type RemovedPublicPort = {
+    /**
+     * `true` when the port is free already. `false` while its container is
+     * being recreated without it.
+     */
+    freed: boolean;
+    id: number;
 };
 
 export type RenameApplicationRequest = {
@@ -46209,6 +46455,14 @@ export type SuggestedFix = {
 };
 
 /**
+ * A container port the image or Compose file mentions. A suggestion only.
+ */
+export type SuggestedPublicPort = {
+    container_port: number;
+    transport: PublicPortProtocol;
+};
+
+/**
  * The user's default for chats that do not set their own mode.
  */
 export type SuggestionDefault = {
@@ -50552,6 +50806,30 @@ export type UpdatePublicIngressSettingsRequest = {
      * What DNS points at, or `None` for the listen address.
      */
     public_address?: string | null;
+};
+
+/**
+ * A server's whole pool: what is left out is cleared.
+ */
+export type UpdatePublicPortPoolRequest = {
+    /**
+     * What clients are given: an IP address or a hostname. Left out, the
+     * address ports are published on.
+     */
+    public_address?: string | null;
+    /**
+     * A local IPv4 address. Left out, the server's default-route address.
+     */
+    publish_address?: string | null;
+    /**
+     * At most 64 after merging. Empty closes the pool.
+     */
+    ranges: Array<PortRange>;
+    /**
+     * The `revision` this change was made from. Left out, it replaces
+     * whatever is there.
+     */
+    revision?: number | null;
 };
 
 export type UpdateReadOnlyRootRequest = {
@@ -84237,6 +84515,39 @@ export type NodePairingCancelResponses = {
 
 export type NodePairingCancelResponse = NodePairingCancelResponses[keyof NodePairingCancelResponses];
 
+export type ListPublicPortPoolsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/nodes/public-port-pools';
+};
+
+export type ListPublicPortPoolsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ListPublicPortPoolsError = ListPublicPortPoolsErrors[keyof ListPublicPortPoolsErrors];
+
+export type ListPublicPortPoolsResponses = {
+    /**
+     * Every server's pool
+     */
+    200: PublicPortPoolsResponse;
+};
+
+export type ListPublicPortPoolsResponse = ListPublicPortPoolsResponses[keyof ListPublicPortPoolsResponses];
+
 export type NodeSshEnrollmentListData = {
     body?: never;
     path?: never;
@@ -84997,6 +85308,60 @@ export type NodeDockerDiskUsageGetResponses = {
 };
 
 export type NodeDockerDiskUsageGetResponse = NodeDockerDiskUsageGetResponses[keyof NodeDockerDiskUsageGetResponses];
+
+export type UpdatePublicPortPoolData = {
+    body: UpdatePublicPortPoolRequest;
+    path: {
+        /**
+         * Server ID; 0 is the control plane
+         */
+        node_id: number;
+    };
+    query?: never;
+    url: '/nodes/{node_id}/public-port-pool';
+};
+
+export type UpdatePublicPortPoolErrors = {
+    /**
+     * Invalid range or address
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * Server not found
+     */
+    404: ProblemDetails;
+    /**
+     * A project holds a port this would drop or move, or the pool changed since `revision`
+     */
+    409: ProblemDetails;
+    /**
+     * This server opens no public ports (`reason_code` says why)
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdatePublicPortPoolError = UpdatePublicPortPoolErrors[keyof UpdatePublicPortPoolErrors];
+
+export type UpdatePublicPortPoolResponses = {
+    /**
+     * The pool as it is now
+     */
+    200: PublicPortPool;
+};
+
+export type UpdatePublicPortPoolResponse = UpdatePublicPortPoolResponses[keyof UpdatePublicPortPoolResponses];
 
 export type DeletePreferencesData = {
     body?: never;
@@ -104258,6 +104623,164 @@ export type PreviewEnvironmentPostgresLoginResponses = {
 };
 
 export type PreviewEnvironmentPostgresLoginResponse = PreviewEnvironmentPostgresLoginResponses[keyof PreviewEnvironmentPostgresLoginResponses];
+
+export type GetEnvironmentPublicPortsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/public-ports';
+};
+
+export type GetEnvironmentPublicPortsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentPublicPortsError = GetEnvironmentPublicPortsErrors[keyof GetEnvironmentPublicPortsErrors];
+
+export type GetEnvironmentPublicPortsResponses = {
+    /**
+     * Public ports
+     */
+    200: PublicPortsResponse;
+};
+
+export type GetEnvironmentPublicPortsResponse = GetEnvironmentPublicPortsResponses[keyof GetEnvironmentPublicPortsResponses];
+
+export type CreateEnvironmentPublicPortData = {
+    body: CreatePublicPortRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/public-ports';
+};
+
+export type CreateEnvironmentPublicPortErrors = {
+    /**
+     * Invalid port, name or service, or a port outside the pool
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * The port is taken, or no port is free
+     */
+    409: ProblemDetails;
+    /**
+     * The server opens no public ports, a setting is in the way, or bypassed protections were not acknowledged (`reason_code` says which)
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type CreateEnvironmentPublicPortError = CreateEnvironmentPublicPortErrors[keyof CreateEnvironmentPublicPortErrors];
+
+export type CreateEnvironmentPublicPortResponses = {
+    /**
+     * Port claimed. It opens at the next deployment
+     */
+    201: CreatedPublicPorts;
+};
+
+export type CreateEnvironmentPublicPortResponse = CreateEnvironmentPublicPortResponses[keyof CreateEnvironmentPublicPortResponses];
+
+export type DeleteEnvironmentPublicPortData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Public port ID
+         */
+        port_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/public-ports/{port_id}';
+};
+
+export type DeleteEnvironmentPublicPortErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment or port not found
+     */
+    404: ProblemDetails;
+    /**
+     * A deployment is opening it now, or the redeploy that closes it could not start: it is still held
+     */
+    409: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type DeleteEnvironmentPublicPortError = DeleteEnvironmentPublicPortErrors[keyof DeleteEnvironmentPublicPortErrors];
+
+export type DeleteEnvironmentPublicPortResponses = {
+    /**
+     * Closed, or closing
+     */
+    200: RemovedPublicPort;
+};
+
+export type DeleteEnvironmentPublicPortResponse = DeleteEnvironmentPublicPortResponses[keyof DeleteEnvironmentPublicPortResponses];
 
 export type GetEnvironmentReachabilityData = {
     body?: never;

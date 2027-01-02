@@ -209,6 +209,7 @@ impl FromJobRecord for DeployComposeJob {
             .unsandboxed_services(unsandboxed_services)
             .ready_timeout_secs(compose_ready_timeout_secs)
             .public_ports(public_ports)
+            .claimed_ports(service.public_ports.get().cloned())
             .image_admission(service.image_admission.get().cloned())
             .workload_sources(service.workload_sources_for(deployment))
             .download_job_id(download_job_id)

@@ -803,6 +803,7 @@ impl ComposeExecutor {
             policy_authoritative: self.policy_authoritative,
             published_host_ip: self.published_host_ip,
             node_hosts: self.node_hosts.clone(),
+            public_ports: self.public_ports.clone(),
         }
     }
 

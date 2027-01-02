@@ -220,6 +220,53 @@ struct ContainerCheckJob {
     deployment: deployments::Model,
     deployer: Arc<dyn ContainerDeployer>,
     is_remote: bool,
+    public_ports: Arc<PublicTcpPorts>,
+}
+
+/// The TCP ports projects claimed (ADR-143), by server, port clients dial
+/// and container port.
+#[derive(Default)]
+struct PublicTcpPorts(std::collections::HashSet<(Option<i32>, i32, i32)>);
+
+impl PublicTcpPorts {
+    async fn load(db: &DatabaseConnection) -> Result<Self, DbErr> {
+        use sea_orm::QuerySelect;
+        use temps_entities::workload_public_ports::{Column, Entity, PublicPortTransport};
+        Ok(Self(
+            Entity::find()
+                .select_only()
+                .column(Column::NodeId)
+                .column(Column::PublicPort)
+                .column(Column::ContainerPort)
+                .filter(Column::Transport.eq(PublicPortTransport::Tcp))
+                .into_tuple::<(Option<i32>, i32, i32)>()
+                .all(db)
+                .await?
+                .into_iter()
+                .collect(),
+        ))
+    }
+
+    /// Takes them out of what a container on `node_id` publishes, whatever
+    /// kind of address they are on: what is left is for the proxy, and a
+    /// route must not go through a public port. The same number on loopback
+    /// is the app's own.
+    fn strip_from(&self, node_id: Option<i32>, ports: &mut Vec<temps_deployer::PortMapping>) {
+        ports.retain(|port| {
+            let own_address = port
+                .host_ip
+                .as_deref()
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .is_none_or(|ip| ip.is_loopback() || ip.is_unspecified());
+            own_address
+                || !matches!(port.protocol, temps_deployer::Protocol::Tcp)
+                || !self.0.contains(&(
+                    node_id,
+                    i32::from(port.host_port),
+                    i32::from(port.container_port),
+                ))
+        });
+    }
 }
 
 const MAX_CONCURRENT_CONTAINER_CHECKS: usize = 16;
@@ -561,6 +608,12 @@ impl ContainerHealthMonitor {
             .map(|d| (d.id, d))
             .collect();
 
+        let public_ports = Arc::new(
+            PublicTcpPorts::load(self.db.as_ref())
+                .await
+                .map_err(|error| format!("Failed to query the claimed public ports: {error}"))?,
+        );
+
         // Cache each worker runtime only for this cycle. This bounds node and
         // credential lookups while ensuring token/CA rotation is observed on
         // the next poll.
@@ -627,6 +680,7 @@ impl ContainerHealthMonitor {
                         deployment: deployment.clone(),
                         deployer,
                         is_remote: container.node_id.is_some(),
+                        public_ports: public_ports.clone(),
                     });
                 }
             }
@@ -645,11 +699,17 @@ impl ContainerHealthMonitor {
                         &job.container,
                         &job.deployment,
                         job.deployer.as_ref(),
+                        &job.public_ports,
                     )
                     .await
                 } else {
-                    self.check_container(&job.container, &job.deployment, job.deployer.as_ref())
-                        .await
+                    self.check_container(
+                        &job.container,
+                        &job.deployment,
+                        job.deployer.as_ref(),
+                        &job.public_ports,
+                    )
+                    .await
                 };
                 if let Err(error) = result {
                     debug!(
@@ -669,9 +729,10 @@ impl ContainerHealthMonitor {
         container: &deployment_containers::Model,
         deployment: &deployments::Model,
         deployer: &dyn ContainerDeployer,
+        public_ports: &PublicTcpPorts,
     ) -> Result<(), String> {
         // Get container info from Docker
-        let info = deployer
+        let mut info = deployer
             .get_container_info(&container.container_id)
             .await
             .map_err(|e| {
@@ -680,6 +741,7 @@ impl ContainerHealthMonitor {
                     container.container_id, container.container_name, e
                 )
             })?;
+        public_ports.strip_from(container.node_id, &mut info.ports);
 
         let mut cleared: Vec<PendingClear> = self
             .process_container_info(container, deployment, &info)
@@ -700,10 +762,11 @@ impl ContainerHealthMonitor {
         container: &deployment_containers::Model,
         deployment: &deployments::Model,
         deployer: &dyn ContainerDeployer,
+        public_ports: &PublicTcpPorts,
     ) -> Result<(), String> {
         let timeout = tokio::time::Duration::from_millis(self.config.worker_check_timeout_ms);
         let deadline = tokio::time::Instant::now() + timeout;
-        let info = tokio::time::timeout(
+        let mut info = tokio::time::timeout(
             timeout,
             deployer.get_container_info(&container.container_id),
         )
@@ -722,6 +785,7 @@ impl ContainerHealthMonitor {
                 container.container_id, container.container_name
             )
         })?;
+        public_ports.strip_from(container.node_id, &mut info.ports);
 
         if matches!(
             info.status,
@@ -2320,6 +2384,7 @@ mod tests {
                 deployment: deployment.clone(),
                 deployer: slow_worker.clone(),
                 is_remote: true,
+                public_ports: Arc::default(),
             });
         }
         jobs.extend([
@@ -2328,12 +2393,14 @@ mod tests {
                 deployment: deployment.clone(),
                 deployer: healthy_local.clone(),
                 is_remote: false,
+                public_ports: Arc::default(),
             },
             ContainerCheckJob {
                 container: healthy_worker_container,
                 deployment: make_deployment_model(),
                 deployer: healthy_worker.clone(),
                 is_remote: true,
+                public_ports: Arc::default(),
             },
         ]);
 
@@ -2368,7 +2435,12 @@ mod tests {
         container.node_id = Some(7);
 
         monitor
-            .check_remote_container(&container, &make_deployment_model(), deployer.as_ref())
+            .check_remote_container(
+                &container,
+                &make_deployment_model(),
+                deployer.as_ref(),
+                &PublicTcpPorts::default(),
+            )
             .await
             .unwrap();
 
@@ -2451,6 +2523,10 @@ mod tests {
                 .append_query_results([Vec::<deployment_containers::Model>::new()])
                 .append_query_results([[container]])
                 .append_query_results([[make_deployment_model()]])
+                // No public ports are claimed.
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+                ])
                 .into_connection(),
         );
         let monitor = ContainerHealthMonitor::new(
@@ -2809,7 +2885,12 @@ mod tests {
         );
 
         assert!(monitor
-            .check_container(&container, &deployment, deployer.as_ref())
+            .check_container(
+                &container,
+                &deployment,
+                deployer.as_ref(),
+                &PublicTcpPorts::default(),
+            )
             .await
             .is_err());
         drop(monitor);
@@ -2848,6 +2929,37 @@ mod tests {
             published_tcp_host_port(3000, &mappings.into_iter().rev().collect::<Vec<_>>()),
             Some(32001),
             "Docker port ordering must not change the route target"
+        );
+    }
+
+    #[test]
+    fn a_route_does_not_go_through_a_claimed_public_port() {
+        let binding = |host_ip: &str, host_port| temps_deployer::PortMapping {
+            host_port,
+            container_port: 27015,
+            protocol: temps_deployer::Protocol::Tcp,
+            host_ip: Some(host_ip.to_string()),
+        };
+        let claimed = PublicTcpPorts([(Some(7), 20007, 27015)].into());
+        let route = |node_id, mut ports: Vec<_>| {
+            claimed.strip_from(node_id, &mut ports);
+            published_tcp_host_port(27015, &ports)
+        };
+        // Also where the server publishes on its private address, which is
+        // where the proxy finds the app.
+        for public in ["203.0.113.7", "10.0.0.5"] {
+            for own in ["127.0.0.1", "10.0.0.5"] {
+                let both = vec![binding(public, 20007), binding(own, 41000)];
+                assert_eq!(route(Some(7), both), Some(41000), "{public} {own}");
+            }
+            assert_eq!(route(Some(7), vec![binding(public, 20007)]), None);
+        }
+        // The same number is nobody's claim on another server, and on
+        // loopback it is the app's own.
+        assert_eq!(route(None, vec![binding("10.0.0.5", 20007)]), Some(20007));
+        assert_eq!(
+            route(Some(7), vec![binding("127.0.0.1", 20007)]),
+            Some(20007)
         );
     }
 

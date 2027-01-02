@@ -14,6 +14,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`nodes resources`](#nodes-resources)
 - [`nodes state-status`](#nodes-state-status)
 - [`nodes host-policy`](#nodes-host-policy)
+- [`nodes public-ports`](#nodes-public-ports)
 - [`nodes list`](#nodes-list-alias-ls)
 - [`nodes show`](#nodes-show)
 - [`nodes approve-labels`](#nodes-approve-labels)
@@ -39,6 +40,7 @@ Worker nodes and workload placement
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
 - `host-policy` - Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
+- `public-ports` - TCP and UDP ports that projects can open on each server
 - `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
@@ -321,6 +323,40 @@ Show what each machine's host policy file refuses whatever the API is asked. Rea
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes public-ports`
+
+TCP and UDP ports that projects can open on each server
+
+**Subcommands:**
+
+- `list` (`ls`) - Show each server's ports, whether it opens any, and who uses them
+- `set` - Choose the ports projects can open on a server (node id; 0 or "control-plane"). What is left out keeps its value
+
+#### `nodes public-ports list` (alias: `ls`)
+
+Show each server's ports, whether it opens any, and who uses them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `nodes public-ports set`
+
+Choose the ports projects can open on a server (node id; 0 or "control-plane"). What is left out keeps its value
+
+**Usage:** `nodes public-ports set <node> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--ports <ranges>` | Ports and ranges, e.g. 20000-29999,25565; "none" gives out no ports | - | No |
+| `--public-address <address>` | What clients connect to: an IP address or a hostname; "auto" for the address ports are opened on | - | No |
+| `--publish-address <address>` | The IPv4 address of the server to open ports on; "auto" for its default one | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `nodes list` (alias: `ls`)

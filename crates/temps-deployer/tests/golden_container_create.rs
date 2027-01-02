@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
+use temps_core::public_ports::PublicPortsHost;
 use temps_deployer::docker::DockerRuntime;
 use temps_deployer::docker_socket_grant::DockerSocketGrant;
 use temps_deployer::{
@@ -213,6 +214,12 @@ async fn golden_deployment_with_secrets_and_a_socket_grant() {
             DockerRuntime::new(docker, false, NETWORK.to_string())
                 .with_secrets_root(path)
                 .with_docker_socket_grant(DockerSocketGrant::from_slugs(["infra-agent"]))
+                // A fixed port on an address other machines reach is a public
+                // port, which a host refuses until it is set up for them.
+                .with_public_ports(PublicPortsHost {
+                    enabled: true,
+                    ..Default::default()
+                })
         },
         req,
         Some("1000:1000"),

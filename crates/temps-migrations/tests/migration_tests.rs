@@ -17901,3 +17901,116 @@ async fn test_error_group_environments_are_backfilled_and_reverse() -> anyhow::R
     assert_eq!(pairs().await?, expected[1..2]);
     Ok(())
 }
+
+/// ADR-143: an upgrade opens nothing, the database settles who has a port,
+/// and a claim goes with the environment and the server it is on.
+#[tokio::test]
+async fn test_public_ports_migration_up_down_up() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping public ports migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20270101_000001_public_ports";
+    Migrator::up(&db, None).await?;
+
+    let count = |from: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT COUNT(*) AS rows FROM {from}"),
+            ))
+            .await?
+            .ok_or_else(|| sea_orm::DbErr::Custom(format!("no count of {from}")))?
+            .try_get::<i64>("", "rows")
+        }
+    };
+    let tables = "pg_tables WHERE tablename IN \
+        ('public_port_pools', 'workload_public_ports', 'public_port_handovers')";
+    assert_eq!(count(tables).await?, 3);
+    assert_eq!(count("public_port_pools").await?, 0);
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, \
+           preset, created_at, updated_at) \
+         VALUES (9001, 'Game', 'game', 'repo', 'owner', '/', 'main', 'dockerfile', NOW(), NOW()); \
+         INSERT INTO environments (id, name, slug, subdomain, host, upstreams, project_id, \
+           is_preview, created_at, updated_at) \
+         SELECT id, name, name, name, name, '[]'::json, 9001, FALSE, NOW(), NOW() \
+         FROM (VALUES (9101, 'production'), (9102, 'staging')) e(id, name); \
+         INSERT INTO nodes (id, name, token_hash, address, private_address, role, status, \
+           labels, capacity) \
+         VALUES (9201, 'worker-1', 'h1', '127.0.0.1', '10.0.0.1', 'worker', 'active', '{}', '{}'); \
+         INSERT INTO public_port_pools (node_id, ranges) VALUES (NULL, '[]'), (9201, '[]')",
+    )
+    .await?;
+    let claim = |environment: i32, node: &'static str, transport: &'static str, port: i32| {
+        let db = &db;
+        async move {
+            db.execute_unprepared(&format!(
+                "INSERT INTO workload_public_ports (workload_kind, workload_id, project_id, \
+                   environment_id, node_id, transport, public_port, container_port, name) \
+                 VALUES ('deployment', {environment}, 9001, {environment}, {node}, \
+                   '{transport}', {port}, 7777, 'game')"
+            ))
+            .await
+        }
+    };
+    // One pool per server, the control plane (NULL) included.
+    assert!(db
+        .execute_unprepared("INSERT INTO public_port_pools (node_id) VALUES (NULL)")
+        .await
+        .is_err());
+    // A port is one workload's per server and protocol.
+    claim(9101, "NULL", "udp", 7777).await?;
+    assert!(claim(9102, "NULL", "udp", 7777).await.is_err());
+    claim(9102, "NULL", "tcp", 7777).await?;
+    claim(9102, "9201", "udp", 7777).await?;
+    assert!(claim(9101, "9201", "sctp", 7778).await.is_err());
+    assert!(claim(9101, "9201", "udp", 70000).await.is_err());
+
+    db.execute_unprepared("DELETE FROM environments WHERE id = 9101")
+        .await?;
+    assert_eq!(count("workload_public_ports").await?, 2);
+    db.execute_unprepared("DELETE FROM nodes WHERE id = 9201")
+        .await?;
+    assert_eq!(count("workload_public_ports").await?, 1);
+    assert_eq!(count("public_port_pools").await?, 1);
+
+    roll_back_through(&db, name).await?;
+    assert_eq!(count(tables).await?, 0);
+    Migrator::up(&db, None).await?;
+    assert_eq!(count(tables).await?, 3);
+    assert_eq!(count("workload_public_ports").await?, 0);
+    Ok(())
+}
