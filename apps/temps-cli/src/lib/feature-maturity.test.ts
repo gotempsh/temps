@@ -189,6 +189,20 @@ describe('the request behind the notice', () => {
     expect(run.stderr).toContain('Beta')
   })
 
+  test('commands running at the same time never leave or read half a file', async () => {
+    const command = `
+      const { rememberMaturity, maturityCachePath } = await import(${JSON.stringify(join(import.meta.dir, 'feature-maturity-cache.ts'))})
+      const registry = [{ key: 'web-analytics', maturity: 'beta', reason: 'x'.repeat(20_000), docs_path: 'd' }]
+      for (let i = 0; i < 30; i++) {
+        await rememberMaturity('https://' + (i % 5) + '.example.test/api', registry)
+        JSON.parse(await Bun.file(maturityCachePath()).text())
+      }`
+    const running = Array.from({ length: 4 }, () => Bun.spawn([process.execPath, '-e', command], { env: { ...process.env }, stderr: 'pipe' }))
+    const ended = await Promise.all(running.map(async (child) => ({ stderr: await new Response(child.stderr).text(), code: await child.exited })))
+    expect(ended).toEqual(running.map(() => ({ stderr: '', code: 0 })))
+    expect(readdirSync(dirname(cachePath()))).toEqual(['feature-maturity.json'])
+  }, 30_000)
+
   test('without a home directory nothing is written', async () => {
     const savedProfile = process.env.USERPROFILE
     const cwd = process.cwd()
