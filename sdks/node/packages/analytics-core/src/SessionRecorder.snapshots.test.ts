@@ -12,6 +12,7 @@ type Emit = (event: unknown) => void;
 const rrweb = vi.hoisted(() => ({
   options: [] as Array<Record<string, unknown>>,
   takeFullSnapshot: vi.fn(),
+  nodes: [] as Element[],
 }));
 
 vi.mock("rrweb", () => ({
@@ -20,7 +21,10 @@ vi.mock("rrweb", () => ({
       rrweb.options.push(options);
       return vi.fn();
     },
-    { takeFullSnapshot: rrweb.takeFullSnapshot },
+    {
+      takeFullSnapshot: rrweb.takeFullSnapshot,
+      mirror: { getNode: (id: number) => rrweb.nodes[id] ?? null },
+    },
   ),
 }));
 vi.mock("@rrweb/packer", () => ({ pack: (events: unknown) => JSON.stringify(events) }));
@@ -62,6 +66,7 @@ async function runFor(seconds: number): Promise<void> {
 
 beforeEach(() => {
   rrweb.options.length = 0;
+  rrweb.nodes.length = 0;
   rrweb.takeFullSnapshot.mockReset().mockImplementation(snapshot);
   vi.useFakeTimers();
   fetchMock = vi.fn().mockResolvedValue({ status: 201, ok: true });
@@ -151,6 +156,21 @@ describe("a snapshot taken early", () => {
     expect(snapshotAt).toBeLessThanOrEqual(3);
   });
 
+  it("replaces a snapshot that was itself in the failed batch", async () => {
+    // The page URL and the snapshot fill the batch, in one millisecond.
+    fetchMock.mockImplementation(async (url: string) =>
+      String(url).endsWith("/events") ? { status: 500, ok: false } : { status: 201, ok: true },
+    );
+    live.push(new SessionRecorder({ enabled: true, idleTimeout: 0, batchSize: 2 }));
+    await vi.waitFor(() => expect(rrweb.options).toHaveLength(1));
+    emit = rrweb.options[0].emit as Emit;
+    await vi.advanceTimersByTimeAsync(1);
+    snapshot();
+    await vi.advanceTimersByTimeAsync(100);
+    change();
+    expect(rrweb.takeFullSnapshot).toHaveBeenCalledTimes(1);
+  });
+
   it("follows a request that failed offline", async () => {
     await start();
     await runFor(60);
@@ -232,9 +252,23 @@ describe("a snapshot taken early", () => {
     await runFor(60);
     field.dispatchEvent(new Event("input", { bubbles: true }));
     await runFor(5);
-    change({ source: 5 });
+    rrweb.nodes[1] = field;
+    change({ source: 5, id: 1 });
     await runFor(100);
     expect(rrweb.takeFullSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("is still needed for that text when a script sets another field", async () => {
+    const field = document.body.appendChild(document.createElement("input"));
+    const other = document.body.appendChild(document.createElement("input"));
+    await start();
+    await runFor(60);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await runFor(5);
+    rrweb.nodes[1] = other;
+    change({ source: 5, id: 1 });
+    await runFor(30);
+    expect(rrweb.takeFullSnapshot).toHaveBeenCalledTimes(1);
   });
 
   it("shows a form that was reset", async () => {

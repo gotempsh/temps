@@ -196,8 +196,8 @@ export class SessionRecorder {
   private lastSnapshotAt: number = 0;
   /** The page URL in the last snapshot; no other event carries it. */
   private snapshotHref: string | null = null;
-  /** Since when a field has text that no event or snapshot carries. */
-  private unrecordedInputSince: number | null = null;
+  /** The field with text that no event or snapshot carries, and since when. */
+  private unrecordedInput: { field: Element; since: number } | null = null;
   private pending: eventWithTime[] = [];
   private inflight: InflightBatch | null = null;
   private sessionId: string = "";
@@ -547,7 +547,8 @@ export class SessionRecorder {
     this.sendRetryCount++;
     this.resyncDue = true;
     if (this.sendRetryCount === 1 && this.resyncOnFailure) {
-      this.resyncNow = this.lastSnapshotAt < this.lastSendAttempt;
+      // Equal when the snapshot filled the batch: it is in there, not after it.
+      this.resyncNow = this.lastSnapshotAt <= this.lastSendAttempt;
     }
   }
 
@@ -562,7 +563,7 @@ export class SessionRecorder {
     }
     if (event.type === FULL_SNAPSHOT_EVENT) {
       this.lastSnapshotAt = event.timestamp;
-      this.unrecordedInputSince = null;
+      this.unrecordedInput = null;
       this.resyncNow = false;
       // While uploads fail this snapshot can be lost too.
       this.resyncDue = this.sendRetryCount > 0;
@@ -571,15 +572,24 @@ export class SessionRecorder {
     // rrweb can still emit a throttled event after it was stopped, and a
     // snapshot then throws.
     if (event.type !== INCREMENTAL_EVENT || !this.stopFn) return;
-    const data = event.data as { source?: number; isAttachIframe?: boolean } | undefined;
+    const data = event.data as
+      | { source?: number; id?: number; isAttachIframe?: boolean }
+      | undefined;
     // Emitted in the middle of a snapshot; rrweb does not count it either.
     if (data?.isAttachIframe) return;
-    if (data?.source === INPUT_SOURCE) this.unrecordedInputSince = null;
+    // Only of that field: a script may set another one while the visitor types.
+    if (
+      data?.source === INPUT_SOURCE &&
+      data.id !== undefined &&
+      library.record.mirror.getNode(data.id) === this.unrecordedInput?.field
+    ) {
+      this.unrecordedInput = null;
+    }
 
     this.resyncDue ||=
       window.location.href !== this.snapshotHref ||
-      (this.unrecordedInputSince !== null &&
-        Date.now() - this.unrecordedInputSince > RESYNC_EVERY_MS) ||
+      (this.unrecordedInput !== null &&
+        Date.now() - this.unrecordedInput.since > RESYNC_EVERY_MS) ||
       (this.isSending && Date.now() - this.lastSendAttempt > SLOW_UPLOAD_MS);
     if (!this.resyncDue) return;
     const exceedsTime =
@@ -603,7 +613,7 @@ export class SessionRecorder {
   private handleInput = (event: Event): void => {
     const field = event.composedPath()[0];
     if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
-      this.unrecordedInputSince ??= Date.now();
+      this.unrecordedInput ??= { field, since: Date.now() };
     }
   };
 
