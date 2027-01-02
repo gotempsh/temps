@@ -137,7 +137,7 @@ export function databaseOption(options: PluginImageOptions): PluginDatabase {
       ? "<project-slug>"
       : options.project;
     throw new PluginCommandError(
-      `--database sets a database up with a new service, and ${options.project} exists. Link one to it with temps services link --id <service-id> --project ${slug}, then run this again without the option.`,
+      `--database sets a database up with a new service, and ${options.project} exists. Run this again without the option: a database it has is used as it is. If it has none, link one first with temps services link --id <service-id> --project ${slug}.`,
     );
   }
   if (!engine || !(engine in DATABASE_ENGINES))

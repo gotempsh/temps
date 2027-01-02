@@ -814,7 +814,11 @@ describe("a database for the plugin's data", () => {
         "--database",
         "redis",
       ]).catch((thrown: unknown) => thrown)) as Error;
-      expect(byId.message).toContain("and 7 exists");
+      // It may have a database already, as after an add that failed midway:
+      // going on without the option comes before linking one.
+      expect(byId.message).toContain(
+        "and 7 exists. Run this again without the option: a database it has is used as it is. If it has none, link one first",
+      );
       expect(byId.message).toContain(
         "temps services link --id <service-id> --project <project-slug>",
       );
