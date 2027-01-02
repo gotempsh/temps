@@ -599,6 +599,9 @@ const EnvironmentVariableRow = memo(function EnvironmentVariableRow({
   const revealGuard = useRef(createCredentialRevealGuard())
   // Secret values remain write-only. Regular values can be revealed on demand.
   const isSecret = variable.is_secret ?? false
+  // A row kept off the page follows the bulk toggle, so "Hide all values"
+  // masks it too, but asks for its value only once it is back on the page.
+  const fetchForShowAll = showAllValues && !hidden
 
   useEffect(() => {
     const guard = createCredentialRevealGuard()
@@ -654,13 +657,13 @@ const EnvironmentVariableRow = memo(function EnvironmentVariableRow({
 
     // This synchronizes non-secret rows with the explicit bulk toggle.
     setIsVisible(showAllValues)
-    if (showAllValues) {
+    if (fetchForShowAll) {
       void revealValue()
     } else {
       setRevealedValue(undefined)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showAllValues, isSecret, revealScope])
+  }, [showAllValues, fetchForShowAll, isSecret, revealScope])
 
   const dataValue = credentialValueForScope(revealedValue, revealScope) ?? ''
 
@@ -2663,7 +2666,7 @@ export function EnvironmentVariablesSettings({
                           refetchEnvVariables={refetchEnvVariables}
                           isSelected={selectedVariables.has(variable.id)}
                           onSelect={handleSelectVariable}
-                          showAllValues={showAllValues && !hidden}
+                          showAllValues={showAllValues}
                           hidden={hidden}
                           layout={layout}
                           resolved={resolvedByKey.get(variable.key)}

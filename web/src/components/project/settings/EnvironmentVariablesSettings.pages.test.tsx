@@ -320,7 +320,38 @@ test(
     await waitFor(() => expect(shownKeys(view)[0]).toBe('KEY_000'))
     expect(shownKeys(view)).toHaveLength(50)
     expect(shownKeys(view)).not.toContain('KEY_050')
+    // The same dialog, still on the page, not one that was taken out of it.
+    expect(view.getByRole('dialog')).toBe(dialog)
     expect(within(dialog).getByDisplayValue('half-typed')).toBeTruthy()
+  },
+  SLOW_MACHINE_MS
+)
+
+test(
+  'hiding all values also hides one revealed on a row a refresh moved off the page',
+  async () => {
+    const listed = { current: manyVariables(60) as unknown[] }
+    const { view, queryClient, revealed } = renderPage(listed)
+
+    fireEvent.click(await view.findByLabelText('Reveal KEY_050'))
+    await view.findByText('value of KEY_050')
+
+    listed.current = [variable(900, 'KEY_000'), ...manyVariables(60)]
+    await act(() => queryClient.invalidateQueries())
+    await waitFor(() => expect(shownKeys(view)).not.toContain('KEY_050'))
+
+    fireEvent.click(view.getByLabelText('Show all values'))
+    await view.findByText('value of KEY_049')
+    fireEvent.click(view.getByLabelText('Hide all values'))
+    await waitFor(() => expect(view.queryByText('value of KEY_049')).toBeNull())
+
+    listed.current = manyVariables(60)
+    await act(() => queryClient.invalidateQueries())
+    await waitFor(() => expect(shownKeys(view)).toContain('KEY_050'))
+    expect(view.queryByText('value of KEY_050')).toBeNull()
+    expect(view.getByLabelText('Reveal KEY_050')).toBeTruthy()
+    // Off the page, the row did not ask for its value again.
+    expect(revealed.filter((key) => key === 'KEY_050')).toHaveLength(1)
   },
   SLOW_MACHINE_MS
 )
