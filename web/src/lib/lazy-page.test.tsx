@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Suspense } from 'react'
+import { Link, MemoryRouter, Route, Routes } from 'react-router'
 import { ErrorBoundary } from '@/components/error/ErrorBoundary'
 import { lazyPage } from './lazy-page'
 
@@ -17,10 +18,12 @@ afterEach(() => {
 })
 
 /** A file the server no longer has: not retried by itself, so tests are quick. */
-const missing = () =>
-  Promise.reject(
-    Object.assign(new Error('Loading chunk 27 failed'), { type: 'missing' })
-  )
+const gone = () =>
+  Object.assign(new Error('Loading chunk 27 failed'), {
+    name: 'ChunkLoadError',
+    type: 'missing',
+  })
+const missing = () => Promise.reject(gone())
 
 const Deployments = ({ project }: { project: string }) => (
   <p>Deployments of {project}</p>
@@ -110,6 +113,37 @@ test('a failed download is an error in place, and Try again downloads it', async
   expect(await screen.findByText('Deployments of storefront')).toBeTruthy()
 })
 
+test('going to another address of a page that failed asks for it again', async () => {
+  let fails = true
+  const Page = lazyPage<typeof Deployments>(
+    () => (fails ? missing() : Promise.resolve({ default: Deployments })),
+    { fallback: <p>Loading page</p> }
+  )
+  // One route for both, so the router keeps the page mounted between them.
+  render(
+    <MemoryRouter initialEntries={['/projects/storefront']}>
+      <Link to="/projects/storefront?tab=all">Filter</Link>
+      <Link to="/projects/billing">Billing</Link>
+      <Routes>
+        <Route path="/projects/:slug" element={<Page project="any" />} />
+      </Routes>
+    </MemoryRouter>
+  )
+  await screen.findByText('This page could not be loaded')
+  fails = false
+
+  // The same page with another filter is not another address.
+  await act(async () => {
+    fireEvent.click(screen.getByText('Filter'))
+  })
+  expect(screen.getByText('This page could not be loaded')).toBeTruthy()
+
+  await act(async () => {
+    fireEvent.click(screen.getByText('Billing'))
+  })
+  expect(await screen.findByText('Deployments of any')).toBeTruthy()
+})
+
 test('leaving a page that failed and coming back asks for it again', async () => {
   let fails = true
   const Page = lazyPage<typeof Deployments>(
@@ -141,7 +175,7 @@ test('a download that fails after the page was left is forgotten too', async () 
   const first = render(<Page project="storefront" />)
   expect(screen.getByText('Loading page')).toBeTruthy()
   first.unmount()
-  fail(Object.assign(new Error('Loading chunk 27 failed'), { type: 'missing' }))
+  fail(gone())
   await new Promise((resolve) => setTimeout(resolve, 1200))
 
   render(<Page project="storefront" />)
@@ -186,6 +220,27 @@ test('a failed preload is silent and does not spend the page', async () => {
   expect(await Page.preload()).toBe(false)
   fails = false
   expect(await Page.preload()).toBe(true)
+})
+
+test('a page whose code fails as it starts is not a failed download', async () => {
+  let loads = 0
+  const Page = lazyPage<typeof Deployments>(
+    async () => {
+      loads++
+      throw new ReferenceError('settings is not defined')
+    },
+    { fallback: <p>Loading page</p> }
+  )
+  render(
+    <ErrorBoundary fallback={(error) => <p>Crashed: {error.message}</p>}>
+      <Page project="storefront" />
+    </ErrorBoundary>
+  )
+  expect(
+    await screen.findByText('Crashed: settings is not defined')
+  ).toBeTruthy()
+  expect(screen.queryByText('This page could not be loaded')).toBeNull()
+  expect(loads).toBe(1)
 })
 
 test("an error of the page's own goes to the boundary above, as before", async () => {

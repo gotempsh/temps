@@ -21,6 +21,32 @@ test('a download that fails once is asked for again', async () => {
   expect(attempts).toBe(2)
 })
 
+test('a stylesheet that fails is asked for again like a script', async () => {
+  let attempts = 0
+  const error = await loadWithRetry(async () => {
+    attempts++
+    throw Object.assign(new Error('Loading CSS chunk 9 failed.'), {
+      code: 'CSS_CHUNK_LOAD_FAILED',
+      type: 'error',
+    })
+  }, [0, 0]).catch((e: unknown) => e)
+  expect(attempts).toBe(3)
+  expect(error).toBeInstanceOf(PageLoadError)
+})
+
+test.each([new ReferenceError('settings is not defined'), 'text', undefined])(
+  'what is not a failed download is passed on as it is: %p',
+  async (cause) => {
+    let attempts = 0
+    const error = await loadWithRetry(async () => {
+      attempts++
+      throw cause
+    }, [0, 0]).catch((e: unknown) => e)
+    expect(attempts).toBe(1)
+    expect(error).toBe(cause)
+  }
+)
+
 test('gives up after the last delay and keeps the cause', async () => {
   let attempts = 0
   const cause = chunkError('error')

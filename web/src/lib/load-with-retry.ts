@@ -20,7 +20,17 @@ const RETRY_DELAYS_MS = [500, 2000]
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
- * Only a failed download is worth a new attempt. The bundler calls an answer
+ * The bundler's own marks for a script and for a stylesheet it could not get.
+ * Anything else `import()` rejects with was thrown by the page's code as it
+ * started: a bug, which neither a retry nor a reload can fix.
+ */
+function isFailedDownload(error: unknown): boolean {
+  const { name, code } = (error ?? {}) as { name?: string; code?: string }
+  return name === 'ChunkLoadError' || code === 'CSS_CHUNK_LOAD_FAILED'
+}
+
+/**
+ * Not every failed download is worth a new attempt. The bundler calls an answer
  * that is not the file (`missing`: the server now has another release) and a
  * file that never arrived (`timeout`, after two minutes) the same
  * `ChunkLoadError`; asking again gives the same answer, or doubles the wait.
@@ -33,7 +43,8 @@ function worthRetrying(error: unknown): boolean {
 /**
  * Runs `load` (a dynamic `import()`), trying again when the download fails.
  * The bundler forgets a failed file, so each attempt asks for it anew.
- * Rejects with {@link PageLoadError} once it gives up.
+ * Rejects with {@link PageLoadError} once it gives up, and with the error as it
+ * is when the code arrived but did not run.
  */
 export async function loadWithRetry<T>(
   load: () => Promise<T>,
@@ -43,6 +54,7 @@ export async function loadWithRetry<T>(
     try {
       return await load()
     } catch (error) {
+      if (!isFailedDownload(error)) throw error
       if (attempt >= delays.length || !worthRetrying(error)) {
         throw new PageLoadError(error)
       }
