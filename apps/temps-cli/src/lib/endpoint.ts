@@ -29,10 +29,12 @@
  */
 
 import type { Command, Option } from 'commander'
+import { formDataBodySerializer } from '../api/client/index.js'
 import { client } from './api-client.js'
 import { call, confirmRisk, connect, output, printList } from './command-kit.js'
 import { applyAssignments, collect, parseAssignment, readJsonObject, type JsonObject } from './json-edit.js'
 import { openFile, openFormFile, readStdin, readTextFile } from './files.js'
+import { formBody } from './multipart.js'
 import { parseIntegerFlag, resolveProjectFlag } from './project-id.js'
 import { writeStream } from './stream-output.js'
 import { trimOneTrailingNewline } from './value-source.js'
@@ -602,6 +604,9 @@ export function endpoint<F extends (options: never) => unknown>(
     if (requestBody !== undefined) request.body = requestBody
     // The client would send the JSON of a file, which is `{}`, instead of its bytes.
     if (bodyMode === '@raw') request.bodySerializer = null
+    else if (bodyMode === 'fields' && Object.values(requestBody as object).some((value) => value instanceof Blob)) {
+      request.bodySerializer = (fields: unknown) => formBody(formDataBodySerializer.bodySerializer(fields))
+    }
     const what = `Could not ${spec.description.charAt(0).toLowerCase()}${spec.description.slice(1)}`
     const invoke = fn as unknown as (options: Record<string, unknown>) => Promise<unknown>
 
