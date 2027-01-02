@@ -340,7 +340,7 @@ Choose **Health probe** beside **Startup timeout** under **Settings → Build & 
 1. Temps waits for the container to enter `Running` state (up to 5 minutes)
 2. Sends HTTP `GET` requests to `/` on the container port
 3. Requires **2 consecutive** `2xx` or `3xx` responses to pass
-4. Connection errors during startup are retried every 5 seconds without penalty
+4. Connection errors during startup are retried without penalty: every 250 ms for the first 10 seconds, then every second. An application that answers with an error, or does not answer within 5 seconds, is retried after 0.5 seconds, then at growing intervals of up to 5 seconds
 5. If `4xx` or `5xx` responses persist for 60 seconds, the deployment fails
 6. If no healthy response within 5 minutes total, the deployment times out
 

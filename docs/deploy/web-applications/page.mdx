@@ -768,7 +768,7 @@ After starting your container, Temps sends HTTP GET requests to verify the appli
 - **Path:** `/` (the root of your application)
 - **Success:** 2 consecutive responses with a 2xx or 3xx status code
 - **Timeout:** 300 seconds (5 minutes) for the application to become healthy
-- **Retry interval:** every 5 seconds
+- **Retry interval:** every 250 ms for the first 10 seconds while nothing is listening yet, then every second. An application that answers with an error, or does not answer within 5 seconds, is retried after 0.5 seconds, then at growing intervals of up to 5 seconds
 
 If your application returns 4xx or 5xx errors for 60 consecutive seconds, the deployment fails. Connection errors (application still starting up) are retried without penalty.
 
