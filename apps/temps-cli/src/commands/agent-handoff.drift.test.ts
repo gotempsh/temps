@@ -148,7 +148,7 @@ function cliCommands(subject: HandoffSubject): HandoffCommand[] {
   ].filter((command) => command.program === 'cli')
 }
 
-const program = createProgram()
+const program = await createProgram()
 const examples = Object.entries(HANDOFF_SUBJECT_EXAMPLES) as Array<
   [HandoffSubject['kind'], HandoffSubject[]]
 >
