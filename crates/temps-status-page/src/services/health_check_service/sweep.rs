@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
     FromQueryResult, QueryFilter, QuerySelect, Statement,
 };
 use temps_core::log_transitions::{FailureLatch, FailureLog, DEFAULT_REMINDER_INTERVAL};
@@ -90,10 +90,10 @@ const SWEEP_CLAIM_BATCH: usize = 200;
 /// Probes that run at once. Each sweep used to have ten slots of its own;
 /// these ten are the only ones.
 ///
-/// A monitor probed from worker nodes asks every one of its nodes while its
-/// probe runs, and a node refuses checks beyond the sixteen it runs at once.
-/// Such a monitor never leaves these slots (see [`HealthCheckService::start_probe`]),
-/// so this number is also the most one process asks of a node at a time.
+/// It is also how many monitors probed from worker nodes are checked at
+/// once (see [`ProbeSlots`]): such a monitor asks every one of its nodes
+/// while its check runs, and a node refuses checks beyond the sixteen it runs
+/// at once.
 const PROBE_CONCURRENCY: usize = 10;
 
 /// How long a probe runs before it counts as waiting on an endpoint that is
@@ -105,8 +105,7 @@ const SLOW_PROBE_AFTER: Duration = Duration::from_secs(5);
 /// [`PROBE_CONCURRENCY`] that run. A probe of an endpoint that never answers
 /// takes four timeouts (about 41s); without this allowance ten of them would
 /// hold every slot and delay the checks of every healthy application. The two
-/// limits together are the most probes in flight, whatever is due. Monitors
-/// probed from worker nodes do not use these slots.
+/// limits together are the most probes in flight, whatever is due.
 const SLOW_PROBE_LIMIT: usize = 100;
 
 /// Whole-sweep failures (the claim statement itself failed).
@@ -192,7 +191,15 @@ pub(super) struct ProbeSlots {
     limits: SweepLimits,
     running: Arc<Semaphore>,
     slow: Arc<Semaphore>,
-    /// More monitors are due than this service gets to in time.
+    /// One per check that asks the worker nodes, as many as there are running
+    /// slots. A worker node refuses checks beyond the few it runs at once and
+    /// a refused node drops out of the monitor's verdict, so these checks are
+    /// counted on their own, wherever their probe slot is. One that waits for
+    /// its turn here is a slow probe like any other and does not hold a
+    /// running slot for long.
+    node_checks: Arc<Semaphore>,
+    /// Monitors have been due for a whole sweep period and are still
+    /// unclaimed.
     lag: FailureLatch,
 }
 
@@ -202,6 +209,7 @@ impl ProbeSlots {
             limits,
             running: Arc::new(Semaphore::new(limits.probes)),
             slow: Arc::new(Semaphore::new(limits.slow_probes)),
+            node_checks: Arc::new(Semaphore::new(limits.probes)),
             lag: FailureLatch::new(SWEEP_LAG_REMINDER),
         }
     }
@@ -235,13 +243,13 @@ pub(super) struct ClaimedMonitor {
     pub(super) probe: bool,
 }
 
-/// Active monitors that are due and that no sweep has claimed yet.
+/// Active monitors that have been due for a whole sweep period and that no
+/// sweep has claimed: the ones a sweep should have got to by now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Backlog {
-    /// Monitors that are due.
+    /// Monitors that are late.
     pub(super) monitors: i64,
-    /// How long the most overdue of them has been due, in seconds. Zero when
-    /// the only ones due were never scheduled.
+    /// How long the most overdue of them has been due, in seconds.
     pub(super) most_overdue_secs: i64,
 }
 
@@ -251,24 +259,22 @@ pub(super) struct Backlog {
 /// that is slow to answer. It moves to a slot for slow probes and gives
 /// `slot` back, so healthy monitors are not held up behind it. When every slow
 /// slot is taken it keeps `slot`: that is what bounds the probes in flight.
-/// With no `slow_slots` at all the check keeps `slot` however long it takes.
 async fn in_a_probe_slot<F: Future>(
     check: F,
     slot: OwnedSemaphorePermit,
-    slow_slots: Option<Arc<Semaphore>>,
+    slow_slots: Arc<Semaphore>,
     slow_after: Duration,
 ) -> F::Output {
     tokio::pin!(check);
     match tokio::time::timeout(slow_after, &mut check).await {
         Ok(output) => output,
         Err(_) => {
-            let slow_slot = slow_slots.and_then(|slots| slots.try_acquire_owned().ok());
-            let _held = match slow_slot {
-                Some(slow_slot) => {
+            let _held = match slow_slots.try_acquire_owned() {
+                Ok(slow_slot) => {
                     drop(slot);
                     slow_slot
                 }
-                None => slot,
+                Err(_) => slot,
             };
             check.await
         }
@@ -373,30 +379,33 @@ impl HealthCheckService {
         Ok(claimed)
     }
 
-    /// The monitors that are due at `sweep_now` and still unclaimed: what a
-    /// sweep that is behind has not got to yet. One aggregate over the due
-    /// index.
-    pub(super) async fn due_backlog(
+    /// The monitors that, at `now`, have been due for `period` or longer and
+    /// are still unclaimed. A sweep claims a monitor at the tick it comes due,
+    /// so one that has waited a whole period is one the sweep is late for. A
+    /// monitor that was never scheduled has no due time to be late by and is
+    /// not counted. One aggregate over the due index.
+    pub(super) async fn overdue_backlog(
         db: &DatabaseConnection,
-        sweep_now: temps_core::UtcDateTime,
+        now: temps_core::UtcDateTime,
+        period: Duration,
     ) -> Result<Backlog, sea_orm::DbErr> {
+        let due_by = chrono::Duration::from_std(period)
+            .ok()
+            .and_then(|period| now.checked_sub_signed(period))
+            .unwrap_or(now);
         let row = status_monitors::Entity::find()
             .select_only()
             .column_as(status_monitors::Column::Id.count(), "monitors")
             .column_as(status_monitors::Column::NextCheckAt.min(), "oldest")
             .filter(status_monitors::Column::IsActive.eq(true))
-            .filter(
-                Condition::any()
-                    .add(status_monitors::Column::NextCheckAt.is_null())
-                    .add(status_monitors::Column::NextCheckAt.lte(sweep_now)),
-            )
+            .filter(status_monitors::Column::NextCheckAt.lte(due_by))
             .into_tuple::<(i64, Option<temps_core::UtcDateTime>)>()
             .one(db)
             .await?;
         let (monitors, oldest) = row.unwrap_or((0, None));
         Ok(Backlog {
             monitors,
-            most_overdue_secs: oldest.map_or(0, |oldest| (sweep_now - oldest).num_seconds()),
+            most_overdue_secs: oldest.map_or(0, |oldest| (now - oldest).num_seconds()),
         })
     }
 
@@ -476,12 +485,9 @@ impl HealthCheckService {
         }
 
         let monitor_id = monitor.id;
-        // A monitor probed from worker nodes asks each of its nodes while its
-        // probe runs, and a node refuses checks beyond the few it runs at
-        // once; a refused node drops out of the monitor's verdict. Such a
-        // monitor keeps its running slot however long it waits, so a node is
-        // never asked by more of them than there are running slots.
-        let slow_slots = (!monitor.probe_from_nodes).then(|| self.probe_slots.slow.clone());
+        let node_checks = monitor
+            .probe_from_nodes
+            .then(|| self.probe_slots.node_checks.clone());
         let slot = match self.probe_slots.running.clone().acquire_owned().await {
             Ok(slot) => slot,
             Err(error) => {
@@ -501,8 +507,20 @@ impl HealthCheckService {
             self.lookups(),
             self.target_checks.clone(),
         );
+        let slow_slots = self.probe_slots.slow.clone();
         let slow_after = self.probe_slots.limits.slow_after;
         probes.spawn(async move {
+            let check = async move {
+                // Held until the check has its answer from every node. The
+                // wait for it counts as part of the probe, so it is the slow
+                // slots that fill up behind hung node checks, not the running
+                // ones.
+                let _node_check = match node_checks {
+                    Some(node_checks) => node_checks.acquire_owned().await.ok(),
+                    None => None,
+                };
+                check.await
+            };
             match in_a_probe_slot(check, slot, slow_slots, slow_after).await {
                 Ok(()) => {
                     if MONITOR_CHECK_ERRORS.record_success(&monitor_id).is_some() {
@@ -558,15 +576,19 @@ impl HealthCheckService {
                             "Health check cycles recovered"
                         );
                     }
-                    // Still handing out work a whole period after the tick,
-                    // with a full batch behind it: the monitors claimed last
-                    // waited that long for a probe slot, and whatever is
-                    // still due waits longer. A short batch that took as long
-                    // was the last of what was due, and nothing waits.
-                    let handing_out_for = Instant::now().saturating_duration_since(tick);
+                    // Still handing out work a whole period after the tick:
+                    // whatever came due meanwhile has waited for this batch.
+                    // That is a backlog only if some of it has now been due
+                    // for a whole period, which the count as of the tick this
+                    // sweep has reached tells, not the one the batch was
+                    // claimed at.
+                    let now = Instant::now();
+                    let handing_out_for = now.saturating_duration_since(tick);
                     let late = handing_out_for >= period;
-                    if late && more_may_be_due {
-                        self.report_lag(sweep_now, handing_out_for).await;
+                    if late {
+                        let reached =
+                            Self::scheduled_wall_time(latest_sweep_instant(tick, now, period));
+                        self.report_lag(reached, handing_out_for).await;
                     }
                     if !more_may_be_due {
                         if !late && self.probe_slots.lag.record_success().is_some() {
@@ -600,40 +622,36 @@ impl HealthCheckService {
         }
     }
 
-    /// Say that checks are late when monitors are still due after a full
-    /// batch, with how many wait and for how long: once when it starts, then
-    /// every [`SWEEP_LAG_REMINDER`] with the backlog as it is then, never on
-    /// every batch. One indexed count per late batch decides it.
-    async fn report_lag(&self, sweep_now: temps_core::UtcDateTime, handing_out_for: Duration) {
-        let backlog = Self::due_backlog(self.db.as_ref(), sweep_now).await;
-        if matches!(&backlog, Ok(backlog) if backlog.monitors == 0) {
-            // The batch just handed out was the last of what was due.
+    /// Say that checks are late when, at `now`, monitors have been due for a
+    /// whole sweep period and are still unclaimed, with how many and for how
+    /// long: once when it starts, then every [`SWEEP_LAG_REMINDER`] with the
+    /// backlog as it is then, never on every batch. One indexed count per
+    /// late batch decides it.
+    async fn report_lag(&self, now: temps_core::UtcDateTime, handing_out_for: Duration) {
+        let limits = self.probe_slots.limits;
+        let backlog = match Self::overdue_backlog(self.db.as_ref(), now, limits.interval).await {
+            Ok(backlog) => backlog,
+            Err(error) => {
+                // The next claim meets the same database and reports it.
+                debug!(%error, "Could not count the monitors that are overdue");
+                return;
+            }
+        };
+        if backlog.monitors == 0 {
+            // The batch took long to hand out, and nothing waited for it.
             return;
         }
         if !self.probe_slots.lag.record_failure().should_log() {
             return;
         }
-        let limits = self.probe_slots.limits;
-        let sweep_running_secs = handing_out_for.as_secs();
-        let probes_in_flight = self.probe_slots.in_flight();
-        let probe_limit = limits.probes + limits.slow_probes;
-        match backlog {
-            Ok(backlog) => warn!(
-                due_monitors = backlog.monitors,
-                most_overdue_secs = backlog.most_overdue_secs,
-                sweep_running_secs,
-                probes_in_flight,
-                probe_limit,
-                "Uptime checks are running behind: monitors come due faster than their checks finish, so checks are late. A check holds a probe slot until it has an answer or its timeouts run out"
-            ),
-            Err(error) => warn!(
-                %error,
-                sweep_running_secs,
-                probes_in_flight,
-                probe_limit,
-                "Uptime checks are running behind, and the monitors that are due could not be counted"
-            ),
-        }
+        warn!(
+            late_monitors = backlog.monitors,
+            most_overdue_secs = backlog.most_overdue_secs,
+            sweep_running_secs = handing_out_for.as_secs(),
+            probes_in_flight = self.probe_slots.in_flight(),
+            probe_limit = limits.probes + limits.slow_probes,
+            "Uptime checks are running behind: monitors come due faster than their checks finish, so checks are late. A check holds a probe slot until it has an answer or its timeouts run out"
+        );
     }
 }
 

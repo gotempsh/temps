@@ -295,13 +295,7 @@ async fn a_probe_that_answers_in_time_never_takes_a_slow_slot() {
     let slow = Arc::new(Semaphore::new(1));
     let slot = running.clone().try_acquire_owned().expect("slot");
 
-    let answer = in_a_probe_slot(
-        async { 7 },
-        slot,
-        Some(slow.clone()),
-        Duration::from_secs(30),
-    )
-    .await;
+    let answer = in_a_probe_slot(async { 7 }, slot, slow.clone(), Duration::from_secs(30)).await;
 
     assert_eq!(answer, 7);
     assert_eq!(running.available_permits(), 1, "the slot is given back");
@@ -318,7 +312,7 @@ async fn a_slow_probe_gives_its_slot_back_while_slow_slots_remain() {
     let probe = tokio::spawn(in_a_probe_slot(
         async move { answered.await.unwrap_or_default() },
         slot,
-        Some(slow.clone()),
+        slow.clone(),
         Duration::from_millis(20),
     ));
 
@@ -344,7 +338,7 @@ async fn a_slow_probe_keeps_its_slot_when_every_slow_slot_is_taken() {
     let probe = tokio::spawn(in_a_probe_slot(
         async move { answered.await.unwrap_or_default() },
         slot,
-        Some(slow.clone()),
+        slow.clone(),
         Duration::from_millis(20),
     ));
 
@@ -354,27 +348,6 @@ async fn a_slow_probe_keeps_its_slot_when_every_slow_slot_is_taken() {
         0,
         "with no slow slot left the probe must keep its own, or nothing bounds the probes in flight"
     );
-
-    answer.send(7).expect("probe is waiting");
-    assert_eq!(probe.await.expect("probe"), 7);
-    assert_eq!(running.available_permits(), 1);
-}
-
-#[tokio::test]
-async fn a_slow_probe_with_no_slow_slots_to_move_to_keeps_its_slot() {
-    let running = Arc::new(Semaphore::new(1));
-    let slot = running.clone().try_acquire_owned().expect("slot");
-    let (answer, answered) = tokio::sync::oneshot::channel::<u8>();
-
-    let probe = tokio::spawn(in_a_probe_slot(
-        async move { answered.await.unwrap_or_default() },
-        slot,
-        None,
-        Duration::from_millis(20),
-    ));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(running.available_permits(), 0, "the probe keeps its slot");
 
     answer.send(7).expect("probe is waiting");
     assert_eq!(probe.await.expect("probe"), 7);
@@ -1063,12 +1036,22 @@ async fn slow_probes_wait_beside_the_running_ones_up_to_their_own_limit() {
     assert_eq!(stored, MONITORS as u64);
 }
 
-/// A monitor probed from worker nodes asks every node while its probe runs,
-/// and a node refuses checks beyond its own limit. However slow they are,
-/// such monitors stay in the running slots, so no more of them are in flight
-/// than there are running slots; the slow slots stay free.
+/// Make `monitor` one that is also checked from the worker nodes.
+async fn probed_from_nodes(fx: &Fixture, monitor: status_monitors::Model) {
+    let mut from_nodes: status_monitors::ActiveModel = monitor.into();
+    from_nodes.probe_from_nodes = Set(true);
+    from_nodes
+        .update(fx.db.as_ref())
+        .await
+        .expect("probe from nodes");
+}
+
+/// A monitor probed from worker nodes asks every node while its check runs,
+/// and a node refuses checks beyond its own limit. However slow they are and
+/// however many slow slots are free, no more of them are checked at once than
+/// there are running slots.
 #[tokio::test]
-async fn monitors_probed_from_worker_nodes_never_move_to_the_slow_slots() {
+async fn no_more_node_probed_monitors_are_checked_at_once_than_there_are_running_slots() {
     let Some(fx) = fixture("sweep-node-probes", false).await else {
         return;
     };
@@ -1077,17 +1060,12 @@ async fn monitors_probed_from_worker_nodes_never_move_to_the_slow_slots() {
         claim_batch: 4,
         probes: 2,
         slow_after: Duration::from_millis(100),
-        slow_probes: 3,
+        slow_probes: 10,
     };
     const MONITORS: usize = 8;
     for n in 0..MONITORS {
         let monitor = target_monitor(&fx, n, None).await;
-        let mut from_nodes: status_monitors::ActiveModel = monitor.into();
-        from_nodes.probe_from_nodes = Set(true);
-        from_nodes
-            .update(fx.db.as_ref())
-            .await
-            .expect("probe from nodes");
+        probed_from_nodes(&fx, monitor).await;
     }
     let prober = TestProber::answering_after(Duration::from_millis(400));
     let service = service(&fx, fx.db.clone(), prober.clone(), limits);
@@ -1100,9 +1078,47 @@ async fn monitors_probed_from_worker_nodes_never_move_to_the_slow_slots() {
     assert_eq!(
         prober.peak(),
         limits.probes,
-        "a slow node-probed monitor must keep its running slot"
+        "slow node-probed monitors must not be checked beside each other past the running slots"
     );
     assert_eq!(prober.started().len(), MONITORS);
+}
+
+/// Node-probed monitors that wait for their turn do not hold the running
+/// slots: the monitors claimed after them are probed meanwhile.
+#[tokio::test]
+async fn node_probed_monitors_waiting_for_their_turn_do_not_hold_back_the_others() {
+    let Some(fx) = fixture("sweep-node-probes-beside", false).await else {
+        return;
+    };
+    let limits = SweepLimits {
+        interval: Duration::from_millis(100),
+        claim_batch: 10,
+        probes: 2,
+        slow_after: Duration::from_millis(100),
+        slow_probes: 10,
+    };
+    // Claimed in this order: six checked from the nodes, then two that are not.
+    for n in 0..6 {
+        let monitor = target_monitor(&fx, n, None).await;
+        probed_from_nodes(&fx, monitor).await;
+    }
+    for n in 6..8 {
+        target_monitor(&fx, n, None).await;
+    }
+    let prober = TestProber::answering_after(Duration::from_millis(1000));
+    let service = service(&fx, fx.db.clone(), prober.clone(), limits);
+
+    service
+        .run_checks_due_at(sweep_instant())
+        .await
+        .expect("sweep");
+
+    assert_eq!(
+        prober.peak(),
+        limits.probes + 2,
+        "two node-probed monitors at a time, and the two others beside them"
+    );
+    assert_eq!(prober.started().len(), 8);
 }
 
 /// Handing out the last of what was due can take longer than a tick without
@@ -1120,8 +1136,9 @@ async fn a_short_batch_that_outlasts_the_tick_is_not_reported_as_running_behind(
         slow_after: Duration::from_secs(30),
         slow_probes: 1,
     };
+    let due = Utc::now() - seconds(1);
     for n in 0..4 {
-        target_monitor(&fx, n, None).await;
+        target_monitor(&fx, n, Some(due)).await;
     }
     let prober = TestProber::answering_after(Duration::from_millis(60));
     let service = service(&fx, fx.db.clone(), prober.clone(), limits);
@@ -1142,7 +1159,7 @@ async fn a_short_batch_that_outlasts_the_tick_is_not_reported_as_running_behind(
     assert_eq!(prober.started().len(), 4);
 }
 
-/// Monitors still due after a full batch that took longer than a tick are a
+/// Monitors still overdue after a batch that took longer than a tick are a
 /// backlog: it is reported, stays reported while the sweep works it off, and
 /// is cleared by the first sweep that finishes inside its tick.
 #[tokio::test]
@@ -1157,8 +1174,9 @@ async fn a_backlog_is_reported_until_a_sweep_finishes_inside_its_tick() {
         slow_after: Duration::from_secs(30),
         slow_probes: 1,
     };
+    let due = Utc::now() - seconds(60);
     for n in 0..6 {
-        target_monitor(&fx, n, None).await;
+        target_monitor(&fx, n, Some(due)).await;
     }
     let (prober, gate) = TestProber::gated();
     let service = Arc::new(service(&fx, fx.db.clone(), prober.clone(), limits));
@@ -1179,7 +1197,7 @@ async fn a_backlog_is_reported_until_a_sweep_finishes_inside_its_tick() {
         "nothing is reported before a batch has been handed out"
     );
 
-    // Let the first batch through: it is full, late, and four monitors wait.
+    // Let the first batch through: it is late, and four monitors wait.
     gate.add_permits(2);
     eventually("the backlog is reported", || {
         service.probe_slots.lag.is_failing()
@@ -1198,6 +1216,57 @@ async fn a_backlog_is_reported_until_a_sweep_finishes_inside_its_tick() {
     let mut probes = JoinSet::new();
     service.sweep(Instant::now(), &mut probes).await;
     assert!(!service.probe_slots.lag.is_failing());
+}
+
+/// A backlog does not need a full batch, and it is counted as of the tick the
+/// sweep has reached: monitors that came due while a short batch was being
+/// handed out, and have waited a whole period since, are late.
+#[tokio::test]
+async fn monitors_that_came_due_while_a_short_batch_was_handed_out_are_reported_as_late() {
+    let Some(fx) = fixture("sweep-lag-short-batch", false).await else {
+        return;
+    };
+    let limits = SweepLimits {
+        interval: Duration::from_millis(500),
+        claim_batch: 50,
+        probes: 1,
+        slow_after: Duration::from_secs(30),
+        slow_probes: 1,
+    };
+    let now = Utc::now();
+    for n in 0..2 {
+        target_monitor(&fx, n, Some(now - seconds(1))).await;
+    }
+    // Not due when the sweep starts; due, and a whole period late, by the
+    // time its batch has been handed out.
+    for n in 2..4 {
+        target_monitor(&fx, n, Some(now + seconds(2))).await;
+    }
+    let (prober, gate) = TestProber::gated();
+    let service = Arc::new(service(&fx, fx.db.clone(), prober.clone(), limits));
+
+    let sweeping = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            let mut probes = JoinSet::new();
+            service.sweep(Instant::now(), &mut probes).await;
+            probes
+        })
+    };
+    // The batch of two waits for the one slot.
+    eventually("the first probe starts", || prober.started().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    assert!(!service.probe_slots.lag.is_failing());
+
+    gate.add_permits(2);
+    eventually("the late monitors are reported", || {
+        service.probe_slots.lag.is_failing()
+    })
+    .await;
+
+    gate.add_permits(2);
+    let mut probes = sweeping.await.expect("sweep");
+    while probes.join_next().await.is_some() {}
 }
 
 /// A monitor that is paused or deleted after it was claimed, while it waits
@@ -1273,18 +1342,20 @@ async fn a_monitor_paused_or_deleted_mid_sweep_is_not_recorded() {
     );
 }
 
-/// What the scheduler reports when it is behind: the monitors that are due
-/// and unclaimed, and how late the latest one is.
+/// The backlog is the monitors that have been due for a whole sweep period
+/// and are still unclaimed, with how long the most overdue has waited. One
+/// that came due less than a period ago is the next sweep's ordinary work.
 #[tokio::test]
-async fn the_backlog_counts_the_monitors_that_are_due_and_how_late_the_latest_is() {
+async fn the_backlog_counts_the_monitors_overdue_by_a_sweep_period_and_how_late_the_latest_is() {
     let Some(fx) = fixture("sweep-backlog", false).await else {
         return;
     };
     let sweep_now = sweep_instant();
+    let period = Duration::from_secs(15);
+    let backlog = |now| HealthCheckService::overdue_backlog(fx.db.as_ref(), now, period);
+
     assert_eq!(
-        HealthCheckService::due_backlog(fx.db.as_ref(), sweep_now)
-            .await
-            .expect("count"),
+        backlog(sweep_now).await.expect("count"),
         Backlog {
             monitors: 0,
             most_overdue_secs: 0
@@ -1293,20 +1364,19 @@ async fn the_backlog_counts_the_monitors_that_are_due_and_how_late_the_latest_is
     );
 
     environment_monitor(&fx, "never scheduled", 60, None).await;
+    environment_monitor(&fx, "5s ago", 60, Some(sweep_now - seconds(5))).await;
+    environment_monitor(&fx, "later", 60, Some(sweep_now + seconds(30))).await;
     assert_eq!(
-        HealthCheckService::due_backlog(fx.db.as_ref(), sweep_now)
-            .await
-            .expect("count"),
+        backlog(sweep_now).await.expect("count"),
         Backlog {
-            monitors: 1,
+            monitors: 0,
             most_overdue_secs: 0
         },
-        "a monitor that was never scheduled is due, and not late by any known time"
+        "a monitor never scheduled, one due for less than a period and one not due yet are not late"
     );
 
     environment_monitor(&fx, "5m late", 60, Some(sweep_now - seconds(300))).await;
-    environment_monitor(&fx, "5s ago", 60, Some(sweep_now - seconds(5))).await;
-    environment_monitor(&fx, "later", 60, Some(sweep_now + seconds(30))).await;
+    environment_monitor(&fx, "a period late", 60, Some(sweep_now - seconds(15))).await;
     let paused = environment_monitor(&fx, "paused", 60, Some(sweep_now - seconds(900))).await;
     status_monitors::Entity::update_many()
         .col_expr(status_monitors::Column::IsActive, Expr::value(false))
@@ -1316,23 +1386,15 @@ async fn the_backlog_counts_the_monitors_that_are_due_and_how_late_the_latest_is
         .expect("pause");
 
     assert_eq!(
-        HealthCheckService::due_backlog(fx.db.as_ref(), sweep_now)
-            .await
-            .expect("count"),
+        backlog(sweep_now).await.expect("count"),
         Backlog {
-            monitors: 3,
+            monitors: 2,
             most_overdue_secs: 300
         },
-        "a paused monitor and one that is not due yet are not in the backlog"
+        "a paused monitor is not in the backlog"
     );
 
     // A claim takes them, and the backlog is gone.
     claim_ids(fx.db.as_ref(), sweep_now).await;
-    assert_eq!(
-        HealthCheckService::due_backlog(fx.db.as_ref(), sweep_now)
-            .await
-            .expect("count")
-            .monitors,
-        0
-    );
+    assert_eq!(backlog(sweep_now).await.expect("count").monitors, 0);
 }
