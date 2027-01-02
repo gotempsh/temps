@@ -123,29 +123,11 @@ function renderForm(props: React.ComponentProps<typeof Harness>) {
   return Object.assign(view, { client })
 }
 
-/** Services of the installation, as the list answers them. */
-const SERVICES = [
-  { id: 4, name: 'main-cluster', service_type: 'postgres', status: 'running' },
-  { id: 5, name: 'sessions', service_type: 'redis', status: 'running' },
-  // Object storage is not a database a plugin is given.
-  { id: 6, name: 'uploads', service_type: 's3', status: 'running' },
-]
-
-function temps({
-  status = 'completed',
-  refuseAdd = false,
-  services = SERVICES as unknown[] | Response | (() => Response),
-} = {}) {
+function temps({ status = 'completed', refuseAdd = false } = {}) {
   const sent: Record<string, unknown> = {}
   /** Every service asked for, in the order it was. */
   const projects: Array<Record<string, unknown>> = []
   const api = mockApi({
-    'GET /external-services': () =>
-      typeof services === 'function'
-        ? services()
-        : services instanceof Response
-          ? services
-          : jsonResponse(services),
     'GET /projects/by-slug/reports': () =>
       jsonResponse({ title: 'Not found' }, 404),
     'GET /projects/by-slug/audit': () =>
@@ -394,66 +376,6 @@ test('a plugin is given a database with its service, and the command says the sa
   api.restore()
 })
 
-test('a plugin can be linked to a service that already exists', async () => {
-  const { api, sent } = temps()
-  const added: string[] = []
-  const view = renderForm({
-    onAdded: (name) => added.push(name),
-    onCancel: () => {},
-  })
-  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-
-  const cluster = await view.findByRole('radio', { name: 'main-cluster' })
-  expect(view.getByRole('radio', { name: 'sessions' })).toBeTruthy()
-  expect(view.queryByRole('radio', { name: 'uploads' })).toBeNull()
-
-  // Not chosen yet: nothing is created for a link to nothing.
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await view.findByText('Choose the service the plugin is linked to.')
-  expect(api.called('POST', '/projects')).toBe(false)
-
-  fireEvent.click(cluster)
-  expect(
-    view.queryByText('Choose the service the plugin is linked to.')
-  ).toBeNull()
-  expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --database-service 4`)
-  ).toBeTruthy()
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await waitFor(() => expect(added).toEqual(['reports']))
-  expect(sent.project).toMatchObject({ storage_service_ids: [4] })
-  expect(sent.project).not.toHaveProperty('managed_services')
-  expect(view.getByRole('status').textContent).toContain(
-    'Create the service and link its database: Done'
-  )
-  api.restore()
-})
-
-test('services that cannot be listed say so and can be asked for again', async () => {
-  const { api } = temps({
-    services: jsonResponse({ title: 'Unavailable' }, 503),
-  })
-  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-
-  await view.findByText('The services could not be listed.')
-  const before = api.calls.length
-  fireEvent.click(view.getByRole('button', { name: 'Retry' }))
-  await waitFor(() => expect(api.calls.length).toBeGreaterThan(before))
-  api.restore()
-})
-
-test('an installation without a database service says to create one with the plugin', async () => {
-  const { api } = temps({ services: [SERVICES[2]] })
-  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  await view.findByText(
-    /No PostgreSQL, MariaDB, MongoDB or Redis service exists yet/
-  )
-  api.restore()
-})
-
 test('once the service exists its database is the one it was created with', async () => {
   const { api } = temps({ status: 'failed' })
   const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
@@ -472,47 +394,57 @@ test('once the service exists its database is the one it was created with', asyn
   api.restore()
 })
 
-test('another service name is another service, created with the database chosen for it', async () => {
+test('another plugin gets a database of its own, never the one made for the first', async () => {
   const { api, projects } = temps({ status: 'failed' })
   const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
   fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  fireEvent.click(await view.findByRole('radio', { name: 'main-cluster' }))
+  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
   fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
   await view.findByText(/The service was created with this choice/)
   expect(projects).toHaveLength(1)
   expect(projects[0]).toMatchObject({
     name: 'reports',
-    storage_service_ids: [4],
+    managed_services: [{ name: 'reports-db', service_type: 'postgres' }],
   })
 
-  // The service that was made keeps its database; the one now named has none
-  // yet, and is not given the other's without being asked.
-  fireEvent.change(view.getByLabelText('Service name'), {
-    target: { value: 'audit' },
+  // Only the image is changed: the service is named after it, and the
+  // choice, which is open again, creates a database named after it too.
+  fireEvent.change(view.getByLabelText('Image'), {
+    target: { value: 'registry.example.com/acme/audit:2' },
   })
   expect(
     view.queryByText(/The service was created with this choice/)
   ).toBeNull()
   for (const radio of view.getAllByRole('radio'))
     expect((radio as HTMLButtonElement).disabled).toBe(false)
-  fireEvent.click(view.getByRole('radio', { name: 'None' }))
   expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --name audit`)
-  ).toBeTruthy()
+    view.getAllByText(
+      'Created as audit-db and linked before the image first runs.'
+    ).length
+  ).toBeGreaterThan(0)
 
   fireEvent.click(view.getByRole('button', { name: 'Try again' }))
   await waitFor(() => expect(projects).toHaveLength(2))
-  expect(projects[1]).toMatchObject({ name: 'audit' })
+  expect(projects[1]).toMatchObject({
+    name: 'audit',
+    managed_services: [{ name: 'audit-db', service_type: 'postgres' }],
+  })
   expect(projects[1]).not.toHaveProperty('storage_service_ids')
-  expect(projects[1]).not.toHaveProperty('managed_services')
-  // It exists now, with that choice.
-  await view.findByText(/The service was created with this choice/)
-  expect(view.getByRole('status').textContent).toContain(
-    'Create the service: Done'
-  )
-
   api.restore()
+})
+
+test('only a database of its own is offered to a plugin', () => {
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  // A service that exists may hold what others keep there, and its login may
+  // open all of it.
+  expect(
+    view
+      .getAllByRole('radio')
+      .map(
+        (radio) =>
+          radio.getAttribute('aria-label') ?? radio.getAttribute('value')
+      )
+  ).toEqual(['none', 'postgres', 'mariadb', 'mongodb', 'redis'])
 })
 
 test('the name of the service that was created is that service again, with its database', async () => {
@@ -597,83 +529,6 @@ test('a choice made for the next service does not rewrite the steps of the last 
   api.restore()
 })
 
-test('a service that has its database is tried again without the services being listed', async () => {
-  let fail = false
-  const { api, projects } = temps({
-    refuseAdd: true,
-    services: () =>
-      fail
-        ? jsonResponse({ title: 'Unavailable' }, 503)
-        : jsonResponse(SERVICES),
-  })
-  const adds = () =>
-    api.calls.filter(
-      ({ method, path }) => method === 'POST' && path === '/x/plugins/services'
-    ).length
-  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
-  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  fireEvent.click(await view.findByRole('radio', { name: 'main-cluster' }))
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  // Created, linked and deployed: only adding it as a plugin is left.
-  await view.findByRole('button', { name: 'Try again' })
-  expect(adds()).toBe(1)
-  expect(projects[0]).toMatchObject({ storage_service_ids: [4] })
-
-  // The services cannot be listed any more and what was read of them is
-  // gone, which a service that is linked already does not need: they are
-  // not asked for again.
-  fail = true
-  const listings = () =>
-    api.calls.filter(({ path }) => path === '/external-services').length
-  const listed = listings()
-  view.client.removeQueries({ queryKey: ['external-services'] })
-  const cluster = view.getByRole('radio', { name: 'main-cluster' })
-  expect((cluster as HTMLButtonElement).dataset.state).toBe('checked')
-  expect((cluster as HTMLButtonElement).disabled).toBe(true)
-  expect(view.queryByText('The services could not be listed.')).toBeNull()
-  // Linking is done with the service: no command links it again.
-  expect(view.queryByText(/temps plugin add/)).toBeNull()
-
-  fireEvent.click(view.getByRole('button', { name: 'Try again' }))
-  await waitFor(() => expect(adds()).toBe(2))
-  expect(view.queryByText(/No service is chosen/)).toBeNull()
-  expect(projects).toHaveLength(1)
-  expect(listings()).toBe(listed)
-  api.restore()
-})
-
-test('a service chosen before is not linked once the choice was changed', async () => {
-  let listed = 0
-  const { api } = temps({
-    // Listed once, then not again.
-    services: () =>
-      ++listed === 1
-        ? jsonResponse(SERVICES)
-        : jsonResponse({ title: 'Unavailable' }, 503),
-  })
-  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
-  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  fireEvent.click(await view.findByRole('radio', { name: 'main-cluster' }))
-  expect(
-    view.getByText(`temps plugin add --image ${IMAGE} --database-service 4`)
-  ).toBeTruthy()
-
-  fireEvent.click(view.getByRole('radio', { name: 'None' }))
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  await view.findByText('The services could not be listed.')
-  // Nothing is shown as chosen, so nothing is: not in the command, and not
-  // in what Add plugin sends.
-  expect(view.queryByRole('radio', { name: 'main-cluster' })).toBeNull()
-  expect(view.getByText(`temps plugin add --image ${IMAGE}`)).toBeTruthy()
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await view.findByText(/No service is chosen while they cannot be listed/)
-  expect(api.called('POST', '/projects')).toBe(false)
-  expect(api.called('GET', '/projects/by-slug/reports')).toBe(false)
-  api.restore()
-})
-
 test("a database made with the service is read again by what lists the server's databases", async () => {
   const { api } = temps({ status: 'failed' })
   const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
@@ -706,87 +561,6 @@ test('the names of services break where the screen ends', () => {
     view.getByRole('radiogroup', { name: 'Database' }).closest('fieldset')
       ?.className
   ).toContain('[overflow-wrap:anywhere]')
-})
-
-test('choosing an existing service again starts with none of them chosen', async () => {
-  const { api } = temps()
-  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
-  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  fireEvent.click(await view.findByRole('radio', { name: 'main-cluster' }))
-
-  fireEvent.click(view.getByRole('radio', { name: 'None' }))
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  const cluster = await view.findByRole('radio', { name: 'main-cluster' })
-  expect((cluster as HTMLButtonElement).dataset.state).toBe('unchecked')
-  expect(view.getByText(`temps plugin add --image ${IMAGE}`)).toBeTruthy()
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await view.findByText('Choose the service the plugin is linked to.')
-  expect(api.called('POST', '/projects')).toBe(false)
-  api.restore()
-})
-
-test('a list that cannot be read again links nothing until it is read and shows the choice', async () => {
-  let fail = false
-  const { api, projects } = temps({
-    services: () =>
-      fail
-        ? jsonResponse({ title: 'Unavailable' }, 503)
-        : jsonResponse(SERVICES),
-  })
-  const added: string[] = []
-  const view = renderForm({
-    onAdded: (name) => added.push(name),
-    onCancel: () => {},
-  })
-  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  fireEvent.click(await view.findByRole('radio', { name: 'main-cluster' }))
-
-  // The list is read again, as it is when the window is returned to, and
-  // that fails: the choices give way to the failure.
-  fail = true
-  await view.client.refetchQueries({ queryKey: ['external-services'] })
-  await view.findByText('The services could not be listed.')
-  expect(view.getByText(`temps plugin add --image ${IMAGE}`)).toBeTruthy()
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await view.findByText(/No service is chosen while they cannot be listed/)
-  expect(projects).toEqual([])
-
-  // Read again, the service chosen is shown chosen, and is what is linked.
-  fail = false
-  fireEvent.click(view.getByRole('button', { name: 'Retry' }))
-  const cluster = await view.findByRole('radio', { name: 'main-cluster' })
-  expect((cluster as HTMLButtonElement).dataset.state).toBe('checked')
-  // A service is chosen again: nothing still says that none is.
-  expect(view.queryByText(/No service is chosen/)).toBeNull()
-  expect(view.queryByText(/Choose the service/)).toBeNull()
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await waitFor(() => expect(added).toEqual(['reports']))
-  expect(projects[0]).toMatchObject({ storage_service_ids: [4] })
-  api.restore()
-})
-
-test('what was said about a service not chosen is gone with that choice', async () => {
-  const { api } = temps()
-  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
-  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  await view.findByRole('radio', { name: 'main-cluster' })
-  fireEvent.click(view.getByRole('button', { name: 'Add plugin' }))
-  await view.findByText('Choose the service the plugin is linked to.')
-
-  fireEvent.click(view.getByRole('radio', { name: 'PostgreSQL' }))
-  expect(
-    view.queryByText('Choose the service the plugin is linked to.')
-  ).toBeNull()
-  // Nor is it back with the choice, before anything was asked again.
-  fireEvent.click(view.getByRole('radio', { name: 'An existing service' }))
-  await view.findByRole('radio', { name: 'main-cluster' })
-  expect(
-    view.queryByText('Choose the service the plugin is linked to.')
-  ).toBeNull()
-  api.restore()
 })
 
 // Given directly: no listing names an engine yet, so nothing opens the form

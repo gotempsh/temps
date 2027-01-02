@@ -107,22 +107,14 @@ interface Fake {
   failBuild?: boolean;
   /** The server does not set the service aside for a plugin. */
   refuseReserve?: boolean;
-  /** The managed services of the installation. */
-  services?: Array<{
-    id: number;
-    name: string;
-    service_type: string;
-    /** What it is looked up by, when that is not its name. */
-    slug?: string;
-  }>;
   /** What is linked to the service, or why that cannot be read. */
   linked?: Array<{ name: string; service_type: string }> | (() => Response);
   /** The server refuses to create the service (and so its database). */
   refuseCreate?: boolean;
   /** What creating the service answers instead; it may throw, as a lost connection does. */
   createAnswer?: () => Response;
-  /** What looking a managed service up answers instead. */
-  lookupAnswer?: () => Response;
+  /** What asking whether plugins can be added here answers instead. */
+  capability?: () => Response;
 }
 
 /** The server's answer to a request it refuses or cannot carry out. */
@@ -201,6 +193,7 @@ function server(fake: Fake) {
     const body = request.method === "POST" ? await request.json() : null;
     requests.push({ method: request.method, path, query: url.search, body });
     if (request.method === "GET" && path === "/x/plugins/services") {
+      if (fake.capability) return fake.capability();
       const lists = fake.lists ?? [[]];
       const all = lists[Math.min(listed, lists.length - 1)] ?? [];
       // A page at a time, like the server: a list is over with its last page.
@@ -244,27 +237,6 @@ function server(fake: Fake) {
               service: { id: index + 20, ...linked },
             })),
           );
-    const service = /^\/external-services\/(by-slug\/)?([^/]+)$/.exec(path);
-    if (request.method === "GET" && service && fake.lookupAnswer)
-      return fake.lookupAnswer();
-    // As the server: a number that is no 32-bit id is a bad request.
-    if (
-      request.method === "GET" &&
-      service &&
-      !service[1] &&
-      Number(service[2]) > 2 ** 31 - 1
-    )
-      return problem(400, "Invalid service id");
-    if (request.method === "GET" && service) {
-      const found = (fake.services ?? []).find((entry) =>
-        service[1]
-          ? (entry.slug ?? entry.name) === service[2]
-          : String(entry.id) === service[2],
-      );
-      return found
-        ? Response.json({ service: found })
-        : problem(404, "No such service");
-    }
     if (request.method === "POST" && path === "/projects" && fake.createAnswer)
       return fake.createAnswer();
     if (request.method === "POST" && path === "/projects")
@@ -806,40 +778,7 @@ describe("a database for the plugin's data", () => {
     }
   });
 
-  test("--database-service links one that exists, by id or by slug", async () => {
-    for (const named of ["4", "main-cluster"]) {
-      const api = server({
-        services: [{ id: 4, name: "main-cluster", service_type: "postgres" }],
-      });
-      try {
-        await run(["--image", IMAGE, "--database-service", named]);
-        expect(created(api)).toMatchObject({ storage_service_ids: [4] });
-        expect(created(api)).not.toHaveProperty("managed_services");
-        expect(api.printed()).toContain(
-          "Created the service reports, linked to the service main-cluster.",
-        );
-      } finally {
-        api.restore();
-      }
-    }
-  });
 
-  test("a service that is not there, or is no database, leaves nothing behind", async () => {
-    const api = server({
-      services: [{ id: 6, name: "uploads", service_type: "s3" }],
-    });
-    try {
-      await expect(
-        run(["--image", IMAGE, "--database-service", "missing"]),
-      ).rejects.toThrow(/No service missing was found, so nothing was created/);
-      await expect(
-        run(["--image", IMAGE, "--database-service", "6"]),
-      ).rejects.toThrow(/The service uploads is s3, not a database/);
-      expect(api.posts()).toEqual([]);
-    } finally {
-      api.restore();
-    }
-  });
 
   test("what cannot be done is refused before the server is asked anything", async () => {
     const api = server({ existing: true });
@@ -849,16 +788,6 @@ describe("a database for the plugin's data", () => {
       ).rejects.toThrow(
         /--database is one of postgres, mariadb, mongodb, redis/,
       );
-      await expect(
-        run([
-          "--image",
-          IMAGE,
-          "--database",
-          "postgres",
-          "--database-service",
-          "4",
-        ]),
-      ).rejects.toThrow(/Give the plugin one database/);
       // An existing service is not changed from here: where it is, is said.
       await expect(
         run(["--image", IMAGE, "--project", "reports", "--database", "redis"]),
@@ -915,75 +844,6 @@ describe("a database for the plugin's data", () => {
     }
   });
 
-  test("a number that is one service's id and another's slug links neither", async () => {
-    const services = [
-      { id: 4, name: "primary", service_type: "postgres" },
-      { id: 8, name: "four", slug: "4", service_type: "postgres" },
-    ];
-    const api = server({ services });
-    try {
-      const error = (await run([
-        "--image",
-        IMAGE,
-        "--database-service",
-        "4",
-      ]).catch((thrown: unknown) => thrown)) as Error;
-      expect(error.message).toContain(
-        "4 is the id of the service primary and the slug of the service four (id 8)",
-      );
-      expect(error.message).toContain("Nothing was created");
-      // Each is still named without the other: one by its id, one by its slug.
-      expect(error.message).toContain("--database-service 8");
-      expect(api.posts()).toEqual([]);
-
-      await run(["--image", IMAGE, "--database-service", "8"]);
-      expect(created(api)).toMatchObject({ storage_service_ids: [8] });
-    } finally {
-      api.restore();
-    }
-
-    // A slug of digits that is no service's id is the service it names.
-    const alone = server({ services: [services[1]!] });
-    try {
-      await run(["--image", IMAGE, "--database-service", "4"]);
-      expect(created(alone)).toMatchObject({ storage_service_ids: [8] });
-    } finally {
-      alone.restore();
-    }
-    // A number no service can have as its id is only a slug: it is not
-    // asked for as an id, which the server refuses as a bad request.
-    const large = server({
-      services: [
-        {
-          id: 9,
-          name: "archive",
-          slug: "20270101001",
-          service_type: "postgres",
-        },
-      ],
-    });
-    try {
-      await run(["--image", IMAGE, "--database-service", "20270101001"]);
-      expect(created(large)).toMatchObject({ storage_service_ids: [9] });
-      expect(
-        large.requests
-          .filter(({ path }) => path.startsWith("/external-services/"))
-          .map(({ path }) => path),
-      ).toEqual(["/external-services/by-slug/20270101001"]);
-    } finally {
-      large.restore();
-    }
-    // And a service whose slug is its own id is one service, not two.
-    const same = server({
-      services: [{ id: 4, name: "four", slug: "4", service_type: "redis" }],
-    });
-    try {
-      await run(["--image", IMAGE, "--database-service", "4"]);
-      expect(created(same)).toMatchObject({ storage_service_ids: [4] });
-    } finally {
-      same.restore();
-    }
-  });
 
   test("a service named with spaces and capitals gets a database the server can name", async () => {
     const api = server({});
@@ -1092,7 +952,7 @@ describe("a database for the plugin's data", () => {
           "A service that stays without a database is not deleted either: link one to it with temps services link --id <service-id> --project <the service's slug>, then continue.",
         );
         expect(error.message).toContain(
-          "A reports-db that the service is not linked to may be older than this run, and the reason nothing was created: give the plugin's service another name with --name, or link that database with --database-service.",
+          "A reports-db that the service is not linked to may be older than this run, and the reason nothing was created: give the plugin's service another name with --name.",
         );
         expect(error.message).not.toMatch(
           /delete the service|has to be deleted|left over/,
@@ -1159,62 +1019,54 @@ describe("a database for the plugin's data", () => {
     } finally {
       plain.restore();
     }
-
-    // A service is made before it is linked: one that is to be linked to a
-    // database that exists is gone on with once that link is seen.
-    const linking = server({
-      services: [{ id: 3, name: "main-cluster", service_type: "postgres" }],
-      createAnswer: () => problem(504, "Gateway Timeout"),
-    });
-    try {
-      const error = (await run([
-        "--image",
-        IMAGE,
-        "--database-service",
-        "main-cluster",
-      ]).catch((thrown: unknown) => thrown)) as PluginCommandError;
-      expect(error.message).toContain(
-        "If it is there, continue with --project <its id> once temps services projects --id 3 lists it: it is then linked to main-cluster. If it stays unlinked, link it with temps services link --id 3 --project <its slug>, then continue.",
-      );
-      expect(error.message).not.toMatch(/delet(e|ed) (the|it)/);
-      expect(error.exitCode).toBe(EXIT_OUTCOME_UNKNOWN);
-    } finally {
-      linking.restore();
-    }
   });
 
-  test("a service that cannot be looked up says why, and only a missing one is called missing", async () => {
-    const failures: Array<[() => Response, RegExp]> = [
+
+  test("whoever cannot add a plugin gets no service, database or build for one", async () => {
+    const refusals: Array<[() => Response, RegExp]> = [
+      // May create services and databases, and is no administrator.
       [
-        () => problem(403, "Insufficient permissions"),
-        /Insufficient permissions/,
+        () => problem(403, "This operation requires SystemAdmin"),
+        /could not be confirmed, so nothing was created: .*SystemAdmin/,
       ],
-      [() => problem(500, "The database is unavailable"), /unavailable/],
       [
         () => {
           throw new TypeError("Connection refused");
         },
-        /Connection refused/,
+        /could not be confirmed, so nothing was created: .*Connection refused/,
+      ],
+      [
+        () =>
+          Response.json({
+            configured: false,
+            reason: "Docker is not available on this server.",
+            plugins: [],
+            total: 0,
+          }),
+        /cannot run a plugin as a service, so nothing was created: Docker is not available/,
       ],
     ];
-    for (const [lookupAnswer, reason] of failures) {
-      const api = server({ lookupAnswer });
-      try {
-        const error = (await run([
-          "--image",
-          IMAGE,
-          "--database-service",
-          "main-cluster",
-        ]).catch((thrown: unknown) => thrown)) as Error;
-        expect(error.message).toContain(
-          "The service main-cluster could not be looked up, so nothing was created",
-        );
-        expect(error.message).toMatch(reason);
-        expect(error.message).not.toContain("was found");
-        expect(api.posts()).toEqual([]);
-      } finally {
-        api.restore();
-      }
+    const context = mkdtempSync(join(tmpdir(), "plugin-image-"));
+    writeFileSync(join(context, "Dockerfile"), "FROM scratch\n");
+    try {
+      for (const [capability, reason] of refusals)
+        for (const source of [
+          ["--image", IMAGE],
+          ["--build", "--context", context, "--name", "reports"],
+        ]) {
+          const api = server({ capability });
+          try {
+            await expect(
+              run([...source, "--database", "postgres"]),
+            ).rejects.toThrow(reason);
+            expect(api.posts()).toEqual([]);
+            expect(api.builds).toEqual([]);
+          } finally {
+            api.restore();
+          }
+        }
+    } finally {
+      rmSync(context, { recursive: true, force: true });
     }
   });
 

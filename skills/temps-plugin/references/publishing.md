@@ -202,9 +202,8 @@ bunx --bun @temps-sdk/cli plugin grants set route-checker --grant events_read
 The SDK reads what the plugin service receives (`PORT`, `TEMPS_PLUGIN_SECRET`,
 `TEMPS_API_URL`); the plugin needs no configuration to be reachable. A plugin that stores
 data keeps it in a database linked to its service: `plugin add --database postgres` (or
-`mariadb`, `mongodb`, `redis`) creates one with the service and links it before the image
-first runs, and `--database-service <service>` links one that exists. The plugin reads the
-connection from `POSTGRES_URL`, `MARIADB_URL`, `MONGODB_URL` or `REDIS_URL`. Files in
+`mariadb`, `mongodb`, `redis`) creates one for the plugin alone and links it before the
+image first runs. The plugin reads the connection from `POSTGRES_URL`, `MARIADB_URL`, `MONGODB_URL` or `REDIS_URL`. Files in
 `TEMPS_PLUGIN_DATA_DIR` (`/data` by default) are in the container, which every update
 replaces: they are discarded unless a volume is mounted there, and a volume stays on one
 node. A manifest that asks for the control-plane database or the instance data directory

@@ -51,14 +51,15 @@ export function isPluginDatabaseEngine(
 }
 
 /**
- * Where a plugin keeps its data: nowhere Temps knows of, a managed service
- * created with the plugin's service, or one that already exists (a cluster,
- * a service on another node), which the plugin's service is linked to.
+ * Where a plugin keeps its data: nowhere Temps knows of, or a managed
+ * service created with the plugin's service, for it alone.
+ *
+ * A service that exists is not offered: the plugin's image runs with what it
+ * is linked to before anyone approved it, and some engines give every
+ * service linked to one the same login, to the data of all of them.
  */
 export type PluginDatabase =
-  | { kind: 'none' }
-  | { kind: 'new'; engine: PluginDatabaseEngine }
-  | { kind: 'existing'; serviceId: number; name: string }
+  { kind: 'none' } | { kind: 'new'; engine: PluginDatabaseEngine }
 
 /** The name of the managed service created for a plugin's service. */
 export function pluginDatabaseName(serviceName: string): string {
@@ -82,8 +83,6 @@ export function pluginDatabaseParameters(
 function sameDatabase(one: PluginDatabase, other: PluginDatabase): boolean {
   if (one.kind === 'new' && other.kind === 'new')
     return one.engine === other.engine
-  if (one.kind === 'existing' && other.kind === 'existing')
-    return one.serviceId === other.serviceId
   return one.kind === other.kind
 }
 
@@ -91,8 +90,6 @@ function sameDatabase(one: PluginDatabase, other: PluginDatabase): boolean {
 function databaseInWords(database: PluginDatabase, serviceName: string) {
   if (database.kind === 'new')
     return `with the ${PLUGIN_DATABASE_ENGINE_NAMES[database.engine]} database ${pluginDatabaseName(serviceName)}`
-  if (database.kind === 'existing')
-    return `linked to the service ${database.name}`
   return 'without a database'
 }
 
@@ -135,9 +132,6 @@ export function pluginImageCommand(
     command.push(`--port ${port}`)
   const database = choices.database
   if (database?.kind === 'new') command.push(`--database ${database.engine}`)
-  // By id: a service's name is not what the command looks it up by.
-  if (database?.kind === 'existing')
-    command.push(`--database-service ${database.serviceId}`)
   return command.join(' ')
 }
 
@@ -202,9 +196,7 @@ export function pluginImageSteps(database: PluginDatabase = { kind: 'none' }) {
   const service =
     database.kind === 'new'
       ? 'Create the service and its database'
-      : database.kind === 'existing'
-        ? 'Create the service and link its database'
-        : 'Create the service'
+      : 'Create the service'
   return PLUGIN_IMAGE_STEPS.map((entry) =>
     entry.step === 'service' ? { ...entry, label: service } : entry
   )
@@ -343,9 +335,6 @@ export async function addPluginFromImage(
                   },
                 ],
               }
-            : {}),
-          ...(database.kind === 'existing'
-            ? { storage_service_ids: [database.serviceId] }
             : {}),
         },
         throwOnError: true,

@@ -432,11 +432,6 @@ test('the terminal command carries the database the form would set up', () => {
       database: { kind: 'new', engine: 'postgres' },
     })
   ).toBe(`temps plugin add --image ${IMAGE} --port 3000 --database postgres`)
-  expect(
-    pluginImageCommand(IMAGE, {
-      database: { kind: 'existing', serviceId: 4, name: 'main-cluster' },
-    })
-  ).toBe(`temps plugin add --image ${IMAGE} --database-service 4`)
 })
 
 test('the first step says what it sets up for the plugin data', () => {
@@ -445,9 +440,6 @@ test('the first step says what it sets up for the plugin data', () => {
   expect(first()).toBe('Create the service')
   expect(first({ kind: 'new', engine: 'redis' })).toBe(
     'Create the service and its database'
-  )
-  expect(first({ kind: 'existing', serviceId: 4, name: 'main' })).toBe(
-    'Create the service and link its database'
   )
   expect(pluginImageSteps().map(({ step }) => step)).toEqual([
     'service',
@@ -507,20 +499,6 @@ test('MongoDB is created with the database and user the server requires', async 
     (server.bodies.project as { managed_services: object[] })
       .managed_services[0]
   ).not.toHaveProperty('parameters')
-})
-
-test('an existing service is linked by the request that creates the plugin service', async () => {
-  const server = temps({})
-  await run(
-    {},
-    {
-      ...VALUES,
-      database: { kind: 'existing', serviceId: 4, name: 'main-cluster' },
-    }
-  ).result
-
-  expect(server.bodies.project).toMatchObject({ storage_service_ids: [4] })
-  expect(server.bodies.project).not.toHaveProperty('managed_services')
 })
 
 test('without a database the service is created as before', async () => {
