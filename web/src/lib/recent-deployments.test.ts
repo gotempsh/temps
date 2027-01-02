@@ -36,10 +36,25 @@ describe('recent deployments refresh behavior', () => {
 })
 
 test('only building and rolling-out deployments count as active', () => {
-  for (const status of ['pending', 'queued', 'building', 'running']) {
+  for (const status of [
+    'pending',
+    'queued',
+    'building',
+    'running',
+    'built',
+    'deploying',
+    'ready',
+  ]) {
     expect(isActiveDeploymentStatus(status)).toBe(true)
   }
-  for (const status of ['completed', 'failed', 'cancelled', 'stopped']) {
+  for (const status of [
+    'completed',
+    'deployed',
+    'paused',
+    'failed',
+    'cancelled',
+    'stopped',
+  ]) {
     expect(isActiveDeploymentStatus(status)).toBe(false)
   }
 })

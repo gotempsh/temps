@@ -362,6 +362,12 @@ function extractTsMs(raw: string): number | undefined {
   return Number.isNaN(t) ? undefined : t
 }
 
+/**
+ * How often the live log asks whether its environment was redeployed. A
+ * redeploy reaches the page within this time.
+ */
+const ENVIRONMENTS_POLL_MS = 10_000
+
 // Short per-line source label for the merged "All containers" view —
 // "<node>/<container>" so replicas across nodes are distinguishable.
 function containerSourceLabel(c: ContainerInfoResponse): string {
@@ -519,7 +525,7 @@ export default function LogViewer({
     ...getEnvironmentsOptions({
       path: { project_id: project.id },
     }),
-    refetchInterval: 3000,
+    refetchInterval: ENVIRONMENTS_POLL_MS,
     refetchOnWindowFocus: true,
   })
 
