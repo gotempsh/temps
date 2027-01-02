@@ -376,18 +376,18 @@ impl ConfigService {
         }
     }
 
-    /// An announced change could not be read: stop trusting the previous proxy
-    /// ranges too. Not earlier, because requests are answered with the
-    /// previous settings while the new ones are read, and have to be
-    /// attributed to the same visitors. Nothing to do when another reload read
-    /// the change in the meantime.
+    /// Stop trusting the proxy ranges of settings that were changed, once those
+    /// settings are no longer served ([`REPLACED_SETTINGS_LIMIT`]). Not
+    /// earlier: a request answered with the previous settings has to be
+    /// attributed to the same visitor as before.
     pub(super) async fn forget_replaced_proxy_ranges(&self) {
         let _cache = self.settings_cache.write().await;
         let replaced = self
             .settings_snapshot
             .load()
             .as_ref()
-            .is_none_or(|cached| cached.replaced_at.is_some());
+            .and_then(|cached| cached.refusal())
+            .is_some_and(|reason| matches!(reason, SettingsUnavailableReason::Replaced { .. }));
         if replaced {
             temps_core::trusted_proxies::set_trusted_proxy_ranges(Default::default());
         }
@@ -702,9 +702,18 @@ mod tests {
         assert!(temps_core::tls::insecure_tls_enabled());
         assert!(!temps_core::url_validation::trusted_private_networks().is_empty());
 
-        // An announced change that cannot be read withdraws the proxies too.
+        // An announced change that cannot be read withdraws the proxies too,
+        // but not while requests are still answered with the previous settings.
         svc.invalidate_settings_cache().await;
         assert!(!temps_core::tls::insecure_tls_enabled());
+        tokio::time::advance(REPLACED_SETTINGS_LIMIT - Duration::from_secs(1)).await;
+        svc.forget_replaced_proxy_ranges().await;
+        assert_eq!(served(&svc).await, "known");
+        assert!(temps_core::trusted_proxies::is_trusted_proxy_peer(proxy));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        svc.forget_replaced_proxy_ranges().await;
+        assert!(svc.settings().await.is_err());
         assert!(!temps_core::trusted_proxies::is_trusted_proxy_peer(proxy));
     }
 

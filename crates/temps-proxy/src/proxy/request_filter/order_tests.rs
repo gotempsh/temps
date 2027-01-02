@@ -1312,6 +1312,16 @@ async fn an_app_is_refused_when_no_settings_can_be_used() {
         .await
         .assert_answered("settings_unavailable", "503");
     assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+
+    // The operator sees why at the default level. The second refusal, because
+    // the first one also logs the failed reload.
+    let recorder = Arc::new(LevelRecorder::default());
+    let _recording = tracing::subscriber::set_default(recorder.clone());
+    send(&f.lb, &get("/"), CLEAN_IP)
+        .await
+        .assert_answered("settings_unavailable", "503");
+    let levels = recorder.levels.lock().unwrap().clone();
+    assert!(levels.contains(&tracing::Level::WARN), "got {levels:?}");
 }
 
 #[tokio::test]

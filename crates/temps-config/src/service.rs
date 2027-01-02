@@ -2771,6 +2771,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                     };
                     service.refresh_settings_snapshot().await;
                     service.withdraw_unconfirmed_outbound_exceptions().await;
+                    service.forget_replaced_proxy_ranges().await;
                     drop(service);
                     tokio::time::sleep(SETTINGS_CACHE_TTL).await;
                 }

@@ -6,6 +6,12 @@
 use super::super::*;
 use super::Flow;
 
+/// Caps "no usable settings" log lines at 20 per 10 seconds, process-wide:
+/// without them every application request is refused, and the line that says
+/// why must not become a log flood.
+static SETTINGS_UNAVAILABLE_LOG_LIMITER: crate::ip_access::DenyLogLimiter =
+    crate::ip_access::DenyLogLimiter::new(10, 20);
+
 impl LoadBalancer {
     /// The project the request belongs to: the path route's target if it has
     /// one, otherwise the host's.
@@ -77,12 +83,22 @@ impl LoadBalancer {
                 settings.rate_limiting.clone(),
             ),
             Err(error) => {
-                debug!(
-                    project_id = project_ctx.project.id,
-                    environment_id = project_ctx.environment.id,
-                    error = %error,
-                    "No usable platform settings; answering 503"
-                );
+                // Every request of every application, until the database
+                // answers.
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Some(suppressed) = SETTINGS_UNAVAILABLE_LOG_LIMITER.admit(now_secs) {
+                    warn!(
+                        request_id = %ctx.request_id,
+                        project_id = project_ctx.project.id,
+                        environment_id = project_ctx.environment.id,
+                        error = %error,
+                        suppressed_since_last_log = suppressed,
+                        "No usable platform settings; answering 503"
+                    );
+                }
                 return self
                     .write_service_unavailable(session, ctx, "settings_unavailable")
                     .await;
