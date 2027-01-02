@@ -458,6 +458,13 @@ mod edge_rules_tests {
         let (answered, _) = enforce_rule(log_only, "/", geo()?, us_visitor()).await?;
         assert!(!answered, "a log-only rule refuses nobody");
 
+        let logs = project_edge_rules::Model {
+            action: serde_json::json!({"type": "log"}),
+            ..block_us()
+        };
+        let (answered, _) = enforce_rule(logs, "/", geo()?, us_visitor()).await?;
+        assert!(!answered, "an enforced rule that only logs refuses nobody");
+
         // No database can place this one, now or later.
         let private = Some(std::net::IpAddr::from([10, 0, 0, 5]));
         let (answered, _) = enforce_rule(block_us(), "/", geo()?, private).await?;

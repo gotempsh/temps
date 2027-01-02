@@ -903,7 +903,8 @@ pub fn needs_geo(rules: &[RuleDefinition]) -> bool {
 }
 
 /// Whether an enabled rule acts on GeoIP facts, so what happens to a request
-/// can depend on where it comes from. Log-only rules observe and never decide.
+/// can depend on where it comes from. Log-only rules and rules whose action is
+/// to log observe and never decide.
 pub fn decides_by_geo(rules: &[RuleDefinition]) -> bool {
     decides_by(rules, |field| spec(field).geo)
 }
@@ -917,9 +918,12 @@ pub fn decides_by_network(rules: &[RuleDefinition]) -> bool {
 }
 
 fn decides_by(rules: &[RuleDefinition], wanted: impl Fn(Field) -> bool) -> bool {
-    rules
-        .iter()
-        .any(|r| r.enabled && r.mode == Mode::Enforce && tests(&r.expression, &wanted))
+    rules.iter().any(|r| {
+        r.enabled
+            && r.mode == Mode::Enforce
+            && !matches!(r.action, Action::Log)
+            && tests(&r.expression, &wanted)
+    })
 }
 
 fn tests(group: &Group, wanted: &impl Fn(Field) -> bool) -> bool {

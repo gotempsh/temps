@@ -540,16 +540,20 @@ mod tests {
         let geo = || geo.clone();
         let mut log_only = row(2, 11, true, geo());
         log_only.mode = "log_only".into();
+        let mut logs = row(5, 13, true, geo());
+        logs.action = serde_json::json!({"type": "log"});
         let gate = EdgeRuleGate::with_rules_for_tests(vec![
             row(1, 10, true, geo()),
             log_only,
             row(3, 12, true, admin_path()),
             row(4, 12, false, geo()),
+            logs,
         ]);
         let decides = |project| gate.rules_for(project).map(|r| r.decides_by_geo);
         assert_eq!(decides(10), Some(true));
         assert_eq!(decides(11), Some(false));
         assert_eq!(decides(12), Some(false), "a disabled rule decides nothing");
+        assert_eq!(decides(13), Some(false), "a log action decides nothing");
         assert!(gate.rules_for(11).is_some_and(|r| r.needs_geo));
         assert!(gate.rules_for(10).is_some_and(|r| !r.decides_by_network));
     }
