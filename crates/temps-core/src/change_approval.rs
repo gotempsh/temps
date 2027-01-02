@@ -358,6 +358,10 @@ impl ApprovalRun {
         *self.0.borrow() == RunState::Ended
     }
 
+    pub fn has_started(&self) -> bool {
+        *self.0.borrow() == RunState::Started
+    }
+
     /// Returns once the time ran out on a change that had not started; never
     /// for one that has.
     pub async fn ended(&self) {

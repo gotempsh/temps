@@ -89,12 +89,14 @@ impl DeploymentService {
 
     /// Roll back to `target` by building its recorded Git ref again, and
     /// return the deployment the pipeline creates (or `target` as a stand-in
-    /// while the queued job has not created it yet).
+    /// while the queued job has not created it yet). An approved one starts
+    /// where it is queued; the job carries `rebuild`.
     async fn rollback_by_rebuilding(
         &self,
         target: deployments::Model,
         caller: temps_core::docker_socket_grant::DeployCaller,
-        clearance: temps_core::QueuedClearance,
+        rebuild: temps_core::QueuedClearance,
+        clearance: &temps_core::Clearance,
     ) -> Result<Deployment, DeploymentError> {
         let (project_id, environment_id, deployment_id) =
             (target.project_id, target.environment_id, target.id);
@@ -121,7 +123,8 @@ impl DeploymentService {
                 rollback_from_deployment_id: Some(deployment_id),
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
-                clearance,
+                clearance: rebuild,
+                starts: clearance.clone(),
             },
         )
         .await?;
@@ -337,9 +340,8 @@ impl DeploymentService {
                 target_deployment.commit_sha,
                 deployment_id
             );
-            clearance.start()?;
             return self
-                .rollback_by_rebuilding(target_deployment, caller, rebuild)
+                .rollback_by_rebuilding(target_deployment, caller, rebuild, clearance)
                 .await;
         }
 
@@ -374,9 +376,8 @@ impl DeploymentService {
                             commit = ?target_deployment.commit_sha,
                             "Rollback: the target's image is no longer on this server; rebuilding its recorded commit"
                         );
-                        clearance.start()?;
                         return self
-                            .rollback_by_rebuilding(target_deployment, caller, rebuild)
+                            .rollback_by_rebuilding(target_deployment, caller, rebuild, clearance)
                             .await;
                     }
                     return Err(DeploymentError::RollbackImageMissing {
@@ -410,10 +411,6 @@ impl DeploymentService {
         // This gives us fresh timestamps, a unique slug, and proper tracking.
         let now = chrono::Utc::now();
 
-        let rollback_slug = self
-            .allocate_deployment_slug(project_id, &project.slug)
-            .await?;
-
         let rollback_health_check_path = target_deployment
             .metadata
             .as_ref()
@@ -425,7 +422,8 @@ impl DeploymentService {
             id: sea_orm::NotSet,
             project_id: Set(project_id),
             environment_id: Set(environment_id),
-            slug: Set(rollback_slug.clone()),
+            // Set by the insert below.
+            slug: sea_orm::NotSet,
             state: Set("pending".to_string()),
             metadata: Set(Some(rollback_metadata)),
             branch_ref: Set(target_deployment.branch_ref.clone()),
@@ -465,12 +463,14 @@ impl DeploymentService {
             project_id,
             environment_id,
             clearance,
+            &project.slug,
             new_deployment,
         )
         .await
         .map_err(|error| DeploymentError::not_inserted("rollback", error))?;
 
         let rollback_deployment_id = rollback_deployment.id;
+        let rollback_slug = rollback_deployment.slug.clone();
         info!(
             "Created rollback deployment #{} (rolling back to #{}, artifact: {})",
             rollback_deployment_id,

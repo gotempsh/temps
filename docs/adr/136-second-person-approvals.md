@@ -285,15 +285,18 @@ changes:
   A write starts when nothing is left to wait for. Project saves and
   creations, restored environments, deployments and the approval settings start
   with the commit of their (first) transaction (`commit_cleared`), and a
-  deployment built from a queue starts where it is queued. A creation that
-  makes a repository at the Git provider starts before that, because no
-  rollback removes it. Every other write starts where it confirms, with the
-  rows it changes locked.
+  deployment built from a queue, a rollback that builds its target again
+  included, starts where it is queued. A creation that makes a repository at
+  the Git provider starts before that, because no rollback removes it. Every
+  other write starts where it confirms, with the rows it changes locked.
 
   A change stopped while it waits for a database lock keeps the locks it holds
   until PostgreSQL has answered that wait. So the writes that start with their
-  commit wait at most a minute for each lock (`begin_cleared`) and fail after
-  that, with nothing saved.
+  commit wait at most a minute for each lock (`begin_cleared`), or less where
+  the database's own `lock_timeout` is shorter, and fail after that with
+  nothing saved. Once a write has started nobody stops it, and its later
+  transactions wait as the database is set to: giving up would leave it half
+  made.
 - `NotAsked`: approvals were off when the gate looked. That can go out of date
   too: checking a repository takes as long as its host likes, and somebody may
   turn approvals on meanwhile. The write reads the settings row `FOR SHARE` and

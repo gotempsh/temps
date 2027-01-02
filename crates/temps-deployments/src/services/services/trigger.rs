@@ -50,6 +50,7 @@ impl DeploymentService {
                 recovery_of_deployment_id: None,
                 continues_deployment_id: None,
                 clearance: temps_core::QueuedClearance::NotAsked,
+                starts: temps_core::Clearance::Settled,
             },
         )
         .await
@@ -169,6 +170,8 @@ impl DeploymentService {
             git_push_job.owner, git_push_job.repo, git_push_job.branch, git_push_job.tag, git_push_job.commit
         );
 
+        // Nothing is left to wait for; what was read above may have taken long.
+        options.starts.start()?;
         self.queue_service
             .send(temps_core::Job::GitPushEvent(git_push_job))
             .await

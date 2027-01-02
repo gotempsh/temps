@@ -126,6 +126,12 @@ impl Clearance {
         self.refuse_unless(|run| !run.has_ended())
     }
 
+    /// Whether this is an approved change whose write has not started, so that
+    /// it is stopped when its time is over.
+    pub fn can_be_stopped(&self) -> bool {
+        matches!(self, Self::Approved { run, .. } if !run.has_started())
+    }
+
     fn refuse_unless(
         &self,
         allowed: impl FnOnce(&ApprovalRun) -> bool,
@@ -260,6 +266,7 @@ mod tests {
                 clearance.ensure_current(|| panic!("nothing to compare")),
                 Ok(())
             );
+            assert!(!clearance.can_be_stopped(), "{clearance:?}");
         }
 
         let approved = approved.with_precondition(Some("before".to_string()));
@@ -284,6 +291,7 @@ mod tests {
             // A look before the write does not start it.
             assert_eq!(clearance.still_current(|| "before".to_string()), Ok(()));
             assert_eq!(clearance.in_time(), Ok(()));
+            assert!(clearance.can_be_stopped());
 
             assert!(approved.run().end(), "nothing was being written");
             for refused in [
@@ -311,8 +319,10 @@ mod tests {
         // Refused, so not started.
         assert!(clearance.ensure_current(|| "after".to_string()).is_err());
         assert!(!approved.run().has_ended());
+        assert!(clearance.can_be_stopped());
 
         assert_eq!(clearance.ensure_current(|| "before".to_string()), Ok(()));
+        assert!(!clearance.can_be_stopped());
         assert!(!approved.run().end(), "its write goes on");
         assert!(!approved.run().has_ended());
         // So does the next step of the same change.

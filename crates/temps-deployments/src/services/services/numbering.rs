@@ -5,32 +5,32 @@
 
 use super::*;
 
-impl DeploymentService {
-    /// Allocate a unique slug, `<prefix>-<n>`, for a new deployment of
-    /// `project_id`; `prefix` is normally the project slug.
-    ///
-    /// The slug is also the deployment's container name and hostname, so it
-    /// must be unique even when several deployments of the project start at
-    /// the same instant: the number comes from the project's atomic counter,
-    /// never from counting its deployments.
-    pub async fn allocate_deployment_slug(
-        &self,
-        project_id: i32,
-        prefix: &str,
-    ) -> Result<String, DeploymentError> {
-        temps_entities::project_deployment_counters::allocate_deployment_slug(
-            self.db.as_ref(),
-            project_id,
-            prefix,
-        )
-        .await
-        .map_err(|source| DeploymentError::DeploymentNumberAllocation { project_id, source })
-    }
+/// Allocate a unique slug, `<prefix>-<n>`, for a new deployment of
+/// `project_id` that `transaction` inserts; `prefix` is normally the project
+/// slug.
+///
+/// The slug is also the deployment's container name and hostname, so it must
+/// be unique even when several deployments of the project start at the same
+/// instant: the number comes from the project's atomic counter, never from
+/// counting its deployments. The counter stays locked until the transaction
+/// ends, and a deployment that is rolled back gives its number back.
+pub(super) async fn allocate_deployment_slug(
+    transaction: &DatabaseTransaction,
+    project_id: i32,
+    prefix: &str,
+) -> Result<String, DeploymentInsertError> {
+    temps_entities::project_deployment_counters::allocate_deployment_slug(
+        transaction,
+        project_id,
+        prefix,
+    )
+    .await
+    .map_err(|source| DeploymentInsertError::Number { project_id, source })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{create_deployment_service_for_test, setup_test_data};
+    use super::super::tests::setup_test_data;
     use super::*;
     use sea_orm::ActiveModelTrait;
     use std::collections::BTreeSet;
@@ -70,23 +70,39 @@ mod tests {
         .await
         .expect("seed a numbered deployment");
 
-        let service = Arc::new(create_deployment_service_for_test(db.clone()));
+        let new_deployment = |project_id: i32, environment_id: i32| deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            state: Set("pending".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            ..Default::default()
+        };
         const CONCURRENT: usize = 16;
         let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT));
         let tasks: Vec<_> = (0..CONCURRENT)
             .map(|_| {
-                let service = service.clone();
+                let db = db.clone();
                 let barrier = barrier.clone();
                 let prefix = project.slug.clone();
+                let deployment = new_deployment(project.id, environment.id);
+                let (project_id, environment_id) = (project.id, environment.id);
                 tokio::spawn(async move {
                     barrier.wait().await;
-                    service.allocate_deployment_slug(project.id, &prefix).await
+                    insert_deployment_with_generation_lock(
+                        db.as_ref(),
+                        project_id,
+                        environment_id,
+                        &NOBODY_ASKED,
+                        &prefix,
+                        deployment,
+                    )
+                    .await
                 })
             })
             .collect();
         let mut slugs = Vec::with_capacity(CONCURRENT);
         for task in tasks {
-            slugs.push(task.await.expect("join").expect("allocate slug"));
+            slugs.push(task.await.expect("join").expect("insert").slug);
         }
 
         let distinct: BTreeSet<&String> = slugs.iter().collect();
@@ -122,9 +138,9 @@ mod tests {
         .insert(db.as_ref())
         .await
         .expect("seed a second project");
+        let transaction = db.begin().await.expect("begin");
         assert_eq!(
-            service
-                .allocate_deployment_slug(other.id, "other-project")
+            allocate_deployment_slug(&transaction, other.id, "other-project")
                 .await
                 .expect("allocate for the second project"),
             "other-project-1"
@@ -143,12 +159,12 @@ mod tests {
             }
             Err(error) => panic!("test database: {error}"),
         };
-        let service = create_deployment_service_for_test(test_db.connection_arc());
+        let transaction = test_db.connection().begin().await.expect("begin");
 
-        let error = service
-            .allocate_deployment_slug(987_654, "ghost")
+        let error = allocate_deployment_slug(&transaction, 987_654, "ghost")
             .await
             .expect_err("a missing project has no counter to bump");
+        let error = DeploymentError::not_inserted("rollback", error);
         assert!(
             matches!(
                 error,

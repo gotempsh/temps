@@ -1168,7 +1168,7 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
             "pub async fn trigger_project_pipeline(",
             "project_permission_guard!(auth, DeploymentsCreate, id, state.project_access_checker);",
             "approval_gates::deploy_to_protected_environment(",
-            ".create_audit_log(&audit_event)",
+            ".trigger_pipeline_as(",
         ),
         (
             handlers,

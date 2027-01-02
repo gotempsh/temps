@@ -22,6 +22,11 @@ use super::tests::{create_request, create_test_services, MockJobQueue};
 use super::{CheckedSource, GitSourceGrant, ProjectService, SourceCheck};
 use crate::services::types::{Project, ProjectError, SlugClaimCaller, UpdateProjectSettingsParams};
 
+/// Docker starts a database where none is given.
+async fn database_available() -> bool {
+    temps_test_utils::external_database_configured() || temps_test_utils::docker_available().await
+}
+
 /// Takes `lock` in a transaction of its own and runs `write`. Once `write`
 /// waits for it, calls `meanwhile` and gives the lock back.
 async fn held_up_by<T>(
@@ -96,8 +101,8 @@ fn settings<'a>(
 /// Every kind of save that waits for the project's row.
 #[tokio::test]
 async fn an_approved_save_still_waiting_for_the_project_when_its_time_is_over_is_not_made() {
-    if !temps_test_utils::docker_available().await {
-        println!("Docker not available, skipping");
+    if !database_available().await {
+        println!("No database and no Docker, skipping");
         return;
     }
     let test_db = TestDatabase::with_migrations().await.unwrap();
@@ -226,8 +231,8 @@ async fn an_approved_save_still_waiting_for_the_project_when_its_time_is_over_is
 /// between.
 #[tokio::test]
 async fn an_approved_creation_still_waiting_for_its_name_when_its_time_is_over_is_not_made() {
-    if !temps_test_utils::docker_available().await {
-        println!("Docker not available, skipping");
+    if !database_available().await {
+        println!("No database and no Docker, skipping");
         return;
     }
     let test_db = TestDatabase::with_migrations().await.unwrap();
@@ -255,6 +260,78 @@ async fn an_approved_creation_still_waiting_for_its_name_when_its_time_is_over_i
         } else {
             assert!(is_too_late(&answer), "{:?}", answer.err());
             assert!(created.is_empty(), "nothing was created");
+        }
+    }
+}
+
+/// Where a deployment comes from is checked between the comparison and the
+/// queue, and so is the Git provider asked. A trigger that had started by then
+/// could no longer be stopped.
+#[tokio::test]
+async fn an_approved_pipeline_whose_time_is_over_while_it_is_checked_is_not_queued() {
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+    if !database_available().await {
+        println!("No database and no Docker, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("shop"))
+        .await
+        .unwrap();
+    let environment = temps_entities::environments::Entity::find()
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("a new project has an environment");
+
+    for in_time in [false, true] {
+        let queue = Arc::new(MockJobQueue::new());
+        let approved = ApprovedChange::new(41, "deploy_to_protected_environment");
+        let run = approved.run().clone();
+        let service = create_test_services(db.clone(), queue.clone())
+            .await
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                move |_: WorkloadSourceScope, _: &[WorkloadSource]| {
+                    assert!(!run.has_started(), "it is not queued yet");
+                    if !in_time {
+                        assert!(run.end(), "it can still be stopped");
+                    }
+                    GateDecision::Allow
+                },
+            )));
+        let answer = service
+            .trigger_pipeline_as(
+                project.id,
+                environment.id,
+                None,
+                None,
+                None,
+                DeployCaller::default(),
+                None,
+                &Clearance::approved(&approved),
+            )
+            .await;
+        let queued = queue.get_jobs().await.len();
+        if in_time {
+            answer.expect("approved, and in time");
+            assert_eq!(queued, 1);
+            assert!(!approved.run().end(), "it is queued already");
+        } else {
+            assert!(
+                matches!(
+                    answer,
+                    Err(ProjectError::Clearance(ClearanceRefused::RunEnded {
+                        request_id: 41,
+                        ..
+                    }))
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(queued, 0);
         }
     }
 }

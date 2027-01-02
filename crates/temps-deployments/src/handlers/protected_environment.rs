@@ -220,6 +220,12 @@ pub(crate) fn insert_problem(error: DeploymentInsertError, upload: Option<Upload
             format!("{error}. Nothing was deployed; send the request again to have it held for approval"),
         ),
         (DeploymentInsertError::Clearance(refused), _) => refused.clone().into(),
+        (DeploymentInsertError::Number { .. }, _) => {
+            tracing::error!(%error, "Failed to number a deployment");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Deployment Number Allocation Failed")
+                .with_detail(error.to_string())
+        }
         (DeploymentInsertError::Database { .. }, _) => {
             tracing::error!(%error, "Failed to create a deployment");
             problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -241,7 +247,9 @@ pub(crate) async fn uploaded_image_insert_problem(
 ) -> Problem {
     if matches!(
         error,
-        DeploymentInsertError::NeedsSecondPerson { .. } | DeploymentInsertError::Clearance(_)
+        DeploymentInsertError::NeedsSecondPerson { .. }
+            | DeploymentInsertError::Clearance(_)
+            | DeploymentInsertError::Number { .. }
     ) {
         if let Err(remove_error) = image_builder.remove_image(image_tag).await {
             tracing::warn!(
@@ -1338,6 +1346,16 @@ mod tests {
         );
         assert_eq!(late.status_code, StatusCode::CONFLICT);
         assert_eq!(late.body["error_code"], "APPROVAL_RUN_ENDED");
+
+        let number = insert_problem(
+            DeploymentInsertError::Number {
+                project_id: 5,
+                source: sea_orm::DbErr::Custom("connection reset".to_string()),
+            },
+            None,
+        );
+        assert_eq!(number.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(number.body["title"], "Deployment Number Allocation Failed");
 
         let failed = insert_problem(
             DeploymentInsertError::Database {

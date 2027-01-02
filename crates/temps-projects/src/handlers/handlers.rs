@@ -119,7 +119,12 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         // Pipeline trigger route
         .route(
             "/projects/{id}/trigger-pipeline",
-            post(trigger_project_pipeline),
+            // The pipeline is queued before its audit record is written. A
+            // client that disconnects in between must not leave a deployment
+            // without the record.
+            post(trigger_project_pipeline).layer(axum::middleware::from_fn(
+                temps_core::completed_writes::run_writes_to_completion,
+            )),
         )
         .route(
             "/projects/{project_id}/settings",
@@ -3771,7 +3776,7 @@ pub async fn trigger_project_pipeline(
     }
 
     // ADR-136: deploying to a protected environment waits for a second
-    // person while approvals are on, before the audit event and the run.
+    // person while approvals are on, before anything is queued.
     let clearance = super::approval_gates::deploy_to_protected_environment(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
@@ -3787,16 +3792,12 @@ pub async fn trigger_project_pipeline(
     )
     .await?;
 
-    // Create audit context
-    let audit_context = super::audit::AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
-
-    // Create audit event
     let audit_event = super::audit::PipelineTriggeredAudit {
-        context: audit_context,
+        context: super::audit::AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
+        },
         project_id: id,
         project_slug: project.slug.clone(),
         environment_id: environment.id,
@@ -3805,12 +3806,6 @@ pub async fn trigger_project_pipeline(
         tag: payload.tag.clone(),
         commit: payload.commit.clone(),
     };
-
-    // Log the audit event
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
-    }
 
     // Trigger the pipeline
     let authority = temps_auth::RequestAuthority::of(&auth, approved.as_deref());
@@ -3852,6 +3847,15 @@ pub async fn trigger_project_pipeline(
             }
             problem
         })?;
+
+    // Only what was queued is recorded. The route runs to completion, so a
+    // client that leaves in between does not lose the record.
+    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
+        error!(
+            project_id = id,
+            environment_id, "Failed to create the pipeline trigger audit log: {:?}", e
+        );
+    }
 
     let response = super::types::TriggerPipelineResponse {
         message: "Pipeline triggered successfully".to_string(),

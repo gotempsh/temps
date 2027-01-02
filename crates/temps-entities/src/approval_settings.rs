@@ -96,22 +96,29 @@ where
     Ok(())
 }
 
-/// How long an approved change waits for one database lock. A change that is
-/// stopped while it waits keeps the locks it holds until PostgreSQL has
-/// answered that wait, because the rollback is sent after it. Every lock a
-/// gated write waits for is held for one short transaction.
-const LOCK_WAIT_SECONDS: u32 = 60;
+/// How long an approved change waits for one database lock, in milliseconds.
+/// A change that is stopped while it waits keeps the locks it holds until
+/// PostgreSQL has answered that wait, because the rollback is sent after it.
+/// Every lock a gated write waits for is held for one short transaction.
+const LOCK_WAIT_MS: u32 = 60_000;
 
 /// Begin the transaction a gate cleared. Each lock an approved change waits
-/// for in it is given up after [`LOCK_WAIT_SECONDS`].
+/// for in it is given up after [`LOCK_WAIT_MS`], or sooner where the database
+/// is set to. One whose write has started is not stopped any more, and waits
+/// like any other: giving up would leave it half made.
 pub async fn begin_cleared(
     db: &DatabaseConnection,
     clearance: &Clearance,
 ) -> Result<DatabaseTransaction, DbErr> {
     let transaction = db.begin().await?;
-    if matches!(clearance, Clearance::Approved { .. }) {
+    if clearance.can_be_stopped() {
+        // For this transaction only. The view has the setting in
+        // milliseconds, where 0 is no limit.
         transaction
-            .execute_unprepared(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECONDS}s'"))
+            .execute_unprepared(&format!(
+                "SELECT set_config('lock_timeout', '{LOCK_WAIT_MS}', true) FROM pg_settings \
+                 WHERE name = 'lock_timeout' AND setting::bigint NOT BETWEEN 1 AND {LOCK_WAIT_MS}"
+            ))
             .await?;
     }
     Ok(transaction)
@@ -277,18 +284,22 @@ mod tests {
         assert!(log.contains("ROLLBACK") && !log.contains("COMMIT"), "{log}");
     }
 
-    /// Anybody else is waiting for the answer, and waits as before.
+    /// Anybody else is waiting for the answer, and waits as before. So does
+    /// the next step of an approved change that has made its first.
     #[tokio::test]
-    async fn only_an_approved_change_gives_up_waiting_for_a_lock() {
-        let approved = Clearance::approved(&temps_core::ApprovedChange::new(3, "create_user"));
+    async fn only_an_approved_change_that_can_be_stopped_gives_up_waiting_for_a_lock() {
+        let approved = || Clearance::approved(&temps_core::ApprovedChange::new(3, "create_user"));
+        let started = approved();
+        started.start().unwrap();
         for (clearance, limited) in [
-            (approved, true),
+            (approved(), true),
+            (started, false),
             (not_asked(), false),
             (Clearance::Settled, false),
         ] {
             let (answer, log) = written(&clearance).await;
             assert_eq!(answer, Ok(()));
-            assert_eq!(log.contains("SET LOCAL lock_timeout"), limited, "{log}");
+            assert_eq!(log.contains("set_config('lock_timeout'"), limited, "{log}");
         }
     }
 }

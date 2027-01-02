@@ -16,11 +16,11 @@ use tower::ServiceExt;
 /// An audit writer that says when it was reached and stores the record only
 /// once released.
 #[derive(Default)]
-struct GatedAudit {
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    stored: std::sync::Mutex<Vec<String>>,
-    wrote: tokio::sync::Notify,
+pub(in crate::handlers) struct GatedAudit {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub stored: std::sync::Mutex<Vec<String>>,
+    pub wrote: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -40,7 +40,7 @@ impl AuditLogger for GatedAudit {
     }
 }
 
-struct LetsThrough;
+pub(in crate::handlers) struct LetsThrough;
 
 #[async_trait::async_trait]
 impl temps_core::SensitiveActionAuthorizer for LetsThrough {
@@ -63,7 +63,7 @@ pub(in crate::handlers) fn open_gate() -> temps_auth::ApprovalGate {
     )
 }
 
-fn admin() -> AuthContext {
+pub(in crate::handlers) fn admin() -> AuthContext {
     AuthContext::new_persisted_session(
         temps_entities::users::Model {
             id: 3,
@@ -90,7 +90,7 @@ fn admin() -> AuthContext {
     )
 }
 
-fn metadata() -> RequestMetadata {
+pub(in crate::handlers) fn metadata() -> RequestMetadata {
     RequestMetadata {
         ip_address: "198.51.100.7".to_string(),
         user_agent: "compose-security-test".to_string(),

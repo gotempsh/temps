@@ -1543,14 +1543,7 @@ pub async fn deploy_from_image(
         (image_ref, None)
     };
 
-    // 3. Generate deployment slug using project slug (canonical hostname source —
-    //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
-    let deployment_slug = state
-        .deployment_service
-        .allocate_deployment_slug(project_id, &project.slug)
-        .await?;
-
-    // 4. Create deployment metadata (track deployment source type for flexible projects)
+    // 3. Create deployment metadata (track deployment source type for flexible projects)
     let deployment_metadata = DeploymentMetadata {
         external_image_ref: Some(image_ref.clone()),
         external_image_id,
@@ -1562,12 +1555,11 @@ pub async fn deploy_from_image(
         ..Default::default()
     };
 
-    // 5. Create deployment record
+    // 4. Create deployment record
     let now = Utc::now();
     let new_deployment = deployments::ActiveModel {
         project_id: Set(project_id),
         environment_id: Set(environment_id),
-        slug: Set(deployment_slug),
         state: Set("pending".to_string()),
         metadata: Set(Some(deployment_metadata)),
         context_vars: Set(Some(serde_json::json!({
@@ -1585,6 +1577,9 @@ pub async fn deploy_from_image(
         project_id,
         environment_id,
         &clearance,
+        // The project's slug, like a deployment from Git: its addresses read
+        // `<project>-<n>`.
+        &project.slug,
         new_deployment,
     )
     .await
@@ -1735,14 +1730,7 @@ pub async fn deploy_from_static(
             }
         })?;
 
-    // 4. Generate deployment slug using project slug (canonical hostname source —
-    //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
-    let deployment_slug = state
-        .deployment_service
-        .allocate_deployment_slug(project_id, &project.slug)
-        .await?;
-
-    // 5. Create deployment metadata (track deployment source type for flexible projects)
+    // 4. Create deployment metadata (track deployment source type for flexible projects)
     let deployment_metadata = DeploymentMetadata {
         static_bundle_path: Some(bundle.blob_path.clone()),
         static_bundle_id: Some(req.static_bundle_id),
@@ -1752,12 +1740,11 @@ pub async fn deploy_from_static(
         ..Default::default()
     };
 
-    // 6. Create deployment record
+    // 5. Create deployment record
     let now = Utc::now();
     let new_deployment = deployments::ActiveModel {
         project_id: Set(project_id),
         environment_id: Set(environment_id),
-        slug: Set(deployment_slug),
         state: Set("pending".to_string()),
         metadata: Set(Some(deployment_metadata)),
         context_vars: Set(Some(serde_json::json!({
@@ -1775,6 +1762,9 @@ pub async fn deploy_from_static(
         project_id,
         environment_id,
         &clearance,
+        // The project's slug, like a deployment from Git: its addresses read
+        // `<project>-<n>`.
+        &project.slug,
         new_deployment,
     )
     .await
@@ -2026,14 +2016,7 @@ pub async fn deploy_from_image_upload(
     // is amd64 would block a legitimate deploy.
     validate_uploaded_image_platform(&state, &image_tag).await?;
 
-    // 8. Generate deployment slug using project slug (canonical hostname source —
-    //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
-    let env_slug = state
-        .deployment_service
-        .allocate_deployment_slug(project_id, &project.slug)
-        .await?;
-
-    // 9. Get deployment config from environment
+    // 8. Get deployment config from environment
     let deployment_config_snapshot = environment.deployment_config.as_ref().map(|config| {
         temps_entities::deployment_config::DeploymentConfigSnapshot::from_config(
             config,
@@ -2041,7 +2024,7 @@ pub async fn deploy_from_image_upload(
         )
     });
 
-    // 10. Build deployment metadata
+    // 9. Build deployment metadata
     // Mark image_uploaded_locally=true to skip PullExternalImageJob since image is already loaded
     let deployment_metadata = DeploymentMetadata {
         external_image_ref: Some(image_tag.clone()),
@@ -2053,12 +2036,11 @@ pub async fn deploy_from_image_upload(
         ..Default::default()
     };
 
-    // 11. Create deployment record
+    // 10. Create deployment record
     let now = Utc::now();
     let new_deployment = deployments::ActiveModel {
         project_id: Set(project_id),
         environment_id: Set(environment_id),
-        slug: Set(env_slug),
         state: Set("pending".to_string()),
         metadata: Set(Some(deployment_metadata)),
         context_vars: Set(Some(serde_json::json!({
@@ -2080,6 +2062,9 @@ pub async fn deploy_from_image_upload(
         project_id,
         environment_id,
         &NOBODY_ASKED,
+        // The project's slug, like a deployment from Git: its addresses read
+        // `<project>-<n>`.
+        &project.slug,
         new_deployment,
     )
     .await

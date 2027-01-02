@@ -50,6 +50,14 @@ pub enum DeploymentInsertError {
         #[source]
         source: DbErr,
     },
+    /// The project's next deployment number (the `<n>` in its `<project>-<n>`
+    /// slug) could not be allocated. Nothing was created.
+    #[error("could not allocate the next deployment number for project {project_id}: {source}")]
+    Number {
+        project_id: i32,
+        #[source]
+        source: DbErr,
+    },
     /// Protection or approvals were turned on after the request was checked.
     #[error(
         "environment '{environment_name}' ({environment_id}) of project {project_id} is protected \
@@ -135,11 +143,17 @@ pub(crate) async fn refuse_unasked(
 /// Insert a deployment a person started by hand, under
 /// [`lock_environment_to_deploy`]. An approved one starts here: it is not
 /// created once its approval's time is over.
+///
+/// Its slug, `<slug_prefix>-<n>`, is set here, in the same transaction. The
+/// number comes from a row every deployment of the project writes, so a wait
+/// for it has the limit of this transaction, and it is taken last, so that
+/// waiting for the environment does not hold up the project's others.
 pub(crate) async fn insert_deployment_with_generation_lock(
     db: &temps_database::DbConnection,
     project_id: i32,
     environment_id: i32,
     clearance: &Clearance,
+    slug_prefix: &str,
     mut deployment: deployments::ActiveModel,
 ) -> Result<deployments::Model, DeploymentInsertError> {
     let database = |source: DbErr| DeploymentInsertError::Database {
@@ -151,6 +165,8 @@ pub(crate) async fn insert_deployment_with_generation_lock(
         .await
         .map_err(database)?;
     lock_environment_to_deploy(&transaction, project_id, environment_id, clearance).await?;
+    deployment.slug =
+        Set(numbering::allocate_deployment_slug(&transaction, project_id, slug_prefix).await?);
     let generation_time = chrono::Utc::now();
     deployment.created_at = Set(generation_time);
     deployment.updated_at = Set(generation_time);
@@ -288,6 +304,7 @@ mod tests {
             5,
             9,
             &NOBODY_ASKED,
+            "shop",
             <deployments::ActiveModel as Default>::default(),
         )
         .await
@@ -298,27 +315,64 @@ mod tests {
         assert!(log.contains("ROLLBACK"), "{log}");
     }
 
+    /// The number comes from a row every deployment of the project writes.
+    /// Waiting for it has the same limit as waiting for the environment, and
+    /// comes after that.
+    #[tokio::test]
+    async fn a_deployment_is_numbered_in_the_transaction_that_inserts_it() {
+        let limited = sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = locking(true)
+            .append_exec_results([limited])
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "last_number",
+                sea_orm::Value::from(7_i64),
+            )])]])
+            .append_query_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        insert_deployment_with_generation_lock(
+            &db,
+            5,
+            9,
+            &Clearance::approved(&approved()),
+            "shop",
+            <deployments::ActiveModel as Default>::default(),
+        )
+        .await
+        .expect_err("the insert fails");
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "one transaction: {log:?}");
+        let log = format!("{log:?}");
+        let mut before = 0;
+        for next in [
+            "set_config('lock_timeout'",
+            "FOR UPDATE",
+            "UPDATE project_deployment_counters",
+            "INSERT INTO",
+            "shop-7",
+            "ROLLBACK",
+        ] {
+            let at = log.find(next).unwrap_or_else(|| panic!("{next}: {log}"));
+            assert!(before < at, "{next}: {log}");
+            before = at;
+        }
+    }
+
     /// Looking up images and workers can take long. A rollback or promotion
     /// that started before that could no longer be stopped while it only
-    /// prepares; the insert above starts it, and a queued rebuild starts right
-    /// before it is queued (ADR-136).
+    /// prepares; the insert above starts it, and `trigger_pipeline_inner` a
+    /// queued rebuild (ADR-136).
     #[test]
     fn a_rollback_or_promotion_only_starts_where_it_is_made() {
-        let rollback = include_str!("rollback.rs");
         for (source, looks) in [
-            (rollback, "rollback"),
+            (include_str!("rollback.rs"), "rollback"),
             (include_str!("promote.rs"), "promote"),
         ] {
             assert!(source.contains("clearance.still_current("), "{looks}");
             assert!(!source.contains("clearance.ensure_current("), "{looks}");
-        }
-        let queued = ".rollback_by_rebuilding(target_deployment, caller, rebuild)";
-        let calls: Vec<_> = rollback.split(queued).collect();
-        assert_eq!(calls.len(), 3, "two ways to a rebuild");
-        for before in &calls[..2] {
-            let statements: Vec<_> = before.trim_end().lines().rev().take(2).collect();
-            assert_eq!(statements[0].trim(), "return self");
-            assert_eq!(statements[1].trim(), "clearance.start()?;");
+            assert!(!source.contains("clearance.start("), "{looks}");
         }
     }
 }

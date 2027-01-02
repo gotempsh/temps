@@ -126,10 +126,6 @@ impl DeploymentService {
 
         let now = chrono::Utc::now();
 
-        let promote_slug = self
-            .allocate_deployment_slug(project_id, &project.slug)
-            .await?;
-
         // The image that was asked for and where it came from, as a rollback
         // keeps them: it is shown beside the digest, and a later redeploy or
         // move of the promoted deployment starts from it.
@@ -199,7 +195,8 @@ impl DeploymentService {
             id: sea_orm::NotSet,
             project_id: Set(project_id),
             environment_id: Set(target_environment_id),
-            slug: Set(promote_slug.clone()),
+            // Set by the insert below.
+            slug: sea_orm::NotSet,
             state: Set("pending".to_string()),
             metadata: Set(Some(promote_metadata)),
             branch_ref: Set(source.branch_ref.clone()),
@@ -239,12 +236,14 @@ impl DeploymentService {
             project_id,
             target_environment_id,
             clearance,
+            &project.slug,
             new_deployment,
         )
         .await
         .map_err(|error| DeploymentError::not_inserted("promoted", error))?;
 
         let promoted_id = promoted_deployment.id;
+        let promote_slug = promoted_deployment.slug.clone();
         info!(
             "Created promoted deployment #{} (from #{} to environment '{}')",
             promoted_id, source_deployment_id, target_env.name

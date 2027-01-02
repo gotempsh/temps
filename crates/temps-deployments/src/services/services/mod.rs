@@ -121,6 +121,9 @@ struct PipelineTriggerOptions {
     continues_deployment_id: Option<i32>,
     /// What the approval gate answered, for the queue's consumer to confirm.
     clearance: temps_core::QueuedClearance,
+    /// The same answer, started when the job is queued: from there on an
+    /// approved rebuild cannot be taken back.
+    starts: temps_core::Clearance,
 }
 
 /// True only for a Postgres unique-constraint violation (SQLSTATE 23505).

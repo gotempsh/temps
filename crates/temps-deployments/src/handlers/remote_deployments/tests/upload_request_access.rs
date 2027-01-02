@@ -696,8 +696,9 @@ fn a_refused_archive_is_the_uploaders_to_correct() {
     }
 }
 
-/// Only an upload refused for a second person certainly has no deployment:
-/// after a database error the row may be there, and its image must be too.
+/// An upload refused for a second person, or never numbered, certainly has no
+/// deployment: after any other database error the row may be there, and its
+/// image must be too.
 #[tokio::test]
 async fn only_a_refused_uploads_image_is_removed() {
     use crate::handlers::protected_environment::uploaded_image_insert_problem;
@@ -708,6 +709,10 @@ async fn only_a_refused_uploads_image_is_removed() {
         environment_id: 9,
         environment_name: "production".to_string(),
     };
+    let unnumbered = DeploymentInsertError::Number {
+        project_id: 5,
+        source: sea_orm::DbErr::Custom("connection reset".to_string()),
+    };
     let uncertain = DeploymentInsertError::Database {
         project_id: 5,
         environment_id: 9,
@@ -715,6 +720,7 @@ async fn only_a_refused_uploads_image_is_removed() {
     };
     for (error, status, kept) in [
         (refused, StatusCode::FORBIDDEN, false),
+        (unnumbered, StatusCode::INTERNAL_SERVER_ERROR, false),
         (uncertain, StatusCode::INTERNAL_SERVER_ERROR, true),
     ] {
         let store = ImageStore::default();

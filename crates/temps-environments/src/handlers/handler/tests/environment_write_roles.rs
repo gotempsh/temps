@@ -630,24 +630,48 @@ async fn an_approved_change_does_not_wait_for_a_lock_for_ever() {
     let Some(test_db) = test_database().await else {
         return;
     };
-    let limit = |clearance: temps_core::Clearance| {
-        let db = test_db.connection_arc();
-        async move {
+    // One connection, so that every look below is at the same session.
+    let mut options = temps_database::connect_options(test_db.database_url.clone());
+    options.max_connections(1).min_connections(1);
+    let db = sea_orm::Database::connect(options).await.unwrap();
+    async fn limit(db: &impl ConnectionTrait) -> String {
+        let limit = Statement::from_string(DatabaseBackend::Postgres, "SHOW lock_timeout");
+        let row = db.query_one(limit).await.unwrap().unwrap();
+        row.try_get::<String>("", "lock_timeout").unwrap()
+    }
+    let approved = || {
+        temps_core::Clearance::approved(&temps_core::ApprovedChange::new(
+            41,
+            "change_project_source",
+        ))
+    };
+
+    // None, a shorter and a longer one than an approved change is given.
+    for (configured, expected) in [("0", "1min"), ("5s", "5s"), ("5min", "1min")] {
+        db.execute_unprepared(&format!("SET lock_timeout = '{configured}'"))
+            .await
+            .unwrap();
+        let started = approved();
+        started.start().unwrap();
+        for (clearance, expected) in [
+            (approved(), expected),
+            // Nobody stops these, so they wait as the database is set to.
+            (started, configured),
+            (temps_core::Clearance::Settled, configured),
+        ] {
             let change = temps_entities::approval_settings::begin_cleared(&db, &clearance)
                 .await
                 .unwrap();
-            let limit = Statement::from_string(DatabaseBackend::Postgres, "SHOW lock_timeout");
-            let row = change.query_one(limit).await.unwrap().unwrap();
-            row.try_get::<String>("", "lock_timeout").unwrap()
+            assert_eq!(
+                limit(&change).await,
+                expected,
+                "{configured}, {clearance:?}"
+            );
+            change.commit().await.unwrap();
+            // The connection goes back to the pool as it was.
+            assert_eq!(limit(&db).await, configured);
         }
-    };
-    let approved = temps_core::ApprovedChange::new(41, "change_project_source");
-    assert_eq!(
-        limit(temps_core::Clearance::approved(&approved)).await,
-        "1min"
-    );
-    // The connection goes back to the pool as it was.
-    assert_eq!(limit(temps_core::Clearance::Settled).await, "0");
+    }
 }
 
 /// A client generated from the API description can tell a refusal apart from

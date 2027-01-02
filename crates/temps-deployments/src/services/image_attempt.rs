@@ -176,7 +176,10 @@ async fn refusal_reason(
         ) => {
             return Ok(Some(refused.to_string()));
         }
-        Err(DeploymentInsertError::Database { source, .. }) => return Err(source),
+        Err(
+            DeploymentInsertError::Database { source, .. }
+            | DeploymentInsertError::Number { source, .. },
+        ) => return Err(source),
     }
     // Read with the environment locked and no pause in progress, so what is
     // found here is still true when the deployment is created.

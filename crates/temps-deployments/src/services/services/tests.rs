@@ -4690,6 +4690,82 @@ async fn test_rollback_rebuilds_pruned_local_git_image_from_recorded_source(
     Ok(())
 }
 
+/// A rebuild is looked up and checked before it is queued. Its approval's time
+/// can be over by then, and it can still be stopped until it is queued
+/// (ADR-136).
+#[tokio::test]
+async fn an_approved_rollback_that_rebuilds_starts_where_it_is_queued(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+    if !database_integration_tests_available().await {
+        eprintln!("Skipping approved rebuild test: no database and no Docker");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, _environment, target) = setup_test_data(&db).await?;
+    let mut built: deployments::ActiveModel = target.clone().into();
+    built.commit_sha = Set(Some("abc1234deadbeef".to_string()));
+    built.branch_ref = Set(Some("main".to_string()));
+    built.image_name = Set(None);
+    built.update(db.as_ref()).await?;
+
+    for in_time in [false, true] {
+        let approved = temps_core::ApprovedChange::new(41, "deploy_to_protected_environment");
+        let run = approved.run().clone();
+        let mut service = create_deployment_service_for_rebuild(db.clone()).with_workload_sources(
+            WorkloadSources::gated_by(Arc::new(
+                move |_: WorkloadSourceScope, sources: &[WorkloadSource]| {
+                    assert!(sources.contains(&WorkloadSource::Git));
+                    assert!(!run.has_started(), "it is not queued yet");
+                    if !in_time {
+                        assert!(run.end(), "it can still be stopped");
+                    }
+                    GateDecision::Allow
+                },
+            )),
+        );
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut queue = MockQueueService::new();
+        let count = queued.clone();
+        queue.expect_send().returning(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        service.queue_service = Arc::new(queue);
+
+        let answer = service
+            .rollback_to_deployment_as(
+                project.id,
+                target.id,
+                temps_core::docker_socket_grant::DeployCaller::default(),
+                &temps_core::Clearance::approved(&approved),
+            )
+            .await;
+        let queued = queued.load(std::sync::atomic::Ordering::SeqCst);
+        if in_time {
+            answer?;
+            assert_eq!(queued, 1);
+            assert!(!approved.run().end(), "it is queued already");
+        } else {
+            let refused = answer.err().ok_or("queued after its time was over")?;
+            assert!(
+                matches!(
+                    refused,
+                    DeploymentError::Clearance(temps_core::ClearanceRefused::RunEnded {
+                        request_id: 41,
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(queued, 0);
+        }
+    }
+    Ok(())
+}
+
 /// ADR-140 D13. A rollback pauses the image source of a protected
 /// environment, says so in the audit log once, and retires what the source had
 /// asked for. One that is refused because it needs a second person (ADR-136)
