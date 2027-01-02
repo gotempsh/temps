@@ -39,3 +39,20 @@ test('lineKeys gives every line its own key, its number when that is free', () =
   const keys = lineKeys([1, 2, 2, 4, 3, 2].map((line) => ({ line })))
   expect(keys).toEqual(['1', '2', '2-1', '4', '3', '2-2'])
 })
+
+test('a line keeps its key when a filter or the cap takes away the one it repeats', () => {
+  const [first, second, third] = [42, 42, 43].map((line) => ({ line }))
+  expect(lineKeys([first, second, third])).toEqual(['42', '42-1', '43'])
+
+  expect(lineKeys([second, third])).toEqual(['42-1', '43'])
+  expect(lineKeys([first, second, third])).toEqual(['42', '42-1', '43'])
+})
+
+test('a line first seen without the one before it keeps its key once both show', () => {
+  const [first, second] = [42, 42].map((line) => ({ line }))
+  expect(lineKeys([second])).toEqual(['42'])
+
+  const keys = lineKeys([first, second])
+  expect(keys[1]).toBe('42')
+  expect(keys[0]).not.toBe('42')
+})
