@@ -124,7 +124,7 @@ impl ApprovalGate {
                 // Rebuilt only to read the target's state now. A target that
                 // has none any more is not the one that was held.
                 Clearance::approved(approved)
-                    .ensure_current(|| submission().precondition.unwrap_or_default())?;
+                    .still_current(|| submission().precondition.unwrap_or_default())?;
             }
             return if approved.claim(action_name) {
                 Ok(Clearance::approved(approved))
