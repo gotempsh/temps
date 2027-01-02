@@ -5,6 +5,7 @@
 //!
 //! Builds container images from downloaded repository source code
 
+use crate::scratch::DeploymentScratchRoot;
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -1189,6 +1190,8 @@ pub struct BuildImageJob {
     /// How this build coordinates with identical builds (ADR 114); `None`
     /// for a project in `parallel` mode, which builds on its own.
     identical_builds: Option<IdenticalBuildSettings>,
+    /// Where each build's log file is written, in a directory of its own.
+    scratch_root: DeploymentScratchRoot,
 }
 
 /// A file an attempt generated in the build context, and how to put the
@@ -1325,6 +1328,7 @@ impl BuildImageJob {
             platform_builders: Vec::new(),
             offload_fallback: None,
             identical_builds: None,
+            scratch_root: DeploymentScratchRoot::new(&std::env::temp_dir()),
         }
     }
 
@@ -2508,10 +2512,36 @@ impl BuildImageJob {
             .map_err(WorkflowError::from)
     }
 
+    /// Build with a log file of this build's own, removed when it ends.
     async fn build_image_attempt(
         &self,
         repo_output: &RepositoryOutput,
         context: &WorkflowContext,
+    ) -> Result<ImageOutput, BuildAttemptError> {
+        let scratch = self
+            .scratch_root
+            .create_transient(context.deployment_id)
+            .await
+            .map_err(WorkflowError::from)?;
+        let result = self
+            .build_image_logging_to(repo_output, context, &scratch.path().join("build.log"))
+            .await;
+        if let Err(error) = scratch.remove().await {
+            tracing::warn!(
+                deployment_id = context.deployment_id,
+                job_id = %self.job_id,
+                %error,
+                "Failed to remove the log file of an image build"
+            );
+        }
+        result
+    }
+
+    async fn build_image_logging_to(
+        &self,
+        repo_output: &RepositoryOutput,
+        context: &WorkflowContext,
+        log_path: &Path,
     ) -> Result<ImageOutput, BuildAttemptError> {
         self.log(
             context,
@@ -2707,9 +2737,6 @@ impl BuildImageJob {
         )
         .await?;
 
-        // Create a temporary log file for the build
-        let log_path = std::env::temp_dir().join(format!("build_{}.log", self.job_id));
-
         // Build the image using ImageBuilder trait
         self.log(context, "Building container image...".to_string())
             .await?;
@@ -2770,6 +2797,7 @@ impl BuildImageJob {
                     &dockerfile_path,
                     &build_args,
                     &build_args_buildkit,
+                    log_path,
                 )
                 .await?;
             return Ok(ImageOutput {
@@ -2842,7 +2870,7 @@ impl BuildImageJob {
                     platform.as_deref(),
                 ),
                 platform: platform.clone(),
-                log_path: log_path.clone(),
+                log_path: log_path.to_path_buf(),
             };
 
             let build_request_with_callback = temps_deployer::BuildRequestWithCallback {
@@ -3056,6 +3084,7 @@ impl BuildImageJob {
         dockerfile_path: &Path,
         build_args: &HashMap<String, String>,
         build_args_buildkit: &HashMap<String, String>,
+        log_path: &Path,
     ) -> Result<PerArchitectureBuild, WorkflowError> {
         use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -3094,6 +3123,7 @@ impl BuildImageJob {
                         dockerfile_path,
                         build_args,
                         build_args_buildkit,
+                        log_path,
                     )
                     .await;
                 (index, result)
@@ -3220,6 +3250,7 @@ impl BuildImageJob {
         dockerfile_path: &Path,
         build_args: &HashMap<String, String>,
         build_args_buildkit: &HashMap<String, String>,
+        log_path: &Path,
     ) -> Result<(temps_deployer::BuildResult, String), WorkflowError> {
         let platform = target.platform.as_str();
         let tag = self.platform_image_tag(index, platform);
@@ -3264,9 +3295,8 @@ impl BuildImageJob {
                     Some(platform),
                 ),
                 platform: Some(platform.to_string()),
-                log_path: std::env::temp_dir().join(format!(
-                    "build_{}_{}.log",
-                    self.job_id,
+                log_path: log_path.with_file_name(format!(
+                    "build-{}.log",
                     temps_deployer::platform::platform_tag_suffix(platform)
                 )),
             },
@@ -3811,6 +3841,7 @@ pub struct BuildImageJobBuilder {
     platform_builders: Vec<WorkerPlatformBuilder>,
     offload_fallback: Option<OffloadFallback>,
     identical_builds: Option<IdenticalBuildSettings>,
+    scratch_root: Option<DeploymentScratchRoot>,
 }
 
 impl BuildImageJobBuilder {
@@ -3836,6 +3867,7 @@ impl BuildImageJobBuilder {
             platform_builders: Vec::new(),
             offload_fallback: None,
             identical_builds: None,
+            scratch_root: None,
         }
     }
 
@@ -4011,6 +4043,13 @@ impl BuildImageJobBuilder {
         self
     }
 
+    /// Where the build writes its log file. Without one, in the system's
+    /// temporary directory.
+    pub fn scratch_root(mut self, scratch_root: DeploymentScratchRoot) -> Self {
+        self.scratch_root = Some(scratch_root);
+        self
+    }
+
     pub fn build(
         self,
         image_builder: Arc<dyn ImageBuilder>,
@@ -4040,6 +4079,9 @@ impl BuildImageJobBuilder {
         job = job.with_local_workloads_enabled(self.local_workloads_enabled);
         job.external_build = self.external_build;
         job.base_image_gate = self.base_image_gate;
+        if let Some(scratch_root) = self.scratch_root {
+            job.scratch_root = scratch_root;
+        }
         if let Some(node_id) = self.remote_builder_node_id {
             job = job
                 .with_remote_builder_node_id(node_id)
@@ -5129,6 +5171,62 @@ mod tests {
 
         assert!(builder.imports.lock().unwrap().is_empty());
         assert!(writer.lines.lock().unwrap().is_empty());
+    }
+
+    /// Every build job is called `build_image`, so a log file named after the
+    /// job was shared by every build on the host, and one left by another user
+    /// failed the build.
+    #[tokio::test]
+    async fn each_build_logs_to_a_private_file_removed_when_it_ends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let root = DeploymentScratchRoot::new(data_dir.path());
+        let mut log_paths = Vec::new();
+        for (platforms, failing) in [
+            (vec![], None),
+            (vec![], None),
+            (
+                vec!["linux/arm64".to_string()],
+                Some(("linux/arm64".to_string(), "compile error".to_string())),
+            ),
+        ] {
+            let fails = failing.is_some();
+            let builder = Arc::new(RecordingImageBuilder {
+                fail_platform: failing,
+                ..Default::default()
+            });
+            let job = BuildImageJobBuilder::new()
+                .download_job_id("download_repo".to_string())
+                .image_tag("myapp:latest".to_string())
+                .target_platforms(platforms)
+                .scratch_root(root.clone())
+                .build(builder.clone())
+                .unwrap();
+            let (_dir, repo) = repo_with_dockerfile();
+            let context = crate::test_utils::create_test_context("wf".to_string(), 1, 1, 1);
+
+            assert_eq!(job.build_image(&repo, &context).await.is_err(), fails);
+
+            log_paths.push(builder.requests.lock().unwrap()[0].log_path.clone());
+        }
+
+        let root = root.path().canonicalize().unwrap();
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "other users cannot read a build's log");
+        for path in &log_paths {
+            assert!(path.starts_with(&root), "{}", path.display());
+        }
+        assert_eq!(
+            log_paths.iter().collect::<BTreeSet<_>>().len(),
+            log_paths.len(),
+            "no two builds share a log file: {log_paths:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing is left when a build ends, also when it fails"
+        );
     }
 
     /// The default (`local_workloads_enabled(true)`, the historical

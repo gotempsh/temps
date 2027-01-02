@@ -10,6 +10,7 @@ use super::super::{
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
 use crate::jobs::pull_external_image::remote_pull_credentials;
 use crate::jobs::{BuildImageJob, BuildImageJobBuilder, OffloadFallback};
+use crate::scratch::DeploymentScratchRoot;
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::sync::Arc;
@@ -145,6 +146,9 @@ impl FromJobRecord for BuildImageJob {
             .log_service(service.log_service.clone())
             .registry_mirror_prefix(registry_mirror_prefix)
             .registry_credentials(registry_credentials)
+            .scratch_root(DeploymentScratchRoot::new(
+                &service.config_service.data_dir(),
+            ))
             .local_workloads_enabled(local_workloads_enabled)
             .base_image_gate(
                 service.workload_sources_for(&deployment),
