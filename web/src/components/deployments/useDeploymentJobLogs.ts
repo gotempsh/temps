@@ -154,7 +154,14 @@ export function useDeploymentJobLogs({
 
     const batch = createLiveLineBatch<JobLogEntry>(
       (lines) =>
-        setStreamEntries((previous) => mergeLogEntries(previous, lines)),
+        setStreamEntries((previous) =>
+          // The first line on its own: a merge into an empty list keeps the
+          // rest as it came, and a batch can hold repeated or late lines.
+          mergeLogEntries(
+            mergeLogEntries(previous, lines.slice(0, 1)),
+            lines.slice(1)
+          )
+        ),
       MAX_VIEWER_LINES
     )
 

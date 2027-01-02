@@ -103,7 +103,7 @@ test('Copy logs copies every line, drawn or not', async () => {
     value: { writeText: async (text: string) => void written.push(text) },
   })
   const { api, view, copy } = await openLog()
-  const drawn = view.container.querySelectorAll('[data-line]').length
+  const drawn = view.container.querySelectorAll('[data-row-key]').length
   expect(drawn).toBeGreaterThan(0)
   expect(drawn).toBeLessThan(100)
 
@@ -123,8 +123,8 @@ test('Copy logs copies every line, drawn or not', async () => {
 test('filters look through the whole log, not only the drawn lines', async () => {
   const { api, view } = await openLog()
   const shown = () =>
-    [...view.container.querySelectorAll<HTMLElement>('[data-line]')].map(
-      (row) => Number(row.dataset.line)
+    [...view.container.querySelectorAll<HTMLElement>('[data-row-key]')].map(
+      (row) => Number(row.dataset.rowKey)
     )
   const search = view.getByPlaceholderText('Search logs')
   fireEvent.change(search, { target: { value: 'STEP 77' } })

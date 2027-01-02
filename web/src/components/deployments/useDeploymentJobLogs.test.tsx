@@ -93,6 +93,14 @@ test('a burst of live lines is one update, not one per line', async () => {
   expect(log.renders() - before).toBeLessThan(50)
 })
 
+test('a first burst with a repeated and a late line is put in order', async () => {
+  const log = follow()
+  act(() => {
+    for (const line of [1, 2, 2, 4, 3]) log.send(line, line)
+  })
+  await waitFor(() => expect(log.received()).toEqual([1, 2, 3, 4]))
+})
+
 test('lines received just before the job finishes are kept', async () => {
   const log = follow()
   act(() => {

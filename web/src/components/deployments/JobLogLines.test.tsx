@@ -36,14 +36,14 @@ function show(logs: JobLogEntry[]) {
   const pane = view.container.querySelector<HTMLElement>('.h-96')
   if (!pane) throw new Error('no log pane')
   const drawn = () =>
-    [...pane.querySelectorAll<HTMLElement>('[data-line]')].map((row) =>
-      Number(row.dataset.line)
+    [...pane.querySelectorAll<HTMLElement>('[data-row-key]')].map((row) =>
+      Number(row.dataset.rowKey)
     )
   return {
     ...view,
     pane,
     drawn,
-    row: (line: number) => pane.querySelector(`[data-line="${line}"]`),
+    row: (line: number) => pane.querySelector(`[data-row-key="${line}"]`),
     scrollTo: (top: number) =>
       act(() => {
         pane.scrollTop = top
@@ -105,6 +105,23 @@ test('new lines are followed at the end, and not by a reader who scrolled up', a
   view.scrollTo(view.pane.scrollHeight)
   await view.update(lines(1, 1150))
   expect(view.drawn()).toContain(1150)
+})
+
+// Two writers to one log can give two lines the same number.
+test('lines that share a number are all drawn, and leave when they scroll away', async () => {
+  const logs = lines(1, 1000).flatMap((log) =>
+    log.line % 10 === 0 ? [log, { ...log, message: 'its twin' }] : [log]
+  )
+  const view = show(logs)
+  await settle()
+  for (const line of [700, 500, 200, 100, 400, 0]) view.scrollTo(line * LINE)
+  const messages = [...view.pane.querySelectorAll('.whitespace-pre')].map(
+    (message) => message.textContent
+  )
+  expect(messages).toEqual(
+    logs.slice(0, messages.length).map((log) => log.message)
+  )
+  expect(messages.length).toBeLessThan(100)
 })
 
 test('a reader stays on their line when old lines fall off the top', async () => {

@@ -19,7 +19,7 @@ import {
 } from 'react'
 import { flushSync } from 'react-dom'
 import type { JobLogEntry } from './job-log-state'
-import { textLineCount, widestColumns } from './log-text-size'
+import { lineKeys, textLineCount, widestColumns } from './job-log-rows'
 
 /** Height of one line of text: `text-xs` (12px) at `leading-relaxed` (1.625). */
 const LINE_HEIGHT_PX = 19.5
@@ -80,6 +80,7 @@ const TIMESTAMP_CLASS =
 
 interface LogLineProps {
   log: JobLogEntry
+  rowKey: string
   index: number
   /** Distance from the top of the lines, in px. */
   top: number
@@ -88,6 +89,7 @@ interface LogLineProps {
 
 const LogLine = memo(function LogLine({
   log,
+  rowKey,
   index,
   top,
   measure,
@@ -96,7 +98,7 @@ const LogLine = memo(function LogLine({
     <div
       ref={measure}
       data-index={index}
-      data-line={log.line}
+      data-row-key={rowKey}
       className={`${ROW_CLASS} absolute left-0 w-max min-w-full hover:bg-muted/50`}
       style={{ top }}
     >
@@ -111,12 +113,11 @@ const LogLine = memo(function LogLine({
   )
 })
 
-/** Line number of the drawn row that holds `node`, if it is inside `pane`. */
-function lineOf(node: Node | null, pane: HTMLElement): number | undefined {
-  if (!node || !pane.contains(node)) return undefined
+/** Key of the drawn row that holds `node`, if it is inside `pane`. */
+function rowKeyOf(node: Node, pane: HTMLElement): string | undefined {
+  if (!pane.contains(node)) return undefined
   const element = node instanceof Element ? node : node.parentElement
-  const line = element?.closest<HTMLElement>('[data-line]')?.dataset.line
-  return line === undefined ? undefined : Number(line)
+  return element?.closest<HTMLElement>('[data-row-key]')?.dataset.rowKey
 }
 
 function isFindShortcut(event: KeyboardEvent): boolean {
@@ -152,6 +153,7 @@ export function JobLogLines({ logs, empty }: JobLogLinesProps) {
     [everyLine, logs]
   )
 
+  const keys = useMemo(() => lineKeys(logs), [logs])
   const rangeExtractor = useCallback(
     (range: IndexRange) => {
       if (everyIndex) return everyIndex
@@ -162,16 +164,15 @@ export function JobLogLines({ logs, empty }: JobLogLinesProps) {
       const pane = paneRef.current
       const selection = document.getSelection()
       for (const node of [selection?.anchorNode, selection?.focusNode]) {
-        const line = pane && node ? lineOf(node, pane) : undefined
-        if (line === undefined) continue
-        const index = logs.findIndex((log) => log.line === line)
+        const key = pane && node ? rowKeyOf(node, pane) : undefined
+        const index = key === undefined ? -1 : keys.indexOf(key)
         if (index !== -1) indexes.add(index)
       }
       return [...indexes].sort((a, b) => a - b)
     },
-    [everyIndex, logs]
+    [everyIndex, keys]
   )
-  const getItemKey = useCallback((index: number) => logs[index].line, [logs])
+  const getItemKey = useCallback((index: number) => keys[index], [keys])
   const estimateSize = useCallback(
     (index: number) => textLineCount(logs[index].message) * LINE_HEIGHT_PX,
     [logs]
@@ -209,10 +210,8 @@ export function JobLogLines({ logs, empty }: JobLogLinesProps) {
       const range = selection.getRangeAt(0)
       if (!range.intersectsNode(pane)) return
       const indexOf = (node: Node, outside: number) => {
-        const line = lineOf(node, pane)
-        return line === undefined
-          ? outside
-          : logs.findIndex((log) => log.line === line)
+        const key = rowKeyOf(node, pane)
+        return key === undefined ? outside : keys.indexOf(key)
       }
       const first = indexOf(range.startContainer, 0)
       const last = indexOf(range.endContainer, logs.length - 1)
@@ -233,7 +232,7 @@ export function JobLogLines({ logs, empty }: JobLogLinesProps) {
       document.removeEventListener('copy', onCopy)
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [logs, drawAll, virtualizer])
+  }, [logs, keys, drawAll, virtualizer])
 
   const visible = virtualizer.getVirtualItems()
   const measure = virtualizer.measureElement
@@ -243,12 +242,13 @@ export function JobLogLines({ logs, empty }: JobLogLinesProps) {
         <LogLine
           key={row.key}
           log={logs[row.index]}
+          rowKey={keys[row.index]}
           index={row.index}
           top={row.start}
           measure={measure}
         />
       )),
-    [visible, logs, measure]
+    [visible, logs, keys, measure]
   )
   const columns = useMemo(() => widestColumns(logs), [logs])
   const lastLog = logs[logs.length - 1] as JobLogEntry | undefined
