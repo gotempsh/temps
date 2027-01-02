@@ -225,9 +225,9 @@ impl LoadBalancer {
         }
 
         // Only now — for an ephemeral routed host — do we need the setting that
-        // decides http-vs-redirect. This is the rare branch; get_settings() is
+        // decides http-vs-redirect. This is the rare branch; settings() is
         // TTL-cached so it is an in-memory read, not a Postgres round-trip.
-        let settings = match self.config_service.get_settings().await {
+        let settings = match self.config_service.settings().await {
             Ok(s) => s,
             Err(e) => {
                 warn!(

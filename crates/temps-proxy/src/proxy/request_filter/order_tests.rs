@@ -1237,6 +1237,83 @@ async fn connection_cap_answers_before_the_request_policy() {
         .assert_answered("connection_limit_exceeded", "503");
 }
 
+/// The settings row can be read once, and never again.
+async fn fixture_losing_its_database(app_settings: temps_config::AppSettings) -> Fixture {
+    let row = settings::Model {
+        id: 1,
+        data: serde_json::to_value(app_settings).expect("settings serialize"),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([[row]])
+        .into_connection();
+    let f = fixture_with_db(ProxyConfig::default(), Arc::new(db));
+    f.lb.config_service.settings().await.expect("first read");
+    f.lb.config_service.invalidate_settings_cache().await;
+    assert!(f.lb.config_service.get_settings().await.is_err());
+    f
+}
+
+#[tokio::test]
+async fn an_app_is_served_with_the_last_known_settings_while_they_cannot_be_read() {
+    let f = fixture_losing_its_database(temps_config::AppSettings {
+        connection_limits: temps_config::ConnectionLimitSettings {
+            default_max_concurrent_connections: 1,
+        },
+        ..Default::default()
+    })
+    .await;
+    f.route_host(|_, _| {});
+    send(&f.lb, &get("/"), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+
+    // The instance's own limit, not the default of none.
+    let _held =
+        f.lb.connection_limiter
+            .try_acquire(ENVIRONMENT, 1)
+            .expect("free slot");
+    send(&f.lb, &get("/"), CLEAN_IP)
+        .await
+        .assert_answered("connection_limit_exceeded", "503");
+}
+
+/// An HTTP-only install has no certificate to send its visitors to, and
+/// browsers remember a 301 after the database is back.
+#[tokio::test]
+async fn an_http_only_app_is_not_sent_to_https_while_the_settings_cannot_be_read() {
+    for (external_url, routing_status) in [
+        ("http://console.example.com", "routed"),
+        ("https://console.example.com", "http_to_https_redirect"),
+    ] {
+        let f = fixture_losing_its_database(temps_config::AppSettings {
+            external_url: Some(external_url.to_string()),
+            ..Default::default()
+        })
+        .await;
+        f.route_host(|_, env| env.force_https = None);
+        let reply = send(&f.lb, &get("/"), CLEAN_IP).await;
+        if routing_status == "routed" {
+            reply.assert_forwarded(routing_status);
+        } else {
+            reply.assert_answered(routing_status, "301");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_app_is_refused_when_no_settings_can_be_used() {
+    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    let f = fixture_with_db(ProxyConfig::default(), Arc::new(db));
+    f.route_host(|_, _| {});
+    let asked = std::time::Instant::now();
+    send(&f.lb, &get("/"), CLEAN_IP)
+        .await
+        .assert_answered("settings_unavailable", "503");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+}
+
 #[tokio::test]
 async fn request_policy_answers_before_edge_rules() {
     let mut f = fixture().with_edge_rules(block_rule());

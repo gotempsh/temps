@@ -320,8 +320,14 @@ impl LoadBalancer {
             force_https,
             ctx.environment.is_some(),
         ) {
-            match self.config_service.get_url_scheme().await {
-                Ok(scheme) => scheme != "http",
+            // The snapshot, like every other read a request makes: the strict
+            // reader would wait for a database that is away, and its error
+            // sends the visitors of an HTTP-only install to HTTPS.
+            match self.config_service.settings().await {
+                Ok(settings) => {
+                    temps_config::ConfigService::url_scheme_of(settings.external_url.as_deref())
+                        != "http"
+                }
                 Err(error) => {
                     warn!(
                         error = %error,

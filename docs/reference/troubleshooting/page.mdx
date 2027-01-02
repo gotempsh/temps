@@ -111,6 +111,8 @@ With the default `--role all`, a failed Docker check stops the console but not t
 
 If PostgreSQL runs in Docker on the same host, make sure the published port in the URL matches the container (`docker ps`).
 
+If the database goes away while Temps is running, deployed applications keep being served with the routes and platform settings Temps last read, for up to one hour. After that, or when a settings change was announced just before the outage and could not be read within 5 seconds, applications answer `503` until the database is back. Exceptions that loosen outgoing connections (insecure TLS and trusted private networks) are suspended during the outage. The console and everything else that reads or writes data needs the database.
+
 ### TimescaleDB is missing
 
 Temps stores time-series data in TimescaleDB hypertables, and the first migration fails if the extension is not available. Use a TimescaleDB image (the [installation guide](/docs/installation) uses `timescale/timescaledb-ha:pg18`) or install the TimescaleDB package for your PostgreSQL version. The schema also uses the `vector` extension, which the first migration creates. `temps doctor` reports `Extension not installed` under **TimescaleDB** when it is missing.
