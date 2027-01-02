@@ -1211,6 +1211,11 @@ impl AuthService {
             }
         };
 
+        // The hashing is over. The slot goes back here, before the database
+        // work of a successful sign-in, so a slow database cannot keep it
+        // from the next password.
+        drop(slot);
+
         if !password_valid {
             // The attempt was already counted by the reservation above.
             warn!("Invalid password attempt for user {}", user.id);

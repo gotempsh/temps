@@ -307,6 +307,113 @@ async fn the_right_password_is_verified_in_the_slots_and_accepted() {
     assert_eq!(slots.free_slots(), 2);
 }
 
+/// A mock database that notes how many hashing slots are free each time a
+/// statement reaches it, which is how a test sees where in a sign-in the
+/// slot is held.
+struct NotingFreeSlots {
+    inner: MockDatabase,
+    slots: Arc<HashingSlots>,
+    seen: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+}
+
+impl NotingFreeSlots {
+    fn note(&self, statement: &sea_orm::Statement) {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((statement.sql.clone(), self.slots.free_slots()));
+    }
+}
+
+impl std::fmt::Debug for NotingFreeSlots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotingFreeSlots").finish_non_exhaustive()
+    }
+}
+
+impl sea_orm::MockDatabaseTrait for NotingFreeSlots {
+    fn execute(
+        &mut self,
+        counter: usize,
+        statement: sea_orm::Statement,
+    ) -> Result<sea_orm::ExecResult, sea_orm::DbErr> {
+        self.note(&statement);
+        sea_orm::MockDatabaseTrait::execute(&mut self.inner, counter, statement)
+    }
+    fn query(
+        &mut self,
+        counter: usize,
+        statement: sea_orm::Statement,
+    ) -> Result<Vec<sea_orm::QueryResult>, sea_orm::DbErr> {
+        self.note(&statement);
+        sea_orm::MockDatabaseTrait::query(&mut self.inner, counter, statement)
+    }
+    fn begin(&mut self) {
+        sea_orm::MockDatabaseTrait::begin(&mut self.inner);
+    }
+    fn commit(&mut self) {
+        sea_orm::MockDatabaseTrait::commit(&mut self.inner);
+    }
+    fn rollback(&mut self) {
+        sea_orm::MockDatabaseTrait::rollback(&mut self.inner);
+    }
+    fn drain_transaction_log(&mut self) -> Vec<sea_orm::Transaction> {
+        sea_orm::MockDatabaseTrait::drain_transaction_log(&mut self.inner)
+    }
+    fn get_database_backend(&self) -> DatabaseBackend {
+        sea_orm::MockDatabaseTrait::get_database_backend(&self.inner)
+    }
+    fn ping(&self) -> Result<(), sea_orm::DbErr> {
+        sea_orm::MockDatabaseTrait::ping(&self.inner)
+    }
+}
+
+/// A sign-in holds its slot for the verification only. What a successful
+/// sign-in does afterwards is database work, and a slow database must not
+/// keep the slot from the next password meanwhile.
+#[tokio::test]
+async fn a_sign_in_frees_its_slot_before_its_database_work_after_the_password() {
+    const CLEAR: &str = "SET failed_attempts = 0";
+
+    let slots = Arc::new(HashingSlots::new(1, Duration::from_secs(120)));
+    let _own = use_slots(Arc::clone(&slots));
+    let hash = crate::password_hashing::hash_blocking(PASSWORD.as_bytes()).unwrap();
+
+    // A temporary password: clearing the throttle is the last thing such a
+    // sign-in asks of the database.
+    let mut user = account(7, Some(hash));
+    user.must_change_password = true;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let db = NotingFreeSlots {
+        inner: admitted_account(MockDatabase::new(DatabaseBackend::Postgres), user)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }]),
+        slots: Arc::clone(&slots),
+        seen: Arc::clone(&seen),
+    };
+    let auth = AuthService::new(
+        Arc::new(sea_orm::DatabaseConnection::MockDatabaseConnection(
+            Arc::new(sea_orm::MockDatabaseConnection::new(db)),
+        )),
+        crate::http_test_support::notifications(),
+        crate::mfa_guard::test_support::encryption(),
+    );
+
+    let signed_in = auth.login(attempt("user-7@example.test", PASSWORD)).await;
+    assert!(signed_in.is_ok(), "{signed_in:?}");
+    assert_eq!(slots.admitted(), 1, "the password was verified in the slot");
+
+    let seen = seen.lock().unwrap().clone();
+    let (last, free_slots) = seen.last().expect("the sign-in ran statements");
+    assert!(last.contains(CLEAR), "{seen:#?}");
+    assert_eq!(
+        *free_slots, 1,
+        "the slot was free again when the throttle was cleared: {seen:#?}"
+    );
+}
+
 /// With every slot taken for the whole wait, a sign-in is refused as busy,
 /// and refused the same way whether or not the address has an account: the
 /// refusal must not say which it is.
