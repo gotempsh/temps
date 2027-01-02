@@ -508,7 +508,7 @@ A failed session-replay request is reported once per page as a console warning (
 4. Batches are base64-encoded and sent to `POST /api/_temps/session-replay/events`
 5. On page unload, remaining events are flushed via `navigator.sendBeacon` for reliability
 6. Failed sends use exponential backoff (up to 5 retries before dropping)
-7. Full DOM snapshots are taken every 30s or every 200 events for replay accuracy
+7. A full DOM snapshot is taken every 5 minutes or 1,000 events, and sooner after a failed upload, a change of page URL or when typed text stays in a field, so the replay stays accurate
 
 ## Standalone Engagement Tracker
 
