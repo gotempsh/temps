@@ -34,7 +34,8 @@
 		"test": "bun run test:run",
 		"test:cdn": "node scripts/verify-cdn-bundle.mjs",
 		"test:run": "bun run build && bun run test:cdn",
-		"prepublishOnly": "node ../../scripts/require-bun-publish.mjs && bun run clean && bun run build"
+		"prepublishOnly": "node ../../scripts/require-bun-publish.mjs && bun run clean && bun run build",
+		"posttest:cdn": "node --test scripts/verify-own-tag.test.mjs"
 	},
 	"publishConfig": {
 		"access": "public"
@@ -43,6 +44,7 @@
 		"@temps-sdk/analytics-core": "workspace:*"
 	},
 	"devDependencies": {
+		"jsdom": "^24.0.0",
 		"typescript": "^5.5.4"
 	},
 	"sideEffects": [
