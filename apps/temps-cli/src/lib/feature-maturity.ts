@@ -107,6 +107,7 @@ async function loadFeatureMaturity(commandName: string): Promise<FeatureMaturity
     const server = normalizeApiUrl(config.get('apiUrl'))
     const remembered = await recallMaturity(server)
     if (remembered) return remembered
+    const askedAt = Date.now()
     const { data, error } = await getFeatureMaturity({
       signal: AbortSignal.timeout(1_500),
     })
@@ -114,7 +115,7 @@ async function loadFeatureMaturity(commandName: string): Promise<FeatureMaturity
     // other than the registry array must read as "no notice", not crash the
     // target command later in `maturityNotice`.
     if (error || !Array.isArray(data)) return undefined
-    await rememberMaturity(server, data)
+    await rememberMaturity(server, data, askedAt)
     return data
   } catch {
     // Older servers do not expose maturity metadata. Never make the target
