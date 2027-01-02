@@ -2093,9 +2093,7 @@ async fn project_accessible_service_list_filters_links_before_pagination() {
     let model = encrypted_service_model(17, serde_json::json!({}));
     let db = Arc::new(
         sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            // Filtered page query.
-            .append_query_results([vec![model.clone()]])
-            // Existing service-info hydration query.
+            // Filtered page query: the only one a standalone service takes.
             .append_query_results([vec![model]])
             .into_connection(),
     );
@@ -2111,6 +2109,7 @@ async fn project_accessible_service_list_filters_links_before_pagination() {
     drop(manager);
     let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("test database still has owners"));
     let log = db.into_transaction_log();
+    assert_eq!(log.len(), 1, "the page is the only statement");
     let list_sql = &log[0].statements()[0].sql;
     assert!(
         list_sql.contains("LEFT JOIN \"project_services\""),
@@ -2133,6 +2132,183 @@ async fn project_accessible_service_list_filters_links_before_pagination() {
         list_sql.contains("LIMIT $4 OFFSET $5"),
         "access filtering must be part of the paginated query: {list_sql}"
     );
+}
+
+/// Which of the three service lists a test reads.
+#[derive(Clone, Copy, Debug)]
+enum ServiceList {
+    All,
+    Page,
+    AccessiblePage,
+}
+
+const SERVICE_LISTS: [ServiceList; 3] = [
+    ServiceList::All,
+    ServiceList::Page,
+    ServiceList::AccessiblePage,
+];
+
+async fn read_service_list(
+    manager: &ExternalServiceManager,
+    list: ServiceList,
+) -> Result<Vec<ExternalServiceInfo>, ExternalServiceError> {
+    match list {
+        ServiceList::All => manager.list_services().await,
+        ServiceList::Page => manager.list_services_paginated(1, 100).await,
+        ServiceList::AccessiblePage => {
+            manager
+                .list_project_accessible_services_paginated(1, 100, &[10, 11], 42)
+                .await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_service_list_takes_one_statement_however_many_services_it_has() {
+    for list in SERVICE_LISTS {
+        for count in [1, 10, 100] {
+            let rows: Vec<_> = (1..=count)
+                .map(|id| encrypted_service_model(id, serde_json::json!({})))
+                .collect();
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([rows])
+                    .into_connection(),
+            );
+            let manager = mock_service_manager_with_db(db.clone());
+
+            let services = read_service_list(&manager, list).await.unwrap();
+            let ids: Vec<i32> = services.iter().map(|service| service.id).collect();
+            assert_eq!(ids, (1..=count).collect::<Vec<_>>(), "{list:?}");
+
+            drop(manager);
+            let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("database still has owners"));
+            assert_eq!(
+                db.into_transaction_log().len(),
+                1,
+                "statements of {list:?} for {count} services"
+            );
+        }
+    }
+}
+
+/// One row the list cannot describe fails the whole list and names the row, as
+/// it did when each row was read again.
+#[tokio::test]
+async fn a_service_of_an_unknown_type_fails_the_service_list_and_is_named() {
+    for list in SERVICE_LISTS {
+        let mut unknown = encrypted_service_model(23, serde_json::json!({}));
+        unknown.service_type = "no-such-engine".to_string();
+        let manager = mock_service_manager(vec![vec![
+            encrypted_service_model(17, serde_json::json!({})),
+            unknown,
+            encrypted_service_model(29, serde_json::json!({})),
+        ]]);
+
+        let error = read_service_list(&manager, list).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::InvalidServiceType { id: 23, service_type }
+                    if service_type == "no-such-engine"
+            ),
+            "{list:?}: {error:?}"
+        );
+    }
+}
+
+/// A cluster whose members cannot be read fails the list, rather than being
+/// listed as a cluster without members.
+#[tokio::test]
+async fn a_cluster_whose_members_cannot_be_read_fails_the_service_list() {
+    for list in SERVICE_LISTS {
+        let mut cluster = encrypted_service_model(7, serde_json::json!({}));
+        cluster.topology = "cluster".to_string();
+        let manager = mock_service_manager_with_db(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![cluster]])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .into_connection(),
+        ));
+
+        let error = read_service_list(&manager, list).await.unwrap_err();
+        assert!(
+            error.to_string().contains("connection reset"),
+            "{list:?}: {error:?}"
+        );
+    }
+}
+
+/// Every list shows each service exactly as it reads on its own, and a
+/// restricted member sees the services they may see and no other.
+#[tokio::test]
+async fn the_service_lists_show_each_service_as_it_reads_on_its_own() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping the service list test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to prepare the test database: {error}"),
+    };
+    for sql in [
+        "INSERT INTO users (id, name, email, email_verified, mfa_enabled, created_at, updated_at) \
+         SELECT i, 'User ' || i, 'user-' || i || '@example.test', true, false, now(), now() \
+         FROM generate_series(41, 42) i",
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         SELECT i, 'Project ' || i, 'project-' || i, 'repo', 'owner', '.', 'main', 'nextjs', now(), now() \
+         FROM generate_series(10, 13) i",
+        // 1: no project. 2: several projects, one of them hidden. 3: a hidden
+        // project only. 4: no project, created by the member. 5: no project,
+        // created by someone else. 6: a cluster in a visible project.
+        "INSERT INTO external_services (id, name, slug, service_type, version, status, topology, error_message, \
+                                        created_by_user_id, created_at, updated_at) \
+         SELECT i, 'service-' || i, 'service-' || i, (ARRAY['postgres', 'redis', 's3'])[1 + i % 3], \
+                CASE WHEN i = 2 THEN NULL ELSE '1' END, \
+                CASE WHEN i = 3 THEN 'failed' ELSE 'stopped' END, \
+                CASE WHEN i = 6 THEN 'cluster' ELSE 'standalone' END, \
+                CASE WHEN i = 3 THEN 'did not start' END, \
+                CASE i WHEN 4 THEN 42 WHEN 5 THEN 41 END, \
+                now() + i * interval '1 minute', now() \
+         FROM generate_series(1, 6) i",
+        "INSERT INTO project_services (project_id, service_id, created_at, updated_at) \
+         SELECT project_id, service_id, now(), now() \
+         FROM (VALUES (10, 2), (12, 2), (13, 2), (11, 3), (12, 6)) link (project_id, service_id)",
+        // On a worker node, so that no container is looked up here, and
+        // without a monitor to ask.
+        "INSERT INTO nodes (id, name, address, private_address, token_hash, created_at, updated_at) \
+         VALUES (3, 'worker', 'https://203.0.113.3:3100', '203.0.113.3', 'hash', now(), now())",
+        "INSERT INTO service_members (service_id, node_id, role, container_name, status, ordinal, created_at, updated_at) \
+         SELECT 6, 3, 'replica', 'service-6-' || i, 'running', i, now(), now() \
+         FROM generate_series(1, 2) i",
+    ] {
+        test_db
+            .execute_sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let manager = mock_service_manager_with_db(test_db.connection_arc());
+
+    for (list, expected) in [
+        (ServiceList::All, vec![6, 5, 4, 3, 2, 1]),
+        (ServiceList::Page, vec![6, 5, 4, 3, 2, 1]),
+        (ServiceList::AccessiblePage, vec![6, 4, 2]),
+    ] {
+        let services = read_service_list(&manager, list).await.unwrap();
+        let ids: Vec<i32> = services.iter().map(|service| service.id).collect();
+        assert_eq!(ids, expected, "{list:?}");
+        assert_eq!(services[0].members.len(), 2, "{list:?}");
+
+        for service in services {
+            let alone = manager.get_service_info(service.id).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&service).unwrap(),
+                serde_json::to_value(&alone).unwrap(),
+                "{list:?}, service {}",
+                service.id
+            );
+        }
+    }
 }
 
 #[tokio::test]

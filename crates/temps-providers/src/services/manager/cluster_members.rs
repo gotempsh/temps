@@ -360,8 +360,30 @@ impl ExternalServiceManager {
             Ok(s) => s,
             Err(_) => return Ok(members),
         };
+        self.add_live_state(&service, &mut members).await;
+        Ok(members)
+    }
+
+    /// [`Self::get_service_members_with_live_state`] of a service whose row
+    /// was just read.
+    pub(super) async fn members_with_live_state_of(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<Vec<ServiceMemberInfo>, ExternalServiceError> {
+        let mut members = self.get_service_members(service.id).await?;
+        self.add_live_state(service, &mut members).await;
+        Ok(members)
+    }
+
+    /// Fill in what the containers and the monitor of cluster `service` say
+    /// about `members` now. A service that is not a cluster has neither.
+    async fn add_live_state(
+        &self,
+        service: &external_services::Model,
+        members: &mut [ServiceMemberInfo],
+    ) {
         if service.topology != "cluster" {
-            return Ok(members);
+            return;
         }
 
         // A row says `running` until the health monitor next sees otherwise;
@@ -369,7 +391,7 @@ impl ExternalServiceManager {
         // list never shows one as running while it is not (a member whose
         // container could not start at boot used to read `running` until
         // someone started it by hand).
-        self.overlay_local_member_states(&mut members).await;
+        self.overlay_local_member_states(members).await;
 
         // A member on a node failed over as lost (marked `unreachable` by
         // `mark_services_on_lost_node`) reads `lost` whatever the monitor
@@ -378,7 +400,7 @@ impl ExternalServiceManager {
         // monitor errors and returns an empty `members` list. A former
         // primary the monitor replaced shows its demotion, not its last
         // `primary` report, so only one member reads as the primary.
-        let health = self.cluster_health(&service).await;
+        let health = self.cluster_health(service).await;
         let live: HashMap<String, (String, &ClusterMemberHealth)> =
             if health.monitor_error.is_some() {
                 HashMap::new()
@@ -406,8 +428,6 @@ impl ExternalServiceManager {
                 }),
             );
         }
-
-        Ok(members)
     }
 
     /// Get the primary data node's connection address for a cluster service.
