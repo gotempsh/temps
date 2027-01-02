@@ -3284,6 +3284,109 @@ mod tests {
         assert_eq!(seen.len(), 500, "temporary passwords must not repeat");
     }
 
+    /// With every hashing slot taken for the whole wait, the operations here
+    /// that hash or check a password are refused as busy, which is
+    /// retryable, and write nothing: no user is created, no password is
+    /// reset, and the MFA enrollment only read the account.
+    #[tokio::test]
+    async fn saturated_hashing_slots_refuse_user_password_work_without_writing() {
+        use crate::password_hashing::{test_support::use_slots, HashingSlots};
+        let slots = Arc::new(HashingSlots::new(1, std::time::Duration::from_millis(40)));
+        let _own = use_slots(Arc::clone(&slots));
+        let _held = slots.occupy();
+        let statements_of = |db: Arc<sea_orm::DatabaseConnection>| {
+            Arc::try_unwrap(db)
+                .expect("the service must be dropped first")
+                .into_transaction_log()
+        };
+        let busy = |refused: &UserServiceError| {
+            matches!(
+                refused,
+                UserServiceError::PasswordHashingBusy { waited_ms: 40, .. }
+            )
+        };
+
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+        let refused = service
+            .create_user(
+                "Ada".to_string(),
+                "ada@example.com".to_string(),
+                Some("Correct-Horse-9!".to_string()),
+                vec![RoleType::User],
+                false,
+                &Clearance::Settled,
+            )
+            .await
+            .expect_err("no slot is free");
+        assert!(busy(&refused), "{refused:?}");
+        let refused = service
+            .admin_reset_password(7, None, &Clearance::Settled)
+            .await
+            .expect_err("no slot is free");
+        assert!(busy(&refused), "{refused:?}");
+        drop(service);
+        assert!(statements_of(db).is_empty(), "nothing reached the database");
+
+        let mut with_password = user(false, None);
+        with_password.password_hash = Some("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into());
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![with_password]])
+                .into_connection(),
+        );
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+        let refused = service
+            .setup_mfa(7, Some("Correct-Horse-9!"))
+            .await
+            .expect_err("no slot is free");
+        assert!(busy(&refused), "{refused:?}");
+        drop(service);
+        assert_eq!(
+            statements_of(db).len(),
+            1,
+            "only the account was read before the refusal"
+        );
+    }
+
+    /// Only a refusal for lack of a slot is retryable; any other hashing
+    /// failure is the internal error it always was, naming the operation.
+    #[test]
+    fn only_a_busy_hashing_refusal_is_reported_as_busy() {
+        use crate::password_hashing::PasswordHashingError;
+        let busy = UserServiceError::password_hashing(
+            "hash the password for new user ada".to_string(),
+            PasswordHashingError::Busy {
+                slots: 2,
+                waited_ms: 10_000,
+            },
+        );
+        assert!(
+            matches!(
+                &busy,
+                UserServiceError::PasswordHashingBusy { operation, waited_ms: 10_000 }
+                    if operation == "hash the password for new user ada"
+            ),
+            "{busy:?}"
+        );
+
+        let failed = UserServiceError::password_hashing(
+            "hash the password for new user ada".to_string(),
+            PasswordHashingError::Task {
+                reason: "the task panicked".to_string(),
+            },
+        );
+        assert!(
+            matches!(
+                &failed,
+                UserServiceError::Internal(message)
+                    if message.contains("hash the password for new user ada")
+                        && message.contains("the task panicked")
+            ),
+            "{failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn admin_password_reset_refuses_deleted_user_without_writes() {
         let mut deleted = user(false, None);

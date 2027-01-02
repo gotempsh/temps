@@ -376,6 +376,66 @@ pub struct AuthService {
     encryption_service: Arc<temps_core::EncryptionService>,
 }
 
+/// A sign-in attempt the throttle has admitted and counted, whose password
+/// has not been evaluated yet.
+///
+/// The throttle counts an attempt when it admits it, before the password is
+/// read. An attempt that ends without its password being evaluated -- refused
+/// because no hashing slot freed in time, or abandoned by a client that went
+/// away while it waited for one -- says nothing about the password, so it is
+/// given back: only an evaluated password keeps its count.
+///
+/// A throttle that cannot be written is logged and the refusal stands: the
+/// worst case is the count this gives back staying one too high.
+struct UnevaluatedAttempt {
+    db: Arc<DatabaseConnection>,
+    user_id: i32,
+    /// Whether an attempt is still held that would have to be given back.
+    reserved: bool,
+}
+
+impl UnevaluatedAttempt {
+    /// The password was looked at: the attempt stays counted.
+    fn evaluated(&mut self) {
+        self.reserved = false;
+    }
+
+    /// The password could not be evaluated: give the attempt back and answer
+    /// with `refused`.
+    async fn refuse(mut self, refused: impl Into<UserAuthError>) -> UserAuthError {
+        // Cleared first, so a request dropped during the write below does
+        // not give the same attempt back a second time.
+        if std::mem::take(&mut self.reserved) {
+            give_back_attempt(self.db.as_ref(), self.user_id).await;
+        }
+        refused.into()
+    }
+}
+
+impl Drop for UnevaluatedAttempt {
+    /// The request ended before its password was evaluated and without
+    /// [`Self::refuse`]: its future was dropped, which is what a client
+    /// going away during the slot wait does. The give-back cannot be awaited
+    /// here, so it runs as a task of its own.
+    fn drop(&mut self) {
+        if !self.reserved {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = Arc::clone(&self.db);
+        let user_id = self.user_id;
+        runtime.spawn(async move { give_back_attempt(db.as_ref(), user_id).await });
+    }
+}
+
+async fn give_back_attempt(db: &DatabaseConnection, user_id: i32) {
+    if let Err(error) = crate::login_guard::release_attempt(db, user_id).await {
+        error!(user_id, %error, "Failed to give back a password attempt that was never evaluated");
+    }
+}
+
 impl AuthService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -1017,24 +1077,6 @@ impl AuthService {
         result
     }
 
-    /// Refuse a login whose password could not be evaluated (no hashing
-    /// slot freed in time, or the hashing task failed), giving back the
-    /// attempt the throttle had reserved for it: nothing was learned about
-    /// the password, so it must not count as a rejected one.
-    ///
-    /// A throttle that cannot be written is logged and the refusal stands:
-    /// the worst case is the count this gives back staying one too high.
-    async fn refuse_unevaluated(
-        &self,
-        user_id: i32,
-        refused: impl Into<UserAuthError>,
-    ) -> UserAuthError {
-        if let Err(error) = crate::login_guard::release_attempt(self.db.as_ref(), user_id).await {
-            error!(user_id, %error, "Failed to give back a password attempt that was never evaluated");
-        }
-        refused.into()
-    }
-
     async fn authenticate_password(
         &self,
         request: LoginRequest,
@@ -1110,11 +1152,24 @@ impl AuthService {
             None => {}
         }
 
+        // From here the attempt is counted. It stays counted once the
+        // password has been evaluated, and is given back if this request
+        // ends before that, refused or abandoned.
+        let mut attempt = UnevaluatedAttempt {
+            db: Arc::clone(&self.db),
+            user_id: user.id,
+            reserved: matches!(
+                admission,
+                Some(crate::login_guard::Admission::Admitted { .. })
+            ),
+        };
+
         // Check if user has a password (might be GitHub-only user)
         let Some(password_hash) = user.password_hash.as_ref() else {
             if let Err(refused) = spend_dummy_verification(&request.password).await {
-                return Err(self.refuse_unevaluated(user.id, refused).await);
+                return Err(attempt.refuse(refused).await);
             }
+            attempt.evaluated();
             warn!("Login attempt for user {} with no password hash", user.id);
             return Err(UserAuthError::InvalidCredentials);
         };
@@ -1133,13 +1188,13 @@ impl AuthService {
                     .await
                 {
                     Ok(valid) => valid,
-                    Err(refused) => return Err(self.refuse_unevaluated(user.id, refused).await),
+                    Err(refused) => return Err(attempt.refuse(refused).await),
                 }
             }
             Some(Err(e)) => {
                 error!("Failed to parse Argon2 hash for user {}: {}", user.id, e);
                 if let Err(refused) = spend_dummy_verification(&request.password).await {
-                    return Err(self.refuse_unevaluated(user.id, refused).await);
+                    return Err(attempt.refuse(refused).await);
                 }
                 false
             }
@@ -1151,11 +1206,14 @@ impl AuthService {
                     &password_hash[..std::cmp::min(20, password_hash.len())]
                 );
                 if let Err(refused) = spend_dummy_verification(&request.password).await {
-                    return Err(self.refuse_unevaluated(user.id, refused).await);
+                    return Err(attempt.refuse(refused).await);
                 }
                 false
             }
         };
+
+        // Every branch above either returned or looked at the password.
+        attempt.evaluated();
 
         if !password_valid {
             // The attempt was already counted by the reservation above.
@@ -1606,9 +1664,22 @@ impl AuthService {
         // has been spent yet. After the MFA step it would answer "try again"
         // with the code already used up (a recovery code for good). The hash
         // is only stored once every check below has passed.
-        let new_hash = crate::password_hashing::hash_password(new_password)
-            .await
-            .map_err(|error| AuthError::password_hashing(user_id, error))?;
+        //
+        // A new password that steps 4 and 5 will refuse is not hashed: it
+        // would take a slot, and could be answered "busy", for a request
+        // that can only be refused. Those steps still answer it, in their
+        // place after the MFA step, as they always have.
+        let new_password_acceptable = current_password != new_password
+            && crate::auth_service::validate_password_complexity(new_password).is_ok();
+        let new_hash = if new_password_acceptable {
+            Some(
+                crate::password_hashing::hash_password(new_password)
+                    .await
+                    .map_err(|error| AuthError::password_hashing(user_id, error))?,
+            )
+        } else {
+            None
+        };
 
         // 3. MFA gate. When the account has MFA, a code must be supplied
         // and accepted by the same verifier used for login (TOTP or
@@ -1654,9 +1725,16 @@ impl AuthService {
         crate::auth_service::validate_password_complexity(new_password)
             .map_err(|e| AuthError::WeakPassword(e.to_string()))?;
 
-        // 6. Persist the hash computed above. We also bump updated_at;
-        // downstream watchers (audit consumers, cache invalidators) key off
-        // this.
+        // 6. Persist the hash computed above (steps 4 and 5 have refused
+        // every password that was not hashed there). We also bump
+        // updated_at; downstream watchers (audit consumers, cache
+        // invalidators) key off this.
+        let new_hash = match new_hash {
+            Some(new_hash) => new_hash,
+            None => crate::password_hashing::hash_password(new_password)
+                .await
+                .map_err(|error| AuthError::password_hashing(user_id, error))?,
+        };
         let txn = self
             .db
             .begin()

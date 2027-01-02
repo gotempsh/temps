@@ -13,8 +13,7 @@ use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 use temps_entities::{user_login_guards, users};
 
 use super::{
-    dummy_password_hash, verify_against_dummy_hash, AuthError, AuthService, LoginRequest,
-    UserAuthError, LOGIN_REJECTION_FLOOR,
+    dummy_password_hash, AuthError, AuthService, LoginRequest, UserAuthError, LOGIN_REJECTION_FLOOR,
 };
 use crate::password_hashing::test_support::use_slots;
 use crate::password_hashing::HashingSlots;
@@ -112,20 +111,16 @@ fn auth_sharing(db: &Arc<sea_orm::DatabaseConnection>) -> AuthService {
 
 const RELEASE: &str = "GREATEST(failed_attempts - 1, 0)";
 
-/// The finding this guards against: with two async workers, sixteen
+/// The finding this guards against: with two async workers, a burst of
 /// sign-ins in flight kept every other request waiting, because each worker
 /// spent its time inside Argon2. Any other task must still be picked up at
 /// once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sixteen_sign_ins_on_two_workers_do_not_hold_up_another_task() {
-    const SIGN_INS: usize = 16;
+async fn a_burst_of_sign_ins_on_two_workers_does_not_hold_up_another_task() {
+    const SIGN_INS: usize = 32;
 
-    // What one verification costs on this machine and build, so the bound
-    // below scales with both. The first call also prepares the dummy hash.
+    // Prepared ahead, so its one-off cost is not part of the burst.
     dummy_password_hash();
-    let started = Instant::now();
-    assert!(!verify_against_dummy_hash("Wrong-Password-1!"));
-    let one_verification = started.elapsed();
 
     let mut db = MockDatabase::new(DatabaseBackend::Postgres);
     for _ in 0..SIGN_INS {
@@ -146,17 +141,24 @@ async fn sixteen_sign_ins_on_two_workers_do_not_hold_up_another_task() {
         })
         .collect();
 
-    // A trivial request, over and over while the sign-ins run: each is a new
-    // task that a worker has to pick up.
+    // A trivial request, over and over until the first sign-in is answered:
+    // each is a new task that a worker has to pick up. A refused sign-in is
+    // held to the rejection floor, so that is the floor's length at least,
+    // and the verifications of the burst fall inside it.
+    let burst_started = Instant::now();
+    let mut waited = Duration::ZERO;
     let mut slowest = Duration::ZERO;
     let mut probes = 0_u32;
-    while sign_ins.iter().any(|sign_in| !sign_in.is_finished()) {
+    while sign_ins.iter().all(|sign_in| !sign_in.is_finished()) {
         let asked = Instant::now();
         tokio::spawn(async {}).await.unwrap();
-        slowest = slowest.max(asked.elapsed());
+        let took = asked.elapsed();
+        waited += took;
+        slowest = slowest.max(took);
         probes += 1;
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    let burst = burst_started.elapsed();
     for sign_in in sign_ins {
         assert!(matches!(
             sign_in.await.unwrap(),
@@ -164,13 +166,20 @@ async fn sixteen_sign_ins_on_two_workers_do_not_hold_up_another_task() {
         ));
     }
 
-    assert!(probes > 0, "the sign-ins ended before any probe ran");
-    // Hashing on the workers, the first probe queues behind the sixteen
-    // sign-ins on two workers and waits about eight verifications. Off the
-    // workers it waits for none; two leaves room for a loaded machine.
+    assert!(probes > 0, "a sign-in was answered before any probe ran");
     assert!(
-        slowest < one_verification * 2,
-        "a trivial task waited {slowest:?} during {SIGN_INS} sign-ins (one verification takes {one_verification:?})"
+        burst >= LOGIN_REJECTION_FLOOR,
+        "the probes stopped after {burst:?}, before the rejection floor"
+    );
+    // Hashing on the workers, both are inside a verification for most of
+    // that time, so a probe is only picked up between two of them and the
+    // probes spend it waiting. Off the workers a probe is picked up at once
+    // and the time goes to the pauses between probes. Half is far from both,
+    // so one slow probe on a busy machine does not decide the test.
+    assert!(
+        waited * 2 < burst,
+        "trivial tasks waited {waited:?} of the first {burst:?} of {SIGN_INS} sign-ins for a worker \
+         ({probes} probes, the slowest {slowest:?})"
     );
 }
 
@@ -608,6 +617,94 @@ async fn a_busy_password_change_has_not_spent_the_mfa_code() {
         statements.len(),
         1,
         "nothing but the account lookup ran: {statements:#?}"
+    );
+}
+
+/// A new password that can only be refused (unchanged, or too weak) is not
+/// hashed: it takes no slot, and is refused for what is wrong with it even
+/// while no slot is free, where hashing it first would have answered "busy".
+#[tokio::test]
+async fn a_new_password_that_will_be_refused_is_not_hashed() {
+    let hash = crate::password_hashing::hash_blocking(PASSWORD.as_bytes()).unwrap();
+    for (new_password, what) in [(PASSWORD, "unchanged"), ("short", "weak")] {
+        // One admission, for the current password. A second would find the
+        // slots saturated.
+        let slots = Arc::new(HashingSlots::admitting_only(
+            1,
+            Duration::from_millis(40),
+            1,
+        ));
+        let _own = use_slots(Arc::clone(&slots));
+        let auth = auth_over(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![account(7, Some(hash.clone()))]]),
+        );
+        let refused = auth
+            .change_password_self(7, PASSWORD, new_password, None, false, None)
+            .await;
+        match what {
+            "unchanged" => assert!(
+                matches!(refused, Err(AuthError::SamePassword)),
+                "{refused:?}"
+            ),
+            _ => assert!(
+                matches!(refused, Err(AuthError::WeakPassword(_))),
+                "{refused:?}"
+            ),
+        }
+        assert_eq!(
+            slots.admitted(),
+            1,
+            "only the current password was checked ({what})"
+        );
+    }
+}
+
+/// A sign-in whose client goes away while it waits for a hashing slot was
+/// never evaluated either: its request is dropped mid-wait, and the attempt
+/// the throttle had counted for it is still given back.
+#[tokio::test]
+async fn a_sign_in_abandoned_while_waiting_for_a_slot_gives_back_its_attempt() {
+    let slots = Arc::new(HashingSlots::new(1, Duration::from_secs(120)));
+    let _own = use_slots(Arc::clone(&slots));
+    let hash = crate::password_hashing::hash_blocking(PASSWORD.as_bytes()).unwrap();
+    let _held = slots.occupy();
+
+    let db = Arc::new(
+        admitted_then_released(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            account(7, Some(hash)),
+        )
+        .into_connection(),
+    );
+    let auth = auth_sharing(&db);
+    let waiting =
+        tokio::spawn(async move { auth.login(attempt("user-7@example.test", PASSWORD)).await });
+    // Long enough for the lookup and the reservation; the slot never frees.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "the sign-in is waiting for a slot");
+
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+
+    // The give-back runs as its own task and holds the connection until it
+    // is done.
+    for _ in 0..400 {
+        if Arc::strong_count(&db) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let statements = statements_of(db);
+    let released: Vec<&String> = statements
+        .iter()
+        .filter(|statement| statement.contains(RELEASE))
+        .collect();
+    assert_eq!(released.len(), 1, "{statements:#?}");
+    assert!(released[0].contains("Int(Some(7))"), "{}", released[0]);
+    assert!(
+        statements.last().is_some_and(|last| last.contains(RELEASE)),
+        "the give-back comes after the reservation: {statements:#?}"
     );
 }
 

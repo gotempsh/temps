@@ -111,8 +111,7 @@ pub fn busy_problem() -> Problem {
 /// slot stands for one hash in flight.
 pub struct HeldSlot {
     slot: Arc<tokio::sync::OwnedSemaphorePermit>,
-    #[cfg(test)]
-    admitted: Arc<std::sync::atomic::AtomicUsize>,
+    admissions: Admissions,
 }
 
 impl HeldSlot {
@@ -122,9 +121,7 @@ impl HeldSlot {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        #[cfg(test)]
-        self.admitted
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.admissions.count();
         let slot = Arc::clone(&self.slot);
         tokio::task::spawn_blocking(move || {
             // Kept until the work has really finished, even if the request
@@ -157,18 +154,60 @@ impl HeldSlot {
     }
 }
 
+/// What the tests read from and impose on the slots: how many pieces of
+/// work ran in one, and a number after which work is refused as busy, so a
+/// test can let one step through and saturate the next. Outside tests it is
+/// empty and does nothing.
+#[cfg(not(test))]
+#[derive(Clone)]
+struct Admissions;
+
+#[cfg(not(test))]
+impl Admissions {
+    fn unlimited() -> Self {
+        Self
+    }
+
+    fn count(&self) {}
+
+    fn used_up(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct Admissions {
+    admitted: Arc<std::sync::atomic::AtomicUsize>,
+    limit: Option<usize>,
+}
+
+#[cfg(test)]
+impl Admissions {
+    fn unlimited() -> Self {
+        Self::default()
+    }
+
+    fn count(&self) {
+        self.admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn used_up(&self) -> bool {
+        self.limit.is_some_and(|limit| self.admitted() >= limit)
+    }
+
+    fn admitted(&self) -> usize {
+        self.admitted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// A bounded number of slots for CPU- and memory-heavy password work.
 pub(crate) struct HashingSlots {
     slots: Arc<Semaphore>,
     slot_count: usize,
     max_wait: Duration,
-    /// How many pieces of work were run in a slot.
-    #[cfg(test)]
-    admitted: Arc<std::sync::atomic::AtomicUsize>,
-    /// When set, work is refused as busy once this many were admitted, so a
-    /// test can let one step through and saturate the next.
-    #[cfg(test)]
-    admit_limit: Option<usize>,
+    admissions: Admissions,
 }
 
 impl HashingSlots {
@@ -178,10 +217,7 @@ impl HashingSlots {
             slots: Arc::new(Semaphore::new(slot_count)),
             slot_count,
             max_wait,
-            #[cfg(test)]
-            admitted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
-            admit_limit: None,
+            admissions: Admissions::unlimited(),
         }
     }
 
@@ -190,7 +226,10 @@ impl HashingSlots {
     #[cfg(test)]
     pub(crate) fn admitting_only(slot_count: usize, max_wait: Duration, limit: usize) -> Self {
         Self {
-            admit_limit: Some(limit),
+            admissions: Admissions {
+                limit: Some(limit),
+                ..Admissions::unlimited()
+            },
             ..Self::new(slot_count, max_wait)
         }
     }
@@ -208,11 +247,7 @@ impl HashingSlots {
     /// Take a slot now, waiting at most `max_wait` for one, for work that
     /// starts later ([`HeldSlot`]).
     pub(crate) async fn hold(&self) -> Result<HeldSlot, PasswordHashingError> {
-        #[cfg(test)]
-        if self
-            .admit_limit
-            .is_some_and(|limit| self.admitted() >= limit)
-        {
+        if self.admissions.used_up() {
             return Err(PasswordHashingError::Busy {
                 slots: self.slot_count,
                 waited_ms: u64::try_from(self.max_wait.as_millis()).unwrap_or(u64::MAX),
@@ -240,8 +275,7 @@ impl HashingSlots {
         };
         Ok(HeldSlot {
             slot: Arc::new(slot),
-            #[cfg(test)]
-            admitted: Arc::clone(&self.admitted),
+            admissions: self.admissions.clone(),
         })
     }
 
@@ -253,7 +287,7 @@ impl HashingSlots {
     /// How many pieces of work were given a slot so far.
     #[cfg(test)]
     pub(crate) fn admitted(&self) -> usize {
-        self.admitted.load(std::sync::atomic::Ordering::SeqCst)
+        self.admissions.admitted()
     }
 
     /// Take every free slot, as work that never finishes would, until the
@@ -477,12 +511,6 @@ mod tests {
         let slots = Arc::new(HashingSlots::new(2, Duration::from_secs(120)));
         let hash = hash_blocking(b"Correct-Horse-9!").unwrap();
 
-        // What one verification costs here, to scale the assertion with the
-        // machine and the build profile.
-        let started = Instant::now();
-        assert!(!verify_blocking(b"Wrong-Password-1!", &hash).unwrap());
-        let one_verification = started.elapsed();
-
         const ROUNDS: usize = 4;
         let logins: Vec<_> = (0..16)
             .map(|_| {
@@ -504,27 +532,35 @@ mod tests {
 
         // A trivial request, repeated for as long as the verifications run:
         // each one is a fresh task that has to be picked up by a worker.
+        let burst_started = Instant::now();
+        let mut waited = Duration::ZERO;
         let mut slowest = Duration::ZERO;
         let mut probes = 0_u32;
         while logins.iter().any(|login| !login.is_finished()) {
             let asked = Instant::now();
             tokio::spawn(async {}).await.unwrap();
-            slowest = slowest.max(asked.elapsed());
+            let took = asked.elapsed();
+            waited += took;
+            slowest = slowest.max(took);
             probes += 1;
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        let burst = burst_started.elapsed();
         for login in logins {
             login.await.unwrap();
         }
 
         assert!(probes > 0, "the verifications ended before any probe ran");
-        // Run on the workers instead, the sixteen tasks queue ahead of the
-        // first probe on two workers, each for its four verifications: it
-        // would wait about thirty of them. Off the workers it waits for
-        // none; two leaves room for a loaded machine.
+        // Run on the workers instead, both workers are inside a verification
+        // nearly all the time, so a probe can only be picked up between two
+        // of them: the probes then spend almost the whole burst waiting. Off
+        // the workers a probe is picked up at once and the time goes to the
+        // pauses between probes. Half the burst is far from both, so a
+        // single slow probe on a busy machine does not decide the test.
         assert!(
-            slowest < one_verification * 2,
-            "a trivial task waited {slowest:?} while verifications ran (one takes {one_verification:?})"
+            waited * 2 < burst,
+            "trivial tasks waited {waited:?} of a {burst:?} burst of verifications for a worker \
+             ({probes} probes, the slowest {slowest:?})"
         );
     }
 
