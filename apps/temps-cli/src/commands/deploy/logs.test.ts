@@ -384,6 +384,63 @@ describe('following through failures', () => {
     expect(world.printed).toEqual(['DEPLOY: Cancelled'])
   })
 
+  test('a log that cannot be read does not hold back the logs of the other jobs', async () => {
+    const world = new World()
+    world.deployment = { status: 'failed', finished_at: world.at(3_600_000) }
+    world.jobs = [job(1, 'build', 'failure', world.at(3_600_000)), job(2, 'deploy', 'success', world.at(3_600_000))]
+    world.logs.set('build', [entry(1, 'Building')])
+    world.logs.set('deploy', [entry(1, 'Deployed')])
+    world.instead = (request) => (request.startsWith('log build') ? { status: 500, reason: 'HTTP 500: unreadable' } : undefined)
+    await followDeploymentLogs(world.deps())
+
+    // The deploy log is read in the poll in which the build log failed,
+    // before any wait, and only once.
+    expect(world.requests.slice(0, 4)).toEqual(['deployment', 'jobs', 'log build all', 'log deploy all'])
+    expect(world.sleeps.length).toBeGreaterThan(0)
+    expect(world.logRequests('deploy')).toEqual(['log deploy all'])
+    expect(world.printed).toEqual(['DEPLOY: Deployed'])
+    expect(world.retries[0]).toBe('Could not read the logs of BUILD: HTTP 500: unreadable (1000)')
+  })
+
+  test('a log whose read never gets an answer is left out too, and the follow still ends', async () => {
+    // The request of this one log times out at every try, while the server
+    // answers everything else.
+    const world = new World()
+    world.deployment = { status: 'completed', finished_at: world.at(3_600_000) }
+    world.jobs = [job(1, 'build', 'success', world.at(3_600_000)), job(2, 'deploy', 'success', world.at(3_600_000))]
+    world.logs.set('build', [entry(1, 'Building')])
+    world.logs.set('deploy', [entry(1, 'Deployed')])
+    world.instead = (request) => (request.startsWith('log build') ? { reason: 'The operation timed out' } : undefined)
+    await followDeploymentLogs(world.deps())
+
+    expect(world.logRequests('build')).toHaveLength(5)
+    expect(world.retries.at(-1)).toBe('Could not read the logs of BUILD: The operation timed out. Its logs are left out (10000)')
+    expect(world.printed).toEqual(['DEPLOY: Deployed'])
+  })
+
+  test('a log whose end the server cannot cut out is read whole instead', async () => {
+    const world = going()
+    const build = world.logs.get('build')!
+    // Every read of a window fails; a read of the whole log works.
+    world.instead = (request) => (/^log build \d+$/.test(request) ? { status: 500, reason: 'HTTP 500: too many chunks' } : undefined)
+    world.meanwhile = (waits) => {
+      if (waits <= 6) build.push(entry(build.length + 1, `step ${build.length + 1}`))
+      if (waits === 7) world.jobs = [job(1, 'build', 'success', world.at(60_000))]
+    }
+    await followDeploymentLogs(world.deps())
+
+    expect(world.printed).toEqual(build.map((line) => `BUILD: ${JSON.parse(line).message}`))
+    expect(world.printed).toHaveLength(7)
+    // Two windows failed, and no window was asked for after them.
+    expect(world.retries).toEqual([
+      'Could not read the logs of BUILD: HTTP 500: too many chunks (1000)',
+      'Could not read the logs of BUILD: HTTP 500: too many chunks (2000)',
+    ])
+    const reads = world.logRequests('build')
+    expect(reads.filter((request) => request !== 'log build all')).toHaveLength(2)
+    expect(reads.slice(3).every((request) => request === 'log build all')).toBe(true)
+  })
+
   test('a refusal ends the follow instead of retrying for ever', async () => {
     for (const status of [401, 403, 404]) {
       const world = going()
@@ -445,6 +502,42 @@ describe('deployments logs', () => {
     }
     expect([1, 100, 100_000].map(tailForLines)).toEqual([1, 100, 100_000])
     expect([0, -5, 100_001, 1.5, NaN].map(tailForLines)).toEqual([undefined, undefined, undefined, undefined, undefined])
+  })
+
+  test('lines the server left out of a cut answer are read from the whole log', async () => {
+    // The server reads a bounded number of bytes for the last lines: on a
+    // very large log, fewer lines come back than were asked for.
+    const whole = Array.from({ length: 300 }, (_, index) => entry(index + 1, `step ${index + 1}`))
+    const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42', '--lines', '200'], {
+      ...routes,
+      'GET /projects/7/deployments/42/jobs/build_image/logs': (url: URL) =>
+        text(`${(url.searchParams.has('tail') ? whole.slice(-50) : whole).join('\n')}\n`),
+    })
+    expect(run.requests.filter((request) => request.includes('build_image'))).toEqual([
+      'GET /projects/7/deployments/42/jobs/build_image/logs?tail=200',
+      'GET /projects/7/deployments/42/jobs/build_image/logs',
+    ])
+    const printed = run.stdout.split('\n').filter((line) => /step \d+$/.test(line))
+    expect(printed).toHaveLength(200)
+    expect(printed[0]).toContain('step 101')
+    expect(printed.at(-1)).toContain('step 300')
+  })
+
+  test('a failed read of the last lines is tried once more for the whole log', async () => {
+    const run = await runWithApi(registerDeployCommands, ['deployments', 'logs', '-p', 'web', '-d', '42'], {
+      ...routes,
+      'GET /projects/7/deployments/42/jobs/build_image/logs': (url: URL) =>
+        url.searchParams.has('tail')
+          ? Response.json({ title: 'Internal Server Error', detail: 'no line boundary in the last bytes' }, { status: 500 })
+          : text(`${entry(1, 'Building')}\n`),
+    })
+    expect(run.requests.filter((request) => request.includes('/logs'))).toEqual([
+      'GET /projects/7/deployments/42/jobs/build_image/logs?tail=100',
+      'GET /projects/7/deployments/42/jobs/build_image/logs',
+      // A job without a log has none to read whole either.
+      'GET /projects/7/deployments/42/jobs/deploy_container/logs?tail=100',
+    ])
+    expect(run.stdout).toContain('Building')
   })
 
   test('--follow on a deployment that ended prints its logs and ends', async () => {

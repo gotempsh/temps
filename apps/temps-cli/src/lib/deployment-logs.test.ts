@@ -10,6 +10,7 @@ import {
   jobHasStarted,
   jobIsFinal,
   jobLogCanGrow,
+  logTailWasCut,
   newJobLogCursor,
   readNewJobLogLines,
   serverTimeMs,
@@ -212,6 +213,25 @@ describe('reading what was appended to a job log', () => {
     expect(log.reads).toEqual([4, undefined])
   })
 
+  test('asked to, it reads the whole log at once and finds its place in it', async () => {
+    // For a server whose windows fail where a read of the whole log works.
+    const log = new FakeLog()
+    log.appendMany(10)
+    const cursor = newJobLogCursor()
+    await readNewJobLogLines(log.read, cursor)
+    log.appendMany(3)
+    await readNewJobLogLines(log.read, cursor)
+    log.appendMany(5)
+    log.reads = []
+
+    expect(await readNewJobLogLines(log.read, cursor, { whole: true })).toEqual(log.lines.slice(13))
+    expect(log.reads).toEqual([undefined])
+    // The next read, not told so, asks for a window again.
+    log.appendMany(1)
+    expect(await readNewJobLogLines(log.read, cursor)).toEqual(log.lines.slice(18))
+    expect(log.reads).toEqual([undefined, 4])
+  })
+
   test('a log that no longer holds the lines read is continued by position', async () => {
     const log = new FakeLog()
     log.appendMany(6)
@@ -272,6 +292,32 @@ describe('reading what was appended to a job log', () => {
     seen.push(...(await readNewJobLogLines(log.read, cursor)))
     expect(seen.length).toBe(log.lines.length)
     expect(seen).toEqual(log.lines)
+  })
+})
+
+describe('whether the last lines of a log were cut short by the server', () => {
+  const numbered = (from: number, count: number) =>
+    Array.from({ length: count }, (_, index) => JSON.stringify({ level: 'info', message: `m${from + index}`, line: from + index })).join('\n')
+
+  test('not when as many lines came as were asked for', () => {
+    expect(logTailWasCut(numbered(901, 100), 100)).toBe(false)
+    // A server too old to know `tail` sends more.
+    expect(logTailWasCut(numbered(1, 500), 100)).toBe(false)
+  })
+
+  test('not when the log is simply shorter than what was asked for', () => {
+    expect(logTailWasCut(numbered(1, 40), 100)).toBe(false)
+    expect(logTailWasCut('', 100)).toBe(false)
+  })
+
+  test('when fewer lines came and they do not begin at the first line of the log', () => {
+    // The server stopped at its byte bound before reaching line 901.
+    expect(logTailWasCut(numbered(961, 40), 100)).toBe(true)
+  })
+
+  test('a plain-text answer says so only by its size', () => {
+    expect(logTailWasCut('one\ntwo\n', 100)).toBe(false)
+    expect(logTailWasCut(`${'x'.repeat(2 * 1024 * 1024)}\nlast\n`, 100)).toBe(true)
   })
 })
 

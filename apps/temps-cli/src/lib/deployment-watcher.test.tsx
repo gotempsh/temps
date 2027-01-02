@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { render } from 'ink'
-import { DeploymentWatcher, fetchControlPlaneReach, formatDuration, lastLogLines, mergeLogTail, readJobStates, type JobState } from './deployment-watcher.js'
+import { DeploymentWatcher, fetchControlPlaneReach, formatDuration, lastLogLines, logRowsByJob, mergeLogTail, readJobStates, type JobState } from './deployment-watcher.js'
 
 type Answer = () => Response | Promise<Response>
 
@@ -296,6 +296,19 @@ describe('how many log entries the watcher asks for', () => {
     expect(mergeLogTail(lines, [chunk(42, 1)], 8).ask).toBe(10)
   })
 
+  test('lines are not shown above entries that do not follow them', () => {
+    // Entry 40 filled the lines, so two entries were asked for; five short
+    // ones were written before the next read, which brought the last two.
+    const shown = mergeLogTail([], [chunk(40, 60)], 10).lines
+    const { lines, ask } = mergeLogTail(shown, [chunk(44, 1), chunk(45, 1)], 2)
+    // Not the end of entry 40 right above entry 44, as if 41 to 43 were not there.
+    expect(shownAs(lines)).toEqual(['44: out 44.1', '45: out 45.1'])
+    expect(ask).toBe(4)
+    // The next read reaches further back and the lines fill up again.
+    const next = mergeLogTail(lines, [chunk(42, 1), chunk(43, 1), chunk(44, 1), chunk(45, 1)], 4)
+    expect(shownAs(next.lines)).toEqual(['42: out 42.1', '43: out 43.1', '44: out 44.1', '45: out 45.1'])
+  })
+
   test('an entry read again is not shown twice', () => {
     const shown = mergeLogTail([], [chunk(40, 4)], 10).lines
     const { lines } = mergeLogTail(shown, [chunk(40, 4), chunk(41, 2)], 10)
@@ -330,6 +343,79 @@ describe('how many log entries the watcher asks for', () => {
     expect(paths.filter((path) => path.includes('/logs'))).toEqual(['/jobs/build_image/logs?tail=10', '/jobs/build_image/logs?tail=2'])
     expect(shownAs(states.get('build_image')!.logs)).toEqual(Array.from({ length: 10 }, (_, index) => `13: out 13.${index + 66}`))
     expect(logs.wanted).toBe(true)
+  })
+})
+
+describe('the read of a log after its job ended', () => {
+  test('asks for all the lines shown, however few entries the read before needed', async () => {
+    const chunked = (line: number, lines: number) =>
+      JSON.stringify({ level: 'info', message: Array.from({ length: lines }, (_, index) => `out ${line}.${index + 1}`).join('\n'), timestamp: '', line })
+    const written = [chunked(1, 60)]
+    let status = 'running'
+    const paths: string[] = []
+    const read = async (path = '') => {
+      paths.push(path)
+      if (path === '/jobs') return Response.json({ jobs: [{ id: 900, job_id: 'build_image', name: 'Build', status, log_id: 'x' }] })
+      const tail = Number(new URL(`http://x${path}`).searchParams.get('tail'))
+      return new Response(written.slice(-tail).join('\n'))
+    }
+    const logs = { wanted: true }
+    let states = await readJobStates(read, new Map(), logs)
+    states = await readJobStates(read, states, logs)
+    // The job ends after writing five short entries the watcher never read.
+    for (let line = 2; line <= 6; line++) written.push(chunked(line, 1))
+    status = 'success'
+    states = await readJobStates(read, states, logs)
+
+    expect(paths.filter((path) => path.includes('/logs'))).toEqual([
+      '/jobs/build_image/logs?tail=10',
+      '/jobs/build_image/logs?tail=2',
+      '/jobs/build_image/logs?tail=10',
+    ])
+    expect(states.get('build_image')!.logs.map((line) => line.message)).toEqual([
+      'out 1.56', 'out 1.57', 'out 1.58', 'out 1.59', 'out 1.60', 'out 2.1', 'out 3.1', 'out 4.1', 'out 5.1', 'out 6.1',
+    ])
+    expect(states.get('build_image')!.logsRead).toBe(true)
+  })
+})
+
+describe('how many log lines each job shows', () => {
+  const lines = (count: number): JobState['logs'] =>
+    Array.from({ length: count }, (_, index) => ({ level: 'info', message: `line ${index + 1}`, timestamp: '', line: index + 1 }))
+  const state = (id: number, status: string, logLines: number, error?: string): JobState =>
+    ({ job: { id, job_id: `job_${id}`, name: `Job ${id}`, status, error_message: error }, logs: lines(logLines) }) as JobState
+  const total = (rows: Map<string, number>) => [...rows.values()].reduce((sum, count) => sum + count, 0)
+
+  test('a tall terminal shows ten lines of the running job and five of the others', () => {
+    const rows = logRowsByJob([state(1, 'success', 30), state(2, 'running', 30), state(3, 'pending', 0)], 60)
+    expect(Object.fromEntries(rows)).toEqual({ job_1: 5, job_2: 10, job_3: 0 })
+  })
+
+  test('the view never grows past the terminal: the running job is served first', () => {
+    // 24 rows: 8 for the frame, 4 for the jobs, 12 left for their logs.
+    const jobs = [state(1, 'success', 30), state(2, 'success', 30), state(3, 'running', 30), state(4, 'pending', 0)]
+    const rows = logRowsByJob(jobs, 24)
+    expect(Object.fromEntries(rows)).toEqual({ job_1: 0, job_2: 2, job_3: 10, job_4: 0 })
+    for (const height of [10, 16, 24, 30, 40]) {
+      expect(total(logRowsByJob(jobs, height)) + jobs.length + 8).toBeLessThanOrEqual(Math.max(height, jobs.length + 8))
+    }
+  })
+
+  test('a terminal too short for the jobs themselves shows no log at all', () => {
+    const rows = logRowsByJob([state(1, 'running', 30), state(2, 'running', 30)], 9)
+    expect(total(rows)).toBe(0)
+  })
+
+  test('the row of a failed job that says why is counted', () => {
+    const rows = logRowsByJob([state(1, 'failure', 30, 'exit code 1'), state(2, 'running', 30)], 24)
+    // 24 - 8 - 2 jobs - 1 error = 13: ten for the running job, three left.
+    expect(Object.fromEntries(rows)).toEqual({ job_1: 3, job_2: 10 })
+  })
+
+  test('a terminal that does not say its height is taken for 24 rows', () => {
+    const jobs = [state(1, 'running', 30), state(2, 'running', 30)]
+    expect(logRowsByJob(jobs, undefined)).toEqual(logRowsByJob(jobs, 24))
+    expect(logRowsByJob(jobs, 0)).toEqual(logRowsByJob(jobs, 24))
   })
 })
 

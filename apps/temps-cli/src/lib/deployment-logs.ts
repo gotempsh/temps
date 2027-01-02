@@ -160,6 +160,24 @@ function lineNumber(line: string | undefined): number | undefined {
   }
 }
 
+/** From this size on, a short answer without line numbers is taken for a cut one. */
+const UNNUMBERED_CUT_BYTES = 1024 * 1024
+
+/**
+ * Whether `text`, the answer to a request for the last `tail` lines of a log,
+ * holds fewer lines than the log has to give. The server reads a bounded
+ * number of bytes for a tail, whatever the count: an answer that is shorter
+ * than asked and does not begin at the log's first line was cut by that
+ * bound, and the lines asked for are only in the whole log. Without line
+ * numbers only the size of the answer can say so.
+ */
+export function logTailWasCut(text: string, tail: number): boolean {
+  const lines = splitLogLines(text)
+  if (lines.length === 0 || lines.length >= tail) return false
+  const first = lineNumber(lines[0])
+  return first === undefined ? text.length >= UNNUMBERED_CUT_BYTES : first > 1
+}
+
 /**
  * The index of the first line after the cursor's anchor, searching from the
  * end; `undefined` when the window does not hold the last line handed out.
@@ -197,9 +215,14 @@ function handOut(cursor: JobLogCursor, lines: string[], fromWindow: boolean): st
 /**
  * The lines appended to a job's log since the cursor's previous read, each
  * exactly once and in order. The cursor moves only when the read succeeds: a
- * failed read (it throws) is simply tried again.
+ * failed read (it throws) is simply tried again. With `whole`, no window is
+ * asked for: the whole log is read and the place found in it.
  */
-export async function readNewJobLogLines(read: ReadJobLog, cursor: JobLogCursor): Promise<string[]> {
+export async function readNewJobLogLines(
+  read: ReadJobLog,
+  cursor: JobLogCursor,
+  options: { whole?: boolean } = {},
+): Promise<string[]> {
   // Nothing handed out yet, or a plain-text log, whose repeated lines only
   // their position tells apart: the whole log, past what was handed out.
   if (cursor.delivered === 0 || cursor.lastNumber === undefined) {
@@ -208,7 +231,8 @@ export async function readNewJobLogLines(read: ReadJobLog, cursor: JobLogCursor)
   }
 
   let tail = Math.min(MAX_LOG_TAIL, 2 * cursor.lastBatch + ANCHOR_LINES + 1)
-  for (let attempt = 0; attempt < MAX_WINDOWS; attempt++) {
+  // `whole`: the caller's windows fail where a read of the whole log may not.
+  for (let attempt = 0; attempt < MAX_WINDOWS && !options.whole; attempt++) {
     const lines = splitLogLines(await read(tail))
     const start = indexAfterAnchor(lines, cursor.anchor)
     if (start !== undefined) return handOut(cursor, lines.slice(start), true)

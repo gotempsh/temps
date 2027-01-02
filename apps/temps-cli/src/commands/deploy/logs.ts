@@ -10,6 +10,7 @@ import {
   jobHasStarted,
   jobIsFinal,
   jobLogCanGrow,
+  logTailWasCut,
   newJobLogCursor,
   readNewJobLogLines,
   serverTimeMs,
@@ -184,15 +185,26 @@ async function fetchLogs(
   for (const job of jobs) {
     console.log(colors.bold(`\n=== ${job.name} ===\n`))
 
-    const { data, error } = await getDeploymentJobLogs({
-      client,
-      path: {
-        project_id: projectId,
-        deployment_id: deploymentId,
-        job_id: job.job_id,
-      },
-      ...(tail === undefined ? {} : { query: { tail } }),
-    })
+    const read = (lines: number | undefined) =>
+      getDeploymentJobLogs({
+        client,
+        path: {
+          project_id: projectId,
+          deployment_id: deploymentId,
+          job_id: job.job_id,
+        },
+        ...(lines === undefined ? {} : { query: { tail: lines } }),
+      })
+
+    let { data, error, response } = await read(tail)
+    // The server reads a bounded number of bytes for a tail. When that left
+    // out lines that were asked for, or the read failed where one of the
+    // whole log may not (a last entry larger than the bound), the whole log
+    // is read, as it was before the server could cut it.
+    const refused = isRefusedStatus(response?.status)
+    if (tail !== undefined && (error ? !refused : typeof data === 'string' && logTailWasCut(data, tail))) {
+      ;({ data, error } = await read(undefined))
+    }
 
     if (error || !data) {
       console.log(colors.muted('No logs available for this job'))
@@ -237,8 +249,10 @@ const FOLLOW_MAX_BACKOFF_MS = 10_000
 const FOLLOW_REQUEST_TIMEOUT_MS = 30_000
 /** A whole log over a slow link takes longer than a status read. */
 const FOLLOW_LOG_TIMEOUT_MS = 120_000
-/** Failed reads of one job's log, by an answer of the server, before it is left out. */
+/** Failed reads in a row of one job's log before it is left out. */
 const JOB_LOG_ATTEMPTS = 5
+/** Windows at a log's end the server answered with an error before the log is read whole. */
+const WINDOW_FAILURES_BEFORE_WHOLE = 2
 /** The most polls between two reads of the log of a job that ended and says nothing. */
 const ENDED_JOB_MAX_POLLS = 8
 
@@ -283,10 +297,11 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
       const serverNowMs = jobsRead.serverNowMs
       if (isTerminalDeploymentStatus(deployment.status)) ended = deployment
 
+      let failed: FollowRetry | undefined
       for (const job of jobs) {
         let log = logs.get(job.job_id)
         if (!log) {
-          log = { cursor: newJobLogCursor(), done: false, failures: 0, quietReads: 0, nextPoll: 0 }
+          log = { cursor: newJobLogCursor(), done: false, failures: 0, windowFailures: 0, quietReads: 0, nextPoll: 0 }
           logs.set(job.job_id, log)
         }
         if (log.done || !jobHasStarted(job.status)) continue
@@ -296,7 +311,16 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
         const running = canGrow && !jobIsFinal(job.status)
         if (canGrow && !running && poll < log.nextPoll) continue
 
-        const lines = await readJobLog(deps, job, log)
+        let lines: string[]
+        try {
+          lines = await readJobLog(deps, job, log)
+        } catch (err) {
+          if (!(err instanceof FollowRetry)) throw err
+          // One log that cannot be read does not hold back the others: they
+          // are read in this poll, and the wait comes after them.
+          failed ??= err
+          continue
+        }
         lines.forEach((line, index) => deps.print(job, parseLogLine(line, index)))
         if (lines === NO_LOG || !canGrow) log.done = true
         // A job that ended is rarely written to again: ask less and less
@@ -304,6 +328,7 @@ export async function followDeploymentLogs(deps: FollowDeps): Promise<void> {
         log.quietReads = running || lines.length > 0 ? 0 : log.quietReads + 1
         log.nextPoll = poll + Math.min(ENDED_JOB_MAX_POLLS, 2 ** log.quietReads)
       }
+      if (failed) throw failed
 
       if (failures > 0) deps.onRecovered()
       failures = 0
@@ -325,8 +350,10 @@ interface FollowedLog {
   cursor: JobLogCursor
   /** Read to its end: never asked for again. */
   done: boolean
-  /** Reads in a row the server answered with an error. */
+  /** Reads in a row that failed while the server answered the poll's other reads. */
   failures: number
+  /** Reads of a window at the log's end that the server answered with an error. */
+  windowFailures: number
   /** Reads in a row that brought nothing since the job ended. */
   quietReads: number
   /** The poll before which an ended job's log is not read again. */
@@ -348,14 +375,18 @@ async function readJobLog(deps: FollowDeps, job: DeploymentJobResponse, log: Fol
       return ''
     }
     const reason = `Could not read the logs of ${job.name}: ${read.reason ?? `HTTP ${read.status}`}`
-    // The server answered, and not with a log: after a few tries the other
-    // jobs are followed without this one.
-    if (read.status !== undefined && ++log.failures >= JOB_LOG_ATTEMPTS) {
+    if (tail !== undefined && read.status !== undefined) log.windowFailures++
+    // The poll's other reads were answered, so the failure is this log's
+    // (an error of the server, or a read that never finishes): after a few
+    // tries the other jobs are followed without this one.
+    if (++log.failures >= JOB_LOG_ATTEMPTS) {
       log.done = true
       throw new FollowRetry(`${reason}. Its logs are left out`)
     }
     throw new FollowRetry(reason)
-  }, log.cursor)
+    // A server can fail to cut a window out of a log it can still send
+    // whole: after two such answers this log is read whole from then on.
+  }, log.cursor, { whole: log.windowFailures >= WINDOW_FAILURES_BEFORE_WHOLE })
   log.failures = 0
   return missing ? NO_LOG : lines
 }

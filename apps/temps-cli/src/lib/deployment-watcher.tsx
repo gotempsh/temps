@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useState, useEffect, useCallback } from 'react'
-import { render, Box, Text, Newline } from 'ink'
+import { render, Box, Text, Newline, useStdout } from 'ink'
 import Spinner from 'ink-spinner'
 import { config, credentials } from '../config/store.js'
 import { normalizeApiUrl, getWebUrl } from './api-client.js'
@@ -264,17 +264,46 @@ export function lastLogLines(logs: LogEntry[], max: number): LogEntry[] {
   return lines
 }
 
+/** The rows of the live view that are not a job or its log: header, status, spacing. */
+const WATCH_FRAME_ROWS = 8
+/** The height assumed for a terminal that does not say its own. */
+const DEFAULT_TERMINAL_ROWS = 24
+
+/**
+ * How many log lines each job shows in the live view, by `job_id`. A view
+ * taller than the terminal scrolls on every redraw, so the lines share what
+ * the terminal leaves once every job has its own row: the running jobs come
+ * first (up to {@link WATCH_LOG_LINES} each), then the others from the latest
+ * back (up to five each), and a job for which nothing is left shows none.
+ */
+export function logRowsByJob(jobs: JobState[], terminalRows: number | undefined): Map<string, number> {
+  const height = terminalRows && terminalRows > 0 ? terminalRows : DEFAULT_TERMINAL_ROWS
+  const errors = jobs.filter(({ job }) => FAILED_JOB_STATUSES.includes(job.status) && job.error_message).length
+  let left = Math.max(0, height - WATCH_FRAME_ROWS - jobs.length - errors)
+  const rows = new Map<string, number>()
+  const give = (state: JobState, most: number) => {
+    const given = Math.min(left, lastLogLines(state.logs, most).length)
+    rows.set(state.job.job_id, given)
+    left -= given
+  }
+  for (const state of jobs) {
+    if (state.job.status === 'running') give(state, WATCH_LOG_LINES)
+  }
+  for (let index = jobs.length - 1; index >= 0; index--) {
+    if (jobs[index]!.job.status !== 'running') give(jobs[index]!, 5)
+  }
+  return rows
+}
+
 // Job row component
-function JobRow({ jobState, isFinished }: { jobState: JobState; isFinished?: boolean }) {
+function JobRow({ jobState, isFinished, logRows }: { jobState: JobState; isFinished?: boolean; logRows: number }) {
   const { job, logs } = jobState
   const duration = job.started_at
     ? formatDuration(job.started_at, job.finished_at ?? undefined)
     : ''
 
   const statusColor = getStatusColor(job.status)
-  // Show fewer logs when finished to keep output compact
-  const maxLogs = isFinished ? 3 : (job.status === 'running' ? 10 : 5)
-  const recentLogs = lastLogLines(logs, maxLogs)
+  const recentLogs = lastLogLines(logs, logRows)
 
   return (
     <Box flexDirection="column" marginLeft={2}>
@@ -356,7 +385,9 @@ function parseLogTail(text: string, asked: number): LogEntry[] | null {
  * lines are shown: the read asks for as many entries as it took to fill them
  * the last time, and one more, instead of always asking for the most. The
  * lines `shown` before that are older than the entries read stay above them,
- * so reading fewer entries does not make the lines shown come and go.
+ * so reading fewer entries does not make the lines shown come and go. They
+ * are dropped when the log grew by more than was read, and the next read
+ * asks for more.
  */
 export function mergeLogTail(shown: LogEntry[], entries: LogEntry[], asked: number): { lines: LogEntry[]; ask: number } {
   if (entries.length === 0) return { lines: shown, ask: asked }
@@ -364,7 +395,12 @@ export function mergeLogTail(shown: LogEntry[], entries: LogEntry[], asked: numb
   const first = entries[0]!.line
   // Without line numbers nothing says which lines are older: start over.
   const numbered = entries.every((entry) => typeof entry.line === 'number')
-  const older = numbered ? shown.filter((line) => typeof line.line === 'number' && line.line < first) : []
+  // Entries were written between the lines shown and the ones read: the
+  // lines shown are no longer the ones just above, and keeping them would
+  // hide that something is missing between the two.
+  const last = shown[shown.length - 1]?.line
+  const gap = typeof last === 'number' && first > last + 1
+  const older = numbered && !gap ? shown.filter((line) => typeof line.line === 'number' && line.line < first) : []
   const lines = [...older, ...fresh].slice(-WATCH_LOG_LINES)
   if (!numbered) return { lines, ask: WATCH_LOG_LINES }
   const filled = fresh.length >= WATCH_LOG_LINES
@@ -402,7 +438,9 @@ export async function readJobStates(
       // Decided before the read: a job that had ended when the read began
       // was read to the end of its log.
       const ended = jobIsFinal(job.status)
-      const asked = state.logTail ?? WATCH_LOG_LINES
+      // The read after a job ended is its last: it asks for all the lines
+      // shown, not for as few entries as the previous read needed.
+      const asked = ended ? WATCH_LOG_LINES : (state.logTail ?? WATCH_LOG_LINES)
       try {
         const logsRes = await read(`/jobs/${encodeURIComponent(job.job_id)}/logs?tail=${asked}`)
 
@@ -582,6 +620,8 @@ export function DeploymentWatcher({
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const sortedJobs = Array.from(jobStates.values()).sort((a, b) => a.job.id - b.job.id)
+  const { stdout } = useStdout()
+  const logRows = logRowsByJob(sortedJobs, stdout?.rows)
   const statusColor = deployment ? getStatusColor(deployment.status) : 'gray'
   const isFinished = !!result
   const webUrl = getWebUrl()
@@ -623,7 +663,12 @@ export function DeploymentWatcher({
 
       {/* Jobs */}
       {sortedJobs.map((jobState) => (
-        <JobRow key={jobState.job.job_id} jobState={jobState} isFinished={isFinished} />
+        <JobRow
+          key={jobState.job.job_id}
+          jobState={jobState}
+          isFinished={isFinished}
+          logRows={logRows.get(jobState.job.job_id) ?? 0}
+        />
       ))}
 
       {sortedJobs.length === 0 && deployment && !result && (
