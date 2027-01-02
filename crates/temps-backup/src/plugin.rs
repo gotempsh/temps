@@ -1272,10 +1272,7 @@ mod tests {
                 .append_query_results([
                     Vec::<temps_entities::external_service_backups::Model>::new(),
                 ])
-                .append_query_results([[std::collections::BTreeMap::from([(
-                    "id",
-                    sea_orm::Value::Int(Some(1)),
-                )])]]);
+                .append_query_results([vec![alarm.clone()]]);
         }
         let db = Arc::new(db.into_connection());
         let notifications = Arc::new(HangingNotifications::default());
