@@ -10,7 +10,7 @@
         "Creates or merges .temps.yaml in the effective app root with only health.path for the dedicated readiness route.",
         "Explains that the exact incoming health path must be ignored by OpenTelemetry server instrumentation while a normal route remains traced.",
         "Requires the app to read PORT, bind to HOST or 0.0.0.0, and align the custom Docker image EXPOSE value.",
-        "Handles SIGTERM by stopping new work, draining, flushing or shutting down telemetry, and exiting within Temps' 10-second window.",
+        "Handles SIGTERM by stopping new work, draining, flushing or shutting down telemetry, and exiting within the stop timeout, 10 seconds by default.",
         "Addresses readiness semantics, bounded telemetry attributes, sensitive-data filtering, and concrete runtime verification."
       ]
     },

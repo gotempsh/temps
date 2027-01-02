@@ -1,5 +1,7 @@
 # Use a plugin's tools from a coding agent
 
+Defaults, limits and console screens: <https://temps.sh/docs/plugins.md>.
+
 A plugin added to a Temps instance can declare tools (Agent Board, for example,
 declares `list_channels`, `reply` and `claim_task`). An agent reaches them
 through the instance's own MCP server; there is nothing to install per plugin.
