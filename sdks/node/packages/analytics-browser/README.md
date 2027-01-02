@@ -89,7 +89,7 @@ built into the first one. The tag's `nonce` and `crossorigin` are passed on too.
 | `data-domain` | string | Overrides detected hostname |
 | `data-base-path` | string | Optional override. Defaults to `/api/_temps` |
 | `data-disabled` | `"true"` \| `"false"` | Kill switch |
-| `data-cookieless` | `"true"` \| `"false"` | Default: false. Store nothing on the visitor's device |
+| `data-cookieless` | `"true"` \| `"false"` | Default: false. Store nothing on the visitor's device. Ignored by `0.0.8`; use `0.1.0-beta.68` or later |
 | `data-ignore-localhost` | `"true"` \| `"false"` | Default: true |
 | `data-auto-track-pageviews` | `"true"` \| `"false"` | Default: true |
 | `data-auto-track-page-leave` | `"true"` \| `"false"` | Default: true |
@@ -101,7 +101,8 @@ built into the first one. The tag's `nonce` and `crossorigin` are passed on too.
 | `data-excluded-paths` | csv | e.g. `/admin/*,/settings/*` |
 
 The attributes are read from the script's own tag, with or without `defer` or
-`async`. A `type="module"` script cannot know its own tag: add `data-temps` to
+`async`. Releases up to `0.1.0-beta.71` can miss them, `data-cookieless`
+included, unless the tag has `defer`. A `type="module"` script cannot know its own tag: add `data-temps` to
 it so its attributes are found.
 
 ## HTML attributes for declarative events
