@@ -402,32 +402,41 @@ impl UnevaluatedAttempt {
     }
 
     /// The password could not be evaluated: give the attempt back and answer
-    /// with `refused`.
+    /// with `refused`, once the give-back is written.
     async fn refuse(mut self, refused: impl Into<UserAuthError>) -> UserAuthError {
-        // Cleared first, so a request dropped during the write below does
-        // not give the same attempt back a second time.
-        if std::mem::take(&mut self.reserved) {
-            give_back_attempt(self.db.as_ref(), self.user_id).await;
+        if let Some(given_back) = self.give_back() {
+            if let Err(error) = given_back.await {
+                error!(
+                    user_id = self.user_id,
+                    %error,
+                    "The task giving back a password attempt that was never evaluated ended without finishing"
+                );
+            }
         }
         refused.into()
+    }
+
+    /// Give the attempt back, once, in a task of its own: the write then
+    /// completes even if the request is dropped while it is under way, which
+    /// a client going away does at any await. `None` when there is nothing
+    /// to give back, or no runtime left to do it on.
+    fn give_back(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if !std::mem::take(&mut self.reserved) {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let db = Arc::clone(&self.db);
+        let user_id = self.user_id;
+        Some(runtime.spawn(async move { give_back_attempt(db.as_ref(), user_id).await }))
     }
 }
 
 impl Drop for UnevaluatedAttempt {
     /// The request ended before its password was evaluated and without
     /// [`Self::refuse`]: its future was dropped, which is what a client
-    /// going away during the slot wait does. The give-back cannot be awaited
-    /// here, so it runs as a task of its own.
+    /// going away during the slot wait does.
     fn drop(&mut self) {
-        if !self.reserved {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let db = Arc::clone(&self.db);
-        let user_id = self.user_id;
-        runtime.spawn(async move { give_back_attempt(db.as_ref(), user_id).await });
+        self.give_back();
     }
 }
 

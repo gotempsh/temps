@@ -128,6 +128,9 @@ async fn a_burst_of_sign_ins_on_two_workers_does_not_hold_up_another_task() {
     }
     let auth = Arc::new(auth_over(db));
 
+    // Taken before the first sign-in can start, so the burst measured below
+    // covers every sign-in from its beginning.
+    let burst_started = Instant::now();
     let sign_ins: Vec<_> = (0..SIGN_INS)
         .map(|n| {
             let auth = Arc::clone(&auth);
@@ -145,7 +148,6 @@ async fn a_burst_of_sign_ins_on_two_workers_does_not_hold_up_another_task() {
     // each is a new task that a worker has to pick up. A refused sign-in is
     // held to the rejection floor, so that is the floor's length at least,
     // and the verifications of the burst fall inside it.
-    let burst_started = Instant::now();
     let mut waited = Duration::ZERO;
     let mut slowest = Duration::ZERO;
     let mut probes = 0_u32;
