@@ -273,7 +273,7 @@ Query and filter events in the dashboard or via API:
 
 ## Outbound Links, Downloads & 404s {{ anchor: true, id: 'automatic-events' }}
 
-Three reports most sites want and few instrument by hand. The tracker fills them in by itself; they are on by default in `@temps-sdk/analytics-core` and in every package built on it (the script tag, React, Vue and Svelte).
+Three reports most sites want and few instrument by hand. The tracker fills them in by itself; they are on by default in `@temps-sdk/analytics-core` and in every package built on it (the script tag, React, Vue and Svelte). They need a newer release than the one npm tags `latest`: see [Which release to install](#sdk-release).
 
 They are ordinary events. Besides their own cards, they appear in the event list and the event detail page, and can be used as funnel steps.
 
@@ -763,6 +763,23 @@ bun add @temps-sdk/react-analytics
 ```
 </CodeGroup>
 
+### Which release to install {{ anchor: true, id: 'sdk-release' }}
+
+These commands install the release npm tags `latest`. It sends page views, custom events and Web Vitals, but it is older than several features on this page. In plain JavaScript it ignores their options without an error:
+
+- [cookieless tracking](#cookieless): it stores a visitor id and a session id anyway
+- [`identify()` and `reset()`](#identify-users)
+- [outbound links, downloads and 404s](#automatic-events)
+- [surveys](/docs/surveys) and [feature flags](/docs/feature-flags) in the browser
+
+For any of these, and for every cookieless project (new projects are), install `0.1.0-beta.68` by its exact version:
+
+```bash
+npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
+```
+
+The same applies to `@temps-sdk/vue-analytics`, `@temps-sdk/svelte-analytics`, `@temps-sdk/analytics-browser` and `@temps-sdk/analytics-core`.
+
 ### Setup
 
 <CodeGroup title="React Setup">
@@ -959,6 +976,8 @@ Track events using data attributes (no JavaScript required):
 
 Call `identify()` when a visitor signs up or signs in, and Temps attaches your app's user id to that visitor. The visit that produced the signup, its referrer and campaign, and the same person on their phone and laptop then show up under one user. Traits you pass are merged into the visitor's attributes, like [enrichment](#enrich-visitors).
 
+In the release npm tags `latest`, `identify()` sends nothing and `reset()` does not exist: see [Which release to install](#sdk-release).
+
 <CodeGroup title="Identify from the page">
 ```tsx {{ title: 'React' }}
 import { useTempsAnalytics } from '@temps-sdk/react-analytics';
@@ -978,9 +997,14 @@ function useAuthAnalytics(user) {
 
 ```html {{ title: 'Script tag' }}
 <script>
-  window.temps.identify('user_123', { plan: 'pro' });
-  // On sign-out:
-  window.temps.reset();
+  // Call these from your sign-in and sign-out code. `window.temps` exists
+  // once the tracker has loaded, which is after the page has been parsed.
+  function onSignedIn() {
+    return window.temps.identify('user_123', { plan: 'pro' });
+  }
+  function onSignedOut() {
+    return window.temps.reset();
+  }
 </script>
 ```
 
@@ -1455,6 +1479,7 @@ In cookieless mode the proxy stops setting `_temps_visitor_id` and `_temps_sid`,
 
 <CodeGroup title="Cookieless tracker">
 ```tsx {{ title: 'React' }}
+// npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
 <TempsAnalyticsProvider cookieless>
   {children}
 </TempsAnalyticsProvider>
@@ -1462,14 +1487,29 @@ In cookieless mode the proxy stops setting `_temps_visitor_id` and `_temps_sid`,
 
 ```html {{ title: 'Script tag' }}
 <script defer
-  src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser/dist/temps.min.js"
+  src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@0.1.0-beta.68/dist/temps.min.js"
   data-cookieless="true"></script>
 ```
 
-```ts {{ title: 'Vue, Svelte, plain JS' }}
-createAnalytics({ cookieless: true })
+```ts {{ title: 'Vue' }}
+// npm install --save-exact @temps-sdk/vue-analytics@0.1.0-beta.68
+app.use(TempsAnalyticsPlugin, { cookieless: true })
+```
+
+```ts {{ title: 'Svelte' }}
+// npm install --save-exact @temps-sdk/svelte-analytics@0.1.0-beta.68
+initTempsAnalytics({ cookieless: true })
+```
+
+```ts {{ title: 'Plain JS' }}
+// npm install --save-exact @temps-sdk/analytics-browser@0.1.0-beta.68
+init({ cookieless: true })
 ```
 </CodeGroup>
+
+<Note>
+  **Keep the exact version and `defer`.** The release npm tags `latest`, which a script address without a version also loads, ignores the cookieless option and stores a visitor id and a session id on the first page view. Releases up to `0.1.0-beta.70` read `data-cookieless` reliably only from a tag with `defer`: without it, or with `async`, they can store both ids too.
+</Note>
 
 The tracker option also deletes the ids an earlier visit stored. The server ignores any id a browser sends for a cookieless project, so a tracker you forgot to update cannot bring stored ids back into the reports.
 

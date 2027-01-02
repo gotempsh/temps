@@ -43,6 +43,10 @@ Every SDK wraps the same framework-agnostic `@temps-sdk/analytics-core`, so beha
   **What gets tracked by default?** Pageviews (on route change), Web Vitals (LCP, FID, CLS, FCP, TTFB, INP), engagement heartbeats (every 30s while active), and a `page_leave` event on unload. Session recording is opt-in via `enableSessionRecording`.
 </Note>
 
+<Note>
+  **Cookieless project?** New projects are. Install the exact version `0.1.0-beta.68`, for example `npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68`, and set the [cookieless option](/docs/analytics#cookieless). The commands above install the release npm tags `latest`, which ignores that option and stores a visitor id and a session id on the device. It also lacks `identify()`, surveys and browser flags: see [Which release to install](/docs/analytics#sdk-release).
+</Note>
+
 ---
 
 ## Externally Hosted Apps (Cross-Origin Ingest) {{ anchor: true, id: 'external-hosting' }}
@@ -320,11 +324,11 @@ trackEvent('signup_clicked', { plan: 'pro' });
 
 ### Quick Start (script tag)
 
-Drop-in for static sites — no bundler required. The `/auto` entrypoint reads `data-*` attributes from its own `<script>` tag and boots on `DOMContentLoaded`:
+Drop-in for static sites — no bundler required. `temps.min.js` is one complete file that reads the `data-*` attributes of its own `<script>` tag and starts tracking once the page has been parsed:
 
 ```html
 <script
-  src="https://unpkg.com/@temps-sdk/analytics-browser/dist/auto.js"
+  src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@0.1.0-beta.68/dist/temps.min.js"
   data-domain="mysite.com"
   data-base-path="/api/_temps"
   data-session-recording="true"
@@ -333,17 +337,20 @@ Drop-in for static sites — no bundler required. The `/auto` entrypoint reads `
 ></script>
 ```
 
+Keep `defer`: releases up to `0.1.0-beta.70` can miss the attributes of a tag without it. Keep the version too: an address without one loads the release npm tags `latest`, which ignores `data-cookieless`. The `/auto` entrypoint (`dist/auto.js`) is an ES module for bundlers and does not run from a script tag.
+
 Supported `data-*` attributes:
 
 | Attribute | Type | Description |
 |-----------|------|-------------|
 | `data-domain` | string | Override `window.location.hostname` |
 | `data-base-path` | string | Endpoint path (default `/api/_temps`) |
+| `data-cookieless` | `true` / `false` | Store nothing on the visitor's device (default `false`). Set it for a [cookieless project](/docs/analytics#cookieless), and leave out `data-session-recording`: replay is off there |
 | `data-disabled` | `true` / `false` | Disable entirely |
 | `data-ignore-localhost` | `true` / `false` | Skip localhost (default `true`) |
 | `data-auto-track-pageviews` | `true` / `false` | Auto-track route changes |
 | `data-auto-track-page-leave` | `true` / `false` | Track `page_leave` events |
-| `data-auto-track-speed` | `true` / `false` | Track Web Vitals |
+| `data-auto-track-speed-analytics` | `true` / `false` | Track Web Vitals |
 | `data-auto-track-engagement` | `true` / `false` | Heartbeat engagement tracking |
 | `data-session-recording` | `true` / `false` | Enable rrweb session recording |
 | `data-excluded-paths` | comma list | Paths to skip for recording, supports `*` |

@@ -217,6 +217,13 @@ describe('analytics prompt and identity mode', () => {
     expect(text).not.toContain('visitor_id":')
     expect(text).not.toContain('session_id":')
   })
+
+  test('a cookieless script tag is told to have defer', () => {
+    // The pinned release reads the tag's options only while the tag runs, so
+    // one without `defer` stores a visitor and a session id.
+    expect(prompt(true)).toContain('must also have defer')
+    expect(prompt(false)).not.toContain('defer')
+  })
 })
 
 // ADR 109 D3: the server refuses session replay for a cookieless project,

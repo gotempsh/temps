@@ -88,7 +88,7 @@ function contract(
     case 'analytics': {
       const { page_view: pageView, custom } = analyticsPayloads({ cookieless })
       const identity = cookieless
-        ? `This project is cookieless: store nothing on the device (no cookie, localStorage or sessionStorage) and send no visitor_id or session_id; Temps counts the visitor from the request. With the Temps SDK, pass cookieless (data-cookieless="true" on the script tag) and install exactly @temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION} or load @temps-sdk/analytics-browser@${COOKIELESS_SDK_VERSION} (the npm "latest" releases ignore the option and store ids). Send domain (the site's hostname).`
+        ? `This project is cookieless: store nothing on the device (no cookie, localStorage or sessionStorage) and send no visitor_id or session_id; Temps counts the visitor from the request. With the Temps SDK, pass cookieless (data-cookieless="true" on the script tag, which must also have defer, or this release can miss the option) and install exactly @temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION} or load @temps-sdk/analytics-browser@${COOKIELESS_SDK_VERSION} (the npm "latest" releases ignore the option and store ids). Send domain (the site's hostname).`
         : "Send visitor_id and session_id (client-generated, stable per browser and per tab) and domain (the site's hostname)."
       shapes = `Payloads (JSON). Required: event_name, request_path, request_query, event_data. ${identity}
 Page view (send on every page load and client-side route change):

@@ -91,6 +91,12 @@ The server never sends a survey's sample rate or flag condition to the browser, 
 
 Surveys are delivered by the analytics SDK from your own origin (`POST /api/_temps/surveys`), with no key and no CORS. They record answers as analytics events, so they appear only where analytics is enabled — not on `localhost` unless you set `ignoreLocalhost={false}`.
 
+Surveys need a newer SDK than the release npm tags `latest`. Install the exact version, here for React:
+
+```bash
+npm install --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
+```
+
 ### React
 
 Place `<TempsSurveys />` once inside the analytics provider:
@@ -114,6 +120,7 @@ Pass your router's path so a survey for `/checkout/*` appears on client-side nav
 ### Any page
 
 ```js
+// npm install --save-exact @temps-sdk/analytics-core@0.1.0-beta.68
 import { createAnalytics } from '@temps-sdk/analytics-core'
 
 const analytics = createAnalytics({ surveys: { enabled: true } })
