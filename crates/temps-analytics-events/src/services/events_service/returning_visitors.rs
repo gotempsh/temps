@@ -35,6 +35,11 @@
 //! younger than the range would go from no returning visitors to most of
 //! them. A request for one deployment therefore keeps the history query,
 //! unchanged.
+//!
+//! The ClickHouse backend (`clickhouse_backend.rs`) keeps the history meaning
+//! for every request: it has no visitor rows to read a first-seen time from.
+//! The two backends therefore give different counts at the edges above, a
+//! known exception to the parity `AnalyticsEvents` asks of them.
 
 use sea_orm::{DatabaseBackend, FromQueryResult, Statement};
 use temps_core::UtcDateTime;
@@ -189,7 +194,7 @@ mod tests {
     };
     use temps_entities::upstream_config::UpstreamList;
     use temps_entities::{deployments, environments, events, projects, visitor};
-    use temps_test_utils::TestDatabase;
+    use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
     use super::*;
 
@@ -219,14 +224,17 @@ mod tests {
     }
 
     impl Site {
-        /// `None` when no database is available, so the test skips.
+        /// `None` when no container runtime is reachable, so the test skips.
+        /// A database that starts but cannot be prepared fails the test: it
+        /// must not pass without having asserted anything.
         async fn new() -> Option<Self> {
             let database = match TestDatabase::with_migrations().await {
                 Ok(database) => database,
-                Err(error) => {
-                    println!("Database not available, skipping test: {error}");
+                Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                    println!("SKIPPED: no container runtime, this test asserted NOTHING: {error}");
                     return None;
                 }
+                Err(error) => panic!("test database setup failed: {error:#}"),
             };
             let db = database.connection_arc();
             let project = insert_project(&db, "returning").await;
