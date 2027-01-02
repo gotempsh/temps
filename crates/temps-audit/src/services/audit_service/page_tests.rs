@@ -637,3 +637,47 @@ async fn an_invalid_page_index_left_by_a_failed_build_is_replaced() {
 
     test.cleanup().await;
 }
+
+#[tokio::test]
+async fn the_page_index_is_not_built_without_the_per_user_index() {
+    let Some((mut test, db)) = history().await else {
+        return;
+    };
+    let service = service(&db);
+    let rows = audit_logs::Entity::find()
+        .all(db.as_ref())
+        .await
+        .expect("every fixture row");
+    // Something that keeps the per-user index from being built: a relation
+    // that already holds its name, which `IF NOT EXISTS` accepts as done.
+    db.execute_unprepared(&format!("CREATE TABLE {USER_INDEX} (id integer)"))
+        .await
+        .expect("a relation in the way of the per-user index");
+
+    let outcome = temps_schema::run_post_migration_indexes(db.as_ref()).await;
+
+    // The page index alone is slower than no index for a user with nothing
+    // recent, so it is left unbuilt and reported, for the caller to retry.
+    let error = outcome.expect_err("the step reports the index it did not build");
+    let report = format!("{error:?}");
+    assert!(report.contains(PAGE_INDEX), "{report}");
+    assert!(report.contains(USER_INDEX), "{report}");
+    assert_eq!(index_is_valid(db.as_ref(), USER_INDEX).await, None);
+    assert_eq!(index_is_valid(db.as_ref(), PAGE_INDEX).await, None);
+    assert_eq!(
+        page(&service, no_filter()).await,
+        expected(&rows, &no_filter())
+    );
+
+    // Once the per-user index can be built, the next run builds both.
+    db.execute_unprepared(&format!("DROP TABLE {USER_INDEX}"))
+        .await
+        .expect("the way cleared");
+    temps_schema::run_post_migration_indexes(db.as_ref())
+        .await
+        .expect("the post-migration indexes");
+    assert_eq!(index_is_valid(db.as_ref(), USER_INDEX).await, Some(true));
+    assert_eq!(index_is_valid(db.as_ref(), PAGE_INDEX).await, Some(true));
+
+    test.cleanup().await;
+}
