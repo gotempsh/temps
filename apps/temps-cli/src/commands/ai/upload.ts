@@ -70,10 +70,17 @@ export async function uploadAction(conversation: string, file: string, options: 
     console.error(`Upload ${uploadId} started; if it is interrupted, resume with: temps ai chat upload ${conversation} ${file} --resume ${uploadId}`)
   }
 
+  const changed = (cause?: unknown) =>
+    new Error(`${file} changed or could no longer be read while it was uploaded (upload ${uploadId}); start again without --resume`, { cause })
   let offset = 0
   while (offset < size) {
     const end = Math.min(offset + chunkBytes, size)
-    const chunk = source.slice(offset, end)
+    // Read before it is sent: Node ends the process when a file in a `FormData` cannot be read.
+    const bytes = await source.slice(offset, end).arrayBuffer().catch((cause: unknown) => {
+      throw changed(cause)
+    })
+    if (bytes.byteLength !== end - offset) throw changed()
+    const chunk = new Blob([bytes])
     let attempt = 0
     for (;;) {
       attempt++
