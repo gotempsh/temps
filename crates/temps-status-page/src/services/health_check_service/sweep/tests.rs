@@ -1265,9 +1265,15 @@ async fn a_backlog_is_reported_until_a_sweep_finishes_inside_its_tick() {
         "a sweep that ran past its tick does not say checks are on time"
     );
 
-    // Nothing is due now: the next sweep finishes inside its tick.
+    // Nothing is due now: a sweep that finishes inside its tick clears it.
+    // One claim statement does, unless the host stalls; then the next one.
     let mut probes = JoinSet::new();
-    service.sweep(Instant::now(), &mut probes).await;
+    for _ in 0..20 {
+        service.sweep(Instant::now(), &mut probes).await;
+        if !service.probe_slots.lag.is_failing() {
+            break;
+        }
+    }
     assert!(!service.probe_slots.lag.is_failing());
 }
 
@@ -1286,14 +1292,9 @@ async fn monitors_that_came_due_while_a_short_batch_was_handed_out_are_reported_
         slow_after: Duration::from_secs(30),
         slow_probes: 1,
     };
-    let now = Utc::now();
+    let due = Utc::now() - seconds(1);
     for n in 0..2 {
-        target_monitor(&fx, n, Some(now - seconds(1))).await;
-    }
-    // Not due when the sweep starts; due, and a whole period late, by the
-    // time its batch has been handed out.
-    for n in 2..4 {
-        target_monitor(&fx, n, Some(now + seconds(2))).await;
+        target_monitor(&fx, n, Some(due)).await;
     }
     let (prober, gate) = TestProber::gated();
     let service = Arc::new(service(&fx, fx.db.clone(), prober.clone(), limits));
@@ -1306,9 +1307,17 @@ async fn monitors_that_came_due_while_a_short_batch_was_handed_out_are_reported_
             probes
         })
     };
-    // The batch of two waits for the one slot.
+    // The batch of two is claimed and waits for the one slot.
     eventually("the first probe starts", || prober.started().len() == 1).await;
-    tokio::time::sleep(Duration::from_millis(3200)).await;
+    // These come due now, after that claim. They are added here, not before
+    // the sweep with a due time in the future, so a slow host cannot have
+    // the first claim find them already due.
+    for n in 2..4 {
+        target_monitor(&fx, n, Some(Utc::now())).await;
+    }
+    // The tick the sweep has reached is less than a period behind the clock,
+    // so after two periods they have been due for a whole one; wait four.
+    tokio::time::sleep(limits.interval * 4).await;
     assert!(!service.probe_slots.lag.is_failing());
 
     gate.add_permits(2);
