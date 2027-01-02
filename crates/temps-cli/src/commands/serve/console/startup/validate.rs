@@ -7,8 +7,9 @@ use super::*;
 use crate::commands::serve::startup_failure::error_chain_text;
 
 /// Validate the console's hard dependencies before the plugin manager exists:
-/// the Docker daemon (fatal only in the `full` profile), the GeoLite2
-/// databases and a writable logs directory. Returns the Docker handle every
+/// the Docker daemon (fatal only in the `full` profile) and a writable logs
+/// directory. Missing GeoLite2 databases start downloading here, without being
+/// waited for. Returns the Docker handle every
 /// plugin resolves and whether a daemon actually answered.
 pub(super) async fn validate_deps(
     profile: crate::commands::serve::ServeProfile,
@@ -82,8 +83,8 @@ pub(super) async fn validate_deps(
     };
     let docker_handle = Arc::new(docker_handle);
 
-    // 2. Validate GeoPlugin dependencies (GeoLite2 database)
-    debug!("Checking GeoLite2 database...");
+    // 2. Download the GeoLite2 databases that are missing, in the background
+    debug!("Checking GeoLite2 databases...");
     // The license key is an admin setting on the `settings` row, not an env
     // var, so a startup download uses whatever the admin configured through
     // the UI -- the same value the scheduled refresh job reads each tick.
@@ -91,7 +92,7 @@ pub(super) async fn validate_deps(
     // setting first: the download asks for it.
     temps_config::private_server::publish_stored(db).await?;
     let maxmind_license_key = configured_maxmind_license_key(db, encryption_service).await;
-    ensure_geolite2_databases(&config.data_dir, maxmind_license_key).await;
+    download_missing_geolite2_databases(&config.data_dir, maxmind_license_key);
 
     // 3. Validate logs directory is writable
     debug!("Checking logs directory...");
@@ -188,6 +189,81 @@ mod tests {
         assert!(!docker_available);
         assert!(docker_handle.cloned().is_none(), "no client is constructed");
         assert!(dir.path().join("logs").is_dir());
+    }
+
+    /// Set only in the process
+    /// [`a_hanging_geo_download_does_not_hold_up_the_console`] starts, because
+    /// where downloads go is a process-wide proxy setting.
+    const CHILD_HANGING_DOWNLOAD: &str = "TEMPS_TEST_HANGING_GEO_DOWNLOAD";
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test: says whether this is the process the test below started"
+    )]
+    #[tokio::test]
+    async fn hanging_geo_download_process() {
+        if std::env::var_os(CHILD_HANGING_DOWNLOAD).is_none() {
+            return;
+        }
+        // Accepts the connection and never answers.
+        let hanging = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local listener");
+        let address = hanging.local_addr().expect("its address");
+        std::env::set_var("HTTPS_PROXY", format!("http://{address}"));
+        let dir = tempfile::tempdir().expect("temp data dir");
+
+        let started = std::time::Instant::now();
+        validate_deps(
+            ServeProfile::ControlPlane,
+            &config(dir.path()),
+            &db_without_settings(),
+            &encryption_service(),
+        )
+        .await
+        .expect("missing geo databases do not fail startup");
+        let took = started.elapsed();
+
+        // The download did start, and is still hanging.
+        let _connection =
+            tokio::time::timeout(std::time::Duration::from_secs(20), hanging.accept())
+                .await
+                .expect("the missing database is downloaded")
+                .expect("accept the download");
+        assert!(!dir.path().join(temps_geo::CITY_DB_FILENAME).exists());
+        println!("validated_ms={}", took.as_millis());
+        assert!(
+            took < std::time::Duration::from_secs(15),
+            "startup waited {took:?} for a download"
+        );
+    }
+
+    #[test]
+    fn a_hanging_geo_download_does_not_hold_up_the_console() {
+        // The crate directory holds the bundled databases, and the working
+        // directory is the first place they are looked for.
+        let empty = tempfile::tempdir().expect("empty working directory");
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .current_dir(empty.path())
+            .args([
+                "--exact",
+                "commands::serve::console::startup::validate::tests::hanging_geo_download_process",
+                "--nocapture",
+            ])
+            .env(CHILD_HANGING_DOWNLOAD, "1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .output()
+            .expect("start the child process");
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && printed.contains("validated_ms="),
+            "{printed}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

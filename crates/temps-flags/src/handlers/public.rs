@@ -244,8 +244,20 @@ pub fn evaluate_visible<'a>(
     keys: Option<&[String]>,
     ctx: &EvalContext,
 ) -> Vec<(&'a DeliveredFlag, Evaluation)> {
+    visible_flags(environment, client_only, keys)
+        .into_iter()
+        .map(|flag| (flag, evaluate_compiled(&flag.snapshot, &flag.patterns, ctx)))
+        .collect()
+}
+
+/// The flags of an environment a caller may see, or those named by `keys`.
+fn visible_flags<'a>(
+    environment: &'a EnvironmentFlags,
+    client_only: bool,
+    keys: Option<&[String]>,
+) -> Vec<&'a DeliveredFlag> {
     let visible = |flag: &DeliveredFlag| !client_only || flag.client_visible;
-    let chosen: Vec<&DeliveredFlag> = match keys {
+    match keys {
         Some(keys) => keys
             .iter()
             .filter_map(|key| environment.get(key))
@@ -256,11 +268,7 @@ pub fn evaluate_visible<'a>(
             .iter()
             .filter(|flag| visible(flag))
             .collect(),
-    };
-    chosen
-        .into_iter()
-        .map(|flag| (flag, evaluate_compiled(&flag.snapshot, &flag.patterns, ctx)))
-        .collect()
+    }
 }
 
 fn ofrep_reason(reason: &EvalReason) -> &'static str {
@@ -410,6 +418,39 @@ fn no_store(mut response: Response) -> Response {
 struct PublicScope {
     environment: Arc<EnvironmentFlags>,
     implicit: EvalContext,
+    /// See [`country_is_pending`].
+    country_pending: bool,
+}
+
+/// The answer to a request for `keys` (or every client-visible flag) that
+/// cannot be evaluated yet, because one of them targets a country and this
+/// visitor's is still pending. Evaluating would skip the rule and serve the
+/// value meant for everyone else.
+fn refuse_while_country_is_pending(
+    environment: &EnvironmentFlags,
+    country_pending: bool,
+    keys: Option<&[String]>,
+    ctx: &EvalContext,
+) -> Option<Response> {
+    if !country_pending {
+        return None;
+    }
+    let waiting = visible_flags(environment, true, keys)
+        .into_iter()
+        .find(|flag| flag.lacks_attribute("country", ctx))?;
+    let mut response = public_problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Flags Unavailable",
+        format!(
+            "Flag '{}' targets a country, and the location database is still being loaded after \
+             a start; serve your fallbacks and try again in a few seconds.",
+            waiting.snapshot.key
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    Some(response)
 }
 
 fn public_problem(status: StatusCode, title: &str, detail: String) -> Response {
@@ -494,6 +535,9 @@ async fn resolve_public_scope(
             )
         })?;
 
+    // Asked before the context looks the country up, so a location database that
+    // is loaded in between is used.
+    let country_pending = country_is_pending(state.geoip.as_deref(), metadata);
     let subject = anonymous_subject(
         &state.cookieless_identity,
         project.id,
@@ -515,6 +559,7 @@ async fn resolve_public_scope(
     Ok(PublicScope {
         environment: flags,
         implicit,
+        country_pending,
     })
 }
 
@@ -564,6 +609,17 @@ pub async fn anonymous_subject(
             );
             AnonymousSubject::default()
         }
+    }
+}
+
+/// Whether this visitor's country is unknown only because the location database
+/// is still expected after a start. A flag that targets a country must not be
+/// evaluated then ([`DeliveredFlag::lacks_attribute`]). Ask before
+/// [`implicit_context`], which looks the country up.
+pub fn country_is_pending(geoip: Option<&GeoIpService>, metadata: &RequestMetadata) -> bool {
+    match (geoip, metadata.ip_address.parse::<IpAddr>()) {
+        (Some(geoip), Ok(address)) => geoip.location_pending_for(address),
+        _ => false,
     }
 }
 
@@ -661,7 +717,7 @@ pub fn merge(mut implicit: EvalContext, explicit: EvalContext) -> EvalContext {
         (status = 400, description = "Malformed or oversized context"),
         (status = 404, description = "No environment serves this host"),
         (status = 429, description = "Rate limit exceeded"),
-        (status = 503, description = "Flags could not be loaded")
+        (status = 503, description = "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start")
     )
 )]
 pub async fn evaluate_public_flags(
@@ -703,6 +759,14 @@ pub async fn evaluate_public_flags(
         Err(response) => return *response,
     };
     let ctx = merge(scope.implicit, explicit);
+    if let Some(response) = refuse_while_country_is_pending(
+        &scope.environment,
+        scope.country_pending,
+        request.keys.as_deref(),
+        &ctx,
+    ) {
+        return response;
+    }
     let subject = ctx.key.clone();
 
     let flags = evaluate_visible(&scope.environment, true, request.keys.as_deref(), &ctx)
@@ -730,7 +794,8 @@ pub async fn evaluate_public_flags(
         (status = 304, description = "Unchanged for this context"),
         (status = 400, description = "Invalid context", body = OfrepEvaluationFailure),
         (status = 404, description = "No environment serves this host"),
-        (status = 429, description = "Rate limit exceeded")
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start")
     )
 )]
 pub async fn ofrep_public_bulk(
@@ -748,6 +813,11 @@ pub async fn ofrep_public_bulk(
         Err(response) => return *response,
     };
     let ctx = merge(scope.implicit, explicit);
+    if let Some(response) =
+        refuse_while_country_is_pending(&scope.environment, scope.country_pending, None, &ctx)
+    {
+        return response;
+    }
     let flags = evaluate_visible(&scope.environment, true, None, &ctx)
         .into_iter()
         .map(|(flag, evaluation)| ofrep_success(&flag.snapshot.key, evaluation))
@@ -770,7 +840,8 @@ pub async fn ofrep_public_bulk(
         (status = 200, description = "Evaluated flag", body = OfrepEvaluationSuccess),
         (status = 400, description = "Invalid context", body = OfrepEvaluationFailure),
         (status = 404, description = "Flag not found or not client-visible", body = OfrepEvaluationFailure),
-        (status = 429, description = "Rate limit exceeded")
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start")
     )
 )]
 pub async fn ofrep_public_single(
@@ -788,6 +859,14 @@ pub async fn ofrep_public_single(
         Err(response) => return *response,
     };
     let ctx = merge(scope.implicit, explicit);
+    if let Some(response) = refuse_while_country_is_pending(
+        &scope.environment,
+        scope.country_pending,
+        Some(std::slice::from_ref(&key)),
+        &ctx,
+    ) {
+        return response;
+    }
     no_store(single_response(&scope.environment, true, &key, &ctx))
 }
 
@@ -943,421 +1022,4 @@ pub async fn ofrep_server_single(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::eval::{CompiledPatterns, FlagRule, FlagSnapshot, FlagValueType, RuleServe};
-
-    fn delivered(key: &str, client_visible: bool, rate: f64) -> DeliveredFlag {
-        DeliveredFlag {
-            snapshot: FlagSnapshot {
-                key: key.to_string(),
-                value_type: FlagValueType::Bool,
-                default_value: serde_json::json!(false),
-                enabled: true,
-                environment_value: None,
-                salt: "a1b2c3".into(),
-                variants: Vec::new(),
-                rules: vec![FlagRule {
-                    description: None,
-                    conditions: vec![crate::eval::RuleCondition {
-                        attribute: "country".into(),
-                        operator: crate::eval::ConditionOperator::Eq,
-                        value: Some(crate::eval::ConditionValue::Single(AttributeValue::String(
-                            "DE".into(),
-                        ))),
-                    }],
-                    rollout_percentage: None,
-                    serve: RuleServe::Value {
-                        value: serde_json::json!(true),
-                    },
-                }],
-            },
-            patterns: CompiledPatterns::default(),
-            client_visible,
-            exposure_sample_rate: rate,
-        }
-    }
-
-    fn environment() -> EnvironmentFlags {
-        EnvironmentFlags::new(
-            1,
-            10,
-            vec![
-                delivered("public.flag", true, 0.0),
-                delivered("server.only", false, 0.0),
-            ],
-        )
-    }
-
-    /// R5.3: a server-only flag must be indistinguishable from a missing one
-    /// on the unauthenticated surface, in bulk and by name.
-    #[test]
-    fn client_surfaces_never_evaluate_server_only_flags() {
-        let env = environment();
-        let ctx = EvalContext::default();
-
-        let bulk: Vec<String> = evaluate_visible(&env, true, None, &ctx)
-            .into_iter()
-            .map(|(flag, _)| flag.snapshot.key.clone())
-            .collect();
-        assert_eq!(bulk, vec!["public.flag".to_string()]);
-
-        let named = evaluate_visible(&env, true, Some(&["server.only".to_string()]), &ctx);
-        assert!(named.is_empty());
-
-        let response = single_response(&env, true, "server.only", &ctx);
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let response = single_response(&env, true, "never.existed", &ctx);
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn server_surfaces_see_every_flag() {
-        let env = environment();
-        let all = evaluate_visible(&env, false, None, &EvalContext::default());
-        assert_eq!(all.len(), 2);
-    }
-
-    #[test]
-    fn explicit_attributes_override_implicit_ones() {
-        let mut implicit = EvalContext {
-            key: Some("cookie-visitor".into()),
-            ..EvalContext::default()
-        };
-        implicit
-            .attributes
-            .insert("country".into(), AttributeValue::String("US".into()));
-        let mut explicit = EvalContext {
-            key: Some("user-42".into()),
-            ..EvalContext::default()
-        };
-        explicit
-            .attributes
-            .insert("country".into(), AttributeValue::String("DE".into()));
-
-        let merged = merge(implicit, explicit);
-        assert_eq!(merged.key.as_deref(), Some("user-42"));
-        assert_eq!(
-            merged.attributes.get("country"),
-            Some(&AttributeValue::String("DE".into()))
-        );
-    }
-
-    #[test]
-    fn an_empty_explicit_key_does_not_erase_the_visitor() {
-        let implicit = EvalContext {
-            key: Some("cookie-visitor".into()),
-            attributes: HashMap::new(),
-        };
-        let explicit = EvalContext {
-            key: Some(String::new()),
-            attributes: HashMap::new(),
-        };
-        assert_eq!(
-            merge(implicit, explicit).key.as_deref(),
-            Some("cookie-visitor")
-        );
-    }
-
-    #[test]
-    fn oversized_contexts_are_rejected() {
-        let mut ctx = EvalContext::default();
-        for i in 0..=MAX_CONTEXT_ATTRIBUTES {
-            ctx.attributes
-                .insert(format!("a{i}"), AttributeValue::Bool(true));
-        }
-        assert!(check_context(&ctx).is_err());
-
-        let long_value = EvalContext {
-            key: None,
-            attributes: HashMap::from([(
-                "a".to_string(),
-                AttributeValue::String("x".repeat(MAX_ATTRIBUTE_VALUE_LEN + 1)),
-            )]),
-        };
-        assert!(check_context(&long_value).is_err());
-
-        let long_key = EvalContext {
-            key: Some("k".repeat(MAX_SUBJECT_KEY_LEN + 1)),
-            attributes: HashMap::new(),
-        };
-        assert!(check_context(&long_key).is_err());
-    }
-
-    #[test]
-    fn exposure_is_off_by_default_and_needs_a_subject() {
-        assert!(!should_record_exposure(
-            &delivered("f", true, 0.0),
-            Some("v1")
-        ));
-        assert!(!should_record_exposure(&delivered("f", true, 1.0), None));
-        assert!(should_record_exposure(
-            &delivered("f", true, 1.0),
-            Some("v1")
-        ));
-    }
-
-    #[test]
-    fn exposure_sampling_is_stable_and_proportional() {
-        let flag = delivered("f", true, 0.1);
-        let sampled = (0..20_000)
-            .filter(|i| should_record_exposure(&flag, Some(&format!("v{i}"))))
-            .count();
-        let pct = sampled as f64 / 20_000.0 * 100.0;
-        assert!((9.0..11.0).contains(&pct), "10% sampling produced {pct}%");
-        assert_eq!(
-            should_record_exposure(&flag, Some("v7")),
-            should_record_exposure(&flag, Some("v7"))
-        );
-    }
-
-    #[test]
-    fn ofrep_context_maps_targeting_key_and_scalars() {
-        let request: OfrepEvaluationRequest = serde_json::from_value(serde_json::json!({
-            "context": {
-                "targetingKey": "user-1",
-                "country": "DE",
-                "seats": 5,
-                "beta": true,
-                "nested": {"ignored": 1},
-                "list": [1, 2]
-            }
-        }))
-        .unwrap();
-        let ctx = ofrep_context(&request);
-        assert_eq!(ctx.key.as_deref(), Some("user-1"));
-        assert_eq!(ctx.attributes.len(), 3);
-        assert_eq!(ctx.attributes["seats"], AttributeValue::Number(5.0));
-    }
-
-    #[test]
-    fn ofrep_reasons_follow_the_protocol_vocabulary() {
-        assert_eq!(
-            ofrep_reason(&EvalReason::RuleMatch { index: 0 }),
-            "TARGETING_MATCH"
-        );
-        assert_eq!(
-            ofrep_reason(&EvalReason::PercentageRollout { index: 0 }),
-            "SPLIT"
-        );
-        assert_eq!(ofrep_reason(&EvalReason::EnvironmentValue), "STATIC");
-        assert_eq!(ofrep_reason(&EvalReason::Disabled), "DISABLED");
-        assert_eq!(ofrep_reason(&EvalReason::Default), "DEFAULT");
-    }
-
-    #[test]
-    fn the_bulk_etag_changes_with_the_context() {
-        let a = EvalContext {
-            key: Some("u1".into()),
-            attributes: HashMap::new(),
-        };
-        let b = EvalContext {
-            key: Some("u2".into()),
-            attributes: HashMap::new(),
-        };
-        assert_eq!(bulk_etag("d", &a), bulk_etag("d", &a));
-        assert_ne!(bulk_etag("d", &a), bulk_etag("d", &b));
-        assert_ne!(bulk_etag("d", &a), bulk_etag("e", &a));
-    }
-
-    /// A key that embeds what looks like an encoded attribute must not share
-    /// a tag with the shorter key plus that attribute.
-    #[test]
-    fn the_bulk_etag_frames_every_field() {
-        let mut attributes = HashMap::new();
-        attributes.insert("plan".to_string(), AttributeValue::String("pro".into()));
-        let split = EvalContext {
-            key: Some("u".into()),
-            attributes,
-        };
-        let joined = EvalContext {
-            key: Some("u\u{0}plan\u{1}\"pro\"".into()),
-            attributes: HashMap::new(),
-        };
-        assert_ne!(bulk_etag("d", &split), bulk_etag("d", &joined));
-
-        let absent = EvalContext {
-            key: None,
-            attributes: HashMap::new(),
-        };
-        let empty = EvalContext {
-            key: Some(String::new()),
-            attributes: HashMap::new(),
-        };
-        assert_ne!(bulk_etag("d", &absent), bulk_etag("d", &empty));
-    }
-
-    #[test]
-    fn empty_and_whitespace_bodies_are_an_empty_request() {
-        let parsed: PublicFlagsRequest = parse_body(&Bytes::from_static(b"  ")).unwrap();
-        assert!(parsed.key.is_none() && parsed.attributes.is_empty());
-        assert!(parse_body::<PublicFlagsRequest>(&Bytes::from_static(b"{nope")).is_err());
-    }
-
-    fn browser_request(client_ip: &str, visitor_cookie: Option<&str>) -> RequestMetadata {
-        RequestMetadata {
-            ip_address: client_ip.to_string(),
-            user_agent: "Mozilla/5.0 (flags subject test)".to_string(),
-            headers: HeaderMap::new(),
-            visitor_id_cookie: visitor_cookie.map(str::to_string),
-            session_id_cookie: visitor_cookie.map(|_| "session-from-cookie".to_string()),
-            base_url: "https://site.example.test".to_string(),
-            scheme: "https".to_string(),
-            host: "site.example.test".to_string(),
-            is_secure: true,
-        }
-    }
-
-    fn half_rollout() -> crate::eval::FlagSnapshot {
-        let mut flag = delivered("new-checkout", true, 1.0).snapshot;
-        flag.environment_value = Some(serde_json::json!(false));
-        flag.rules[0].conditions.clear();
-        flag.rules[0].rollout_percentage = Some(50.0);
-        flag
-    }
-
-    /// The implicit subject is whatever `anonymous_subject` found, not the
-    /// cookie: a cookieless project's request still has one, so a 50%
-    /// rollout buckets it instead of skipping the rule for everyone.
-    #[tokio::test]
-    async fn a_cookieless_subject_reaches_a_partial_rollout() {
-        let metadata = browser_request("203.0.113.5", None);
-        let subject = AnonymousSubject {
-            visitor_id: Some("cl_daily_visitor".to_string()),
-            session_id: None,
-        };
-        let ctx = implicit_context(
-            &metadata,
-            &subject,
-            "site.example.test",
-            3,
-            "production",
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(ctx.key.as_deref(), Some("cl_daily_visitor"));
-        assert_eq!(
-            ctx.attributes.get("visitor_id"),
-            Some(&AttributeValue::String("cl_daily_visitor".into()))
-        );
-        assert!(!ctx.attributes.contains_key("session_id"));
-        // Half of the daily visitors land in the rollout; without a subject
-        // none would.
-        let mut in_rollout = 0;
-        for i in 0..40 {
-            let subject = AnonymousSubject {
-                visitor_id: Some(format!("cl_daily_visitor_{i}")),
-                session_id: None,
-            };
-            let ctx = implicit_context(
-                &metadata,
-                &subject,
-                "site.example.test",
-                3,
-                "production",
-                None,
-                None,
-            )
-            .await;
-            if crate::eval::evaluate(&half_rollout(), &ctx).reason
-                == (EvalReason::PercentageRollout { index: 0 })
-            {
-                in_rollout += 1;
-            }
-        }
-        assert!(
-            (5..=35).contains(&in_rollout),
-            "a 50% rollout must bucket cookieless visitors, got {in_rollout} of 40"
-        );
-
-        let none = implicit_context(
-            &metadata,
-            &AnonymousSubject::default(),
-            "site.example.test",
-            3,
-            "production",
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(
-            crate::eval::evaluate(&half_rollout(), &none).reason,
-            EvalReason::EnvironmentValue
-        );
-    }
-
-    fn test_cookieless_identity(db: Arc<sea_orm::DatabaseConnection>) -> CookielessIdentity {
-        CookielessIdentity::new(
-            db,
-            Arc::new(
-                temps_core::EncryptionService::new(
-                    "0000000000000000000000000000000000000000000000000000000000000000",
-                )
-                .expect("valid test key"),
-            ),
-        )
-    }
-
-    /// A cookieless project's anonymous subject is today's derived visitor:
-    /// the same for one client all day, different for another client, and
-    /// never the stale cookie a browser still sends. A persistent project's
-    /// is its cookies.
-    #[tokio::test]
-    async fn the_anonymous_subject_follows_the_identity_mode() {
-        let mut test_db = match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(e) => {
-                println!("Database not available, skipping test: {}", e);
-                return;
-            }
-        };
-        let cookieless = test_cookieless_identity(test_db.connection_arc());
-
-        let first = anonymous_subject(
-            &cookieless,
-            7,
-            AnalyticsIdentityMode::Cookieless,
-            &browser_request("203.0.113.5", Some("stale-cookie-visitor")),
-        )
-        .await;
-        let again = anonymous_subject(
-            &cookieless,
-            7,
-            AnalyticsIdentityMode::Cookieless,
-            &browser_request("203.0.113.5", None),
-        )
-        .await;
-        let other = anonymous_subject(
-            &cookieless,
-            7,
-            AnalyticsIdentityMode::Cookieless,
-            &browser_request("198.51.100.9", None),
-        )
-        .await;
-        let derived = cookieless
-            .visitor_id(7, "203.0.113.5", "Mozilla/5.0 (flags subject test)")
-            .await
-            .expect("deriving the visitor must succeed");
-        assert_eq!(first.visitor_id.as_deref(), Some(derived.as_str()));
-        assert_eq!(first.session_id, None, "a flag check derives no session");
-        assert_eq!(first, again, "one client keeps its subject through the day");
-        assert_ne!(first.visitor_id, other.visitor_id);
-
-        let persistent = anonymous_subject(
-            &cookieless,
-            7,
-            AnalyticsIdentityMode::Persistent,
-            &browser_request("203.0.113.5", Some("cookie-visitor")),
-        )
-        .await;
-        assert_eq!(
-            persistent,
-            AnonymousSubject {
-                visitor_id: Some("cookie-visitor".to_string()),
-                session_id: Some("session-from-cookie".to_string()),
-            }
-        );
-        test_db.cleanup().await;
-    }
-}
+mod tests;

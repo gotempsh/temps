@@ -64,6 +64,21 @@ pub fn flag_condition_holds(
     evaluation.reason != EvalReason::Error && same_value(&evaluation.value, &condition.value)
 }
 
+/// Whether the survey's flag targets a country that `ctx` does not have. While
+/// the visitor's country is only not known yet, its condition cannot be decided
+/// and the survey stays hidden.
+pub fn lacks_country(
+    targeting: &SurveyTargeting,
+    flags: Option<&EnvironmentFlags>,
+    ctx: &EvalContext,
+) -> bool {
+    targeting
+        .flag
+        .as_ref()
+        .and_then(|condition| flags?.get(&condition.key))
+        .is_some_and(|flag| flag.lacks_attribute("country", ctx))
+}
+
 /// JSON equality, except that numbers are equal when their values are:
 /// `serde_json` keeps `1` and `1.0` apart, and a console round trip through
 /// JavaScript turns one into the other.
@@ -314,6 +329,41 @@ mod tests {
             &ctx(None)
         ));
         assert!(!flag_condition_holds(&condition, None, &ctx(None)));
+    }
+
+    /// Only the survey whose own flag targets a country waits for one.
+    #[test]
+    fn a_survey_lacks_a_country_only_when_its_own_flag_targets_one() {
+        let on = |key: &str| SurveyTargeting {
+            flag: Some(SurveyFlagCondition {
+                key: key.into(),
+                value: serde_json::json!(true),
+            }),
+            ..SurveyTargeting::default()
+        };
+        let mut all = flags("static", true).flags;
+        let mut german = flags("german", true).flags;
+        german[0].snapshot.rules = serde_json::from_value(serde_json::json!([{
+            "conditions": [{"attribute": "country", "operator": "eq", "value": "DE"}],
+            "serve": {"kind": "value", "value": false}
+        }]))
+        .expect("a targeting rule");
+        all.append(&mut german);
+        let all = EnvironmentFlags::new(1, 2, all);
+
+        assert!(lacks_country(&on("german"), Some(&all), &ctx(None)));
+        assert!(!lacks_country(&on("static"), Some(&all), &ctx(None)));
+        assert!(!lacks_country(
+            &SurveyTargeting::default(),
+            Some(&all),
+            &ctx(None)
+        ));
+        let mut placed = ctx(None);
+        placed.attributes.insert(
+            "country".into(),
+            temps_flags::AttributeValue::String("DE".into()),
+        );
+        assert!(!lacks_country(&on("german"), Some(&all), &placed));
     }
 
     #[test]

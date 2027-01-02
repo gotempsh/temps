@@ -674,7 +674,54 @@ impl GeoIpService {
             reader: ArcSwapOption::from_pointee(reader),
             asn_reader: ArcSwapOption::empty(),
             databases_arrived: std::sync::atomic::AtomicU64::new(0),
+            expected_until: std::time::Instant::now(),
         })))
+    }
+
+    /// A service over the databases at these paths, outside the process-wide
+    /// memo. A city database that is missing is expected to arrive until
+    /// `expected_until`; see [`Self::location_pending_for`].
+    pub fn open(
+        city_db_path: &std::path::Path,
+        asn_db_path: &std::path::Path,
+        expected_until: std::time::Instant,
+    ) -> Result<Self, GeoIpError> {
+        let mut service = MaxMindGeoIpService::load(city_db_path, asn_db_path)?;
+        if service.reader.load().is_none() {
+            service.expected_until = expected_until;
+        }
+        Ok(Self::MaxMind(Arc::new(service)))
+    }
+
+    /// Whether the location of `ip` is unknown only because the city database
+    /// is still expected: this process started a moment ago without the file,
+    /// and the download may be about to deliver it.
+    ///
+    /// Temps serves during that time, so whoever allows or refuses by location
+    /// must not treat the address as being nowhere yet: a rule that refuses a
+    /// country would let it in. `false` once a database is loaded, once
+    /// [`crate::refresh::startup_download_deadline`] has passed (then
+    /// geolocation is simply not available), for an address no database can
+    /// place, and in mock mode.
+    pub fn location_pending_for(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::MaxMind(service) => service.location_pending_for(ip),
+            Self::Mock(_) => false,
+        }
+    }
+
+    /// Whether the network of `ip` (its AS number, and whether it is a hosting
+    /// provider) is unknown only because the ASN database is still expected.
+    ///
+    /// The startup download fetches it after the city database, so it can be
+    /// missing for a moment when [`Self::location_pending_for`] no longer is. A
+    /// process that started with a city database and no ASN database runs
+    /// without one on purpose or has for long, so nothing is expected then.
+    pub fn network_pending_for(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::MaxMind(service) => service.network_pending_for(ip),
+            Self::Mock(_) => false,
+        }
     }
 
     pub async fn geolocate(&self, ip: IpAddr) -> Result<GeoLocation, GeoIpError> {
@@ -826,6 +873,10 @@ pub struct MaxMindGeoIpService {
     /// with less data than there is now. Replacing a loaded database does not
     /// count: its answers were complete and stay valid until they expire.
     databases_arrived: std::sync::atomic::AtomicU64,
+    /// Until when the databases are expected to arrive from the startup
+    /// download. Already past when the city database was there at the start. See
+    /// [`GeoIpService::location_pending_for`].
+    expected_until: std::time::Instant,
 }
 
 impl MaxMindGeoIpService {
@@ -882,10 +933,16 @@ impl MaxMindGeoIpService {
             }
         };
 
+        let expected_until = if reader.is_none() {
+            crate::refresh::startup_download_deadline()
+        } else {
+            std::time::Instant::now()
+        };
         Ok(Self {
             reader: ArcSwapOption::new(reader.map(Arc::new)),
             asn_reader: ArcSwapOption::new(asn_reader.map(Arc::new)),
             databases_arrived: std::sync::atomic::AtomicU64::new(0),
+            expected_until,
         })
     }
 
@@ -901,7 +958,23 @@ impl MaxMindGeoIpService {
             reader: ArcSwapOption::from_pointee(city),
             asn_reader: ArcSwapOption::from_pointee(asn),
             databases_arrived: std::sync::atomic::AtomicU64::new(0),
+            expected_until: std::time::Instant::now(),
         })
+    }
+
+    /// See [`GeoIpService::location_pending_for`]. The loaded reader is
+    /// checked first, so a server with a database pays one atomic read.
+    pub fn location_pending_for(&self, ip: IpAddr) -> bool {
+        self.reader.load().is_none()
+            && std::time::Instant::now() < self.expected_until
+            && is_geolocatable(ip)
+    }
+
+    /// See [`GeoIpService::network_pending_for`].
+    pub fn network_pending_for(&self, ip: IpAddr) -> bool {
+        self.asn_reader.load().is_none()
+            && std::time::Instant::now() < self.expected_until
+            && is_geolocatable(ip)
     }
 
     pub async fn geolocate(&self, ip: IpAddr) -> Result<GeoLocation, GeoIpError> {
@@ -1317,6 +1390,7 @@ mod tests {
             ),
             asn_reader: ArcSwapOption::empty(),
             databases_arrived: std::sync::atomic::AtomicU64::new(0),
+            expected_until: std::time::Instant::now(),
         };
 
         let private: IpAddr = "172.17.0.2".parse().unwrap();
@@ -1533,6 +1607,7 @@ mod tests {
                 open_mmdb(&asn_path).expect("open bundled ASN db"),
             ),
             databases_arrived: std::sync::atomic::AtomicU64::new(0),
+            expected_until: std::time::Instant::now(),
         };
         assert!(service.has_asn_database());
 

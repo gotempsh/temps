@@ -512,6 +512,16 @@ surface only.
   conditions remain selectable but show an onboarding state: "GeoIP database
   not installed — country conditions will never match", linking to the setting
   that installs it.
+- **While the GeoIP database is on its way:** the proxy serves before a missing
+  database has been downloaded. For at most 30 s after a start without one, a
+  request to a project with an enforced rule on country, continent, ASN or
+  hosting network is answered `503` with `Retry-After` and the routing status
+  `edge_rule_location_pending`, because such a rule cannot match yet and a block
+  would let the visitor in. The database is loaded as soon as the file is there.
+  ASN and hosting network come from a second database, which is downloaded after
+  the first, so rules on them are held until that one is there too. A process
+  that starts with the first database and without the second is not held.
+  After those 30 s the conditions never match until it is.
 
 ### 11. Relationship to the existing special cases
 

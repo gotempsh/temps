@@ -12,6 +12,12 @@ impl LoadBalancer {
     /// Cost for a project without rules: one lock-free map lookup. With
     /// rules: the engine's evaluation, a GeoIP lookup only when a rule tests
     /// geography, and a clearance check only when a challenge rule matches.
+    ///
+    /// Right after a start without the location database, a request whose
+    /// location an enforced rule tests is answered 503 until the database is
+    /// there or stops being expected (`GeoIpService::location_pending_for`):
+    /// without a location no such rule matches, so a country block would let
+    /// the visitor in. Other projects are served meanwhile.
     pub(super) async fn enforce_edge_rules(
         &self,
         session: &mut PingoraSession,
@@ -31,6 +37,15 @@ impl LoadBalancer {
         };
         if crate::edge_rules::is_exempt_path(&ctx.path) {
             return Ok(false);
+        }
+        // Asked before the lookup, so a database that is loaded in between is
+        // used by it. Costs a loaded database one atomic read.
+        if let (true, Some(geo), Some(ip)) = (rules.decides_by_geo, &self.edge_geo, client_ip) {
+            if geo.location_pending_for(ip)
+                || (rules.decides_by_network && geo.network_pending_for(ip))
+            {
+                return self.answer_location_pending(session, ctx).await;
+            }
         }
         let geo = match (&self.edge_geo, client_ip) {
             (Some(geo), Some(ip)) if rules.needs_geo => geo
@@ -186,7 +201,42 @@ impl LoadBalancer {
             }
         }
     }
+
+    /// Refuses a request an edge rule would decide by location, while the
+    /// location database is still expected after a start.
+    async fn answer_location_pending(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+    ) -> Result<bool> {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        let body = Bytes::from_static(b"Starting up, try again in a few seconds\n");
+        let mut response = ResponseHeader::build(status, None)?;
+        self.mark_response_source(session, &mut response, ResponseSource::EdgeRule)?;
+        response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+        response.insert_header("Content-Length", body.len().to_string())?;
+        response.insert_header("Cache-Control", "no-store")?;
+        response.insert_header("Retry-After", LOCATION_PENDING_RETRY_AFTER)?;
+        response.insert_header("X-Request-ID", &ctx.request_id)?;
+        session
+            .write_response_header(Box::new(response), false)
+            .await?;
+        let length = body.len() as i64;
+        session.write_response_body(Some(body), true).await?;
+        ctx.routing_status = "edge_rule_location_pending".to_string();
+        ctx.error_message = Some(
+            "An edge rule tests the visitor's location, and the location database is still \
+             being loaded after a start"
+                .to_string(),
+        );
+        self.log_failed_request(ctx, status.as_u16(), Some(length));
+        Ok(true)
+    }
 }
+
+/// `Retry-After` on the 503 of [`LoadBalancer::answer_location_pending`]. The
+/// database is normally there within seconds.
+const LOCATION_PENDING_RETRY_AFTER: &str = "5";
 
 #[cfg(test)]
 mod edge_rules_tests {
@@ -224,9 +274,18 @@ mod edge_rules_tests {
     /// Runs `enforce_edge_rules` for `GET path` and returns its verdict and
     /// whatever it wrote to the client.
     async fn enforce(path: &str) -> anyhow::Result<(bool, String)> {
+        enforce_rule(block_admin(), path, None, None).await
+    }
+
+    async fn enforce_rule(
+        rule: project_edge_rules::Model,
+        path: &str,
+        geo: Option<Arc<temps_geo::GeoIpService>>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> anyhow::Result<(bool, String)> {
         let dir = TempDir::new()?;
-        let gate = EdgeRuleGate::with_rules_for_tests(vec![block_admin()]);
-        let lb = load_balancer(dir.path())?.with_edge_rules(Arc::new(gate), None);
+        let gate = EdgeRuleGate::with_rules_for_tests(vec![rule]);
+        let lb = load_balancer(dir.path())?.with_edge_rules(Arc::new(gate), geo);
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         client
             .write_all(format!("GET {path} HTTP/1.1\r\nHost: app.example.com\r\n\r\n").as_bytes())
@@ -238,7 +297,7 @@ mod edge_rules_tests {
         ctx.path = path.to_string();
 
         let answered = lb
-            .enforce_edge_rules(&mut session, &mut ctx, PROJECT_ID, 1, None)
+            .enforce_edge_rules(&mut session, &mut ctx, PROJECT_ID, 1, client_ip)
             .await?;
         drop(session);
         let mut raw = Vec::new();
@@ -263,6 +322,164 @@ mod edge_rules_tests {
         let (answered, response) = enforce("/public").await?;
         assert!(!answered);
         assert!(response.is_empty(), "nothing is written: {response}");
+        Ok(())
+    }
+
+    /// Blocks visitors from the United States.
+    fn block_us() -> project_edge_rules::Model {
+        project_edge_rules::Model {
+            name: "block us".into(),
+            expression: serde_json::json!({"combinator": "all", "children": [
+                {"kind": "condition", "field": "country", "op": "in", "values": ["US"]}
+            ]}),
+            ..block_admin()
+        }
+    }
+
+    /// A geo service started without its database, expected for `wait`.
+    fn geo_without_database(
+        dir: &TempDir,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Arc<temps_geo::GeoIpService>> {
+        Ok(Arc::new(temps_geo::GeoIpService::open(
+            &dir.path().join(temps_geo::CITY_DB_FILENAME),
+            &dir.path().join(temps_geo::ASN_DB_FILENAME),
+            std::time::Instant::now() + wait,
+        )?))
+    }
+
+    const EXPECTED: std::time::Duration = std::time::Duration::from_secs(600);
+
+    fn us_visitor() -> Option<std::net::IpAddr> {
+        Some(std::net::IpAddr::from([8, 8, 8, 8]))
+    }
+
+    /// The proxy serves before the location database is there. A country block
+    /// cannot tell who it is about yet, so it must refuse, not let through.
+    #[tokio::test]
+    async fn a_country_rule_never_opens_while_the_location_database_is_expected(
+    ) -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let geo = geo_without_database(&dir, EXPECTED)?;
+
+        let (answered, response) =
+            enforce_rule(block_us(), "/", Some(geo.clone()), us_visitor()).await?;
+        assert!(answered);
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("Retry-After: 5"), "{response}");
+        assert!(response.contains("no-store"), "{response}");
+
+        // The database arrives: the rule decides, with no restart.
+        let database = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../temps-cli")
+            .join(temps_geo::CITY_DB_FILENAME);
+        if !database.exists() {
+            println!("the bundled database is not in this checkout; skipping the rest");
+            return Ok(());
+        }
+        geo.refresh_from_path(&database)?;
+        let (answered, response) = enforce_rule(block_us(), "/", Some(geo), us_visitor()).await?;
+        assert!(answered);
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        Ok(())
+    }
+
+    /// The startup download fetches the ASN database after the city one. A rule
+    /// on the visitor's network must not open in between.
+    #[tokio::test]
+    async fn a_network_rule_waits_for_the_asn_database_too() -> anyhow::Result<()> {
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../temps-cli");
+        let city = bundled.join(temps_geo::CITY_DB_FILENAME);
+        let asn = bundled.join(temps_geo::ASN_DB_FILENAME);
+        if !city.exists() || !asn.exists() {
+            println!("the bundled databases are not in this checkout; skipping");
+            return Ok(());
+        }
+        let block_network = || project_edge_rules::Model {
+            name: "block a network".into(),
+            expression: serde_json::json!({"combinator": "all", "children": [
+                {"kind": "condition", "field": "asn", "op": "in", "values": ["15169"]}
+            ]}),
+            ..block_admin()
+        };
+        let dir = TempDir::new()?;
+        let geo = geo_without_database(&dir, EXPECTED)?;
+        geo.refresh_from_path(&city)?;
+
+        let (_, response) =
+            enforce_rule(block_network(), "/", Some(geo.clone()), us_visitor()).await?;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        // The country is known by now, so a country rule decides.
+        let (_, response) = enforce_rule(block_us(), "/", Some(geo.clone()), us_visitor()).await?;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+        geo.refresh_asn_from_path_if_changed(&asn)?;
+        let (_, response) = enforce_rule(block_network(), "/", Some(geo), us_visitor()).await?;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+        // A server that runs without an ASN database does not wait for one at
+        // every start: its network conditions do not match, as before.
+        let without_asn = temps_geo::GeoIpService::open(
+            &city,
+            &dir.path().join(temps_geo::ASN_DB_FILENAME),
+            std::time::Instant::now() + EXPECTED,
+        )?;
+        let (answered, _) = enforce_rule(
+            block_network(),
+            "/",
+            Some(Arc::new(without_asn)),
+            us_visitor(),
+        )
+        .await?;
+        assert!(!answered);
+        Ok(())
+    }
+
+    /// Only the rules that decide by location wait for one.
+    #[tokio::test]
+    async fn rules_that_do_not_act_on_location_are_applied_while_it_is_pending(
+    ) -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let geo = || geo_without_database(&dir, EXPECTED).map(Some);
+
+        let (answered, response) =
+            enforce_rule(block_admin(), "/admin/users", geo()?, us_visitor()).await?;
+        assert!(
+            answered && response.starts_with("HTTP/1.1 403"),
+            "{response}"
+        );
+        let (answered, _) = enforce_rule(block_admin(), "/public", geo()?, us_visitor()).await?;
+        assert!(!answered);
+
+        let log_only = project_edge_rules::Model {
+            mode: "log_only".into(),
+            ..block_us()
+        };
+        let (answered, _) = enforce_rule(log_only, "/", geo()?, us_visitor()).await?;
+        assert!(!answered, "a log-only rule refuses nobody");
+
+        let logs = project_edge_rules::Model {
+            action: serde_json::json!({"type": "log"}),
+            ..block_us()
+        };
+        let (answered, _) = enforce_rule(logs, "/", geo()?, us_visitor()).await?;
+        assert!(!answered, "an enforced rule that only logs refuses nobody");
+
+        // No database can place this one, now or later.
+        let private = Some(std::net::IpAddr::from([10, 0, 0, 5]));
+        let (answered, _) = enforce_rule(block_us(), "/", geo()?, private).await?;
+        assert!(!answered);
+        Ok(())
+    }
+
+    /// A server that never gets the database behaves as it always has: its
+    /// location conditions do not match (ADR-089).
+    #[tokio::test]
+    async fn a_database_that_never_arrives_stops_being_waited_for() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let geo = geo_without_database(&dir, std::time::Duration::ZERO)?;
+        let (answered, response) = enforce_rule(block_us(), "/", Some(geo), us_visitor()).await?;
+        assert!(!answered, "{response}");
         Ok(())
     }
 }

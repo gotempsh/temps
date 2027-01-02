@@ -30,7 +30,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails;
 use temps_core::RequestMetadata;
-use temps_flags::handlers::public::{anonymous_subject, check_context, implicit_context, merge};
+use temps_flags::handlers::public::{
+    anonymous_subject, check_context, country_is_pending, implicit_context, merge,
+};
 use temps_flags::handlers::rate_limit::SlotRateLimiter;
 use temps_flags::{AttributeValue, EvalContext, FlagService};
 use temps_geo::GeoIpService;
@@ -39,7 +41,7 @@ use tracing::{debug, warn};
 use utoipa::ToSchema;
 
 use crate::model::SurveyQuestion;
-use crate::selection::{needs_flags, select, DeliveredSurvey};
+use crate::selection::{lacks_country, needs_flags, select, DeliveredSurvey};
 use crate::services::SurveyService;
 
 pub const BODY_LIMIT: usize = 16 * 1024;
@@ -250,17 +252,6 @@ pub async fn public_surveys(
         &metadata,
     )
     .await;
-    let implicit = implicit_context(
-        &metadata,
-        &subject,
-        host,
-        environment.id,
-        &environment.slug,
-        deployment_id,
-        state.geoip.as_deref(),
-    )
-    .await;
-    let ctx = merge(implicit, explicit);
 
     // Only loaded when a survey has a flag condition. If it cannot be loaded,
     // those surveys fail closed and the rest are still served.
@@ -285,8 +276,26 @@ pub async fn public_surveys(
         None
     };
 
+    // Asked before the context looks the country up, so a location database that
+    // is loaded in between is used.
+    let country_pending = country_is_pending(state.geoip.as_deref(), &metadata);
+    let implicit = implicit_context(
+        &metadata,
+        &subject,
+        host,
+        environment.id,
+        &environment.slug,
+        deployment_id,
+        state.geoip.as_deref(),
+    )
+    .await;
+    let ctx = merge(implicit, explicit);
+
     let visible = select(&surveys.surveys, flags.as_deref(), &ctx)
         .into_iter()
+        .filter(|survey| {
+            !country_pending || !lacks_country(&survey.targeting, flags.as_deref(), &ctx)
+        })
         .map(PublicSurvey::from)
         .collect();
     no_store(Json(PublicSurveysResponse { surveys: visible }).into_response())

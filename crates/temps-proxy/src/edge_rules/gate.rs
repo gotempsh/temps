@@ -50,7 +50,10 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use temps_edge_rules::{eval::needs_geo, Program, RuleDefinition};
+use temps_edge_rules::{
+    eval::{decides_by_geo, decides_by_network, needs_geo},
+    Program, RuleDefinition,
+};
 use temps_entities::project_edge_rules;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -91,6 +94,12 @@ pub struct ProjectRules {
     /// Some enabled rule tests country, continent, ASN or hosting network, so
     /// the request needs a GeoIP lookup.
     pub needs_geo: bool,
+    /// One of those rules is enforced, so a request must not be let through
+    /// while its location is still on its way.
+    pub decides_by_geo: bool,
+    /// One of them tests the AS number or hosting network, which come from a
+    /// database of their own.
+    pub decides_by_network: bool,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -413,8 +422,15 @@ fn compile_project(project_id: i32, rows: &[project_edge_rules::Model]) -> Optio
         return None;
     }
     let needs_geo = needs_geo(&definitions);
+    let decides_by_geo = decides_by_geo(&definitions);
+    let decides_by_network = decides_by_network(&definitions);
     match Program::compile(&definitions) {
-        Ok(program) => Some(ProjectRules { program, needs_geo }),
+        Ok(program) => Some(ProjectRules {
+            program,
+            needs_geo,
+            decides_by_geo,
+            decides_by_network,
+        }),
         Err(e) => {
             // Every rule compiled alone, so this cannot happen; keep enforcing
             // nothing new rather than panic.
@@ -512,6 +528,34 @@ mod tests {
         ]);
         assert!(gate.rules_for(10).map(|r| r.needs_geo).unwrap_or(false));
         assert!(!gate.rules_for(11).map(|r| r.needs_geo).unwrap_or(true));
+    }
+
+    #[test]
+    fn only_an_enforced_location_rule_decides_by_location() {
+        let geo = serde_json::json!({"combinator": "all", "children": [
+            {"kind": "group", "id": "g1", "combinator": "none", "children": [
+                {"kind": "condition", "field": "country", "op": "in", "values": ["FR"]}
+            ]}
+        ]});
+        let geo = || geo.clone();
+        let mut log_only = row(2, 11, true, geo());
+        log_only.mode = "log_only".into();
+        let mut logs = row(5, 13, true, geo());
+        logs.action = serde_json::json!({"type": "log"});
+        let gate = EdgeRuleGate::with_rules_for_tests(vec![
+            row(1, 10, true, geo()),
+            log_only,
+            row(3, 12, true, admin_path()),
+            row(4, 12, false, geo()),
+            logs,
+        ]);
+        let decides = |project| gate.rules_for(project).map(|r| r.decides_by_geo);
+        assert_eq!(decides(10), Some(true));
+        assert_eq!(decides(11), Some(false));
+        assert_eq!(decides(12), Some(false), "a disabled rule decides nothing");
+        assert_eq!(decides(13), Some(false), "a log action decides nothing");
+        assert!(gate.rules_for(11).is_some_and(|r| r.needs_geo));
+        assert!(gate.rules_for(10).is_some_and(|r| !r.decides_by_network));
     }
 
     #[tokio::test]

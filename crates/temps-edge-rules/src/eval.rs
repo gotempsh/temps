@@ -897,13 +897,40 @@ impl RequestView for ParsedSample {
 /// Whether any enabled rule needs GeoIP facts, so the proxy can skip the
 /// lookup otherwise.
 pub fn needs_geo(rules: &[RuleDefinition]) -> bool {
-    fn any_geo(g: &Group) -> bool {
-        g.children.iter().any(|child| match child {
-            Expression::Condition(c) => spec(c.field).geo,
-            Expression::Group(inner) => any_geo(inner),
-        })
-    }
-    rules.iter().any(|r| r.enabled && any_geo(&r.expression))
+    rules
+        .iter()
+        .any(|r| r.enabled && tests(&r.expression, &|field| spec(field).geo))
+}
+
+/// Whether an enabled rule acts on GeoIP facts, so what happens to a request
+/// can depend on where it comes from. Log-only rules and rules whose action is
+/// to log observe and never decide.
+pub fn decides_by_geo(rules: &[RuleDefinition]) -> bool {
+    decides_by(rules, |field| spec(field).geo)
+}
+
+/// [`decides_by_geo`] for the facts that come from the ASN database: the AS
+/// number and whether it is a hosting provider.
+pub fn decides_by_network(rules: &[RuleDefinition]) -> bool {
+    decides_by(rules, |field| {
+        matches!(field, Field::Asn | Field::IsHostingProvider)
+    })
+}
+
+fn decides_by(rules: &[RuleDefinition], wanted: impl Fn(Field) -> bool) -> bool {
+    rules.iter().any(|r| {
+        r.enabled
+            && r.mode == Mode::Enforce
+            && !matches!(r.action, Action::Log)
+            && tests(&r.expression, &wanted)
+    })
+}
+
+fn tests(group: &Group, wanted: &impl Fn(Field) -> bool) -> bool {
+    group.children.iter().any(|child| match child {
+        Expression::Condition(c) => wanted(c.field),
+        Expression::Group(inner) => tests(inner, wanted),
+    })
 }
 
 /// Whether the value kind of a field is enumerated (used by describe).

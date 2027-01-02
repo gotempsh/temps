@@ -55640,7 +55640,7 @@ export type EvaluatePublicFlagsErrors = {
      */
     429: unknown;
     /**
-     * Flags could not be loaded
+     * Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start
      */
     503: unknown;
 };
@@ -55724,6 +55724,10 @@ export type OfrepPublicBulkErrors = {
      * Rate limit exceeded
      */
     429: unknown;
+    /**
+     * Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start
+     */
+    503: unknown;
 };
 
 export type OfrepPublicBulkError = OfrepPublicBulkErrors[keyof OfrepPublicBulkErrors];
@@ -55762,6 +55766,10 @@ export type OfrepPublicSingleErrors = {
      * Rate limit exceeded
      */
     429: unknown;
+    /**
+     * Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start
+     */
+    503: unknown;
 };
 
 export type OfrepPublicSingleError = OfrepPublicSingleErrors[keyof OfrepPublicSingleErrors];
