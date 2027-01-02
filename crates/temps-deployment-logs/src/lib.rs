@@ -19,6 +19,7 @@
 
 pub mod docker_logs;
 pub mod file_logs;
+mod late_lines;
 pub mod log_archive;
 pub mod plugin;
 pub mod structured_logs;
