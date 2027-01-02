@@ -37,17 +37,21 @@ const keyOfLine = new WeakMap<object, string>()
  */
 export function lineKeys(logs: { line: number }[]): string[] {
   const taken = new Set<string>()
-  for (const log of logs) {
-    const key = keyOfLine.get(log)
-    if (key !== undefined) taken.add(key)
-  }
-  return logs.map((log) => {
+  const keys = logs.map((log) => {
     const known = keyOfLine.get(log)
+    // Two lines that were each given a key while the other was away can have
+    // the same one; the later of them gets a new key below.
+    if (known === undefined || taken.has(known)) return undefined
+    taken.add(known)
+    return known
+  })
+  return keys.map((known, index) => {
     if (known !== undefined) return known
-    let key = `${log.line}`
-    for (let repeat = 1; taken.has(key); repeat++) key = `${log.line}-${repeat}`
+    const { line } = logs[index]
+    let key = `${line}`
+    for (let repeat = 1; taken.has(key); repeat++) key = `${line}-${repeat}`
     taken.add(key)
-    keyOfLine.set(log, key)
+    keyOfLine.set(logs[index], key)
     return key
   })
 }

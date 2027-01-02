@@ -56,3 +56,15 @@ test('a line first seen without the one before it keeps its key once both show',
   expect(keys[1]).toBe('42')
   expect(keys[0]).not.toBe('42')
 })
+
+test('two lines given a key while the other was hidden do not share it', () => {
+  const [first, second, third] = [1, 1, 2].map((line) => ({ line }))
+  lineKeys([first, third])
+  lineKeys([second, third])
+
+  const keys = lineKeys([first, second, third])
+  expect(keys).toEqual(['1', '1-1', '2'])
+  // And from then on each keeps its own.
+  expect(lineKeys([second, third])).toEqual(['1-1', '2'])
+  expect(lineKeys([first, second, third])).toEqual(keys)
+})
