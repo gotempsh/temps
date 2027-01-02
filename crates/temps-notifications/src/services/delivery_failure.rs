@@ -174,5 +174,38 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
     }
 }
 
+/// Whether `error`, returned by a send or by reading a destination's settings,
+/// is a refusal that stays until somebody changes something: a credential that
+/// is not accepted, an address nobody has, settings that cannot be used. For a
+/// sender that tries all destinations again later, whichever makes attempts of
+/// its own.
+pub(super) fn refused_for_good(error: &NotificationError) -> bool {
+    match error {
+        // It was not refused: it was not reached, or did not answer in time.
+        NotificationError::DeliveryTimeout(_)
+        | NotificationError::Webhook(WebhookDeliveryError::TimedOut(_))
+        | NotificationError::Telegram(
+            TelegramError::TimedOut(_)
+            | TelegramError::Request {
+                failure: RequestFailure::NotSent,
+                ..
+            },
+        )
+        | NotificationError::Cloud(CloudNotificationError::Unavailable) => false,
+        // Telegram's attempts are over, which says nothing of hours later.
+        NotificationError::Telegram(
+            TelegramError::Rejected { status, .. }
+            | TelegramError::InvalidResponse { status, .. }
+            | TelegramError::Request {
+                failure: RequestFailure::Answered { status, .. },
+                ..
+            },
+        ) => *status >= 400 && answered(*status, None) == DeliveryOutcome::GaveUp,
+        // Not `NoRecipient`: the administrators it also writes to may only
+        // have been unreadable this time.
+        _ => outcome_of(error) == DeliveryOutcome::GaveUp,
+    }
+}
+
 #[cfg(test)]
 mod tests;

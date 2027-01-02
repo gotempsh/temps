@@ -458,25 +458,31 @@ pub async fn create_shield_token(
     );
     project_scope_guard!(auth, project_id);
     let user_id = auth.user_id_opt();
-    let created = state
-        .service
-        .create_token(project_id, environment_id, request, user_id)
-        .await?;
-    // The secret stays out of the audit entry.
-    write_audit(
-        &state,
-        "SHIELD_BYPASS_TOKEN_CREATED",
-        audit_context(user_id, &metadata),
-        ShieldTokenAudit {
-            context: audit_context(user_id, &metadata),
-            project_id,
-            environment_id,
-            token_id: created.token.id,
-            name: created.token.name.clone(),
-            scope: created.token.scope,
-        },
-    )
-    .await;
+    // A caller that leaves before the answer never sees the secret, which is
+    // shown only here. The token is still listed, so it can be revoked.
+    let created = run_to_completion("create the Shield bypass token", async move {
+        let created = state
+            .service
+            .create_token(project_id, environment_id, request, user_id)
+            .await?;
+        // The secret stays out of the audit entry.
+        write_audit(
+            &state,
+            "SHIELD_BYPASS_TOKEN_CREATED",
+            audit_context(user_id, &metadata),
+            ShieldTokenAudit {
+                context: audit_context(user_id, &metadata),
+                project_id,
+                environment_id,
+                token_id: created.token.id,
+                name: created.token.name.clone(),
+                scope: created.token.scope,
+            },
+        )
+        .await;
+        Ok(created)
+    })
+    .await?;
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -519,25 +525,29 @@ pub async fn revoke_shield_token(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let token = state
-        .service
-        .revoke_token(project_id, environment_id, token_id)
-        .await?;
     let user_id = auth.user_id_opt();
-    write_audit(
-        &state,
-        "SHIELD_BYPASS_TOKEN_REVOKED",
-        audit_context(user_id, &metadata),
-        ShieldTokenAudit {
-            context: audit_context(user_id, &metadata),
-            project_id,
-            environment_id,
-            token_id,
-            name: token.name.clone(),
-            scope: token.scope,
-        },
-    )
-    .await;
+    let token = run_to_completion("revoke the Shield bypass token", async move {
+        let token = state
+            .service
+            .revoke_token(project_id, environment_id, token_id)
+            .await?;
+        write_audit(
+            &state,
+            "SHIELD_BYPASS_TOKEN_REVOKED",
+            audit_context(user_id, &metadata),
+            ShieldTokenAudit {
+                context: audit_context(user_id, &metadata),
+                project_id,
+                environment_id,
+                token_id,
+                name: token.name.clone(),
+                scope: token.scope,
+            },
+        )
+        .await;
+        Ok(token)
+    })
+    .await?;
     Ok(Json(token))
 }
 
@@ -560,6 +570,48 @@ async fn audit_entry(
         },
     )
     .await;
+}
+
+/// What a write does to an operator entry, and the audit entry it leaves.
+enum EntryWrite {
+    Create(CreateShieldEntryRequest),
+    Update(i64, UpdateShieldEntryRequest),
+    Delete(i64),
+}
+
+/// Writes an operator entry and audits it, to completion: a client that
+/// disconnects after the write does not cost it its audit entry.
+async fn write_entry(
+    state: Arc<ShieldConsoleState>,
+    owner: EntryOwner,
+    write: EntryWrite,
+    user_id: Option<i32>,
+    metadata: RequestMetadata,
+) -> Result<ShieldEntryResponse, Problem> {
+    let operation = match write {
+        EntryWrite::Create(_) => "add the Shield entry",
+        EntryWrite::Update(..) => "change the Shield entry",
+        EntryWrite::Delete(_) => "remove the Shield entry",
+    };
+    run_to_completion(operation, async move {
+        let (name, entry) = match write {
+            EntryWrite::Create(request) => (
+                "SHIELD_ENTRY_CREATED",
+                state.service.create_entry(owner, request, user_id).await?,
+            ),
+            EntryWrite::Update(entry_id, request) => (
+                "SHIELD_ENTRY_UPDATED",
+                state.service.update_entry(owner, entry_id, request).await?,
+            ),
+            EntryWrite::Delete(entry_id) => (
+                "SHIELD_ENTRY_DELETED",
+                state.service.delete_entry(owner, entry_id).await?,
+            ),
+        };
+        audit_entry(&state, name, user_id, &metadata, &entry).await;
+        Ok(entry)
+    })
+    .await
 }
 
 /// List a project's Shield entries
@@ -631,12 +683,14 @@ pub async fn create_project_shield_entry(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let user_id = auth.user_id_opt();
-    let entry = state
-        .service
-        .create_entry(EntryOwner::Project(project_id), request, user_id)
-        .await?;
-    audit_entry(&state, "SHIELD_ENTRY_CREATED", user_id, &metadata, &entry).await;
+    let entry = write_entry(
+        state,
+        EntryOwner::Project(project_id),
+        EntryWrite::Create(request),
+        auth.user_id_opt(),
+        metadata,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
@@ -707,18 +761,14 @@ pub async fn update_project_shield_entry(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let entry = state
-        .service
-        .update_entry(EntryOwner::Project(project_id), entry_id, request)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_UPDATED",
+    let entry = write_entry(
+        state,
+        EntryOwner::Project(project_id),
+        EntryWrite::Update(entry_id, request),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(Json(entry))
 }
 
@@ -753,18 +803,14 @@ pub async fn delete_project_shield_entry(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let entry = state
-        .service
-        .delete_entry(EntryOwner::Project(project_id), entry_id)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_DELETED",
+    write_entry(
+        state,
+        EntryOwner::Project(project_id),
+        EntryWrite::Delete(entry_id),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -947,12 +993,14 @@ pub async fn create_platform_shield_entry(
     Json(request): Json<CreateShieldEntryRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let user_id = auth.user_id_opt();
-    let entry = state
-        .service
-        .create_entry(EntryOwner::Platform, request, user_id)
-        .await?;
-    audit_entry(&state, "SHIELD_ENTRY_CREATED", user_id, &metadata, &entry).await;
+    let entry = write_entry(
+        state,
+        EntryOwner::Platform,
+        EntryWrite::Create(request),
+        auth.user_id_opt(),
+        metadata,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
@@ -1010,18 +1058,14 @@ pub async fn update_platform_shield_entry(
     Json(request): Json<UpdateShieldEntryRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let entry = state
-        .service
-        .update_entry(EntryOwner::Platform, entry_id, request)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_UPDATED",
+    let entry = write_entry(
+        state,
+        EntryOwner::Platform,
+        EntryWrite::Update(entry_id, request),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(Json(entry))
 }
 
@@ -1047,18 +1091,14 @@ pub async fn delete_platform_shield_entry(
     Path(entry_id): Path<i64>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let entry = state
-        .service
-        .delete_entry(EntryOwner::Platform, entry_id)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_DELETED",
+    write_entry(
+        state,
+        EntryOwner::Platform,
+        EntryWrite::Delete(entry_id),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2120,8 +2160,9 @@ mod tests {
         );
     }
 
-    /// A client that disconnects once its decision is written does not take
-    /// the audit entry with it: the write and its entry finish on their own.
+    /// A client that disconnects once its write is done does not take the
+    /// audit entry with it: the write and its entry finish on their own.
+    /// Every Shield write that is audited is here.
     #[tokio::test]
     async fn a_client_that_leaves_does_not_lose_the_audit_entry() {
         use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
@@ -2141,10 +2182,22 @@ mod tests {
              INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
              last_seen, hits, expires_at) \
              SELECT n, 'ip', '203.0.113.' || n, 'block', 'probe secrets-probe', now(), now(), 9, \
-             now() + interval '7 days' FROM generate_series(3, 4) AS n",
+             now() + interval '7 days' FROM generate_series(3, 4) AS n; \
+             INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, \
+             preset, created_at, updated_at, slug) VALUES \
+             (5, 'shield-routes', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), 'shield-routes'); \
+             INSERT INTO environments (id, project_id, name, slug, subdomain, host, upstreams, \
+             created_at, updated_at) VALUES \
+             (9, 5, 'production', 'production', 'shield-routes-prod', '', '[]', now(), now()); \
+             INSERT INTO shield_bypass_tokens (id, project_id, environment_id, name, token_hash, \
+             created_at) VALUES (81, 5, 9, 'Left behind', 'not-a-real-hash', now()); \
+             INSERT INTO shield_operator_entries (id, scope, project_id, network, verdict, \
+             created_at) VALUES \
+             (71, 'project', 5, '198.51.100.0/24', 'block', now()), \
+             (72, 'platform', NULL, '198.51.100.0/24', 'block', now())",
         )
         .await
-        .expect("seed user and proposals");
+        .expect("seed user, proposals, project, token and entries");
         // Every audit entry waits here, as a slow audit log would make it.
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let audit = Arc::new(RecordingAudit {
@@ -2169,6 +2222,34 @@ mod tests {
                 "SHIELD_PROPOSAL_ALLOWED",
             ),
             ("PUT", "/settings/shield", "SHIELD_SETTINGS_UPDATED"),
+            (
+                "POST",
+                "/projects/5/environments/9/shield/tokens",
+                "SHIELD_BYPASS_TOKEN_CREATED",
+            ),
+            (
+                "DELETE",
+                "/projects/5/environments/9/shield/tokens/81",
+                "SHIELD_BYPASS_TOKEN_REVOKED",
+            ),
+            ("POST", "/projects/5/shield/entries", "SHIELD_ENTRY_CREATED"),
+            (
+                "PUT",
+                "/projects/5/shield/entries/71",
+                "SHIELD_ENTRY_UPDATED",
+            ),
+            (
+                "DELETE",
+                "/projects/5/shield/entries/71",
+                "SHIELD_ENTRY_DELETED",
+            ),
+            ("POST", "/settings/shield/entries", "SHIELD_ENTRY_CREATED"),
+            ("PUT", "/settings/shield/entries/72", "SHIELD_ENTRY_UPDATED"),
+            (
+                "DELETE",
+                "/settings/shield/entries/72",
+                "SHIELD_ENTRY_DELETED",
+            ),
         ] {
             let before = audit.recorded().len();
             let leaving = send(

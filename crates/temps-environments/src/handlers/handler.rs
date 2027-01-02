@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::audit::{
-    EnvironmentDeletedAudit, EnvironmentSettingsUpdatedAudit, EnvironmentSettingsUpdatedFields,
-    EnvironmentSleepStateChangedAudit, EnvironmentSubdomainUpdatedAudit,
-    EnvironmentVariableDeletedAudit, EnvironmentVariablePromotedToSecretAudit,
-    EnvironmentVariableSecretSuggestionDismissedAudit, EnvironmentVariableValueRevealedAudit,
-    EnvironmentVariableValuesRevealedAudit, EnvironmentVariableWrittenAudit,
-    ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
+    EnvironmentCreatedAudit, EnvironmentDeletedAudit, EnvironmentSettingsUpdatedAudit,
+    EnvironmentSettingsUpdatedFields, EnvironmentSleepStateChangedAudit,
+    EnvironmentSubdomainUpdatedAudit, EnvironmentVariableDeletedAudit,
+    EnvironmentVariablePromotedToSecretAudit, EnvironmentVariableSecretSuggestionDismissedAudit,
+    EnvironmentVariableValueRevealedAudit, EnvironmentVariableValuesRevealedAudit,
+    EnvironmentVariableWrittenAudit, ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
-use super::granted_project::require_granted_project_write_authority;
+use super::domain_changes::{record_domain_change, require_domain_role};
+use super::granted_project::{
+    require_granted_project_write_authority, settings_change_granted_runtime,
+};
 use super::types::AppState;
 use axum::Router;
 use axum::{
@@ -375,6 +378,8 @@ pub async fn get_environment_domains(
     responses(
         (status = 201, description = "Domain added successfully", body = EnvironmentDomainResponse),
         (status = 400, description = "Invalid input"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -388,11 +393,17 @@ pub async fn add_environment_domain(
     State(state): State<Arc<AppState>>,
     Path((project_id, env_id)): Path<(i32, i32)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<AddEnvironmentDomainRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
+    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
     // ADR 045: attaching a public hostname to a granted project's environment
     // is one of the two controls (with `password`/`security`, gated on
     // update_environment_settings) on whether the platform proxy serves this
@@ -405,11 +416,24 @@ pub async fn add_environment_domain(
     )
     .await?;
 
-    let domain = state
+    let attached = state
         .environment_service
         .add_environment_domain(project_id, env_id, request.domain)
         .await
         .map_err(Problem::from)?;
+    let domain = attached.domain;
+    // Repeating a request changes nothing, and is not this caller's change.
+    if attached.newly_attached {
+        record_domain_change(
+            &state,
+            &auth,
+            metadata,
+            "ENVIRONMENT_DOMAIN_ADDED",
+            project_id,
+            &domain,
+        )
+        .await;
+    }
 
     let url = state
         .environment_service
@@ -434,6 +458,8 @@ pub async fn add_environment_domain(
     tag = "Projects",
     responses(
         (status = 204, description = "Domain deleted successfully"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`"),
         (status = 404, description = "Project, environment, or domain not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -448,12 +474,18 @@ pub async fn delete_environment_domain(
     State(state): State<Arc<AppState>>,
     Path((project_id, env_id, domain_id)): Path<(i32, i32, i32)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsDelete);
+    project_permission_guard!(
+        auth,
+        EnvironmentsDelete,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
+    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
 
-    state
+    let domain = state
         .environment_service
         .delete_environment_domain(project_id, env_id, domain_id)
         .await
@@ -461,6 +493,15 @@ pub async fn delete_environment_domain(
             error!("Error deleting environment domain: {:?}", e);
             Problem::from(e)
         })?;
+    record_domain_change(
+        &state,
+        &auth,
+        metadata,
+        "ENVIRONMENT_DOMAIN_DELETED",
+        project_id,
+        &domain,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1568,24 +1609,6 @@ fn environment_variable_value_response(
     )
 }
 
-/// Whether an environment settings write can change a granted runtime.
-fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) -> bool {
-    settings.load_balancing.is_some()
-        || settings.branch.is_some()
-        || settings.automatic_deploy.is_some()
-        || settings.protected.is_some()
-        || settings.target_nodes.is_some()
-        || settings.target_labels.is_some()
-        || settings.exposed_port.is_some()
-        || settings.health.is_some()
-        || settings.password.is_some()
-        || settings.security.is_some()
-        || settings.force_https.is_some()
-        || settings.attack_mode.is_some()
-        || settings.shield_mode.is_some()
-        || settings.shield_exempt_paths.is_some()
-}
-
 #[utoipa::path(
     put,
     path = "/projects/{project_id}/environments/{env_id}/settings",
@@ -1892,6 +1915,8 @@ pub async fn update_environment_settings(
     responses(
         (status = 200, description = "Subdomain updated successfully", body = EnvironmentResponse),
         (status = 400, description = "Invalid subdomain or conflict with another environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write` and `domains:write`"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1908,9 +1933,14 @@ pub async fn update_environment_subdomain(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<UpdateEnvironmentSubdomainRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
+    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
     // ADR 045: the same public-reachability control as add_environment_domain.
     require_granted_project_write_authority(
         &state.environment_service,
@@ -2008,6 +2038,8 @@ pub async fn update_environment_subdomain(
     responses(
         (status = 200, description = "Environment woken up", body = EnvironmentResponse),
         (status = 400, description = "On-demand not enabled for this environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write`"),
         (status = 404, description = "Environment not found"),
         (status = 429, description = "Too many state transitions, retry after cooldown"),
         (status = 500, description = "Internal server error")
@@ -2024,9 +2056,13 @@ pub async fn wake_environment(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
     // Cooldown: reject if last state change was less than 30 seconds ago
     let environment = state
@@ -2167,6 +2203,8 @@ pub async fn wake_environment(
     responses(
         (status = 200, description = "Environment put to sleep", body = EnvironmentResponse),
         (status = 400, description = "On-demand not enabled for this environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write`"),
         (status = 404, description = "Environment not found"),
         (status = 429, description = "Too many state transitions, retry after cooldown"),
         (status = 500, description = "Internal server error")
@@ -2183,9 +2221,13 @@ pub async fn sleep_environment(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
     // Cooldown: reject if last state change was less than 30 seconds ago
     let environment = state
@@ -2316,6 +2358,8 @@ pub async fn sleep_environment(
     responses(
         (status = 204, description = "Environment permanently deleted"),
         (status = 400, description = "Cannot delete production environment"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:delete`"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "The environment still has CDN delivery, or a worker holding its containers is unreachable; a retry finishes once it is back"),
         (status = 428, description = "Recent MFA verification required"),
@@ -2333,9 +2377,13 @@ pub async fn delete_environment(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<temps_core::RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsDelete);
+    project_permission_guard!(
+        auth,
+        EnvironmentsDelete,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
 
     require_environment_deletion_authorization(
         state.sensitive_action_authorizer.as_ref(),
@@ -2502,10 +2550,27 @@ pub async fn create_environment(
     )
     .await?;
 
-    let environment = state
+    let created = state
         .environment_service
         .create_new_environment_checked(project_id, request.name, request.branch, None, restore)
         .await?;
+
+    let audit = EnvironmentCreatedAudit::new(
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        project_id,
+        &created,
+    );
+    let environment = created.environment;
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            "Failed to create audit log for the creation of environment {} in project {project_id}: {e}",
+            environment.id
+        );
+    }
 
     let main_url = state
         .environment_service
@@ -2670,6 +2735,8 @@ pub async fn get_project_secret(
     responses(
         (status = 201, description = "Secret created", body = ProjectSecretResponse),
         (status = 400, description = "Invalid key or value too large"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:create`"),
         (status = 409, description = "Key already exists in project"),
         (status = 500, description = "Internal server error")
     ),
@@ -2685,9 +2752,13 @@ pub async fn create_project_secret(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CreateProjectSecretRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsCreate);
+    project_permission_guard!(
+        auth,
+        EnvironmentsCreate,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     require_granted_project_write_authority(
         &state.environment_service,
         &auth,
@@ -2785,6 +2856,8 @@ async fn record_secret_write(
     responses(
         (status = 200, description = "Secret updated", body = ProjectSecretResponse),
         (status = 400, description = "Value too large or an invalid compose service name"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:write`"),
         (status = 404, description = "The secret, or a requested environment, was not found in the project"),
         (status = 409, description = "Another secret with the same key already applies to one of the requested environments"),
         (status = 500, description = "Internal server error")
@@ -2802,9 +2875,13 @@ pub async fn update_project_secret(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<UpdateProjectSecretRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsWrite);
+    project_permission_guard!(
+        auth,
+        EnvironmentsWrite,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     require_granted_project_write_authority(
         &state.environment_service,
         &auth,
@@ -2866,6 +2943,8 @@ pub async fn update_project_secret(
     operation_id = "deleteProjectSecret",
     responses(
         (status = 204, description = "Secret deleted"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or the project role does not include `environments:delete`"),
         (status = 404, description = "Secret not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -2881,9 +2960,13 @@ pub async fn delete_project_secret(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, EnvironmentsDelete);
+    project_permission_guard!(
+        auth,
+        EnvironmentsDelete,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     // ADR 045: kept symmetric with create/update for the same reason as
     // `delete_environment_variable` -- a non-admin silently degrading a
     // granted project's infrastructure service by deleting the secret it
@@ -2994,6 +3077,11 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             get(get_resolved_environment_variable_value),
         )
         .merge(temps_auth::never_for_plugins(secret_routes(), "Secrets"))
+        // A client that disconnects must not stop a change between saving it
+        // and recording who made it.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
 }
 
 /// Secrets (file-mounted values at `/run/secrets/<KEY>`).
@@ -4023,8 +4111,17 @@ mod tests {
 
         pub(super) fn app(
             db: Arc<temps_database::DbConnection>,
-            audit: Arc<RecordingAuditLogger>,
+            audit: Arc<dyn AuditLogger>,
             project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+        ) -> axum::Router {
+            app_with_waker(db, audit, project_access_checker, None)
+        }
+
+        pub(super) fn app_with_waker(
+            db: Arc<temps_database::DbConnection>,
+            audit: Arc<dyn AuditLogger>,
+            project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+            on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
         ) -> axum::Router {
             let encryption = Arc::new(EncryptionService::new(ENCRYPTION_KEY).unwrap());
             let config = Arc::new(ConfigService::new(
@@ -4052,7 +4149,7 @@ mod tests {
                     Arc::new(NoDeployments),
                     Arc::new(NoDeployments),
                 )),
-                on_demand_waker: None,
+                on_demand_waker,
                 integration_env_provider: None,
                 telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
                 project_access_checker,
@@ -4599,6 +4696,10 @@ mod tests {
             assert_eq!(body["items"][0]["key"], "FIRST_TOKEN");
         }
     }
+
+    /// Who may change environments, their domains and a project's secrets, and
+    /// what those changes leave in the audit log, through the router.
+    mod environment_write_roles;
 
     /// `GET /projects/{project_id}/env-vars/values`, through the router.
     mod bulk_reveal_route;

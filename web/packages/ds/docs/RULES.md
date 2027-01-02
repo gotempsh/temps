@@ -189,7 +189,8 @@ an id, a sentence-case label, a group and one of six kinds (`enum`, `text`,
 `number`, `number-range`, `boolean`, `flag`). The component draws the rest.
 
 - **One toolbar row, then the chips.** Search (only when the endpoint has a
-  text match to bind it to), "Filter", up to three presets, then the time range
+  text match to bind it to), "Filter" (only when there is a field the search
+  box does not cover), up to three presets, then the time range
   and the page's own controls on the right. Under it one removable chip per
   active filter and "Clear all"; that row exists only when there are chips.
 - **The URL is the state**, under the parameter names the API (or the page's
@@ -206,6 +207,10 @@ an id, a sentence-case label, a group and one of six kinds (`enum`, `text`,
 - **Chips wrap, never scroll.** On a phone the menu and editors open in a
   bottom sheet behind one "Filters" button, and chips past three fold into
   "+N more".
+- **A list's views are tabs, not a filter.** Peer views of one list that
+  always have a value and a default ("To review", "Active", "Ended") are the
+  shared URL-backed `Tabs` above the bar (Canonical tabs), never an enum
+  field: a filter can be removed, a view cannot.
 - Predicates over keys known only at runtime (log or span attributes) keep
   their own builder and render through `FilterChip` in `customChips`.
 

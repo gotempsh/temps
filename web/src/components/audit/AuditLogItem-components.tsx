@@ -202,6 +202,26 @@ const PREVIEW_RETIRED_BECAUSE: Record<string, string> = {
   pull_request_merged: 'its pull request was merged',
 }
 
+function describeEnvironmentCreated(data?: Record<string, unknown>): string {
+  const name = get<string>(data, 'environment_name')
+  const branch = get<string>(data, 'branch')
+  return `Created ${name ? `environment "${name}"` : 'an environment'}${branch ? ` from branch "${branch}"` : ''}`
+}
+
+function describeEnvironmentRestored(data?: Record<string, unknown>): string {
+  const name = get<string>(data, 'environment_name')
+  const branch = get<string>(data, 'branch')
+  const previous = get<string>(data, 'previous_branch')
+  const onBranch = branch ? ` on branch "${branch}"` : ''
+  const moved = previous && previous !== branch ? `, was "${previous}"` : ''
+  return `Restored deleted ${name ? `environment "${name}"` : 'environment'} with its variables and secrets${onBranch}${moved}`
+}
+
+function describeDomain(data?: Record<string, unknown>): string {
+  const domain = get<string>(data, 'domain')
+  return domain ? `domain ${domain}` : 'a domain'
+}
+
 function describePreviewRetired(data?: Record<string, unknown>): string {
   const branch = get<string>(data, 'branch')
   const kind = get<{ kind?: string }>(data, 'reason')?.kind
@@ -452,6 +472,14 @@ function describe(
       ) : (
         'Updated deployment config'
       )
+    case 'ENVIRONMENT_CREATED':
+      return describeEnvironmentCreated(data)
+    case 'ENVIRONMENT_RESTORED':
+      return describeEnvironmentRestored(data)
+    case 'ENVIRONMENT_DOMAIN_ADDED':
+      return `Added ${describeDomain(data)} to an environment`
+    case 'ENVIRONMENT_DOMAIN_DELETED':
+      return `Removed ${describeDomain(data)} from an environment`
     case 'ENVIRONMENT_DELETED':
       return 'Deleted an environment'
     case 'PREVIEW_ENVIRONMENT_RETIRED':

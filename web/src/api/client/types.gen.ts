@@ -2122,6 +2122,41 @@ export type AlarmListResponse = {
 };
 
 /**
+ * What became of the latest notification of an alarm.
+ */
+export type AlarmNotificationResponse = {
+    /**
+     * Attempts made.
+     */
+    attempts: number;
+    /**
+     * What it announces: `fired`, `raised` (the severity of an open alarm)
+     * or `resolved`.
+     */
+    kind: string;
+    /**
+     * When it is sent next, while `pending`.
+     */
+    next_attempt_at?: string | null;
+    /**
+     * Why it has not been delivered.
+     */
+    reason?: string | null;
+    /**
+     * When it was delivered or given up.
+     */
+    settled_at?: string | null;
+    /**
+     * `pending`: not delivered yet, and sent again at `next_attempt_at`.
+     * `delivered`: a destination accepted it. `failed`: every attempt
+     * failed, so nobody was told. `no_destination`: no enabled destination
+     * is selected for it. `throttled`: held back as a repeat of a similar
+     * notification.
+     */
+    status: string;
+};
+
+/**
  * Full alarm representation returned by list/summary endpoints.
  */
 export type AlarmResponse = {
@@ -2151,6 +2186,7 @@ export type AlarmResponse = {
      * Arbitrary JSON metadata attached by the alarm source.
      */
     metadata?: unknown;
+    notification?: AlarmNotificationResponse | null;
     /**
      * `None` for host/control-plane-wide alarms with no associated project.
      */
@@ -102600,6 +102636,14 @@ export type DeleteEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete`
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -102857,6 +102901,14 @@ export type AddEnvironmentDomainErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write` and `domains:write`
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -102896,6 +102948,14 @@ export type DeleteEnvironmentDomainData = {
 };
 
 export type DeleteEnvironmentDomainErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`
+     */
+    403: unknown;
     /**
      * Project, environment, or domain not found
      */
@@ -103077,6 +103137,14 @@ export type SleepEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
+    /**
      * Environment not found
      */
     404: unknown;
@@ -103120,6 +103188,14 @@ export type UpdateEnvironmentSubdomainErrors = {
      * Invalid subdomain or conflict with another environment
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write` and `domains:write`
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */
@@ -103196,6 +103272,14 @@ export type WakeEnvironmentErrors = {
      * On-demand not enabled for this environment
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
     /**
      * Environment not found
      */
@@ -117264,6 +117348,14 @@ export type CreateProjectSecretErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:create`
+     */
+    403: unknown;
+    /**
      * Key already exists in project
      */
     409: unknown;
@@ -117299,6 +117391,14 @@ export type DeleteProjectSecretData = {
 };
 
 export type DeleteProjectSecretErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete`
+     */
+    403: unknown;
     /**
      * Secret not found
      */
@@ -117383,6 +117483,14 @@ export type UpdateProjectSecretErrors = {
      * Value too large or an invalid compose service name
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
     /**
      * The secret, or a requested environment, was not found in the project
      */

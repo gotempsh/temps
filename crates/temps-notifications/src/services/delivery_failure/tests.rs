@@ -363,3 +363,69 @@ fn senders_without_attempts_of_their_own_leave_the_next_one_to_the_dispatcher() 
         DeliveryOutcome::GaveUp
     );
 }
+
+/// Telegram and Temps Cloud make attempts of their own, so [`outcome_of`] calls
+/// their failures final. Sending the alert again hours later is another matter.
+#[test]
+fn only_what_somebody_has_to_change_is_refused_for_good() {
+    let telegram = |status| {
+        NotificationError::Telegram(TelegramError::Rejected {
+            chat_id: "1".to_string(),
+            status,
+            description: "refused".to_string(),
+            guidance: String::new(),
+        })
+    };
+    let request = |failure| {
+        NotificationError::Telegram(TelegramError::Request {
+            chat_id: "1".to_string(),
+            reason: "failed".to_string(),
+            failure,
+        })
+    };
+    let webhook = |status| NotificationError::WebhookRejected {
+        status,
+        body: String::new(),
+        retry_after: None,
+    };
+    for error in [
+        telegram(401),
+        telegram(400),
+        webhook(401),
+        webhook(404),
+        webhook(422),
+        NotificationError::Cloud(CloudNotificationError::Delivery),
+        NotificationError::Cloud(CloudNotificationError::LinkReplaced),
+        NotificationError::ConfigDecryption {
+            provider_id: Some(4),
+            reason: "the stored configuration cannot be read".to_string(),
+        },
+    ] {
+        assert!(refused_for_good(&error), "{error:?}");
+    }
+    for error in [
+        telegram(429),
+        telegram(502),
+        webhook(429),
+        webhook(503),
+        request(RequestFailure::NotSent),
+        request(RequestFailure::Interrupted),
+        NotificationError::Cloud(CloudNotificationError::Unavailable),
+        NotificationError::CloudflareNoRecipients,
+    ] {
+        assert!(!refused_for_good(&error), "{error:?}");
+    }
+    for provider in ["webhook", TELEGRAM_PROVIDER_TYPE, CLOUD_PROVIDER_TYPE] {
+        for may_have_been_delivered in [false, true] {
+            let timeout = NotificationError::DeliveryTimeout(DeliveryTimeout {
+                provider_id: Some(3),
+                provider_type: provider.to_string(),
+                activity: "connecting to",
+                destination: "the destination".to_string(),
+                limit: Duration::from_secs(10),
+                may_have_been_delivered,
+            });
+            assert!(!refused_for_good(&timeout), "{provider}");
+        }
+    }
+}

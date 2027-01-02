@@ -272,7 +272,7 @@ test('an edit that changes only the severity sends only the severity', async () 
   const severity = await view.findByLabelText('Alarm severity')
   expect(severity.textContent).toBe('Critical')
   expect(view.container.textContent).toContain(
-    'Applies from the next failure. An alarm that is already open keeps its severity.'
+    'Raising it notifies again about an alarm that is already open. Lowering it applies from the next failure.'
   )
   fireEvent.keyDown(severity, { key: 'ArrowDown' })
   fireEvent.click(await view.findByRole('option', { name: 'Info' }))

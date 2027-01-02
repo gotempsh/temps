@@ -109,6 +109,7 @@ impl TempsPlugin for MonitoringPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            context.require_service::<AlarmService>().start_delivery();
             context
                 .require_service::<crate::cron_monitors::CronMonitorService>()
                 .start(context.require_service::<AlarmService>());

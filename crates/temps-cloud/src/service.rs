@@ -2156,6 +2156,18 @@ impl CloudService {
             .map_err(CloudServiceError::Client)
     }
 
+    /// [`Self::send_notification`] while the instance is linked to `tenant`.
+    pub async fn send_notification_to(
+        &self,
+        tenant: Uuid,
+        request: &ManagedNotificationRequest,
+    ) -> Result<ManagedNotificationAccepted, CloudServiceError> {
+        self.link
+            .send_notification_to(tenant, request)
+            .await
+            .map_err(CloudServiceError::Client)
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.cancel.send(true);
         let take = |task: &Mutex<Option<tokio::task::JoinHandle<()>>>| {

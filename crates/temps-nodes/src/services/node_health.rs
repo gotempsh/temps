@@ -373,10 +373,10 @@ mod tests {
         }
     }
 
-    /// The rows an `UPDATE ... RETURNING id` closes.
-    fn closed_ids(ids: &[i32]) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    /// The rows an `UPDATE ... RETURNING *` closes.
+    fn closed(ids: &[i32]) -> Vec<alarms::Model> {
         ids.iter()
-            .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::from(*id))]))
+            .map(|id| outage_alarm(*id, AlarmType::NodeOffline, 7, 600))
             .collect()
     }
 
@@ -421,7 +421,7 @@ mod tests {
                     node(7, "active", Some(10)),
                     node(8, "offline", Some(day)),
                 ]])
-                .append_query_results([closed_ids(&[1]), closed_ids(&[3, 4, 6])]),
+                .append_query_results([closed(&[1]), closed(&[3, 4, 6])]),
         )
         .await;
         assert!(sql.contains("WHERE id IN (1) "), "{sql}");
@@ -448,7 +448,7 @@ mod tests {
                     vec![environment_alarm(5, 7), environment_alarm(6, 9)],
                 ])
                 .append_query_results([vec![node(7, "active", Some(10))]])
-                .append_query_results([closed_ids(&[5])]),
+                .append_query_results([closed(&[5])]),
         )
         .await;
         assert!(sql.contains("WHERE id IN (5) "), "{sql}");
@@ -496,7 +496,7 @@ mod tests {
                         .collect(),
                 ])
                 .append_query_results([vec![node(7, "active", Some(10))]])
-                .append_query_results([closed_ids(&offline), closed_ids(&[100, 101, 102])]),
+                .append_query_results([closed(&offline), closed(&[100, 101, 102])]),
         )
         .await;
         assert!(sql.contains("WHERE id IN (100, 101, 102) "), "{sql}");
@@ -544,10 +544,10 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(pass())
                 .append_query_results([vec![node(7, "active", Some(10))]])
-                .append_query_results([closed_ids(&[1])])
+                .append_query_results([closed(&[1])])
                 .append_query_results(pass())
                 .append_query_results([vec![node(7, "active", Some(10))]])
-                .append_query_results([closed_ids(&[1])])
+                .append_query_results([closed(&[1])])
                 .into_connection(),
         );
         let notifications = Arc::new(HangingNotifications::default());
@@ -598,7 +598,7 @@ mod tests {
                 .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
                 .append_query_results([vec![outage_alarm(3, AlarmType::NodeFailover, 7, 600)]])
                 .append_query_results([vec![node(7, "active", Some(10))]])
-                .append_query_results([closed_ids(&[3])]),
+                .append_query_results([closed(&[3])]),
         )
         .await;
         assert!(sql.contains("WHERE id IN (3) "), "{sql}");

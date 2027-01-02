@@ -332,6 +332,30 @@ function statusColor(status: string): string {
   }
 }
 
+/**
+ * What to say about an alarm whose notification reached nobody, `undefined`
+ * when it was delivered or there is nothing to tell.
+ */
+export function notificationProblem(alarm: Pick<AlarmResponse, 'id' | 'notification'>): string | undefined {
+  const notification = alarm.notification
+  if (!notification) return undefined
+  const what = notification.kind === 'resolved' ? 'recovery notification' : 'notification'
+  const why = notification.reason ? `: ${notification.reason}` : ''
+  switch (notification.status) {
+    case 'failed':
+      return `Alarm ${alarm.id}: its ${what} was not delivered${why}`
+    case 'no_destination':
+      return `Alarm ${alarm.id}: no destination for its ${what}. Check "temps notifications" providers and routes`
+    case 'pending': {
+      if (notification.attempts === 0) return undefined
+      const again = notification.next_attempt_at ? `, next attempt ${formatDate(notification.next_attempt_at)}` : ''
+      return `Alarm ${alarm.id}: its ${what} is not delivered yet${again}${why}`
+    }
+    default:
+      return undefined
+  }
+}
+
 async function listAlarmsAction(options: ListOptions): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -382,6 +406,10 @@ async function listAlarmsAction(options: ListOptions): Promise<void> {
     { header: 'Fired', accessor: (a) => formatDate(a.fired_at), color: (v) => colors.muted(v) },
   ]
   printTable(list.items, columns, { style: 'minimal' })
+  for (const alarm of list.items) {
+    const problem = notificationProblem(alarm)
+    if (problem) warning(problem)
+  }
   const pages = Math.max(1, Math.ceil(list.total / list.page_size))
   info(`Page ${list.page} of ${pages}`)
   newline()
