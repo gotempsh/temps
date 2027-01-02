@@ -3,9 +3,9 @@
 
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Command } from 'commander'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import {
   __resetMaturityNotices,
   announceCommandMaturity,
@@ -14,7 +14,7 @@ import {
   topLevelCommandName,
   type FeatureMaturity,
 } from './feature-maturity'
-import { MAX_SERVERS, maturityCachePath, recallMaturity, REMEMBER_MS, rememberMaturity } from './feature-maturity-cache'
+import { MAX_SERVERS, maturityCacheDirectory, recallMaturity, REMEMBER_MS, rememberMaturity } from './feature-maturity-cache'
 import { getProjects } from '../api/sdk.gen.js'
 import { MAX_JSON_INPUT_BYTES } from './json-edit'
 import { runWithApi } from './mock-api'
@@ -143,7 +143,8 @@ describe('the request behind the notice', () => {
 
   /** The address `runWithApi` answers at, unless a test names another. */
   const SERVER = 'http://127.0.0.1:9/api'
-  const cachePath = (server = SERVER) => maturityCachePath(server)!
+  const files = () => (existsSync(maturityCacheDirectory()!) ? readdirSync(maturityCacheDirectory()!) : [])
+  const pathOf = (name: string) => join(maturityCacheDirectory()!, name)
 
   /** Like the next `temps` process: nothing is announced yet, the file is still there. */
   const nextRun = (argv: string[], answer?: unknown, apiUrl?: string) => {
@@ -173,12 +174,11 @@ describe('the request behind the notice', () => {
 
   test('an answer that is no registry is asked for again', async () => {
     await nextRun(['analytics', 'overview'], new Response('not found', { status: 404 }))
-    expect(existsSync(cachePath())).toBe(false)
-    expect((await nextRun(['analytics', 'overview'])).stderr).toContain('Beta')
+    expect(files()).toEqual([])
     // A list of something else, which must not be kept as "nothing is beta".
-    rmSync(cachePath())
     await nextRun(['analytics', 'overview'], [{ maturity: 'stable' }])
-    expect(existsSync(cachePath())).toBe(false)
+    expect(files()).toEqual([])
+    expect((await nextRun(['analytics', 'overview'])).stderr).toContain('Beta')
   })
 
   test('a registry without a notice is remembered', async () => {
@@ -187,11 +187,12 @@ describe('the request behind the notice', () => {
   })
 
   test('a damaged file, or one that cannot be written, only costs the request', async () => {
-    mkdirSync(dirname(cachePath()), { recursive: true })
-    const entry = (features: unknown, padding = '') => JSON.stringify({ fetchedAt: Date.now(), features, padding })
+    const entry = (features: unknown, padding = '') => JSON.stringify({ features, padding })
     const tooLarge = entry([], ' '.repeat(MAX_JSON_INPUT_BYTES))
-    for (const content of ['', '{', '[]', 'null', '{"fetchedAt":"x","features":[]}', entry('x'), entry([1]), tooLarge]) {
-      writeFileSync(cachePath(), content)
+    await nextRun(['analytics', 'overview'])
+    for (const content of ['', '{', '[]', 'null', entry('x'), entry([1]), tooLarge]) {
+      expect(files()).toHaveLength(1)
+      writeFileSync(pathOf(files()[0]!), content)
       const run = await nextRun(['analytics', 'overview'])
       const shown = content.slice(0, 80)
       expect({ shown, error: run.error, requests: run.requests }).toEqual({ shown, error: undefined, requests: [REGISTRY, 'GET /projects'] })
@@ -204,41 +205,44 @@ describe('the request behind the notice', () => {
     expect(run.stderr).toContain('Beta')
   })
 
-  test('a command that is reading the file keeps the answer it opened', async () => {
-    await rememberMaturity(SERVER, registry)
-    const reading = openSync(cachePath(), 'r')
-    try {
-      await rememberMaturity(SERVER, [])
-      expect(JSON.parse(readFileSync(reading, 'utf8')).features).toHaveLength(2)
-      expect(await recallMaturity(SERVER)).toEqual([])
-    } finally {
-      closeSync(reading)
-    }
-  })
-
   test('commands running at the same time never undo each other or leave a file behind', async () => {
     const command = `
-      const { rememberMaturity, maturityCachePath } = await import(${JSON.stringify(join(import.meta.dir, 'feature-maturity-cache.ts'))})
+      const { rememberMaturity } = await import(${JSON.stringify(join(import.meta.dir, 'feature-maturity-cache.ts'))})
       const registry = [{ key: 'web-analytics', maturity: 'beta', reason: 'x'.repeat(20_000), docs_path: 'd' }]
-      for (let i = 0; i < 30; i++) {
-        await rememberMaturity('https://' + (i % 5) + '.example.test/api', registry)
-        JSON.parse(await Bun.file(maturityCachePath('https://' + (i % 5) + '.example.test/api')).text())
-      }`
+      for (let i = 0; i < 30; i++) await rememberMaturity('https://' + (i % 5) + '.example.test/api', registry)`
     const running = Array.from({ length: 4 }, () => Bun.spawn([process.execPath, '-e', command], { env: { ...process.env }, stderr: 'pipe' }))
     const ended = await Promise.all(running.map(async (child) => ({ stderr: await new Response(child.stderr).text(), code: await child.exited })))
     expect(ended).toEqual(running.map(() => ({ stderr: '', code: 0 })))
-    // Every server is still remembered, whoever wrote last, and nothing else is left.
-    const files = Array.from({ length: 5 }, (_, i) => basename(cachePath(`https://${i}.example.test/api`)))
-    expect(readdirSync(dirname(cachePath())).sort()).toEqual(files.sort())
+    for (let i = 0; i < 5; i++) expect(await recallMaturity(`https://${i}.example.test/api`)).toHaveLength(1)
+    expect(files()).toHaveLength(5)
   }, 30_000)
 
-  test('an answer that arrives late does not replace a newer one', async () => {
+  test('the newest answer counts, in whatever order they are written', async () => {
     const now = Date.now()
-    await rememberMaturity(SERVER, registry, now)
-    await rememberMaturity(SERVER, [], now - 1_000)
-    expect(await recallMaturity(SERVER)).not.toEqual([])
+    await rememberMaturity(SERVER, registry, now - 1_000)
+    const [older] = files()
+    const content = readFileSync(pathOf(older!))
     await rememberMaturity(SERVER, [], now)
     expect(await recallMaturity(SERVER)).toEqual([])
+    expect(files()).toHaveLength(1)
+    // The older one again, as a command that was held up at any point would leave it.
+    writeFileSync(pathOf(older!), content)
+    expect(await recallMaturity(SERVER)).toEqual([])
+    await rememberMaturity(SERVER, registry, now - 1_000)
+    expect(await recallMaturity(SERVER)).toEqual([])
+    expect(files()).toHaveLength(1)
+  })
+
+  test('a file still being written is not read, and one left behind is removed', async () => {
+    const now = Date.now()
+    await rememberMaturity(SERVER, registry, now - 2_000)
+    const server = files()[0]!.split('-')[0]
+    writeFileSync(pathOf(`${server}-${now - 1_000}.json.1.tmp`), '{')
+    writeFileSync(pathOf(`${server}-${now - REMEMBER_MS}.json.2.tmp`), '{')
+    writeFileSync(pathOf('notes.txt'), 'not ours')
+    expect(await recallMaturity(SERVER)).toHaveLength(2)
+    await rememberMaturity(SERVER, [], now)
+    expect(files().sort()).toEqual([`${server}-${now - 1_000}.json.1.tmp`, `${server}-${now}.json`, 'notes.txt'])
   })
 
   test('without a home directory nothing is written', async () => {
@@ -262,17 +266,17 @@ describe('the request behind the notice', () => {
   test('is remembered for a day, for a limited number of servers, and holds no credential', async () => {
     const now = Date.now()
     const a = 'https://a.example.test/api'
-    await rememberMaturity('https://user:secret@a.example.test/api/?token=secret', registry, now)
-    expect((await recallMaturity(a, now + REMEMBER_MS - 1))?.map((feature) => feature.key)).toEqual(['web-analytics', 'project-groups'])
-    expect(await recallMaturity(a, now + REMEMBER_MS)).toBeUndefined()
-    expect(await recallMaturity(a, now - 1)).toBeUndefined()
-    expect(readFileSync(cachePath(a), 'utf8')).not.toContain('secret')
-    expect(statSync(cachePath(a)).mode & 0o777).toBe(0o600)
+    await rememberMaturity('https://user:secret@a.example.test/api/?token=secret', registry, now - 1)
+    expect((await recallMaturity(a, now + REMEMBER_MS - 2))?.map((feature) => feature.key)).toEqual(['web-analytics', 'project-groups'])
+    expect(await recallMaturity(a, now + REMEMBER_MS - 1)).toBeUndefined()
+    expect(await recallMaturity(a, now - 2)).toBeUndefined()
+    const [file] = files()
+    expect(readFileSync(pathOf(file!), 'utf8')).not.toContain('secret')
+    expect(statSync(pathOf(file!)).mode & 0o777).toBe(0o600)
 
-    utimesSync(cachePath(a), new Date(now - 60_000), new Date(now - 60_000))
     for (let i = 1; i <= MAX_SERVERS; i++) await rememberMaturity(`https://${i}.example.test/api`, registry, now)
-    expect(readdirSync(dirname(cachePath(a)))).toHaveLength(MAX_SERVERS)
-    expect(existsSync(cachePath(a))).toBe(false)
-    expect(existsSync(cachePath(`https://${MAX_SERVERS}.example.test/api`))).toBe(true)
+    expect(files()).toHaveLength(MAX_SERVERS)
+    expect(await recallMaturity(a)).toBeUndefined()
+    expect(await recallMaturity(`https://${MAX_SERVERS}.example.test/api`)).toHaveLength(2)
   })
 })
