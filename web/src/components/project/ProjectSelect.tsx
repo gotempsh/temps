@@ -3,7 +3,10 @@
 
 import * as React from 'react'
 import type { ProjectResponse } from '@/api/client'
-import { getProjectOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getProjectOptions,
+  getProjectQueryKey,
+} from '@/api/client/@tanstack/react-query.gen'
 import { ServiceIcon } from '@/components/project/ServiceIcon'
 import { Button } from '@/components/ui/button'
 import {
@@ -20,6 +23,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 import { Skeleton } from '@/components/ui/skeleton'
+import { isVerifiedNotFound } from '@/lib/read-failure'
 import { cn } from '@/lib/utils'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronsUpDown, RefreshCw } from 'lucide-react'
@@ -101,11 +105,14 @@ export function ProjectSelect({
   const selectedQuery = useQuery({
     ...getProjectOptions({ path: { id: value ?? 0 } }),
     enabled: value != null && !known && offered(value),
+    staleTime: 60_000,
   })
+  // A project deleted since it was read is no longer a selection to show.
+  const read = isVerifiedNotFound(selectedQuery.error)
+    ? undefined
+    : selectedQuery.data
   const selected =
-    value != null && offered(value)
-      ? (known ?? selectedQuery.data ?? null)
-      : null
+    value != null && offered(value) ? (known ?? read ?? null) : null
 
   const projectImage = (project: NonNullable<typeof selected>) => (
     <ServiceIcon service={project} size="xs" className="mr-2" />
@@ -116,14 +123,45 @@ export function ProjectSelect({
       queryKey: [PROJECT_OPTIONS_KEY],
     })
     void queryClient.invalidateQueries({ queryKey: ['service-media'] })
+    if (value == null) return
+    // The name on the trigger is refreshed too. What was picked stays up until
+    // the answer is in.
+    const selectedKey = getProjectQueryKey({ path: { id: value } })
+    if (picked?.id === value)
+      queryClient.setQueryData<ProjectResponse>(
+        selectedKey,
+        (current) => current ?? picked
+      )
+    setPicked(null)
+    void queryClient.invalidateQueries({ queryKey: selectedKey })
   }
 
   // The browser's filter decides this row itself; the server knows only
-  // projects.
+  // projects. After a server search it comes below them, so that Enter takes
+  // the project someone typed the name of.
   const showAll =
     allowAll &&
     (options.filterInBrowser ||
       allLabel.toLowerCase().includes(search.trim().toLowerCase()))
+  const allRow = showAll && (
+    <CommandGroup>
+      <CommandItem
+        value="all-projects"
+        onSelect={() => {
+          onValueChange(null)
+          setOpen(false)
+        }}
+      >
+        <Check
+          className={cn(
+            'mr-2 h-4 w-4 shrink-0',
+            value == null ? 'opacity-100' : 'opacity-0'
+          )}
+        />
+        <span className="truncate">{allLabel}</span>
+      </CommandItem>
+    </CommandGroup>
+  )
 
   const triggerLabel =
     value == null
@@ -220,25 +258,7 @@ export function ProjectSelect({
                 {!options.isUpdating && (
                   <CommandEmpty>No services found.</CommandEmpty>
                 )}
-                {showAll && (
-                  <CommandGroup>
-                    <CommandItem
-                      value="all-projects"
-                      onSelect={() => {
-                        onValueChange(null)
-                        setOpen(false)
-                      }}
-                    >
-                      <Check
-                        className={cn(
-                          'mr-2 h-4 w-4 shrink-0',
-                          value == null ? 'opacity-100' : 'opacity-0'
-                        )}
-                      />
-                      <span className="truncate">{allLabel}</span>
-                    </CommandItem>
-                  </CommandGroup>
-                )}
+                {options.filterInBrowser && allRow}
                 <CommandGroup>
                   {projects.map((p) => (
                     <CommandItem
@@ -264,6 +284,7 @@ export function ProjectSelect({
                     </CommandItem>
                   ))}
                 </CommandGroup>
+                {!options.filterInBrowser && allRow}
                 {options.hasMore && !options.isUpdating && (
                   <CommandGroup forceMount>
                     <CommandItem
@@ -273,7 +294,11 @@ export function ProjectSelect({
                       disabled={options.isLoadingMore}
                     >
                       <span className="flex-1">
-                        {options.isLoadingMore ? 'Loading…' : 'Show more'}
+                        {options.isLoadingMore
+                          ? 'Loading…'
+                          : options.loadMoreFailed
+                            ? 'Could not load more. Retry'
+                            : 'Show more'}
                       </span>
                       <span className="text-xs text-muted-foreground">
                         {options.loaded} of {options.total}

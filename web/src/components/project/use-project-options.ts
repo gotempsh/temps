@@ -92,13 +92,13 @@ export function useProjectOptions({
   const term = search.trim()
   const settledTerm = useDebounce(term, SEARCH_DELAY_MS)
   const onServer =
-    !onlyIds && term !== '' && first.isSuccess && first.hasNextPage
+    !onlyIds && term !== '' && first.data !== undefined && first.hasNextPage
   const found = useProjectPages(
     onServer ? settledTerm : '',
     enabled && onServer
   )
   const pages = onServer ? found : first
-  const complete = pages.isSuccess && !pages.hasNextPage
+  const complete = pages.data !== undefined && !pages.hasNextPage
 
   const projects = useMemo(() => {
     if (onlyIds) return (only.data ?? []).slice().sort(byName)
@@ -116,6 +116,7 @@ export function useProjectOptions({
     onServer && (term !== settledTerm || found.isPlaceholderData)
 
   const list = onlyIds ? only : pages
+  const loadMoreFailed = !onlyIds && pages.isFetchNextPageError
   return {
     // Until the server answers, only what already matches: someone who types
     // and presses Enter must not get a project they did not ask for.
@@ -125,7 +126,8 @@ export function useProjectOptions({
     /** The list is narrowed here as you type, not by the server. */
     filterInBrowser: !onServer,
     isPending: list.isPending,
-    isError: list.isError,
+    /** The list itself failed. A failed "Show more" keeps what is loaded. */
+    isError: list.isError && !loadMoreFailed,
     isFetching: only.isFetching || first.isFetching || found.isFetching,
     /** The server has not answered this search yet. */
     isUpdating,
@@ -133,6 +135,7 @@ export function useProjectOptions({
     total: pages.data?.pages[0]?.total ?? 0,
     hasMore: !onlyIds && pages.hasNextPage,
     isLoadingMore: pages.isFetchingNextPage,
+    loadMoreFailed,
     loadMore: () => void pages.fetchNextPage(),
   }
 }

@@ -24,7 +24,7 @@ const project = (id: number) => ({
 function renderPicker(
   count: number,
   props: Partial<ComponentProps<typeof ProjectSelect>> = {},
-  beforeAnswer: (search: string) => Promise<void> = async () => {}
+  beforeAnswer: (search: string, page: number) => Promise<void> = async () => {}
 ) {
   const lists: string[] = []
   const chosen: (number | null)[] = []
@@ -38,7 +38,7 @@ function renderPicker(
       const page = Number(query.get('page'))
       const size = Number(query.get('per_page'))
       lists.push(`${page}:${search}`)
-      await beforeAnswer(search)
+      await beforeAnswer(search, page)
       const found = all.filter((p) =>
         `${p.name}\n${p.slug}`.toLowerCase().includes(search.toLowerCase())
       )
@@ -83,7 +83,12 @@ function renderPicker(
     })
   const names = () =>
     view.queryAllByText(/^App \d+$/).map((name) => name.textContent)
-  return { view, api, lists, chosen, open, type, names }
+  /** Enter in the search box takes the highlighted row. */
+  const enter = () =>
+    fireEvent.keyDown(view.getByPlaceholderText('Filter by name or slug…'), {
+      key: 'Enter',
+    })
+  return { view, api, all, lists, chosen, open, type, enter, names }
 }
 
 /** A hundred rows take a while to draw on a busy machine. */
@@ -245,4 +250,63 @@ test('a failed load can be tried again', async () => {
   fail = false
   fireEvent.click(view.getByText('Retry'))
   await view.findByText('App 0001')
+})
+
+test('Enter after a server search takes the project, not the row for all of them', async () => {
+  const { view, chosen, open, type, enter, names } = renderPicker(2000, {
+    allLabel: 'App 0007 and all others',
+  })
+  open()
+  await view.findByText('100 of 2000', {}, LARGE_LIST)
+
+  type('app 0007')
+  await waitFor(() => expect(names()).toEqual(['App 0007']), LARGE_LIST)
+  enter()
+  expect(chosen).toEqual([7])
+})
+
+test('the row for all projects can still be searched for on a large account', async () => {
+  const { view, chosen, open, type, enter } = renderPicker(2000, { value: 7 })
+  open()
+  await view.findByText('100 of 2000', {}, LARGE_LIST)
+
+  type('all serv')
+  await view.findByText('All services', {}, LARGE_LIST)
+  enter()
+  expect(chosen).toEqual([null])
+})
+
+test('a failed "Show more" keeps the loaded projects and can be tried again', async () => {
+  let fail = true
+  const { view, open, names } = renderPicker(500, {}, async (_, page) => {
+    if (fail && page === 2) throw new Error('offline')
+  })
+  open()
+  await view.findByText('100 of 500', {}, LARGE_LIST)
+
+  fireEvent.click(view.getByText('Show more'))
+  await view.findByText('Could not load more. Retry', {}, LARGE_LIST)
+  expect(names()).toHaveLength(100)
+
+  fail = false
+  fireEvent.click(view.getByText('Could not load more. Retry'))
+  await view.findByText('200 of 500', {}, LARGE_LIST)
+})
+
+test('a refresh updates the name of the project just picked', async () => {
+  const { view, all, open, type, names } = renderPicker(2000)
+  const trigger = () => view.getByLabelText('Service').textContent
+  open()
+  await view.findByText('100 of 2000', {}, LARGE_LIST)
+  type('app-0007')
+  await waitFor(() => expect(names()).toEqual(['App 0007']), LARGE_LIST)
+  fireEvent.click(view.getByText('App 0007'))
+  expect(trigger()).toContain('App 0007')
+
+  const renamed = all.find((p) => p.id === 7)
+  if (renamed) renamed.name = 'Renamed'
+  open()
+  fireEvent.click(view.getByTitle('Refresh services'))
+  expect(trigger()).toContain('App 0007')
+  await waitFor(() => expect(trigger()).toContain('Renamed'), LARGE_LIST)
 })
