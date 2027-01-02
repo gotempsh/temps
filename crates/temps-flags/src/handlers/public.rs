@@ -717,7 +717,7 @@ pub fn merge(mut implicit: EvalContext, explicit: EvalContext) -> EvalContext {
         (status = 400, description = "Malformed or oversized context"),
         (status = 404, description = "No environment serves this host"),
         (status = 429, description = "Rate limit exceeded"),
-        (status = 503, description = "Flags could not be loaded")
+        (status = 503, description = "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start")
     )
 )]
 pub async fn evaluate_public_flags(
@@ -794,7 +794,8 @@ pub async fn evaluate_public_flags(
         (status = 304, description = "Unchanged for this context"),
         (status = 400, description = "Invalid context", body = OfrepEvaluationFailure),
         (status = 404, description = "No environment serves this host"),
-        (status = 429, description = "Rate limit exceeded")
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start")
     )
 )]
 pub async fn ofrep_public_bulk(
@@ -839,7 +840,8 @@ pub async fn ofrep_public_bulk(
         (status = 200, description = "Evaluated flag", body = OfrepEvaluationSuccess),
         (status = 400, description = "Invalid context", body = OfrepEvaluationFailure),
         (status = 404, description = "Flag not found or not client-visible", body = OfrepEvaluationFailure),
-        (status = 429, description = "Rate limit exceeded")
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start")
     )
 )]
 pub async fn ofrep_public_single(

@@ -114576,7 +114576,7 @@
             "description": "Rate limit exceeded"
           },
           "503": {
-            "description": "Flags could not be loaded"
+            "description": "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start"
           }
         },
         "summary": "Evaluate every client-visible flag for the visitor making the request.",
@@ -114696,6 +114696,9 @@
           },
           "429": {
             "description": "Rate limit exceeded"
+          },
+          "503": {
+            "description": "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start"
           }
         },
         "summary": "OFREP bulk evaluation for OpenFeature web SDKs, same origin.",
@@ -114761,6 +114764,9 @@
           },
           "429": {
             "description": "Rate limit exceeded"
+          },
+          "503": {
+            "description": "Flags could not be loaded, or a requested flag targets a country and the location database is still being loaded after a start"
           }
         },
         "summary": "OFREP single-flag evaluation, same origin.",
