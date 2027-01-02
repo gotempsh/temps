@@ -969,7 +969,8 @@ pub struct VerifyTokenQuery {
         (status = 201, description = "User registered successfully, session cookie set", body = AuthResponse),
         (status = 400, description = "Bad request"),
         (status = 409, description = "Email already registered, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     tag = "Users",
     security(
@@ -1031,6 +1032,9 @@ pub async fn register(
                     .with_title("Email Already Registered")
                     .with_detail("A user with this email address already exists"))
             }
+            crate::auth_service::UserAuthError::PasswordHashingBusy { .. } => {
+                Err(crate::password_hashing::busy_problem())
+            }
             _ => Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Registration Failed")
                 .with_detail(format!("Failed to register user: {}", e))),
@@ -1045,7 +1049,8 @@ pub async fn register(
     responses(
         (status = 200, description = "Login successful, session cookie set", body = AuthResponse),
         (status = 401, description = "Invalid credentials, or the account's role requires MFA enrollment that has not been completed"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); the password was not evaluated, retry after `retry_after_seconds`")
     ),
     tag = "Authentication"
 )]
@@ -1503,6 +1508,16 @@ pub async fn login(
                     .with_title("Invalid Credentials")
                     .with_detail("Invalid email or password."))
             }
+            crate::auth_service::UserAuthError::PasswordHashingBusy { waited_ms } => {
+                // The password was not evaluated, for an address with an
+                // account and for one without alike, so this is not a
+                // rejected credential and says nothing about the account.
+                warn!(
+                    waited_ms,
+                    "Refused a password login: password hashing stayed saturated"
+                );
+                Err(crate::password_hashing::busy_problem())
+            }
             _ => {
                 // Log the real error server-side (email is PII but legitimate
                 // for login-failure auditing; never include password).
@@ -1535,7 +1550,8 @@ pub async fn login(
     responses(
         (status = 200, description = "Password reset successful", body = AuthResponse),
         (status = 400, description = "Invalid or expired token"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     tag = "Authentication"
 )]
@@ -1592,6 +1608,9 @@ pub async fn reset_password(
                 .with_title("Choose a Different Password")
                 .with_detail("Your new password must differ from the temporary password."))
         }
+        Err(crate::auth_service::UserAuthError::PasswordHashingBusy { .. }) => {
+            Err(crate::password_hashing::busy_problem())
+        }
         Err(error) => {
             error!(error = %error, "Password reset failed internally");
             Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1609,7 +1628,8 @@ pub async fn reset_password(
         (status = 200, description = "Required password change completed", body = RequiredPasswordChangeResponse),
         (status = 400, description = "Password does not meet requirements"),
         (status = 401, description = "Password-change session is missing or expired"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     tag = "Authentication"
 )]
@@ -1693,6 +1713,9 @@ pub async fn change_required_password(
                 problem_new(StatusCode::UNAUTHORIZED)
                     .with_title("Password Change Session Expired")
                     .with_detail("Log in again to restart the required password change.")
+            }
+            crate::auth_service::UserAuthError::PasswordHashingBusy { .. } => {
+                crate::password_hashing::busy_problem()
             }
             internal_error => {
                 error!(error = %internal_error, "Required password change failed internally");
@@ -2087,7 +2110,8 @@ async fn assign_role(
         (status = 403, description = "users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`); with a `password` it cannot wait and is refused (`APPROVAL_NOT_AVAILABLE`)"),
         (status = 409, description = "An account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 428, description = "This installation asks for the second factor before creating a user"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     security(
         ("bearer_auth" = [])
@@ -2662,7 +2686,8 @@ async fn restore_user(
         (status = 404, description = "User not found"),
         (status = 409, description = "User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 428, description = "Recent identity verification (step-up) required"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     params(
         ("user_id" = i32, Path, description = "User ID")
@@ -2893,7 +2918,8 @@ async fn reset_user_mfa(
         (status = 401, description = "Unauthorized or current password is incorrect"),
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
         (status = 409, description = "MFA is already enabled; verify and disable it before re-enrollment"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     security(
         ("bearer_auth" = [])
@@ -2947,7 +2973,8 @@ async fn setup_mfa(
         (status = 401, description = "Current password incorrect or MFA code invalid"),
         (status = 403, description = "Account has no password set (SSO only)"),
         (status = 429, description = "Second factor locked after repeated wrong codes"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     security(("bearer_auth" = []))
 )]
@@ -3031,6 +3058,9 @@ async fn change_password_self(
             crate::auth_service::AuthError::NoPasswordSet => problem_new(StatusCode::FORBIDDEN)
                 .with_title("No Password On Account")
                 .with_detail("This account uses SSO login and has no password to change."),
+            crate::auth_service::AuthError::PasswordHashingBusy { .. } => {
+                crate::password_hashing::busy_problem()
+            }
             other => {
                 error!("Password change failed: {}", other);
                 problem_new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -3674,6 +3704,93 @@ mod tests {
         assert_eq!(events[0].user_id, None);
         assert_eq!(events[0].data["attempted_email"], "nobody@example.com");
         assert_eq!(events[0].data["reason"], "invalid_credentials");
+    }
+
+    /// With every hashing slot taken for the whole wait, a sign-in is
+    /// answered 503 with the same body whether or not the address has an
+    /// account, and no rejected credential is recorded: none was evaluated.
+    #[tokio::test]
+    async fn a_login_refused_for_lack_of_a_hashing_slot_is_a_503_that_names_no_account() {
+        use crate::password_hashing::{test_support::use_slots, HashingSlots};
+        use argon2::PasswordHasher;
+
+        let slots = Arc::new(HashingSlots::new(1, std::time::Duration::from_millis(40)));
+        let _own = use_slots(Arc::clone(&slots));
+        let _held = slots.occupy();
+
+        let mut known = test_user(41);
+        known.password_hash = Some(
+            argon2::Argon2::default()
+                .hash_password(b"Correct-Horse-9!")
+                .expect("password must hash")
+                .to_string(),
+        );
+        let known_email = known.email.clone();
+        let unknown_db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<users::Model>::new()])
+            .append_query_results([Vec::<temps_entities::user_login_guards::Model>::new()])
+            .into_connection();
+        let known_db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![known]])
+            .append_query_results([vec![temps_entities::user_login_guards::Model {
+                user_id: 41,
+                failed_attempts: 1,
+                locked_until: None,
+                updated_at: Utc::now(),
+            }]])
+            // Opening the throttle record, then giving the attempt back.
+            .append_exec_results([
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ])
+            .into_connection();
+
+        let mut answers = Vec::new();
+        for (case, db, email) in [
+            ("no account", unknown_db, "nobody@example.com".to_string()),
+            ("account", known_db, known_email),
+        ] {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let result = login(
+                State(auth_state_with_audit(db, audit.clone())),
+                Extension(request_metadata()),
+                Json(LoginRequest {
+                    email,
+                    password: "Correct-Horse-9!".to_string(),
+                }),
+            )
+            .await;
+
+            let problem = expect_problem(result, "a saturated server must refuse the sign-in");
+            assert_eq!(
+                problem.status_code,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}"
+            );
+            assert_eq!(
+                problem.body["error_code"], "PASSWORD_HASHING_BUSY",
+                "{case}"
+            );
+            assert!(
+                audit.events().is_empty(),
+                "{case}: no credential was evaluated, so none was rejected"
+            );
+            // Every field but the time the answer was built.
+            let mut body = problem.body.clone();
+            body.remove("timestamp");
+            answers.push(serde_json::to_string(&body).expect("a problem body serializes"));
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "the refusal must not say whether the address has an account"
+        );
+        assert_eq!(slots.admitted(), 0);
     }
 
     fn mfa_headers(state: &AuthState, session_token: &str) -> HeaderMap {

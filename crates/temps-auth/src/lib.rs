@@ -43,6 +43,9 @@ pub mod oidc_errors;
 mod oidc_handler;
 pub mod oidc_service;
 mod oidc_types;
+/// Public so every crate that stores a password (environment and sandbox
+/// preview passwords) hashes it in the same bounded slots as sign-in does.
+pub mod password_hashing;
 mod permission_denial_recorder;
 mod plugin;
 pub mod plugin_page;

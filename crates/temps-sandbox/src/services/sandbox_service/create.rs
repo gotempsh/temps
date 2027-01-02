@@ -331,12 +331,10 @@ impl SandboxService {
             Some(pw) => {
                 crate::services::preview_password::validate(pw)
                     .map_err(|message| SandboxError::Validation { message })?;
-                let hp =
-                    crate::services::preview_password::hash_password(pw).map_err(|reason| {
-                        SandboxError::PasswordHashFailed {
-                            sandbox_id: public_id_value.clone(),
-                            reason,
-                        }
+                let hp = crate::services::preview_password::hash_password(pw)
+                    .await
+                    .map_err(|error| {
+                        crate::services::preview_password::hash_error(&public_id_value, error)
                     })?;
                 Some(hp)
             }
