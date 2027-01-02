@@ -196,6 +196,22 @@ test.skipIf(!node)('a .zip that changes before it is sent fails clearly and leav
   expect(drop.sent.at(-1)!.request).toBe('DELETE /projects/9')
 }, 30_000)
 
+test.skipIf(!node || process.platform === 'win32')('sends what comes out of a pipe named .zip', async () => {
+  const pipe = join(dir, 'pipe.zip')
+  expect(Bun.spawnSync(['mkfifo', pipe]).exitCode).toBe(0)
+  const writer = Bun.spawn(['sh', '-c', 'printf "the bytes of an archive" > "$0"', pipe])
+  try {
+    const drop = await dropWith(published, pipe)
+    const { code, output } = await drop.finished()
+    expect(output).toContain('running in the background')
+    expect(code).toBe(0)
+    const files = drop.sent.flatMap((entry) => entry.file ?? [])
+    expect(await Promise.all(files.map((file) => file.text()))).toEqual(Array(2).fill('the bytes of an archive'))
+  } finally {
+    writer.kill()
+  }
+}, 30_000)
+
 test.skipIf(!node || process.platform === 'win32' || process.getuid?.() === 0)(
   'says why a .zip cannot be read, and sends nothing',
   async () => {

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, statSync } from 'node:fs'
-import { lstat, open, readFile, readdir, stat } from 'node:fs/promises'
+import { constants, existsSync, statSync } from 'node:fs'
+import { access, lstat, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import {
   createProject,
@@ -155,15 +155,15 @@ export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
   )
 }
 
-/** An archive on disk, read while it is sent: it is never held in memory. */
+/** An archive on disk, read while it is sent: it is never held in memory, unless it comes from a pipe. */
 async function openArchive(path: string): Promise<{ archive: Blob; size: number }> {
-  // Say now why it cannot be read. And ask the file for its size: that of the
-  // Blob is modulo 4 GiB on Node.
-  const handle = await open(path)
-  const { size } = await handle.stat().finally(() => handle.close())
-  const archive = await openFile(path)
+  // Say now why it cannot be read.
+  await access(path, constants.R_OK)
+  const file = await stat(path)
+  const archive = await openFile(path, MAX_ARCHIVE_BYTES)
   if (!archive) throw new Error(`Could not read the archive ${path}: it is no longer there`)
-  return { archive, size }
+  // Node gives the size of a file's Blob modulo 4 GiB.
+  return { archive, size: file.isFile() ? file.size : archive.size }
 }
 
 function archiveForm(archive: Blob, filename = 'source.zip'): FormData | Blob {
