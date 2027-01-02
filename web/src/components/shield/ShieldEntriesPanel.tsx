@@ -350,7 +350,7 @@ export function ShieldEntriesPanel({ scope }: { scope: ShieldEntriesScope }) {
         </p>
         {rows.length > 0 && addButton}
       </div>
-      <div className="min-w-0 rounded-lg border bg-card text-card-foreground">
+      <div className="@container min-w-0 rounded-lg border bg-card text-card-foreground">
         {entries.error && (
           <div className="p-4">
             <ReadFailure
@@ -388,8 +388,8 @@ export function ShieldEntriesPanel({ scope }: { scope: ShieldEntriesScope }) {
               <TableRow>
                 <TableHead>Matches</TableHead>
                 <TableHead>Verdict</TableHead>
-                <TableHead className="hidden md:table-cell">Note</TableHead>
-                <TableHead className="hidden md:table-cell">Expires</TableHead>
+                <TableHead className="hidden @2xl:table-cell">Note</TableHead>
+                <TableHead className="hidden @md:table-cell">Expires</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -416,16 +416,16 @@ export function ShieldEntriesPanel({ scope }: { scope: ShieldEntriesScope }) {
                       {entry.verdict}
                     </Badge>
                   </TableCell>
-                  <TableCell className="hidden max-w-[20rem] truncate text-sm text-muted-foreground md:table-cell">
+                  <TableCell className="hidden max-w-[20rem] text-sm text-muted-foreground [overflow-wrap:anywhere] @2xl:table-cell">
                     {entry.note || '—'}
                   </TableCell>
-                  <TableCell className="hidden text-sm text-muted-foreground md:table-cell">
+                  <TableCell className="hidden text-sm text-muted-foreground @md:table-cell">
                     {entry.expires_at
                       ? formatLocalDateTime(entry.expires_at)
                       : 'Never'}
                   </TableCell>
                   <TableCell className="text-right">
-                    <div className="flex justify-end gap-2">
+                    <div className="flex flex-col items-end justify-end gap-1 @xs:flex-row @md:gap-2">
                       <Button
                         type="button"
                         size="sm"
@@ -434,7 +434,9 @@ export function ShieldEntriesPanel({ scope }: { scope: ShieldEntriesScope }) {
                         onClick={() => openEdit(entry)}
                       >
                         <Pencil className="h-4 w-4" />
-                        <span className="ml-1 max-sm:sr-only">Edit</span>
+                        <span className="ml-1 sr-only @2xl:not-sr-only">
+                          Edit
+                        </span>
                       </Button>
                       <Button
                         type="button"
@@ -444,7 +446,9 @@ export function ShieldEntriesPanel({ scope }: { scope: ShieldEntriesScope }) {
                         onClick={() => setDeleteTarget(entry)}
                       >
                         <Trash2 className="h-4 w-4" />
-                        <span className="ml-1 max-sm:sr-only">Delete</span>
+                        <span className="ml-1 sr-only @2xl:not-sr-only">
+                          Delete
+                        </span>
                       </Button>
                     </div>
                   </TableCell>

@@ -537,7 +537,7 @@ describe('every credential flag in the CLI', () => {
       }
       for (const sub of cmd.commands) walk(sub, `${path} ${sub.name()}`)
     }
-    walk(createProgram(), 'temps')
+    walk(await createProgram(), 'temps')
     expect(missing).toEqual([])
   })
 })

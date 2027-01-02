@@ -19,20 +19,28 @@ use axum::{
 };
 use serde::Serialize;
 use temps_authz::{permission_guard, project_permission_guard, project_scope_guard, RequireAuth};
-use temps_config::ShieldSettings;
+use temps_config::{
+    ConfigServiceError, ShieldAutoBanSettings, ShieldSettings, UpdateShieldAutoBanRequest,
+    UpdateShieldSettingsRequest,
+};
 use temps_core::problemdetails::{self, Problem, ProblemDetails};
 use temps_core::{AuditLogger, AuditOperation, RequestMetadata};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::service::shield_console_service::{
     CreateShieldEntryRequest, CreateShieldTokenRequest, CreatedShieldTokenResponse, EntryOwner,
     ShieldChallengeCounts, ShieldConsoleError, ShieldConsoleService, ShieldEntryResponse,
     ShieldEntryScope, ShieldEntryVerdict, ShieldEventResponse, ShieldEventsQuery,
     ShieldEventsResponse, ShieldLookupQuery, ShieldLookupResponse, ShieldModeSource,
-    ShieldProposalKind, ShieldProposalPage, ShieldProposalResponse, ShieldProposalStatus,
-    ShieldProposalsQuery, ShieldSolveTimes, ShieldSourceCount, ShieldSummaryQuery,
-    ShieldSummaryResponse, ShieldTokenResponse, ShieldTokenScope, ShieldVerdictCounts,
-    ShieldWindow, ShieldWouldHave, UpdateShieldEntryRequest,
+    ShieldSolveTimes, ShieldSourceCount, ShieldSummaryQuery, ShieldSummaryResponse,
+    ShieldTokenResponse, ShieldTokenScope, ShieldVerdictCounts, ShieldWindow, ShieldWouldHave,
+    UpdateShieldEntryRequest,
+};
+use crate::service::shield_proposals::{
+    AllowShieldProposalResponse, DecideShieldProposalsRequest, DecideShieldProposalsResponse,
+    ShieldAutoBanPreview, ShieldAutoBanPreviewQuery, ShieldProposalBan, ShieldProposalDecision,
+    ShieldProposalKind, ShieldProposalPage, ShieldProposalResponse, ShieldProposalState,
+    ShieldProposalStatus, ShieldProposalsQuery,
 };
 
 pub struct ShieldConsoleState {
@@ -77,6 +85,11 @@ impl From<ShieldConsoleError> for Problem {
                     .with_title("Shield Snapshot Unreadable")
                     .with_detail(error.to_string())
             }
+            ShieldConsoleError::Preview { .. } => {
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("Preview Unavailable")
+                    .with_detail(error.to_string())
+            }
             ShieldConsoleError::Database(_) | ShieldConsoleError::Stats(_) => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
@@ -89,6 +102,11 @@ impl From<ShieldConsoleError> for Problem {
 fn settings_problem(operation: &str, error: temps_config::ConfigServiceError) -> Problem {
     if let Some(refused) = error.refusal_problem() {
         return refused;
+    }
+    if let ConfigServiceError::InvalidConfiguration { details } = &error {
+        return problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Shield Settings")
+            .with_detail(details.clone());
     }
     error!("Failed to {operation} the Shield settings: {error}");
     problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -127,6 +145,19 @@ struct ShieldEntryAudit {
 struct ShieldProposalAudit {
     context: ShieldAuditContext,
     proposal: ShieldProposalResponse,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ShieldProposalsAudit {
+    context: ShieldAuditContext,
+    proposals: Vec<ShieldProposalResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ShieldProposalAllowedAudit {
+    context: ShieldAuditContext,
+    proposal: ShieldProposalResponse,
+    entry: ShieldEntryResponse,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,6 +219,48 @@ async fn write_audit<T: Serialize + Send + Sync>(
     // The write already succeeded; a failed audit entry is reported, not fatal.
     if let Err(e) = state.audit_service.create_audit_log(&operation).await {
         error!("Failed to create audit log for {}: {}", name, e);
+    }
+}
+
+/// Runs a write and the audit entry that follows it on a task of its own,
+/// and waits for it. Axum drops a handler's future when the client
+/// disconnects; once the write is committed that must not cost its audit
+/// entry. A client that stays gets the result, one that leaves cuts nothing
+/// short.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    let work = temps_core::saves::note_for_caller(work);
+    // Logged inside the task: once the client is gone, nobody else sees why
+    // it failed.
+    let task = tokio::spawn(async move {
+        let result = work.await;
+        if let Err(problem) = &result {
+            let detail = problem
+                .body
+                .get("detail")
+                .and_then(|detail| detail.as_str())
+                .unwrap_or_default();
+            warn!(
+                operation,
+                status = problem.status_code.as_u16(),
+                detail,
+                "Shield operation failed"
+            );
+        }
+        result
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(join_error) => {
+            error!(operation, %join_error, "Shield operation did not complete");
+            Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Operation Did Not Complete")
+                .with_detail(format!(
+                    "Could not {operation}: {join_error}. Read it again before retrying."
+                )))
+        }
     }
 }
 
@@ -385,25 +458,31 @@ pub async fn create_shield_token(
     );
     project_scope_guard!(auth, project_id);
     let user_id = auth.user_id_opt();
-    let created = state
-        .service
-        .create_token(project_id, environment_id, request, user_id)
-        .await?;
-    // The secret stays out of the audit entry.
-    write_audit(
-        &state,
-        "SHIELD_BYPASS_TOKEN_CREATED",
-        audit_context(user_id, &metadata),
-        ShieldTokenAudit {
-            context: audit_context(user_id, &metadata),
-            project_id,
-            environment_id,
-            token_id: created.token.id,
-            name: created.token.name.clone(),
-            scope: created.token.scope,
-        },
-    )
-    .await;
+    // A caller that leaves before the answer never sees the secret, which is
+    // shown only here. The token is still listed, so it can be revoked.
+    let created = run_to_completion("create the Shield bypass token", async move {
+        let created = state
+            .service
+            .create_token(project_id, environment_id, request, user_id)
+            .await?;
+        // The secret stays out of the audit entry.
+        write_audit(
+            &state,
+            "SHIELD_BYPASS_TOKEN_CREATED",
+            audit_context(user_id, &metadata),
+            ShieldTokenAudit {
+                context: audit_context(user_id, &metadata),
+                project_id,
+                environment_id,
+                token_id: created.token.id,
+                name: created.token.name.clone(),
+                scope: created.token.scope,
+            },
+        )
+        .await;
+        Ok(created)
+    })
+    .await?;
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -446,25 +525,29 @@ pub async fn revoke_shield_token(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let token = state
-        .service
-        .revoke_token(project_id, environment_id, token_id)
-        .await?;
     let user_id = auth.user_id_opt();
-    write_audit(
-        &state,
-        "SHIELD_BYPASS_TOKEN_REVOKED",
-        audit_context(user_id, &metadata),
-        ShieldTokenAudit {
-            context: audit_context(user_id, &metadata),
-            project_id,
-            environment_id,
-            token_id,
-            name: token.name.clone(),
-            scope: token.scope,
-        },
-    )
-    .await;
+    let token = run_to_completion("revoke the Shield bypass token", async move {
+        let token = state
+            .service
+            .revoke_token(project_id, environment_id, token_id)
+            .await?;
+        write_audit(
+            &state,
+            "SHIELD_BYPASS_TOKEN_REVOKED",
+            audit_context(user_id, &metadata),
+            ShieldTokenAudit {
+                context: audit_context(user_id, &metadata),
+                project_id,
+                environment_id,
+                token_id,
+                name: token.name.clone(),
+                scope: token.scope,
+            },
+        )
+        .await;
+        Ok(token)
+    })
+    .await?;
     Ok(Json(token))
 }
 
@@ -487,6 +570,48 @@ async fn audit_entry(
         },
     )
     .await;
+}
+
+/// What a write does to an operator entry, and the audit entry it leaves.
+enum EntryWrite {
+    Create(CreateShieldEntryRequest),
+    Update(i64, UpdateShieldEntryRequest),
+    Delete(i64),
+}
+
+/// Writes an operator entry and audits it, to completion: a client that
+/// disconnects after the write does not cost it its audit entry.
+async fn write_entry(
+    state: Arc<ShieldConsoleState>,
+    owner: EntryOwner,
+    write: EntryWrite,
+    user_id: Option<i32>,
+    metadata: RequestMetadata,
+) -> Result<ShieldEntryResponse, Problem> {
+    let operation = match write {
+        EntryWrite::Create(_) => "add the Shield entry",
+        EntryWrite::Update(..) => "change the Shield entry",
+        EntryWrite::Delete(_) => "remove the Shield entry",
+    };
+    run_to_completion(operation, async move {
+        let (name, entry) = match write {
+            EntryWrite::Create(request) => (
+                "SHIELD_ENTRY_CREATED",
+                state.service.create_entry(owner, request, user_id).await?,
+            ),
+            EntryWrite::Update(entry_id, request) => (
+                "SHIELD_ENTRY_UPDATED",
+                state.service.update_entry(owner, entry_id, request).await?,
+            ),
+            EntryWrite::Delete(entry_id) => (
+                "SHIELD_ENTRY_DELETED",
+                state.service.delete_entry(owner, entry_id).await?,
+            ),
+        };
+        audit_entry(&state, name, user_id, &metadata, &entry).await;
+        Ok(entry)
+    })
+    .await
 }
 
 /// List a project's Shield entries
@@ -558,12 +683,14 @@ pub async fn create_project_shield_entry(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let user_id = auth.user_id_opt();
-    let entry = state
-        .service
-        .create_entry(EntryOwner::Project(project_id), request, user_id)
-        .await?;
-    audit_entry(&state, "SHIELD_ENTRY_CREATED", user_id, &metadata, &entry).await;
+    let entry = write_entry(
+        state,
+        EntryOwner::Project(project_id),
+        EntryWrite::Create(request),
+        auth.user_id_opt(),
+        metadata,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
@@ -634,18 +761,14 @@ pub async fn update_project_shield_entry(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let entry = state
-        .service
-        .update_entry(EntryOwner::Project(project_id), entry_id, request)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_UPDATED",
+    let entry = write_entry(
+        state,
+        EntryOwner::Project(project_id),
+        EntryWrite::Update(entry_id, request),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(Json(entry))
 }
 
@@ -680,18 +803,14 @@ pub async fn delete_project_shield_entry(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let entry = state
-        .service
-        .delete_entry(EntryOwner::Project(project_id), entry_id)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_DELETED",
+    write_entry(
+        state,
+        EntryOwner::Project(project_id),
+        EntryWrite::Delete(entry_id),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -725,15 +844,19 @@ pub async fn get_shield_settings(
 
 /// Change the platform Shield settings
 ///
-/// Instance admins only; audit-logged as `SHIELD_SETTINGS_UPDATED`.
+/// What the body leaves out keeps its value. Turning automatic bans off ends
+/// the ones still running within about a minute. Instance admins only;
+/// audit-logged as `SHIELD_SETTINGS_UPDATED`.
 #[utoipa::path(
     tag = "Shield",
     put,
     path = "/settings/shield",
-    request_body = ShieldSettings,
+    request_body = UpdateShieldSettingsRequest,
     responses(
         (status = 200, description = "Settings saved", body = ShieldSettings),
+        (status = 400, description = "A setting is out of range; nothing was saved", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 422, description = "The body names a setting that does not exist; nothing was saved"),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
@@ -743,35 +866,81 @@ pub async fn update_shield_settings(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ShieldConsoleState>>,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<ShieldSettings>,
+    Json(request): Json<UpdateShieldSettingsRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    // Best effort: the previous value only enriches the audit record.
-    let previous = match state.config_service.get_settings().await {
-        Ok(settings) => Some(settings.shield),
-        Err(e) => {
-            error!(error = %e, "Could not read the previous Shield settings for the audit record");
-            None
-        }
-    };
-    let saved = state
-        .config_service
-        .update_shield_settings(request)
-        .await
-        .map_err(|e| settings_problem("save", e))?;
     let user_id = auth.user_id_opt();
-    write_audit(
-        &state,
-        "SHIELD_SETTINGS_UPDATED",
-        audit_context(user_id, &metadata),
-        ShieldSettingsAudit {
-            context: audit_context(user_id, &metadata),
-            previous,
-            settings: saved.clone(),
-        },
-    )
-    .await;
+    let saved = run_to_completion("save the Shield settings", async move {
+        // Best effort: the previous value only enriches the audit record.
+        let previous = match state.config_service.get_settings().await {
+            Ok(settings) => Some(settings.shield),
+            Err(e) => {
+                error!(error = %e, "Could not read the previous Shield settings for the audit record");
+                None
+            }
+        };
+        let saved = state
+            .config_service
+            .update_shield_settings(request)
+            .await
+            .map_err(|e| settings_problem("save", e))?;
+        write_audit(
+            &state,
+            "SHIELD_SETTINGS_UPDATED",
+            audit_context(user_id, &metadata),
+            ShieldSettingsAudit {
+                context: audit_context(user_id, &metadata),
+                previous,
+                settings: saved.clone(),
+            },
+        )
+        .await;
+        Ok(saved)
+    })
+    .await?;
     Ok(Json(saved))
+}
+
+/// Preview automatic bans
+///
+/// How many addresses automatic bans would have acted on in the last week
+/// with this threshold, and in how many environments a ban applies. Changes
+/// nothing.
+#[utoipa::path(
+    tag = "Shield",
+    get,
+    path = "/settings/shield/auto-ban/preview",
+    params(ShieldAutoBanPreviewQuery),
+    responses(
+        (status = 200, description = "What automatic bans would have done", body = ShieldAutoBanPreview),
+        (status = 400, description = "Threshold out of range", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "The recorded events could not be read in time", body = ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn preview_shield_auto_ban(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ShieldConsoleState>>,
+    Query(query): Query<ShieldAutoBanPreviewQuery>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, SettingsRead);
+    let settings = state
+        .config_service
+        .get_settings()
+        .await
+        .map_err(|e| settings_problem("read", e))?;
+    let probe_threshold = query
+        .probe_threshold
+        .unwrap_or(settings.shield.auto_ban.probe_threshold);
+    Ok(Json(
+        state
+            .service
+            .auto_ban_preview(probe_threshold, &settings.trusted_proxy_cidrs)
+            .await?,
+    ))
 }
 
 /// List platform Shield entries
@@ -824,12 +993,14 @@ pub async fn create_platform_shield_entry(
     Json(request): Json<CreateShieldEntryRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let user_id = auth.user_id_opt();
-    let entry = state
-        .service
-        .create_entry(EntryOwner::Platform, request, user_id)
-        .await?;
-    audit_entry(&state, "SHIELD_ENTRY_CREATED", user_id, &metadata, &entry).await;
+    let entry = write_entry(
+        state,
+        EntryOwner::Platform,
+        EntryWrite::Create(request),
+        auth.user_id_opt(),
+        metadata,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
@@ -887,18 +1058,14 @@ pub async fn update_platform_shield_entry(
     Json(request): Json<UpdateShieldEntryRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let entry = state
-        .service
-        .update_entry(EntryOwner::Platform, entry_id, request)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_UPDATED",
+    let entry = write_entry(
+        state,
+        EntryOwner::Platform,
+        EntryWrite::Update(entry_id, request),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(Json(entry))
 }
 
@@ -924,25 +1091,22 @@ pub async fn delete_platform_shield_entry(
     Path(entry_id): Path<i64>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let entry = state
-        .service
-        .delete_entry(EntryOwner::Platform, entry_id)
-        .await?;
-    audit_entry(
-        &state,
-        "SHIELD_ENTRY_DELETED",
+    write_entry(
+        state,
+        EntryOwner::Platform,
+        EntryWrite::Delete(entry_id),
         auth.user_id_opt(),
-        &metadata,
-        &entry,
+        metadata,
     )
-    .await;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// List fleet learning's proposals
 ///
-/// Addresses and fingerprints learning proposes to challenge or block. None
-/// applies until an instance admin approves it.
+/// Addresses and fingerprints learning proposes to challenge or block. One
+/// applies once an instance admin approves it, or for as long as an automatic
+/// ban on it runs; `state=active` lists those.
 #[utoipa::path(
     tag = "Shield",
     get,
@@ -969,7 +1133,8 @@ pub async fn list_shield_proposals(
 /// Approve a proposal
 ///
 /// The address or fingerprint is challenged or blocked on every ingress
-/// until the proposal expires. Also changes an earlier rejection.
+/// until the proposal expires, however long an automatic ban would have
+/// lasted. Also changes an earlier rejection.
 #[utoipa::path(
     tag = "Shield",
     post,
@@ -992,9 +1157,9 @@ pub async fn approve_shield_proposal(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
     decide_proposal(
-        &state,
+        state,
         auth.user_id_opt(),
-        &metadata,
+        metadata,
         proposal_id,
         ShieldProposalStatus::Approved,
     )
@@ -1004,7 +1169,8 @@ pub async fn approve_shield_proposal(
 /// Reject a proposal
 ///
 /// Learning keeps the rejection until the proposal expires, so it is not
-/// proposed again meanwhile. Also withdraws an earlier approval.
+/// proposed or banned again meanwhile. Also withdraws an earlier approval,
+/// lifts a running automatic ban and forgets how often the address was banned.
 #[utoipa::path(
     tag = "Shield",
     post,
@@ -1027,40 +1193,146 @@ pub async fn reject_shield_proposal(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
     decide_proposal(
-        &state,
+        state,
         auth.user_id_opt(),
-        &metadata,
+        metadata,
         proposal_id,
         ShieldProposalStatus::Rejected,
     )
     .await
 }
 
+/// Decide several proposals
+///
+/// Approves or rejects up to 100 proposals at once, as the single endpoints
+/// do. Proposals that expired meanwhile are named in `missing`.
+#[utoipa::path(
+    tag = "Shield",
+    post,
+    path = "/settings/shield/proposals/decide",
+    request_body = DecideShieldProposalsRequest,
+    responses(
+        (status = 200, description = "Proposals decided", body = DecideShieldProposalsResponse),
+        (status = 400, description = "No or too many proposals", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 422, description = "The status is not `approved` or `rejected`"),
+        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 500, description = "Internal server error", body = ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn decide_shield_proposals(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ShieldConsoleState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<DecideShieldProposalsRequest>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, SettingsWrite);
+    let user_id = auth.user_id_opt();
+    let outcome = run_to_completion("decide the Shield proposals", async move {
+        let outcome = state
+            .service
+            .decide_proposals(&request.proposal_ids, request.status.into(), user_id)
+            .await?;
+        if !outcome.decided.is_empty() {
+            write_audit(
+                &state,
+                decision_audit_name(request.status.into()),
+                audit_context(user_id, &metadata),
+                ShieldProposalsAudit {
+                    context: audit_context(user_id, &metadata),
+                    proposals: outcome.decided.clone(),
+                },
+            )
+            .await;
+        }
+        Ok(outcome)
+    })
+    .await?;
+    Ok(Json(outcome))
+}
+
+/// Always allow a proposal's subject
+///
+/// Rejects the proposal, lifts any ban on it, and adds a platform-wide allow
+/// entry, so Shield lets the address or fingerprint through and never bans it
+/// automatically. Remove the entry to undo it.
+#[utoipa::path(
+    tag = "Shield",
+    post,
+    path = "/settings/shield/proposals/{proposal_id}/allow",
+    params(("proposal_id" = i64, Path, description = "Proposal ID")),
+    responses(
+        (status = 200, description = "Subject allowed", body = AllowShieldProposalResponse),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 404, description = "Proposal not found or expired", body = ProblemDetails),
+        (status = 409, description = "The platform already has as many entries as it can hold", body = ProblemDetails),
+        (status = 500, description = "Internal server error", body = ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn allow_shield_proposal(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ShieldConsoleState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(proposal_id): Path<i64>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, SettingsWrite);
+    let user_id = auth.user_id_opt();
+    let allowed = run_to_completion("allow the Shield proposal's subject", async move {
+        let allowed = state.service.allow_proposal(proposal_id, user_id).await?;
+        write_audit(
+            &state,
+            "SHIELD_PROPOSAL_ALLOWED",
+            audit_context(user_id, &metadata),
+            ShieldProposalAllowedAudit {
+                context: audit_context(user_id, &metadata),
+                proposal: allowed.proposal.clone(),
+                entry: allowed.entry.clone(),
+            },
+        )
+        .await;
+        Ok(allowed)
+    })
+    .await?;
+    Ok(Json(allowed))
+}
+
+fn decision_audit_name(status: ShieldProposalStatus) -> &'static str {
+    match status {
+        ShieldProposalStatus::Approved => "SHIELD_PROPOSAL_APPROVED",
+        ShieldProposalStatus::Rejected | ShieldProposalStatus::Pending => {
+            "SHIELD_PROPOSAL_REJECTED"
+        }
+    }
+}
+
 async fn decide_proposal(
-    state: &ShieldConsoleState,
+    state: Arc<ShieldConsoleState>,
     user_id: Option<i32>,
-    metadata: &RequestMetadata,
+    metadata: RequestMetadata,
     proposal_id: i64,
     status: ShieldProposalStatus,
 ) -> Result<Json<ShieldProposalResponse>, Problem> {
-    let proposal = state
-        .service
-        .decide_proposal(proposal_id, status, user_id)
-        .await?;
-    let name = match status {
-        ShieldProposalStatus::Approved => "SHIELD_PROPOSAL_APPROVED",
-        _ => "SHIELD_PROPOSAL_REJECTED",
-    };
-    write_audit(
-        state,
-        name,
-        audit_context(user_id, metadata),
-        ShieldProposalAudit {
-            context: audit_context(user_id, metadata),
-            proposal: proposal.clone(),
-        },
-    )
-    .await;
+    let proposal = run_to_completion("decide the Shield proposal", async move {
+        let proposal = state
+            .service
+            .decide_proposal(proposal_id, status, user_id)
+            .await?;
+        write_audit(
+            &state,
+            decision_audit_name(status),
+            audit_context(user_id, &metadata),
+            ShieldProposalAudit {
+                context: audit_context(user_id, &metadata),
+                proposal: proposal.clone(),
+            },
+        )
+        .await;
+        Ok(proposal)
+    })
+    .await?;
     Ok(Json(proposal))
 }
 
@@ -1095,6 +1367,10 @@ pub fn create_routes() -> axum::Router<Arc<ShieldConsoleState>> {
             get(get_shield_settings).put(update_shield_settings),
         )
         .route(
+            "/settings/shield/auto-ban/preview",
+            get(preview_shield_auto_ban),
+        )
+        .route(
             "/settings/shield/entries",
             get(list_platform_shield_entries).post(create_platform_shield_entry),
         )
@@ -1112,6 +1388,14 @@ pub fn create_routes() -> axum::Router<Arc<ShieldConsoleState>> {
         .route(
             "/settings/shield/proposals/{proposal_id}/reject",
             post(reject_shield_proposal),
+        )
+        .route(
+            "/settings/shield/proposals/{proposal_id}/allow",
+            post(allow_shield_proposal),
+        )
+        .route(
+            "/settings/shield/proposals/decide",
+            post(decide_shield_proposals),
         )
 }
 
@@ -1142,6 +1426,9 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
             list_shield_proposals,
             approve_shield_proposal,
             reject_shield_proposal,
+            allow_shield_proposal,
+            decide_shield_proposals,
+            preview_shield_auto_ban,
         ),
         components(schemas(
             ShieldSummaryResponse,
@@ -1168,7 +1455,17 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
             ShieldProposalResponse,
             ShieldProposalKind,
             ShieldProposalStatus,
+            ShieldProposalState,
+            ShieldProposalBan,
+            ShieldProposalDecision,
+            DecideShieldProposalsRequest,
+            DecideShieldProposalsResponse,
+            AllowShieldProposalResponse,
+            ShieldAutoBanPreview,
             ShieldSettings,
+            ShieldAutoBanSettings,
+            UpdateShieldSettingsRequest,
+            UpdateShieldAutoBanRequest,
             temps_shield::ShieldMode,
         )),
         tags(
@@ -1202,6 +1499,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingAudit {
         entries: std::sync::Mutex<Vec<(String, String)>>,
+        /// When set, an entry waits here for a permit before it is recorded.
+        gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     impl RecordingAudit {
@@ -1220,6 +1519,11 @@ mod tests {
             operation: &dyn AuditOperation,
         ) -> temps_core::AuditResult<()> {
             let payload = operation.serialize()?;
+            if let Some(gate) = &self.gate {
+                if let Ok(permit) = gate.acquire().await {
+                    permit.forget();
+                }
+            }
             if let Ok(mut entries) = self.entries.lock() {
                 entries.push((operation.operation_type(), payload));
             }
@@ -1284,6 +1588,20 @@ mod tests {
         checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
         audit: Arc<RecordingAudit>,
     ) -> axum::Router {
+        let stats = Arc::new(crate::storage::shield_stats::PostgresShieldStats::new(
+            db.clone(),
+        ));
+        app_reading(db, stats, auth, checker, audit)
+    }
+
+    /// The console with its recorded events read from `stats`.
+    fn app_reading(
+        db: Arc<sea_orm::DatabaseConnection>,
+        stats: Arc<dyn crate::storage::shield_stats::ShieldStatsStorage>,
+        auth: Option<AuthContext>,
+        checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+        audit: Arc<RecordingAudit>,
+    ) -> axum::Router {
         let config = temps_config::ServerConfig::new(
             "127.0.0.1:3000".to_string(),
             "postgresql://test".to_string(),
@@ -1292,12 +1610,7 @@ mod tests {
         )
         .expect("ServerConfig::new");
         let state = Arc::new(ShieldConsoleState {
-            service: Arc::new(ShieldConsoleService::new(
-                db.clone(),
-                Arc::new(crate::storage::shield_stats::PostgresShieldStats::new(
-                    db.clone(),
-                )),
-            )),
+            service: Arc::new(ShieldConsoleService::new(db.clone(), stats)),
             config_service: Arc::new(temps_config::ConfigService::new(Arc::new(config), db)),
             audit_service: audit,
             project_access_checker: checker,
@@ -1326,6 +1639,9 @@ mod tests {
         let method = Method::from_bytes(method.as_bytes()).expect("known method");
         let body = match method {
             Method::POST if uri.ends_with("/tokens") => serde_json::json!({ "name": "CI" }),
+            Method::POST if uri.ends_with("/decide") => {
+                serde_json::json!({ "proposal_ids": [3], "status": "rejected" })
+            }
             Method::POST => serde_json::json!({ "network": "203.0.113.0/24", "verdict": "block" }),
             Method::PUT if uri == "/settings/shield" => {
                 serde_json::json!({ "share_observations": false })
@@ -1376,7 +1692,7 @@ mod tests {
         ("PUT", "/projects/5/shield/entries/3"),
         ("DELETE", "/projects/5/shield/entries/3"),
     ];
-    const PLATFORM_ROUTES: [(&str, &str); 10] = [
+    const PLATFORM_ROUTES: [(&str, &str); 13] = [
         ("GET", "/settings/shield"),
         ("PUT", "/settings/shield"),
         ("GET", "/settings/shield/entries"),
@@ -1387,6 +1703,9 @@ mod tests {
         ("GET", "/settings/shield/proposals?status=pending"),
         ("POST", "/settings/shield/proposals/3/approve"),
         ("POST", "/settings/shield/proposals/3/reject"),
+        ("POST", "/settings/shield/proposals/3/allow"),
+        ("POST", "/settings/shield/proposals/decide"),
+        ("GET", "/settings/shield/auto-ban/preview"),
     ];
 
     fn assert_problem(
@@ -1451,13 +1770,16 @@ mod tests {
     }
 
     /// Proposals carry visitors' addresses and deciding one blocks traffic
-    /// everywhere, so neither a project member nor a reader reaches them.
+    /// everywhere, so neither a project member nor a reader reaches them,
+    /// nor the preview that counts those addresses.
     #[tokio::test]
     async fn only_instance_admins_read_or_decide_proposals() {
         for role in [Role::User, Role::Reader] {
             for uri in [
                 "/settings/shield/proposals",
                 "/settings/shield/proposals?status=approved",
+                "/settings/shield/auto-ban/preview",
+                "/settings/shield/auto-ban/preview?probe_threshold=5",
             ] {
                 let audit = Arc::new(RecordingAudit::default());
                 // Nothing is queued: the database must not be reached.
@@ -1675,6 +1997,285 @@ mod tests {
         );
     }
 
+    /// Bulk decisions and "always allow" lift the ban and are audited per
+    /// proposal; settings change one value at a time and refuse bad ones.
+    #[tokio::test]
+    async fn an_admin_lifts_bans_in_bulk_and_tunes_the_rule() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker not available, skipping Shield ban route test");
+                return;
+            }
+            Err(error) => panic!("test database: {error}"),
+        };
+        let db = test_db.connection_arc();
+        sea_orm::ConnectionTrait::execute_unprepared(
+            db.as_ref(),
+            "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+             (1, 'Test User', 'user1@example.test', now(), now()); \
+             INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
+             last_seen, hits, expires_at, banned_at, banned_until, ban_verdict, offences) \
+             SELECT n, 'ip', '203.0.113.' || n, 'block', 'probe secrets-probe', now(), now(), 9, \
+             now() + interval '7 days', now(), now() + interval '1 hour', 'block', 1 \
+             FROM generate_series(3, 4) AS n",
+        )
+        .await
+        .expect("seed user and bans");
+        let audit = Arc::new(RecordingAudit::default());
+        let admin = AuthContext::new_session(user(), Role::Admin);
+        let call = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+            let mut request = request(method, uri);
+            if let Some(body) = body {
+                *request.body_mut() = Body::from(body.to_string());
+            }
+            send(
+                app(db.clone(), Some(admin.clone()), None, audit.clone()),
+                request,
+            )
+        };
+
+        let active = call("GET", "/settings/shield/proposals?state=active", None).await;
+        assert_eq!(active.0, StatusCode::OK, "body: {}", active.2);
+        assert_eq!(active.2["total"], 2);
+        assert_eq!(active.2["items"][0]["ban"]["verdict"], "block");
+
+        let decided = call(
+            "POST",
+            "/settings/shield/proposals/decide",
+            Some(serde_json::json!({ "proposal_ids": [3, 99], "status": "rejected" })),
+        )
+        .await;
+        assert_eq!(decided.0, StatusCode::OK, "body: {}", decided.2);
+        assert_eq!(decided.2["decided"][0]["state"], "rejected");
+        assert_eq!(decided.2["missing"], serde_json::json!([99]));
+        let nothing = call(
+            "POST",
+            "/settings/shield/proposals/decide",
+            Some(serde_json::json!({ "proposal_ids": [], "status": "rejected" })),
+        )
+        .await;
+        assert_eq!(nothing.0, StatusCode::BAD_REQUEST, "body: {}", nothing.2);
+        // Nothing is set back to pending.
+        let undecided = call(
+            "POST",
+            "/settings/shield/proposals/decide",
+            Some(serde_json::json!({ "proposal_ids": [3], "status": "pending" })),
+        )
+        .await;
+        assert_eq!(undecided.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let allowed = call("POST", "/settings/shield/proposals/4/allow", None).await;
+        assert_eq!(allowed.0, StatusCode::OK, "body: {}", allowed.2);
+        assert_eq!(allowed.2["proposal"]["state"], "rejected");
+        assert_eq!(allowed.2["entry"]["verdict"], "allow");
+        let missing = call("POST", "/settings/shield/proposals/99/allow", None).await;
+        assert_problem(&missing, StatusCode::NOT_FOUND, "Shield Proposal Not Found");
+        let active = call("GET", "/settings/shield/proposals?state=active", None).await;
+        assert_eq!(active.2["total"], 0, "body: {}", active.2);
+
+        let tuned = call(
+            "PUT",
+            "/settings/shield",
+            Some(serde_json::json!({ "auto_ban": { "enabled": true, "backoff_multiplier": 2 } })),
+        )
+        .await;
+        assert_eq!(tuned.0, StatusCode::OK, "body: {}", tuned.2);
+        assert_eq!(tuned.2["share_observations"], true);
+        assert_eq!(tuned.2["auto_ban"]["backoff_multiplier"], 2);
+        assert_eq!(tuned.2["auto_ban"]["first_ban_minutes"], 60);
+        let refused = call(
+            "PUT",
+            "/settings/shield",
+            Some(serde_json::json!({ "auto_ban": { "max_ban_minutes": 30 } })),
+        )
+        .await;
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "body: {}", refused.2);
+        // `enable` is not a setting: saying it was saved would leave bans on.
+        let misspelled = call(
+            "PUT",
+            "/settings/shield",
+            Some(serde_json::json!({ "auto_ban": { "enable": false } })),
+        )
+        .await;
+        assert_eq!(misspelled.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let kept = call("GET", "/settings/shield", None).await;
+        assert_eq!(kept.2, tuned.2);
+
+        let preview = call(
+            "GET",
+            "/settings/shield/auto-ban/preview?probe_threshold=5",
+            None,
+        )
+        .await;
+        assert_eq!(preview.0, StatusCode::OK, "body: {}", preview.2);
+        assert_eq!(preview.2["probe_threshold"], 5);
+        // Without a threshold it counts for the saved one.
+        let saved = call("GET", "/settings/shield/auto-ban/preview", None).await;
+        assert_eq!(saved.2["probe_threshold"], 5, "body: {}", saved.2);
+        for threshold in [0, 1001] {
+            let refused = call(
+                "GET",
+                &format!("/settings/shield/auto-ban/preview?probe_threshold={threshold}"),
+                None,
+            )
+            .await;
+            assert_problem(&refused, StatusCode::BAD_REQUEST, "Invalid Shield Request");
+            assert_eq!(
+                refused.2["detail"],
+                format!("probe_threshold is {threshold}; it must be between 1 and 1000")
+            );
+        }
+        // The recorded events cannot be read: nothing listens there.
+        let unreachable = ::clickhouse::Client::default().with_url("http://127.0.0.1:1");
+        let unread = send(
+            app_reading(
+                db.clone(),
+                Arc::new(crate::storage::shield_stats::ClickHouseShieldStats::new(
+                    unreachable,
+                )),
+                Some(admin.clone()),
+                None,
+                audit.clone(),
+            ),
+            request("GET", "/settings/shield/auto-ban/preview?probe_threshold=5"),
+        )
+        .await;
+        assert_problem(
+            &unread,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Preview Unavailable",
+        );
+
+        let recorded = audit.recorded();
+        let names: Vec<&str> = recorded.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "SHIELD_PROPOSAL_REJECTED",
+                "SHIELD_PROPOSAL_ALLOWED",
+                "SHIELD_SETTINGS_UPDATED"
+            ]
+        );
+    }
+
+    /// A client that disconnects once its write is done does not take the
+    /// audit entry with it: the write and its entry finish on their own.
+    /// Every Shield write that is audited is here.
+    #[tokio::test]
+    async fn a_client_that_leaves_does_not_lose_the_audit_entry() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker not available, skipping Shield disconnect test");
+                return;
+            }
+            Err(error) => panic!("test database: {error}"),
+        };
+        let db = test_db.connection_arc();
+        sea_orm::ConnectionTrait::execute_unprepared(
+            db.as_ref(),
+            "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+             (1, 'Test User', 'user1@example.test', now(), now()); \
+             INSERT INTO shield_observed (id, kind, subject, verdict, reason, first_seen, \
+             last_seen, hits, expires_at) \
+             SELECT n, 'ip', '203.0.113.' || n, 'block', 'probe secrets-probe', now(), now(), 9, \
+             now() + interval '7 days' FROM generate_series(3, 4) AS n; \
+             INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, \
+             preset, created_at, updated_at, slug) VALUES \
+             (5, 'shield-routes', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), 'shield-routes'); \
+             INSERT INTO environments (id, project_id, name, slug, subdomain, host, upstreams, \
+             created_at, updated_at) VALUES \
+             (9, 5, 'production', 'production', 'shield-routes-prod', '', '[]', now(), now()); \
+             INSERT INTO shield_bypass_tokens (id, project_id, environment_id, name, token_hash, \
+             created_at) VALUES (81, 5, 9, 'Left behind', 'not-a-real-hash', now()); \
+             INSERT INTO shield_operator_entries (id, scope, project_id, network, verdict, \
+             created_at) VALUES \
+             (71, 'project', 5, '198.51.100.0/24', 'block', now()), \
+             (72, 'platform', NULL, '198.51.100.0/24', 'block', now())",
+        )
+        .await
+        .expect("seed user, proposals, project, token and entries");
+        // Every audit entry waits here, as a slow audit log would make it.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let audit = Arc::new(RecordingAudit {
+            gate: Some(gate.clone()),
+            ..Default::default()
+        });
+        let admin = AuthContext::new_session(user(), Role::Admin);
+        for (method, uri, entry) in [
+            (
+                "POST",
+                "/settings/shield/proposals/3/approve",
+                "SHIELD_PROPOSAL_APPROVED",
+            ),
+            (
+                "POST",
+                "/settings/shield/proposals/decide",
+                "SHIELD_PROPOSAL_REJECTED",
+            ),
+            (
+                "POST",
+                "/settings/shield/proposals/4/allow",
+                "SHIELD_PROPOSAL_ALLOWED",
+            ),
+            ("PUT", "/settings/shield", "SHIELD_SETTINGS_UPDATED"),
+            (
+                "POST",
+                "/projects/5/environments/9/shield/tokens",
+                "SHIELD_BYPASS_TOKEN_CREATED",
+            ),
+            (
+                "DELETE",
+                "/projects/5/environments/9/shield/tokens/81",
+                "SHIELD_BYPASS_TOKEN_REVOKED",
+            ),
+            ("POST", "/projects/5/shield/entries", "SHIELD_ENTRY_CREATED"),
+            (
+                "PUT",
+                "/projects/5/shield/entries/71",
+                "SHIELD_ENTRY_UPDATED",
+            ),
+            (
+                "DELETE",
+                "/projects/5/shield/entries/71",
+                "SHIELD_ENTRY_DELETED",
+            ),
+            ("POST", "/settings/shield/entries", "SHIELD_ENTRY_CREATED"),
+            ("PUT", "/settings/shield/entries/72", "SHIELD_ENTRY_UPDATED"),
+            (
+                "DELETE",
+                "/settings/shield/entries/72",
+                "SHIELD_ENTRY_DELETED",
+            ),
+        ] {
+            let before = audit.recorded().len();
+            let leaving = send(
+                app(db.clone(), Some(admin.clone()), None, audit.clone()),
+                request(method, uri),
+            );
+            // The write is done and its entry waits; the client gives up.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(1500), leaving)
+                    .await
+                    .is_err(),
+                "{method} {uri} answered before its audit entry was written"
+            );
+            gate.add_permits(1);
+            for _ in 0..500 {
+                if audit.recorded().len() > before {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let recorded = audit.recorded();
+            assert_eq!(recorded.len(), before + 1, "{method} {uri}");
+            assert_eq!(recorded[before].0, entry, "{method} {uri}");
+        }
+    }
+
     /// The minted token is returned once, uncached, and never reaches the
     /// audit log; the platform settings save is audited with both values.
     #[tokio::test]
@@ -1745,7 +2346,7 @@ mod tests {
         assert!(
             recorded[1]
                 .1
-                .contains(r#""previous":{"share_observations":true}"#),
+                .contains(r#""previous":{"share_observations":true,"auto_ban":{"enabled":false"#),
             "{}",
             recorded[1].1
         );

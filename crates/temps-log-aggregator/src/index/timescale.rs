@@ -760,7 +760,8 @@ impl LineIndexSink for TimescaleLineIndex {
         // `ON CONFLICT DO NOTHING` this makes `index_chunk` idempotent under
         // any interleaving of failure and retry.
         let txn = self.db.begin().await.map_err(db_err)?;
-        // Write only for a live chunk, and hold its manifest row against a
+        // Write only for a live chunk, or a pending merge about to be swapped
+        // in for chunks that are indexed, and hold its manifest row against a
         // tombstone until the rows are committed. Withdrawing, retiring or
         // purging a chunk is an UPDATE of that row, which waits for this
         // lock; each queues the chunk's forget with the tombstone, and the
@@ -772,9 +773,10 @@ impl LineIndexSink for TimescaleLineIndex {
         // chunk was live) to land after the forget.
         let live = txn
             .query_one(Self::stmt(
-                "SELECT 1 AS live FROM log_chunks \
-                 WHERE seq = $1 AND deleted_at IS NULL FOR SHARE"
-                    .into(),
+                format!(
+                    "SELECT 1 AS live FROM log_chunks WHERE seq = $1 AND {} FOR SHARE",
+                    crate::store::manifest::indexable_chunk()
+                ),
                 vec![seq.into()],
             ))
             .await
@@ -1530,6 +1532,53 @@ mod live_tests {
             IndexOutcome::Indexed
         );
         assert_eq!(rows_of(&conn, live).await, 1);
+    }
+
+    /// A merged chunk is indexed while it is still pending, so that its lines
+    /// are in facets before its sources leave them. Once withdrawn, a late
+    /// write lands nowhere, as for any other chunk.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_merge_is_indexed_until_it_is_withdrawn() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker/DB not available, skipping test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let idx = TimescaleLineIndex::new(conn.clone());
+        let seq = 910_004i64;
+        let id = live_chunk(&conn, seq).await;
+        conn.execute(TimescaleLineIndex::stmt(
+            format!(
+                "UPDATE log_chunks SET merged_from = ARRAY[$1]::uuid[], deleted_at = {} \
+                 WHERE seq = $2",
+                crate::store::manifest::MERGE_PENDING
+            ),
+            vec![uuid::Uuid::new_v4().into(), seq.into()],
+        ))
+        .await
+        .expect("make the chunk a pending merge");
+        let lines = Arc::new(vec![line(Utc::now(), LogLevel::Info, None)]);
+        assert_eq!(
+            idx.index_chunk(seq, &labels(0), std::slice::from_ref(&lines))
+                .await
+                .expect("index a pending merge"),
+            IndexOutcome::Indexed
+        );
+        assert_eq!(rows_of(&conn, seq).await, 1);
+
+        crate::store::manifest::ManifestRepo::new(conn.clone())
+            .withdraw_merge(id)
+            .await
+            .expect("withdraw");
+        idx.forget_chunks(&[seq]).await.expect("forget");
+        assert_eq!(
+            idx.index_chunk(seq, &labels(0), &[lines])
+                .await
+                .expect("late index write"),
+            IndexOutcome::Withdrawn
+        );
+        assert_eq!(rows_of(&conn, seq).await, 0);
     }
 
     /// A serialized row carries every column of the INSERT exactly once, and

@@ -66,7 +66,9 @@
 //! before a revocation but inserts into the cache after the eviction sweep
 //! can still serve a stale allow until the TTL expires, and invalidation is
 //! process-local, so on a multi-node control plane other nodes converge on
-//! the TTL. Both windows are bounded by `CACHE_TTL`.
+//! the TTL. Both windows are bounded by `CACHE_TTL`. A decision that cannot
+//! take that lag asks `current_project_permissions`, which reads the database
+//! and leaves its answer in the cache.
 //!
 //! - [`invalidate_project`](TeamProjectAccessChecker::invalidate_project) —
 //!   `grant_project_access` / `revoke_project_access`
@@ -998,12 +1000,18 @@ impl ProjectAccessChecker for TeamProjectAccessChecker {
         user_id: i32,
         project_id: i32,
     ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
-        let cache_key = (user_id, project_id);
-
-        if let Some(cached) = self.permissions_cache.get(&cache_key).await {
+        if let Some(cached) = self.permissions_cache.get(&(user_id, project_id)).await {
             return Ok(cached);
         }
 
+        self.current_project_permissions(user_id, project_id).await
+    }
+
+    async fn current_project_permissions(
+        &self,
+        user_id: i32,
+        project_id: i32,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
         // Fail-closed: DB/resolution errors propagate as Err, never a
         // silent "unrestricted" or "allow everything".
         let resolved = self
@@ -1012,7 +1020,7 @@ impl ProjectAccessChecker for TeamProjectAccessChecker {
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
         self.permissions_cache
-            .insert(cache_key, resolved.clone())
+            .insert((user_id, project_id), resolved.clone())
             .await;
 
         Ok(resolved)
@@ -1459,6 +1467,34 @@ mod tests {
             .expect("deployer must resolve to Some(perms)");
         assert!(perms.contains(&Permission::DeploymentsCreate.to_string()));
         assert!(!perms.contains(&Permission::ProjectsDelete.to_string()));
+    }
+
+    /// A role changed by another process leaves this one's cache as it was.
+    /// Asking for the current permissions reads past it, and later checks
+    /// here follow.
+    #[tokio::test]
+    async fn current_permissions_are_read_past_the_cache_and_replace_it() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![grant_with_role(42, 10, "owner")]])
+            .append_query_results(vec![vec![member_with_role(10, 1, "admin")]])
+            .append_query_results(vec![vec![grant_with_role(42, 10, "owner")]])
+            .append_query_results(vec![vec![member_with_role(10, 1, "deployer")]])
+            .into_connection();
+        let checker = new_checker(db);
+        let exec = Permission::ContainersExec.to_string();
+
+        let holds = |answer: Option<Vec<String>>| answer.expect("a role").contains(&exec);
+        for _ in 0..2 {
+            assert!(holds(
+                checker.effective_project_permissions(1, 42).await.unwrap()
+            ));
+        }
+        assert!(!holds(
+            checker.current_project_permissions(1, 42).await.unwrap()
+        ));
+        assert!(!holds(
+            checker.effective_project_permissions(1, 42).await.unwrap()
+        ));
     }
 
     /// member.role=`admin`, grant.role=`viewer` → the resolved set is the

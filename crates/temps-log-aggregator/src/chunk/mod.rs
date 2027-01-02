@@ -193,6 +193,20 @@ pub struct ChunkLabels {
     pub level_counts: [u32; 5],
 }
 
+/// One chunk whose lines a merged chunk holds, as the merged chunk's own
+/// footer records it ([`format::ChunkEncoder::with_sources`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkSource {
+    /// The chunk's id ([`crate::storage::traits::chunk_id`]): taken from its
+    /// storage key, so it is the same in a database restored from a backup,
+    /// where a chunk adopted again gets a new row.
+    pub id: String,
+    /// Event time of its newest line as its row holds it, to the
+    /// microsecond: what a purge selects chunks by.
+    #[serde(with = "chrono::serde::ts_microseconds")]
+    pub ended_at: DateTime<Utc>,
+}
+
 /// One entry of the block index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMeta {

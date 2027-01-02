@@ -5,9 +5,10 @@ import type { AnalyticsOptions, SessionRecordingConfig } from "@temps-sdk/analyt
 import { init } from "./index";
 
 /**
- * Auto-init entrypoint. Reads configuration from the currently-executing
- * <script> tag's `data-*` attributes and boots Temps analytics on
- * DOMContentLoaded.
+ * Auto-init entrypoint. Reads configuration from its own <script> tag's
+ * `data-*` attributes, with or without `defer` or `async`, and boots Temps
+ * analytics on DOMContentLoaded. A `type="module"` tag needs `data-temps` to
+ * be found.
  *
  * Usage:
  *   <script
@@ -16,16 +17,39 @@ import { init } from "./index";
  *   </script>
  */
 
-function readDataset(): AnalyticsOptions {
-  if (typeof document === "undefined") return {};
-  const script = (document.currentScript as HTMLScriptElement | null)
-    ?? document.querySelector<HTMLScriptElement>("script[data-temps]")
+/**
+ * The tag this script runs from. Browsers only expose it while the script is
+ * being evaluated, and `boot()` may run later, so it is kept here. Null in a
+ * module script, which is never told its tag.
+ */
+const ownTag =
+  typeof document === "undefined" ? null : (document.currentScript as HTMLScriptElement | null);
+
+/** Looks for the configuration on the page when our own tag does not have it. */
+function findConfigTag(): HTMLScriptElement | null {
+  return document.querySelector<HTMLScriptElement>("script[data-temps]")
+    // A module that asks to store nothing must not be missed because the
+    // guess below only knows other attributes.
+    ?? (ownTag ? null : document.querySelector<HTMLScriptElement>('script[type="module"][data-cookieless]'))
     ?? Array.from(document.scripts)
       .reverse()
       .find((s) => !!s.dataset?.domain || !!s.dataset?.basePath || !!s.dataset?.ingestKey)
     ?? null;
-  if (!script) return {};
+}
 
+function readOptions(): AnalyticsOptions {
+  if (typeof document === "undefined") return {};
+  if (ownTag) {
+    const own = parseTag(ownTag);
+    // A tag without options that waited for DOMContentLoaded may be a bundle
+    // that is configured on another tag, which has always been looked up.
+    if (document.currentScript === ownTag || Object.keys(own).length > 0) return own;
+  }
+  const tag = findConfigTag();
+  return tag ? parseTag(tag) : {};
+}
+
+function parseTag(script: HTMLScriptElement): AnalyticsOptions {
   const ds = script.dataset;
   const opts: AnalyticsOptions = {};
   const recording: SessionRecordingConfig = {};
@@ -68,7 +92,7 @@ function readDataset(): AnalyticsOptions {
 
 function boot(): void {
   if (typeof window === "undefined") return;
-  init(readDataset());
+  init(readOptions());
 }
 
 if (typeof document !== "undefined" && document.readyState === "loading") {

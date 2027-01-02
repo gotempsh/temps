@@ -13,6 +13,7 @@ const WITHIN: Duration = Duration::from_secs(5);
 fn provider(cloud: &Arc<MockManagedNotificationSender>) -> TempsCloudProvider {
     TempsCloudProvider {
         cloud: cloud.clone(),
+        only_account: None,
     }
 }
 

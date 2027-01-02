@@ -48,7 +48,9 @@ pub use session_rules::{
     DEFAULT_SESSION_LIFETIME_HOURS, SESSION_IDLE_MINUTES_MAX, SESSION_IDLE_MINUTES_MIN,
     SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
 };
-pub use shield::ShieldSettings;
+pub use shield::{
+    ShieldAutoBanSettings, ShieldSettings, UpdateShieldAutoBanRequest, UpdateShieldSettingsRequest,
+};
 pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
 /// Application settings stored in the database
@@ -2954,6 +2956,7 @@ impl AppSettings {
                 Some(section) => serde_json::from_value::<ShieldSettings>(section.clone())
                     .unwrap_or(ShieldSettings {
                         share_observations: false,
+                        ..ShieldSettings::default()
                     }),
             };
             // The instance's managed service healthcheck default: dropping it

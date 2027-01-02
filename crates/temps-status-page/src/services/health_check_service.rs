@@ -4,8 +4,8 @@
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -39,6 +39,8 @@ use super::types::{
 use temps_core::environment_address::UNVERIFIED_CHECK_STATUS as UNVERIFIED_STATUS;
 use temps_uptime_probe::spec::AcceptedStatuses;
 
+mod sweep;
+
 /// Grace period before the scheduler runs its first health check cycle.
 ///
 /// In split mode (`temps proxy` + `temps serve --role=console`) these are
@@ -53,44 +55,6 @@ use temps_uptime_probe::spec::AcceptedStatuses;
 /// observes the platform in its normal running state; every cycle after the
 /// first runs on the regular interval.
 const STARTUP_GRACE_PERIOD: Duration = Duration::from_secs(20);
-
-/// How often the scheduler looks for monitors that have come due.
-///
-/// This is the *sweep* cadence, not the per-monitor check cadence — each
-/// monitor is probed on its own `check_interval_seconds`. The sweep only has
-/// to be fine-grained enough that a monitor is not checked much later than it
-/// asked for; at 15s a 30s monitor drifts by at most half an interval. The
-/// sweep itself is a single indexed query that usually returns nothing, so
-/// running it four times a minute costs far less than the old design, which
-/// probed every active monitor once a minute.
-const SCHEDULER_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
-
-/// How far past a sweep's instant a monitor may still be due and be probed
-/// by that sweep.
-///
-/// Monitors are only ever probed on a sweep tick. A sweep's instant is its
-/// tick's *scheduled* time ([`HealthCheckService::scheduled_wall_time`]), and
-/// a claim stamps `next_check_at = instant + interval`, so for an interval
-/// that is a multiple of the sweep the stamp lands exactly on a later tick.
-/// Reading the clock when the sweep happened to start instead put the stamp a
-/// few milliseconds (or, on a busy host, seconds) past that tick, and a strict
-/// `next_check_at <= now` then left the row a whole
-/// [`SCHEDULER_SWEEP_INTERVAL`] longer: a 30s monitor probed every 45s and a
-/// 60s one every 75s.
-///
-/// What is left to absorb is only the drift between the wall clock and the
-/// monotonic clock the ticks run on (an NTP slew, at most milliseconds over a
-/// few minutes). The tolerance stays below one second on purpose:
-/// `check_interval_seconds` is whole seconds, so an interval that is not a
-/// multiple of the sweep (31s, 46s) always falls at least a second away from
-/// the tick before it and is never pulled onto it. Multiples of the sweep run
-/// exactly on it; any other interval runs at the next tick after it, never an
-/// earlier one.
-const SCHEDULER_DUE_TOLERANCE_MS: i64 = 500;
-
-// Above zero for clock drift, below the one-second granularity of
-// `check_interval_seconds`: see the doc above.
-const _: () = assert!(SCHEDULER_DUE_TOLERANCE_MS > 0 && SCHEDULER_DUE_TOLERANCE_MS < 1_000);
 
 const MAX_RETRIES: u32 = 3;
 const INITIAL_DELAY_MS: u64 = 100;
@@ -757,12 +721,6 @@ static MONITOR_UNVERIFIED: LazyLock<KeyedFailureLatch<i32>> =
 static MONITOR_CHECK_ERRORS: LazyLock<KeyedFailureLatch<i32>> =
     LazyLock::new(KeyedFailureLatch::default);
 
-/// Whole-sweep failures (the due-monitor query itself failed).
-static SWEEP_FAILURES: temps_core::log_transitions::FailureLatch =
-    temps_core::log_transitions::FailureLatch::new(
-        temps_core::log_transitions::DEFAULT_REMINDER_INTERVAL,
-    );
-
 /// Record the outcome of a persisted check for the server log.
 fn report_check_outcome(
     latch: &KeyedFailureLatch<i32>,
@@ -888,6 +846,8 @@ pub struct HealthCheckService {
     monitor_ip_access: Option<Arc<UptimeMonitorIpAccessSlot>>,
     /// Probes of monitors for targets outside Temps (ADR 108 D3, D4).
     target_checks: Arc<TargetChecks>,
+    /// The slots scheduled probes run in: the bound on probes in flight.
+    probe_slots: sweep::ProbeSlots,
 }
 
 /// What a monitor records when its environment has no address anyone can
@@ -959,6 +919,7 @@ impl HealthCheckService {
             environment_addresses: None,
             monitor_ip_access: None,
             target_checks,
+            probe_slots: sweep::ProbeSlots::default(),
         })
     }
 
@@ -992,29 +953,6 @@ impl HealthCheckService {
     /// (or by a migration/import).
     fn effective_check_interval_secs(check_interval_seconds: i32) -> i64 {
         i64::from(normalize_check_interval_seconds(check_interval_seconds))
-    }
-
-    /// Select the active monitors that are due at `now`.
-    ///
-    /// `next_check_at IS NULL` means the monitor has never been scheduled
-    /// (rows predating the due column, or freshly created ones), so it is
-    /// treated as due — nothing needs a backfill to start being checked.
-    fn due_monitors_query(now: temps_core::UtcDateTime) -> Select<status_monitors::Entity> {
-        status_monitors::Entity::find()
-            .filter(status_monitors::Column::IsActive.eq(true))
-            .filter(
-                Condition::any()
-                    .add(status_monitors::Column::NextCheckAt.is_null())
-                    .add(status_monitors::Column::NextCheckAt.lte(Self::due_cutoff(now))),
-            )
-    }
-
-    /// The newest `next_check_at` a sweep at `now` still counts as due.
-    ///
-    /// See [`SCHEDULER_DUE_TOLERANCE_MS`]: it absorbs clock drift between a
-    /// sweep's instant and the stamps earlier sweeps wrote, nothing more.
-    fn due_cutoff(now: temps_core::UtcDateTime) -> temps_core::UtcDateTime {
-        now + chrono::Duration::milliseconds(SCHEDULER_DUE_TOLERANCE_MS)
     }
 
     /// Stamp the monitor's next due time unconditionally.
@@ -1054,225 +992,6 @@ impl HealthCheckService {
                 "Failed to stamp next_check_at for monitor; it will be re-selected next sweep"
             );
         }
-    }
-
-    /// Atomically claim a due monitor's slot.
-    ///
-    /// The sweep runs every [`SCHEDULER_SWEEP_INTERVAL`] and each cycle is
-    /// spawned without awaiting the previous one, so two sweeps can overlap
-    /// whenever a cycle takes longer than the sweep interval (easy: probes are
-    /// bounded to 10 at a time and each can take up to 4 HTTP attempts with
-    /// backoff). Stamping inside the probe therefore left the un-dispatched
-    /// tail of a large due set unstamped and the next sweep probed it again.
-    ///
-    /// The fix is a compare-and-swap: the `UPDATE` carries the exact
-    /// `next_check_at` value this sweep observed as a predicate, so the first
-    /// sweep to reach a row wins (`rows_affected == 1`) and every other
-    /// claimant sees `rows_affected == 0` and skips the monitor. Claiming
-    /// happens for the whole selected set **before** any probe is dispatched,
-    /// which is what makes the window airtight rather than merely smaller.
-    ///
-    /// Same `update_many` + `col_expr` shape as `schedule_next_check`, and for
-    /// the same reason: `updated_at` is the OCC token `persist_check_if_current`
-    /// reads, so an `ActiveModel` save here would invalidate every probe.
-    ///
-    /// `sweep_now` is the instant the sweep's due query used, **not** a fresh
-    /// clock reading: the next due time has to be measured from the moment
-    /// the monitor was observed to be due, or the claim loop's own cost (one
-    /// `UPDATE` per due row, sequentially) is added to every interval and the
-    /// monitor slips a whole sweep. See [`SCHEDULER_DUE_TOLERANCE_MS`].
-    ///
-    /// Returns `true` when this caller owns the probe for this slot.
-    async fn claim_due_monitor(
-        db: &DatabaseConnection,
-        monitor: &status_monitors::Model,
-        sweep_now: temps_core::UtcDateTime,
-    ) -> bool {
-        let interval = Self::effective_check_interval_secs(monitor.check_interval_seconds);
-        let next_check_at = sweep_now + chrono::Duration::seconds(interval);
-
-        // CAS predicate on the observed value. NULL needs its own arm because
-        // `= NULL` is never true in SQL.
-        let observed = match monitor.next_check_at {
-            Some(observed) => status_monitors::Column::NextCheckAt.eq(observed),
-            None => status_monitors::Column::NextCheckAt.is_null(),
-        };
-
-        match status_monitors::Entity::update_many()
-            .col_expr(
-                status_monitors::Column::NextCheckAt,
-                Expr::value(next_check_at),
-            )
-            .filter(status_monitors::Column::Id.eq(monitor.id))
-            // The due time is computed from the interval this sweep read. An
-            // interval change in between clears `next_check_at`, which can
-            // still match an observed NULL, so the interval is part of the
-            // compare-and-swap too: on a mismatch the row stays due and the
-            // next sweep claims it with the current interval.
-            .filter(
-                status_monitors::Column::CheckIntervalSeconds.eq(monitor.check_interval_seconds),
-            )
-            // `updated_at` too: an edit that is undone before the claim (an
-            // interval changed and changed back) restores the interval and the
-            // NULL due time, but not `updated_at`. The result writers compare
-            // `updated_at` with this snapshot and would discard the probe, so
-            // a claim on it would only push the next check a whole interval
-            // out. On a mismatch the row stays due for the next sweep.
-            .filter(status_monitors::Column::UpdatedAt.eq(monitor.updated_at))
-            .filter(observed)
-            .exec(db)
-            .await
-        {
-            Ok(result) if result.rows_affected == 1 => true,
-            Ok(_) => {
-                debug!(
-                    monitor_id = monitor.id,
-                    "Monitor already claimed by an overlapping sweep; skipping"
-                );
-                false
-            }
-            Err(error) => {
-                // Non-fatal: the monitor stays due and is retried next sweep.
-                // Not probing is the safe choice — probing without a stamp is
-                // exactly the duplicate-probe bug this guards against.
-                warn!(
-                    monitor_id = monitor.id,
-                    interval_secs = interval,
-                    error = %error,
-                    "Failed to claim monitor slot; it will be re-selected next sweep"
-                );
-                false
-            }
-        }
-    }
-
-    /// Run health checks for every monitor that is due now.
-    ///
-    /// The scheduler calls [`run_checks_due_at`](Self::run_checks_due_at)
-    /// with its tick's scheduled time instead; this is for one-off sweeps.
-    pub async fn run_all_checks(&self) -> Result<(), StatusPageError> {
-        self.run_checks_due_at(Utc::now()).await
-    }
-
-    /// The wall-clock time `tick` was scheduled for.
-    ///
-    /// `tokio::time::Interval::tick` returns the instant the tick was due,
-    /// on a fixed grid, however late the task got to run. Measuring every
-    /// sweep from that grid rather than from whenever it started keeps the
-    /// stamps it writes aligned with later ticks, so start-up jitter (or a
-    /// busy host) cannot push a monitor a whole sweep late. See
-    /// [`SCHEDULER_DUE_TOLERANCE_MS`].
-    fn scheduled_wall_time(tick: tokio::time::Instant) -> temps_core::UtcDateTime {
-        let late_by = tokio::time::Instant::now().saturating_duration_since(tick);
-        Utc::now() - chrono::Duration::from_std(late_by).unwrap_or_default()
-    }
-
-    /// Run health checks for every monitor due at `sweep_now`.
-    ///
-    /// `sweep_now` is the one instant the whole sweep uses: the due query and
-    /// every claim it makes must agree on it, otherwise each claim stamps the
-    /// time its own `UPDATE` ran and the monitor drifts a sweep later on every
-    /// cycle (see [`SCHEDULER_DUE_TOLERANCE_MS`]).
-    pub(crate) async fn run_checks_due_at(
-        &self,
-        sweep_now: temps_core::UtcDateTime,
-    ) -> Result<(), StatusPageError> {
-        debug!("Starting health check cycle");
-
-        // Single query: join monitors with environments to skip on-demand ones.
-        // Health checks go through the proxy, which resets the idle timer and
-        // would prevent scale-to-zero from ever triggering.
-        let monitors_with_envs = Self::due_monitors_query(sweep_now)
-            .find_also_related(environments::Entity)
-            .all(self.db.as_ref())
-            .await?;
-
-        let total_monitors = monitors_with_envs.len();
-        debug!("Found {} due monitors to check", total_monitors);
-
-        // Claim every selected row *before* dispatching any probe.
-        //
-        // On-demand environments are claimed too even though they are never
-        // probed (a health check through the proxy resets the idle timer and
-        // would defeat scale-to-zero). Filtering them out without stamping
-        // left them permanently due, so the sweep re-fetched the entire
-        // on-demand set four times a minute — the exact full-scan cost this
-        // change exists to remove. Stamping them costs one write per interval
-        // and keeps them out of the next sweep's result set.
-        let mut claimed_with_envs = Vec::with_capacity(monitors_with_envs.len());
-        for (monitor, env) in monitors_with_envs {
-            if Self::claim_due_monitor(self.db.as_ref(), &monitor, sweep_now).await {
-                claimed_with_envs.push((monitor, env));
-            }
-        }
-
-        let claimed_monitors = claimed_with_envs.len();
-        let filtered_monitors: Vec<_> = Self::filter_on_demand_monitors(claimed_with_envs);
-
-        debug!(
-            "Running checks for {} monitors ({} skipped as on-demand, {} claimed by another sweep)",
-            filtered_monitors.len(),
-            claimed_monitors - filtered_monitors.len(),
-            total_monitors - claimed_monitors
-        );
-
-        // Run checks concurrently with a limit
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(10)); // Limit concurrent checks
-        let mut tasks = Vec::new();
-
-        for monitor in filtered_monitors {
-            let db = self.db.clone();
-            let config_service = self.config_service.clone();
-            let job_queue = self.job_queue.clone();
-            let lookups = self.lookups();
-            let target_checks = self.target_checks.clone();
-            let permit = match semaphore.clone().acquire_owned().await {
-                Ok(permit) => permit,
-                Err(error) => {
-                    error!(
-                        ?error,
-                        "Health-check concurrency limiter closed unexpectedly"
-                    );
-                    break;
-                }
-            };
-
-            let monitor_id = monitor.id;
-            let task = tokio::spawn(async move {
-                let _permit = permit; // Hold permit until task completes
-                match Self::check_any(
-                    db,
-                    config_service,
-                    monitor,
-                    job_queue,
-                    lookups,
-                    target_checks,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        if MONITOR_CHECK_ERRORS.record_success(&monitor_id).is_some() {
-                            info!(monitor_id, "Monitor can be checked again");
-                        }
-                    }
-                    Err(e) => {
-                        report_check_error(&MONITOR_CHECK_ERRORS, monitor_id, &e);
-                    }
-                }
-            });
-
-            tasks.push(task);
-        }
-
-        // Wait for all checks to complete
-        for task in tasks {
-            if let Err(e) = task.await {
-                error!("Task failed: {:?}", e);
-            }
-        }
-
-        debug!("Health check cycle completed");
-        Ok(())
     }
 
     /// Recompute all active monitors for one deployed environment.
@@ -1432,11 +1151,11 @@ impl HealthCheckService {
             tls_roots,
         } = lookups;
         // NOTE: the monitor's slot is claimed by the *caller*, before this is
-        // dispatched — `run_all_checks` via `claim_due_monitor` (a CAS that
+        // dispatched: the sweep via `claim_due_monitors` (one statement that
         // also decides who probes), the single-monitor paths via
         // `schedule_next_check`. Stamping here instead would have to happen
         // after the probe was already in flight, which is what allowed two
-        // overlapping sweeps to probe the same monitor.
+        // sweeps to probe the same monitor.
         //
         // The stamp is unconditional on the caller side so that every early
         // return below (no environment, no current deployment, paused
@@ -2434,42 +2153,8 @@ impl HealthCheckService {
             error!("Failed to initialize monitors: {:?}", e);
         }
 
-        // Start the periodic check cycle
-        let service_for_interval = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(SCHEDULER_SWEEP_INTERVAL);
-            loop {
-                let tick = interval.tick().await;
-                // The tick's scheduled time, not when this task woke up.
-                let sweep_now = Self::scheduled_wall_time(tick);
-                let service = service_for_interval.clone();
-                tokio::spawn(async move {
-                    // A failing sweep (database unreachable) repeats every
-                    // SCHEDULER_SWEEP_INTERVAL; log it once per outage.
-                    match service.run_checks_due_at(sweep_now).await {
-                        Ok(()) => {
-                            if let Some(failures) = SWEEP_FAILURES.record_success() {
-                                info!(
-                                    previous_failures = failures,
-                                    "Health check cycles recovered"
-                                );
-                            }
-                        }
-                        Err(e) => match SWEEP_FAILURES.record_failure() {
-                            FailureLog::Started => error!("Health check cycle failed: {:?}", e),
-                            FailureLog::Reminder { consecutive } => error!(
-                                consecutive_failures = consecutive,
-                                "Health check cycles are still failing: {:?}", e
-                            ),
-                            FailureLog::Suppressed { consecutive } => debug!(
-                                consecutive_failures = consecutive,
-                                "Health check cycle failed: {:?}", e
-                            ),
-                        },
-                    }
-                });
-            }
-        });
+        // Start the periodic check cycle: one loop, one sweep at a time.
+        tokio::spawn(self.clone().run_sweeps());
 
         // Listen for MonitorCreated events and check new monitors immediately
         loop {
@@ -3578,32 +3263,6 @@ mod tests {
         assert_eq!(HealthCheckService::effective_check_interval_secs(600), 600);
     }
 
-    /// The whole point of the due column: the sweep must ask the database for
-    /// the monitors whose turn it is, not for every active monitor. A
-    /// regression here is invisible at runtime (checks still happen, just far
-    /// too often), so the predicate is asserted directly.
-    #[test]
-    fn due_query_selects_only_active_monitors_that_are_due() {
-        use sea_orm::{DbBackend, QueryTrait};
-
-        let sql = HealthCheckService::due_monitors_query(Utc::now())
-            .build(DbBackend::Postgres)
-            .to_string();
-
-        assert!(
-            sql.contains("\"is_active\" = TRUE"),
-            "sweep must stay limited to active monitors: {sql}"
-        );
-        assert!(
-            sql.contains("\"next_check_at\" IS NULL"),
-            "never-scheduled monitors must be treated as due: {sql}"
-        );
-        assert!(
-            sql.contains("\"next_check_at\" <="),
-            "the sweep must filter on the due time in SQL: {sql}"
-        );
-    }
-
     #[test]
     fn test_filter_skips_on_demand_monitors() {
         let input = vec![
@@ -3695,7 +3354,7 @@ mod tests {
     // `pause_deployment`, which persists `state = "paused"` before it stops
     // any containers.
 
-    struct NeverJobQueue;
+    pub(super) struct NeverJobQueue;
     #[async_trait::async_trait]
     impl temps_core::JobQueue for NeverJobQueue {
         async fn send(&self, _job: temps_core::Job) -> Result<(), temps_core::QueueError> {
@@ -3713,7 +3372,7 @@ mod tests {
         }
     }
 
-    fn test_config_service(
+    pub(super) fn test_config_service(
         db: &Arc<DatabaseConnection>,
         database_url: &str,
     ) -> Arc<temps_config::ConfigService> {
@@ -5700,7 +5359,7 @@ mod tests {
     }
 
     /// Helper: minimal project + environment for the claim tests below.
-    async fn seed_project_and_environment(
+    pub(super) async fn seed_project_and_environment(
         db: &Arc<DatabaseConnection>,
         slug: &str,
         on_demand: bool,
@@ -5859,601 +5518,6 @@ mod tests {
         }
         sql("UPDATE environments SET sleeping = TRUE".to_string()).await;
         assert_eq!(runtime_outage(&db, &probe).await, None, "asleep");
-    }
-
-    /// The stamp itself: claiming a monitor pushes `next_check_at` out by the
-    /// monitor's **own** interval, so a 600s monitor drops out of the due
-    /// query for ten minutes instead of being re-selected by the next sweep.
-    #[tokio::test]
-    async fn claiming_a_monitor_stamps_its_own_interval_and_clears_the_due_query() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) =
-            seed_project_and_environment(&db, "claim-stamp-test", false).await;
-
-        let monitor = status_monitors::ActiveModel {
-            project_id: Set(project.id),
-            environment_id: Set(Some(environment.id)),
-            name: Set("slow monitor".to_string()),
-            monitor_type: Set("web".to_string()),
-            check_interval_seconds: Set(600),
-            is_active: Set(true),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .unwrap();
-
-        assert!(
-            monitor.next_check_at.is_none(),
-            "a fresh monitor starts unscheduled and therefore due"
-        );
-
-        let before = Utc::now();
-        assert!(
-            HealthCheckService::claim_due_monitor(db.as_ref(), &monitor, before).await,
-            "an unclaimed due monitor must be claimable"
-        );
-
-        let reloaded = status_monitors::Entity::find_by_id(monitor.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .expect("monitor still exists");
-        let next = reloaded
-            .next_check_at
-            .expect("claiming must stamp a due time");
-        let delta = (next - before).num_seconds();
-        assert!(
-            (595..=610).contains(&delta),
-            "600s monitor must be pushed out by its own interval, got {delta}s"
-        );
-
-        assert!(
-            reloaded.updated_at == monitor.updated_at,
-            "claiming must not bump updated_at — it is the OCC token \
-             persist_check_if_current compares against"
-        );
-
-        // And it is genuinely out of the sweep's result set now.
-        let due_ids: Vec<i32> = HealthCheckService::due_monitors_query(Utc::now())
-            .all(db.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert!(
-            !due_ids.contains(&monitor.id),
-            "a claimed 600s monitor must not be due again on the next sweep"
-        );
-    }
-
-    /// Reproduces #2458: a monitor configured for 30s was probed every 45s,
-    /// one sweep late, because the claim stamped `next_check_at` from a clock
-    /// reading taken *after* the sweep's due query. The sweep one interval
-    /// later then missed the row by those milliseconds.
-    ///
-    /// The claim loop's cost is stood in for by a sleep between the sweep's
-    /// due query and its claim, which is exactly where it falls in
-    /// `run_all_checks` (one sequential `UPDATE` per due row).
-    #[tokio::test]
-    async fn a_monitor_is_due_again_exactly_one_interval_after_the_sweep_that_claimed_it() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) = seed_project_and_environment(&db, "due-cadence", false).await;
-
-        let interval = 30;
-        let monitor = status_monitors::ActiveModel {
-            project_id: Set(project.id),
-            environment_id: Set(Some(environment.id)),
-            name: Set("thirty second monitor".to_string()),
-            monitor_type: Set("web".to_string()),
-            check_interval_seconds: Set(interval),
-            is_active: Set(true),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .unwrap();
-
-        // The sweep reads the clock once, for its due query.
-        let sweep_now = Utc::now();
-        let due_ids: Vec<i32> = HealthCheckService::due_monitors_query(sweep_now)
-            .all(db.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|monitor| monitor.id)
-            .collect();
-        assert!(
-            due_ids.contains(&monitor.id),
-            "a monitor that has never been checked is due"
-        );
-
-        // ... and claims the row afterwards, measurably later.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            HealthCheckService::claim_due_monitor(db.as_ref(), &monitor, sweep_now).await,
-            "an unclaimed due monitor must be claimable"
-        );
-
-        // The sweep exactly one interval later must select it again. Before
-        // the fix the stamp was 50ms past this instant and the monitor waited
-        // another whole sweep, turning 30s into 45s.
-        let next_sweep = sweep_now + chrono::Duration::seconds(i64::from(interval));
-        let due_ids: Vec<i32> = HealthCheckService::due_monitors_query(next_sweep)
-            .all(db.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|monitor| monitor.id)
-            .collect();
-        assert!(
-            due_ids.contains(&monitor.id),
-            "a {interval}s monitor must be due again {interval}s after the sweep \
-             that claimed it, not a sweep later"
-        );
-
-        // And it is not due a sweep *early*: the tolerance absorbs jitter,
-        // it does not bring every monitor forward.
-        let early_sweep = next_sweep
-            - chrono::Duration::from_std(SCHEDULER_SWEEP_INTERVAL)
-                .expect("the sweep interval fits in a chrono duration");
-        let due_ids: Vec<i32> = HealthCheckService::due_monitors_query(early_sweep)
-            .all(db.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|monitor| monitor.id)
-            .collect();
-        assert!(
-            !due_ids.contains(&monitor.id),
-            "a {interval}s monitor must not be probed a sweep early"
-        );
-    }
-
-    /// A monitor that comes due a few milliseconds after the sweep's own
-    /// clock reading is probed by that sweep rather than left for the next
-    /// one. Timer jitter puts rows exactly there, and so does every stamp
-    /// written outside a sweep (`schedule_next_check`, which reads the clock
-    /// at an arbitrary moment); without the tolerance each of those costs a
-    /// full [`SCHEDULER_SWEEP_INTERVAL`]. A row due past the tolerance waits
-    /// for its own tick, so nothing is probed meaningfully early.
-    #[tokio::test]
-    async fn a_monitor_due_just_after_the_sweep_clock_is_still_claimed_by_that_sweep() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) =
-            seed_project_and_environment(&db, "due-tolerance", false).await;
-
-        let sweep_now = Utc::now();
-        let insert = |name: &'static str, next_check_at: temps_core::UtcDateTime| {
-            let db = db.clone();
-            async move {
-                status_monitors::ActiveModel {
-                    project_id: Set(project.id),
-                    environment_id: Set(Some(environment.id)),
-                    name: Set(name.to_string()),
-                    monitor_type: Set("web".to_string()),
-                    check_interval_seconds: Set(60),
-                    is_active: Set(true),
-                    next_check_at: Set(Some(next_check_at)),
-                    created_at: Set(Utc::now()),
-                    updated_at: Set(Utc::now()),
-                    ..Default::default()
-                }
-                .insert(db.as_ref())
-                .await
-                .unwrap()
-            }
-        };
-
-        // Just past the sweep's clock: inside the tolerance, so it is due now.
-        let jittered = insert(
-            "due 5ms from now",
-            sweep_now + chrono::Duration::milliseconds(5),
-        )
-        .await;
-        // Just past the tolerance: it waits for its own tick rather than
-        // being probed early.
-        let later = insert(
-            "due just past the tolerance",
-            sweep_now + chrono::Duration::milliseconds(SCHEDULER_DUE_TOLERANCE_MS + 500),
-        )
-        .await;
-
-        let due_ids: Vec<i32> = HealthCheckService::due_monitors_query(sweep_now)
-            .all(db.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|monitor| monitor.id)
-            .collect();
-
-        assert!(
-            due_ids.contains(&jittered.id),
-            "a monitor due inside the tolerance must be probed by this sweep, \
-             not a whole sweep later"
-        );
-        assert!(
-            !due_ids.contains(&later.id),
-            "a monitor due past the tolerance must wait for its own tick, \
-             not be probed early"
-        );
-    }
-
-    /// A sweep that starts late still measures from the time its tick was
-    /// scheduled, so the stamps it writes stay on the grid.
-    #[tokio::test]
-    async fn a_late_sweep_is_measured_from_its_scheduled_tick() {
-        let tick = tokio::time::Instant::now() - Duration::from_secs(2);
-        let before = Utc::now();
-        let scheduled = HealthCheckService::scheduled_wall_time(tick);
-        let after = Utc::now();
-
-        assert!(
-            scheduled <= before - chrono::Duration::seconds(2) + chrono::Duration::milliseconds(50),
-            "a tick 2s late must be dated 2s back: {scheduled} vs {before}"
-        );
-        assert!(
-            scheduled >= after - chrono::Duration::seconds(2) - chrono::Duration::milliseconds(50),
-            "and not further: {scheduled} vs {after}"
-        );
-
-        // A tick not yet late is dated now.
-        let on_time = HealthCheckService::scheduled_wall_time(tokio::time::Instant::now());
-        assert!((Utc::now() - on_time).num_milliseconds().abs() < 50);
-    }
-
-    /// The cadence over several sweeps, which is what the issue measured:
-    /// consecutive probes of a 30s monitor are 30s apart, not 45s. Walks a
-    /// logical sweep grid rather than waiting three real minutes. Each sweep's
-    /// instant is off the exact grid by a few milliseconds, as the wall clock
-    /// drifts from the monotonic one the ticks run on; a strict comparison
-    /// slipped a monitor a whole sweep on that alone.
-    ///
-    /// An interval that is not a multiple of the sweep runs at the next tick
-    /// after it (31s and 35s every 45s, 46s and 50s every 60s, 61s every
-    /// 75s), never on the tick before it.
-    #[tokio::test]
-    async fn consecutive_sweeps_probe_a_monitor_at_its_configured_interval() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) = seed_project_and_environment(&db, "due-grid", false).await;
-
-        let sweep_secs = i64::try_from(SCHEDULER_SWEEP_INTERVAL.as_secs())
-            .expect("the sweep interval fits in an i64 of seconds");
-
-        // Offset of each sweep's instant from the exact grid, cycling. A later
-        // sweep landing earlier than the one that claimed the row is the case
-        // a strict `next_check_at <= now` comparison missed.
-        let jitter_ms = [40_i64, 2, 25, 0, 12];
-
-        for interval in [30_i32, 45, 60, 31, 35, 46, 50, 61] {
-            let monitor = status_monitors::ActiveModel {
-                project_id: Set(project.id),
-                environment_id: Set(Some(environment.id)),
-                name: Set(format!("monitor every {interval}s")),
-                monitor_type: Set("web".to_string()),
-                check_interval_seconds: Set(interval),
-                is_active: Set(true),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-                ..Default::default()
-            }
-            .insert(db.as_ref())
-            .await
-            .unwrap();
-
-            // A fixed 15s grid, as `tokio::time::interval` drives it.
-            let start = Utc::now();
-            let mut probe_ticks = Vec::new();
-            for tick in 0..13_i64 {
-                let jitter = jitter_ms[usize::try_from(tick).unwrap_or(0) % jitter_ms.len()];
-                let sweep_now = start
-                    + chrono::Duration::seconds(tick * sweep_secs)
-                    + chrono::Duration::milliseconds(jitter);
-                let due = HealthCheckService::due_monitors_query(sweep_now)
-                    .all(db.as_ref())
-                    .await
-                    .unwrap();
-                for row in due.into_iter().filter(|row| row.id == monitor.id) {
-                    if HealthCheckService::claim_due_monitor(db.as_ref(), &row, sweep_now).await {
-                        probe_ticks.push(tick);
-                    }
-                }
-            }
-
-            let gaps: Vec<i64> = probe_ticks
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]) * sweep_secs)
-                .collect();
-            assert!(
-                gaps.len() >= 2,
-                "a {interval}s monitor must be probed repeatedly over 180s, \
-                 got ticks {probe_ticks:?}"
-            );
-            // The configured interval rounded up to the sweep grid: exact for
-            // multiples of the sweep, the next tick after it otherwise.
-            let expected = (i64::from(interval) + sweep_secs - 1) / sweep_secs * sweep_secs;
-            assert!(
-                gaps.iter().all(|gap| *gap == expected),
-                "a {interval}s monitor must be probed every {expected}s, got gaps {gaps:?}"
-            );
-
-            // Leave the row out of the next interval's sweeps.
-            status_monitors::Entity::delete_by_id(monitor.id)
-                .exec(db.as_ref())
-                .await
-                .unwrap();
-        }
-    }
-
-    /// Two overlapping sweeps observe the same due row (the sweep spawns each
-    /// cycle without awaiting the previous one, so this is the normal case
-    /// under load, not a pathology). Exactly one may probe it.
-    #[tokio::test]
-    async fn overlapping_sweeps_claim_a_due_monitor_exactly_once() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) =
-            seed_project_and_environment(&db, "claim-overlap-test", false).await;
-
-        let monitor = status_monitors::ActiveModel {
-            project_id: Set(project.id),
-            environment_id: Set(Some(environment.id)),
-            name: Set("contended monitor".to_string()),
-            monitor_type: Set("web".to_string()),
-            check_interval_seconds: Set(60),
-            is_active: Set(true),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .unwrap();
-
-        // Both sweeps selected the row before either wrote, so both hold the
-        // same observed snapshot — the exact race the CAS has to settle.
-        let sweep_one = monitor.clone();
-        let sweep_two = monitor.clone();
-
-        let now = Utc::now();
-        let first = HealthCheckService::claim_due_monitor(db.as_ref(), &sweep_one, now).await;
-        let second = HealthCheckService::claim_due_monitor(db.as_ref(), &sweep_two, now).await;
-
-        assert!(first, "the first sweep to reach the row wins the claim");
-        assert!(
-            !second,
-            "the second sweep must see rows_affected == 0 and skip the probe \
-             instead of duplicating it"
-        );
-
-        // A later sweep that re-reads the row observes the new value and must
-        // still be refused while the slot is in the future.
-        let reloaded = status_monitors::Entity::find_by_id(monitor.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .expect("monitor still exists");
-        assert!(
-            HealthCheckService::claim_due_monitor(db.as_ref(), &reloaded, Utc::now()).await,
-            "a fresh observation of the current value is a valid CAS and re-claims"
-        );
-    }
-
-    /// A sweep reads an unscheduled monitor, then its interval changes (which
-    /// leaves `next_check_at` NULL) before the sweep claims it. The claim must
-    /// fail rather than stamp a due time from the old interval; the next sweep
-    /// claims it with the new one.
-    #[tokio::test]
-    async fn a_claim_from_a_stale_interval_is_refused() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) =
-            seed_project_and_environment(&db, "claim-interval-test", false).await;
-
-        let observed = status_monitors::ActiveModel {
-            project_id: Set(project.id),
-            environment_id: Set(Some(environment.id)),
-            name: Set("rescheduled monitor".to_string()),
-            monitor_type: Set("web".to_string()),
-            check_interval_seconds: Set(3600),
-            is_active: Set(true),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .unwrap();
-
-        status_monitors::Entity::update_many()
-            .col_expr(
-                status_monitors::Column::CheckIntervalSeconds,
-                Expr::value(30),
-            )
-            .filter(status_monitors::Column::Id.eq(observed.id))
-            .exec(db.as_ref())
-            .await
-            .unwrap();
-
-        assert!(
-            !HealthCheckService::claim_due_monitor(db.as_ref(), &observed, Utc::now()).await,
-            "a claim computed from the old interval must not win"
-        );
-        let current = status_monitors::Entity::find_by_id(observed.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .expect("monitor still exists");
-        assert!(current.next_check_at.is_none(), "the monitor stays due");
-
-        let before = Utc::now();
-        assert!(HealthCheckService::claim_due_monitor(db.as_ref(), &current, Utc::now()).await);
-        let next = status_monitors::Entity::find_by_id(observed.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .and_then(|monitor| monitor.next_check_at)
-            .expect("the claim stamps a due time");
-        let delta = (next - before).num_seconds();
-        assert!(
-            (25..=40).contains(&delta),
-            "stamped from the new 30s interval, got {delta}s"
-        );
-
-        // An edit undone before the claim (30 -> 3600 -> 30, each write
-        // bumping `updated_at` as `MonitorService::update_monitor` does)
-        // restores the interval and the NULL due time. The claim from the
-        // snapshot before the edits must still be refused.
-        status_monitors::Entity::update_many()
-            .col_expr(
-                status_monitors::Column::NextCheckAt,
-                Expr::value(Option::<temps_core::UtcDateTime>::None),
-            )
-            .filter(status_monitors::Column::Id.eq(observed.id))
-            .exec(db.as_ref())
-            .await
-            .unwrap();
-        let snapshot = status_monitors::Entity::find_by_id(observed.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .expect("monitor still exists");
-        for interval in [3600, 30] {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            status_monitors::Entity::update_many()
-                .col_expr(
-                    status_monitors::Column::CheckIntervalSeconds,
-                    Expr::value(interval),
-                )
-                .col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()))
-                .col_expr(
-                    status_monitors::Column::NextCheckAt,
-                    Expr::value(Option::<temps_core::UtcDateTime>::None),
-                )
-                .filter(status_monitors::Column::Id.eq(observed.id))
-                .exec(db.as_ref())
-                .await
-                .unwrap();
-        }
-        assert!(
-            !HealthCheckService::claim_due_monitor(db.as_ref(), &snapshot, Utc::now()).await,
-            "a claim from before an undone edit must not win"
-        );
-        let current = status_monitors::Entity::find_by_id(observed.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .expect("monitor still exists");
-        assert_eq!(
-            current.check_interval_seconds,
-            snapshot.check_interval_seconds
-        );
-        assert!(current.next_check_at.is_none(), "the monitor stays due");
-        assert!(
-            HealthCheckService::claim_due_monitor(db.as_ref(), &current, Utc::now()).await,
-            "the next sweep claims it"
-        );
-    }
-
-    /// On-demand environments are excluded from probing (a health check
-    /// through the proxy resets the idle timer and defeats scale-to-zero) —
-    /// but they must still be stamped, or the sweep re-fetches the entire
-    /// on-demand set four times a minute forever.
-    #[tokio::test]
-    async fn run_all_checks_stamps_on_demand_monitors_instead_of_refetching_them() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let (project, environment) =
-            seed_project_and_environment(&db, "claim-ondemand-test", true).await;
-
-        let monitor = status_monitors::ActiveModel {
-            project_id: Set(project.id),
-            environment_id: Set(Some(environment.id)),
-            name: Set("on-demand monitor".to_string()),
-            monitor_type: Set("web".to_string()),
-            check_interval_seconds: Set(60),
-            is_active: Set(true),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .unwrap();
-
-        let config_service = test_config_service(&db, &test_db.database_url);
-        let job_queue: Arc<dyn temps_core::JobQueue> = Arc::new(NeverJobQueue);
-        let service =
-            HealthCheckService::new(db.clone(), config_service, job_queue, test_target_checks())
-                .expect("test HTTP client should build");
-
-        service
-            .run_all_checks()
-            .await
-            .expect("sweep with only an on-demand monitor should succeed");
-
-        let reloaded = status_monitors::Entity::find_by_id(monitor.id)
-            .one(db.as_ref())
-            .await
-            .unwrap()
-            .expect("monitor still exists");
-        assert!(
-            reloaded.next_check_at.is_some(),
-            "an on-demand monitor must be stamped even though it is not probed"
-        );
-
-        // Not probed: no status_checks row was written for it.
-        let checks = status_checks::Entity::find()
-            .filter(status_checks::Column::MonitorId.eq(monitor.id))
-            .all(db.as_ref())
-            .await
-            .unwrap();
-        assert!(
-            checks.is_empty(),
-            "on-demand environments must never be probed by the sweep"
-        );
-
-        let due_ids: Vec<i32> = HealthCheckService::due_monitors_query(Utc::now())
-            .all(db.as_ref())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert!(
-            !due_ids.contains(&monitor.id),
-            "the on-demand monitor must drop out of the next sweep's result set"
-        );
     }
 }
 

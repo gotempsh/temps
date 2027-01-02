@@ -3416,8 +3416,8 @@ impl Analytics for AnalyticsService {
                 WHERE e.project_id = $3
                     AND e.page_path IN ({in_clause})
                     AND e.event_type = 'page_view'
-                    AND e.timestamp >= $1::timestamp
-                    AND e.timestamp <= $2::timestamp
+                    AND e.timestamp >= $1::timestamptz
+                    AND e.timestamp <= $2::timestamptz
                     AND e.session_id IS NOT NULL
                     {env_filter}
                 GROUP BY e.page_path, date_trunc('{date_trunc}', e.timestamp)
@@ -3518,8 +3518,8 @@ impl Analytics for AnalyticsService {
                 FROM events
                 WHERE project_id = $3
                     AND page_path = $4
-                    AND timestamp >= $1::timestamp
-                    AND timestamp <= $2::timestamp
+                    AND timestamp >= $1::timestamptz
+                    AND timestamp <= $2::timestamptz
                     AND session_id IS NOT NULL
                     {}
                 GROUP BY date_trunc('{}', timestamp)
@@ -5668,5 +5668,7 @@ pub fn validate_event_property_key(key: &str) -> Result<(), AnalyticsError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod range_bound_tests;
 #[cfg(test)]
 mod tests;

@@ -27,6 +27,7 @@ pub mod ai_secret_slots;
 pub mod ai_thread_artifacts;
 pub mod ai_usage_logs;
 pub mod ai_user_preferences;
+pub mod alarm_notifications;
 pub mod alarms;
 pub mod analytics_goals;
 // Cookieless tracking (ADR 109 D3).
@@ -351,6 +352,7 @@ pub mod vulnerability_scans;
 pub mod log_chunks;
 pub mod log_events;
 pub mod log_ingest_keys;
+pub mod log_purge_cutoffs;
 pub mod log_saved_searches;
 
 // Standalone sandbox API (Vercel-compatible)

@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { connectLogStream } from './logStreamConnection'
+import {
+  connectLogStream,
+  type LogStreamStatus,
+  type StreamAccess,
+} from './logStreamConnection'
 import { useVirtualizer } from '@tanstack/react-virtual'
 
 export type LiveLogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE'
@@ -20,6 +24,8 @@ export interface UseLogStreamOptions {
   wsUrl: string
   onError?: (error: string) => void
   maxLogs?: number
+  /** Tells a refused stream from an unreachable server. Must be stable. */
+  checkAccess?: (signal: AbortSignal) => Promise<StreamAccess>
 }
 
 // Bounded tail buffer — older lines fall off the top when the buffer is
@@ -123,7 +129,7 @@ export function createReplayGate() {
 export interface UseLogStreamReturn {
   logs: LiveLogLine[]
   filteredLogs: LiveLogLine[]
-  connectionStatus: 'connecting' | 'connected' | 'complete' | 'error'
+  connectionStatus: LogStreamStatus
   errorMessage: string
   searchTerm: string
   selectedLevels: LiveLogLevel[]
@@ -152,7 +158,9 @@ export interface UseLogStreamReturn {
 // asked for ?timestamps=true. Docker emits `2025-05-30T10:40:00.123456789Z `
 // (RFC 3339 with nano precision). We strip it off the body and keep it as a
 // structured field so the Timestamp column can render without a second parse.
-const TIMESTAMP_PREFIX = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+/
+// Only the separating space goes with it: the line's own indentation stays.
+const TIMESTAMP_PREFIX =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)(?: |$)/
 
 // Severity inference. Container stdout has no native level — we look for the
 // shape most loggers emit: a bracketed [LEVEL] token, an UPPERCASE level word
@@ -199,12 +207,12 @@ export function useLogStream({
   wsUrl,
   onError,
   maxLogs = DEFAULT_MAX_LOGS,
+  checkAccess,
 }: UseLogStreamOptions): UseLogStreamReturn {
   'use no memo'
   const [logs, setLogs] = useState<LiveLogLine[]>([])
-  const [connectionStatus, setConnectionStatus] = useState<
-    'connecting' | 'connected' | 'complete' | 'error'
-  >('connecting')
+  const [connectionStatus, setConnectionStatus] =
+    useState<LogStreamStatus>('connecting')
   const [errorMessage, setErrorMessage] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedLevels, setSelectedLevels] = useState<LiveLogLevel[]>([])
@@ -322,7 +330,8 @@ export function useLogStream({
           if (pausedRef.current) setBufferedCount(0)
         }
         enqueue(frame.text)
-      }
+      },
+      { checkAccess }
     )
 
     return () => {
@@ -335,7 +344,7 @@ export function useLogStream({
       replaceOnFlushRef.current = false
       replayGateRef.current.reset()
     }
-  }, [wsUrl, onError, showTimestamps, maxLogs, retryGeneration])
+  }, [wsUrl, onError, showTimestamps, maxLogs, checkAccess, retryGeneration])
 
   // Auto-scroll effect with proper timing for virtualizer. Disabled while
   // paused so the user's read position is preserved.

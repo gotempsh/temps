@@ -3,6 +3,8 @@
 
 # Edge rules: block, allow, challenge, redirect or log requests
 
+Defaults, limits and console screens: <https://temps.sh/docs/edge-rules.md>.
+
 Edge rules are a project's ordered list of request rules. The Temps proxy
 checks them before a request reaches any container: top to bottom, and the
 first matching rule that decides (block, allow, challenge, redirect) ends the

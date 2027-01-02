@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { credentials } from '../config/store.js'
+import { config, credentials } from '../config/store.js'
 import { getFeatureMaturity } from '../api/sdk.gen.js'
 import type { FeatureMaturity } from '../api/types.gen.js'
-import { setupClient } from './api-client.js'
+import { normalizeApiUrl, setupClient } from './api-client.js'
+import { recallMaturity, rememberMaturity } from './feature-maturity-cache.js'
 
 export type { FeatureMaturity } from '../api/types.gen.js'
 
@@ -73,7 +74,7 @@ export function maturityNotice(
   commandGroup: string,
   registry: readonly FeatureMaturity[]
 ): string | undefined {
-  const featureKey = SUBCOMMAND_FEATURE_KEYS[commandGroup] ?? COMMAND_FEATURE_KEYS[commandGroup]
+  const featureKey = featureKeyOf(commandGroup)
   if (!featureKey) return undefined
   const feature = registry.find((entry) => entry.key === featureKey)
   if (!feature || feature.maturity === 'stable') return undefined
@@ -87,12 +88,26 @@ export function maturityNotice(
   return `[temps] ${label}: ${commandGroup}. ${promise}\n${feature.reason}\n${feature.docs_path}\n`
 }
 
-async function loadFeatureMaturity(): Promise<FeatureMaturity[] | undefined> {
+/** The feature a command (see `maturityCommandName`) belongs to, if it can have a notice at all. */
+function featureKeyOf(commandName: string): string | undefined {
+  return SUBCOMMAND_FEATURE_KEYS[commandName] ?? COMMAND_FEATURE_KEYS[commandName]
+}
+
+async function loadFeatureMaturity(commandName: string): Promise<FeatureMaturity[] | undefined> {
   const apiKey = await credentials.getApiKey()
   if (!apiKey) return undefined
 
   try {
+    // For every command, not only for the request below: the command itself
+    // starts with the client ready.
     await setupClient()
+    // Most commands belong to no listed feature. Nothing the server answers
+    // could show a notice for them, so they do not wait for it.
+    if (!featureKeyOf(commandName)) return undefined
+    const server = normalizeApiUrl(config.get('apiUrl'))
+    const remembered = await recallMaturity(server)
+    if (remembered) return remembered
+    const askedAt = Date.now()
     const { data, error } = await getFeatureMaturity({
       signal: AbortSignal.timeout(1_500),
     })
@@ -100,6 +115,7 @@ async function loadFeatureMaturity(): Promise<FeatureMaturity[] | undefined> {
     // other than the registry array must read as "no notice", not crash the
     // target command later in `maturityNotice`.
     if (error || !Array.isArray(data)) return undefined
+    await rememberMaturity(server, data, askedAt)
     return data
   } catch {
     // Older servers do not expose maturity metadata. Never make the target
@@ -117,7 +133,7 @@ export async function announceCommandMaturity(
   if (commandGroup === 'setup') return
   if (announcedGroups.has(commandGroup)) return
 
-  const registry = await loadFeatureMaturity()
+  const registry = await loadFeatureMaturity(commandGroup)
   if (!registry) return
 
   const notice = maturityNotice(commandGroup, registry)

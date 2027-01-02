@@ -2122,6 +2122,41 @@ export type AlarmListResponse = {
 };
 
 /**
+ * What became of the latest notification of an alarm.
+ */
+export type AlarmNotificationResponse = {
+    /**
+     * Attempts made.
+     */
+    attempts: number;
+    /**
+     * What it announces: `fired`, `raised` (the severity of an open alarm)
+     * or `resolved`.
+     */
+    kind: string;
+    /**
+     * When it is sent next, while `pending`.
+     */
+    next_attempt_at?: string | null;
+    /**
+     * Why it has not been delivered.
+     */
+    reason?: string | null;
+    /**
+     * When it was delivered or given up.
+     */
+    settled_at?: string | null;
+    /**
+     * `pending`: not delivered yet, and sent again at `next_attempt_at`.
+     * `delivered`: a destination accepted it. `failed`: every attempt
+     * failed, so nobody was told. `no_destination`: no enabled destination
+     * is selected for it. `throttled`: held back as a repeat of a similar
+     * notification.
+     */
+    status: string;
+};
+
+/**
  * Full alarm representation returned by list/summary endpoints.
  */
 export type AlarmResponse = {
@@ -2151,6 +2186,7 @@ export type AlarmResponse = {
      * Arbitrary JSON metadata attached by the alarm source.
      */
     metadata?: unknown;
+    notification?: AlarmNotificationResponse | null;
     /**
      * `None` for host/control-plane-wide alarms with no associated project.
      */
@@ -2330,6 +2366,17 @@ export type AllocEntry = {
      */
     overlay_network_name?: string | null;
     underlay_address: string;
+};
+
+/**
+ * An address or fingerprint that is let through from now on.
+ */
+export type AllowShieldProposalResponse = {
+    /**
+     * The platform entry that allows it.
+     */
+    entry: ShieldEntryResponse;
+    proposal: ShieldProposalResponse;
 };
 
 /**
@@ -13803,6 +13850,25 @@ export type DecideRequest = {
      * The journal entry in conflict.
      */
     key: string;
+};
+
+/**
+ * Decide several proposals at once.
+ */
+export type DecideShieldProposalsRequest = {
+    /**
+     * The proposals to decide, 1 to 100.
+     */
+    proposal_ids: Array<number>;
+    status: ShieldProposalDecision;
+};
+
+export type DecideShieldProposalsResponse = {
+    decided: Array<ShieldProposalResponse>;
+    /**
+     * Requested proposals that no longer exist or have expired.
+     */
+    missing: Array<number>;
 };
 
 /**
@@ -44606,6 +44672,65 @@ export type ShareDifference = {
 };
 
 /**
+ * What automatic bans would have done lately, and where they apply.
+ */
+export type ShieldAutoBanPreview = {
+    /**
+     * Addresses that would have been banned at least once. Those a ban
+     * never touches, such as trusted proxies, are left out.
+     */
+    addresses: number;
+    /**
+     * How many days back it looked.
+     */
+    days: number;
+    /**
+     * Environments in `selective` or `attack` mode, where a ban applies.
+     */
+    enforcing_environments: number;
+    probe_threshold: number;
+    total_environments: number;
+    /**
+     * There were more than were counted.
+     */
+    truncated: boolean;
+};
+
+/**
+ * When an address is banned without an approval, and for how long (ADR
+ * 066, D9). Each ban in a row lasts `backoff_multiplier` times as long as
+ * the one before it, up to `max_ban_minutes`.
+ */
+export type ShieldAutoBanSettings = {
+    /**
+     * How many times longer each further ban is; 1 keeps them all equal.
+     */
+    backoff_multiplier: number;
+    /**
+     * Off by default: everything learned waits for an approval.
+     */
+    enabled: boolean;
+    /**
+     * How long an address's first ban lasts.
+     */
+    first_ban_minutes: number;
+    /**
+     * Days after its last ban ended that an address starts over at the
+     * first ban's length.
+     */
+    forget_after_days: number;
+    /**
+     * No ban lasts longer than this.
+     */
+    max_ban_minutes: number;
+    /**
+     * Probes for leaked secrets (`/.env`, `/.git`) from one address within
+     * an hour that ban it. One known exploit attempt is always enough.
+     */
+    probe_threshold: number;
+};
+
+/**
  * Challenges in the window.
  */
 export type ShieldChallengeCounts = {
@@ -44721,6 +44846,28 @@ export type ShieldMode = 'off' | 'log' | 'selective' | 'attack';
 export type ShieldModeSource = 'environment' | 'project';
 
 /**
+ * An automatic ban on a proposal's address.
+ */
+export type ShieldProposalBan = {
+    /**
+     * Bans in a row, this one included; 0 once an admin lifted it.
+     */
+    offences: number;
+    since: string;
+    until: string;
+    /**
+     * `block`, or `challenge` for an address many people share or a client
+     * that looks like a browser.
+     */
+    verdict: ShieldEntryVerdict;
+};
+
+/**
+ * What an admin decides about a proposal. There is no way back to pending.
+ */
+export type ShieldProposalDecision = 'approved' | 'rejected';
+
+/**
  * What a proposal names.
  */
 export type ShieldProposalKind = 'ip' | 'ja4';
@@ -44742,6 +44889,7 @@ export type ShieldProposalPage = {
  * An address or fingerprint fleet learning proposes to challenge or block.
  */
 export type ShieldProposalResponse = {
+    ban?: ShieldProposalBan | null;
     decided_at?: string | null;
     decided_by?: number | null;
     /**
@@ -44760,6 +44908,13 @@ export type ShieldProposalResponse = {
      * The evidence, as learning summarised it.
      */
     reason: string;
+    /**
+     * What it does right now.
+     */
+    state: ShieldProposalState;
+    /**
+     * The admin's decision.
+     */
     status: ShieldProposalStatus;
     /**
      * The address or the fingerprint.
@@ -44772,6 +44927,12 @@ export type ShieldProposalResponse = {
 };
 
 /**
+ * What a proposal does right now, from its decision and its automatic ban
+ * together.
+ */
+export type ShieldProposalState = 'review' | 'active' | 'ended' | 'rejected';
+
+/**
  * Where a learned proposal stands. Only `approved` ones apply.
  */
 export type ShieldProposalStatus = 'pending' | 'approved' | 'rejected';
@@ -44781,12 +44942,16 @@ export type ShieldProposalStatus = 'pending' | 'approved' | 'rejected';
  */
 export type ShieldSettings = {
     /**
+     * Banning attacking addresses without waiting for an approval.
+     */
+    auto_ban: ShieldAutoBanSettings;
+    /**
      * Whether what one environment's visitors did counts for every
      * environment (D9): addresses and fingerprints learned from events are
-     * proposed, and an approved proposal applies fleet-wide. Nothing
-     * applies without an approval. Off, nothing is proposed or applied.
+     * proposed, and an approved proposal applies fleet-wide. Off, nothing
+     * is proposed or applied, automatic bans included.
      */
-    share_observations?: boolean;
+    share_observations: boolean;
 };
 
 /**
@@ -51450,12 +51615,55 @@ export type UpdateSettingsRequest = AppSettings & {
 };
 
 /**
+ * A change to [`ShieldAutoBanSettings`]; what is left out keeps its value.
+ */
+export type UpdateShieldAutoBanRequest = {
+    /**
+     * How many times longer each further ban is, 1 to 100.
+     */
+    backoff_multiplier?: number | null;
+    /**
+     * Ban attacking addresses without waiting for an approval.
+     */
+    enabled?: boolean | null;
+    /**
+     * Length of the first ban in minutes, 5 to 43200.
+     */
+    first_ban_minutes?: number | null;
+    /**
+     * Days without a ban after which an address starts over, 1 to 365.
+     */
+    forget_after_days?: number | null;
+    /**
+     * Longest a ban may last in minutes, 5 to 129600.
+     */
+    max_ban_minutes?: number | null;
+    /**
+     * Secret probes from one address within an hour that ban it, 1 to 1000.
+     */
+    probe_threshold?: number | null;
+};
+
+/**
  * Replaces an entry's verdict, note and expiry; what it matches stays.
  */
 export type UpdateShieldEntryRequest = {
     expires_at?: string | null;
     note?: string | null;
     verdict: ShieldEntryVerdict;
+};
+
+/**
+ * A change to [`ShieldSettings`]. What is left out keeps its value, so a
+ * client that does not know a setting never resets it. A field this does
+ * not have is refused: a misspelled `enabled` must not look saved.
+ */
+export type UpdateShieldSettingsRequest = {
+    auto_ban?: UpdateShieldAutoBanRequest | null;
+    /**
+     * Whether Shield learns from attacks across every environment.
+     */
+    share_observations?: boolean | null;
 };
 
 /**
@@ -102063,6 +102271,14 @@ export type DeleteEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete`
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -102320,6 +102536,14 @@ export type AddEnvironmentDomainErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write` and `domains:write`
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -102359,6 +102583,14 @@ export type DeleteEnvironmentDomainData = {
 };
 
 export type DeleteEnvironmentDomainErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete` and `domains:write`
+     */
+    403: unknown;
     /**
      * Project, environment, or domain not found
      */
@@ -102540,6 +102772,14 @@ export type SleepEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
+    /**
      * Environment not found
      */
     404: unknown;
@@ -102583,6 +102823,14 @@ export type UpdateEnvironmentSubdomainErrors = {
      * Invalid subdomain or conflict with another environment
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write` and `domains:write`
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */
@@ -102659,6 +102907,14 @@ export type WakeEnvironmentErrors = {
      * On-demand not enabled for this environment
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
     /**
      * Environment not found
      */
@@ -116569,6 +116825,14 @@ export type CreateProjectSecretErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:create`
+     */
+    403: unknown;
+    /**
      * Key already exists in project
      */
     409: unknown;
@@ -116604,6 +116868,14 @@ export type DeleteProjectSecretData = {
 };
 
 export type DeleteProjectSecretErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:delete`
+     */
+    403: unknown;
     /**
      * Secret not found
      */
@@ -116688,6 +116960,14 @@ export type UpdateProjectSecretErrors = {
      * Value too large or an invalid compose service name
      */
     400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or the project role does not include `environments:write`
+     */
+    403: unknown;
     /**
      * The secret, or a requested environment, was not found in the project
      */
@@ -123323,13 +123603,17 @@ export type GetShieldSettingsResponses = {
 export type GetShieldSettingsResponse = GetShieldSettingsResponses[keyof GetShieldSettingsResponses];
 
 export type UpdateShieldSettingsData = {
-    body: ShieldSettings;
+    body: UpdateShieldSettingsRequest;
     path?: never;
     query?: never;
     url: '/settings/shield';
 };
 
 export type UpdateShieldSettingsErrors = {
+    /**
+     * A setting is out of range; nothing was saved
+     */
+    400: ProblemDetails;
     /**
      * Unauthorized
      */
@@ -123338,6 +123622,10 @@ export type UpdateShieldSettingsErrors = {
      * Insufficient permissions
      */
     403: ProblemDetails;
+    /**
+     * The body names a setting that does not exist; nothing was saved
+     */
+    422: unknown;
     /**
      * Internal server error
      */
@@ -123354,6 +123642,53 @@ export type UpdateShieldSettingsResponses = {
 };
 
 export type UpdateShieldSettingsResponse = UpdateShieldSettingsResponses[keyof UpdateShieldSettingsResponses];
+
+export type PreviewShieldAutoBanData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Secret probes within an hour that ban, 1 to 1000; the saved setting
+         * when omitted.
+         */
+        probe_threshold?: number;
+    };
+    url: '/settings/shield/auto-ban/preview';
+};
+
+export type PreviewShieldAutoBanErrors = {
+    /**
+     * Threshold out of range
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+    /**
+     * The recorded events could not be read in time
+     */
+    503: ProblemDetails;
+};
+
+export type PreviewShieldAutoBanError = PreviewShieldAutoBanErrors[keyof PreviewShieldAutoBanErrors];
+
+export type PreviewShieldAutoBanResponses = {
+    /**
+     * What automatic bans would have done
+     */
+    200: ShieldAutoBanPreview;
+};
+
+export type PreviewShieldAutoBanResponse = PreviewShieldAutoBanResponses[keyof PreviewShieldAutoBanResponses];
 
 export type ListPlatformShieldEntriesData = {
     body?: never;
@@ -123564,7 +123899,12 @@ export type ListShieldProposalsData = {
     path?: never;
     query?: {
         /**
-         * Only proposals in this state; all of them when omitted.
+         * Only proposals in this state: `review`, `active`, `ended` or
+         * `rejected`; all of them when omitted.
+         */
+        state?: ShieldProposalState;
+        /**
+         * Only proposals with this decision; all of them when omitted.
          */
         status?: ShieldProposalStatus;
         /**
@@ -123613,6 +123953,93 @@ export type ListShieldProposalsResponses = {
 };
 
 export type ListShieldProposalsResponse = ListShieldProposalsResponses[keyof ListShieldProposalsResponses];
+
+export type DecideShieldProposalsData = {
+    body: DecideShieldProposalsRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/shield/proposals/decide';
+};
+
+export type DecideShieldProposalsErrors = {
+    /**
+     * No or too many proposals
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The status is not `approved` or `rejected`
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type DecideShieldProposalsError = DecideShieldProposalsErrors[keyof DecideShieldProposalsErrors];
+
+export type DecideShieldProposalsResponses = {
+    /**
+     * Proposals decided
+     */
+    200: DecideShieldProposalsResponse;
+};
+
+export type DecideShieldProposalsResponse2 = DecideShieldProposalsResponses[keyof DecideShieldProposalsResponses];
+
+export type AllowShieldProposalData = {
+    body?: never;
+    path: {
+        /**
+         * Proposal ID
+         */
+        proposal_id: number;
+    };
+    query?: never;
+    url: '/settings/shield/proposals/{proposal_id}/allow';
+};
+
+export type AllowShieldProposalErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Proposal not found or expired
+     */
+    404: ProblemDetails;
+    /**
+     * The platform already has as many entries as it can hold
+     */
+    409: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type AllowShieldProposalError = AllowShieldProposalErrors[keyof AllowShieldProposalErrors];
+
+export type AllowShieldProposalResponses = {
+    /**
+     * Subject allowed
+     */
+    200: AllowShieldProposalResponse;
+};
+
+export type AllowShieldProposalResponse2 = AllowShieldProposalResponses[keyof AllowShieldProposalResponses];
 
 export type ApproveShieldProposalData = {
     body?: never;

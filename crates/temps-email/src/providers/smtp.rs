@@ -246,15 +246,7 @@ fn build_message(email: &SendEmailRequest) -> Result<Message, EmailError> {
     }
     if let Some(headers) = &email.headers {
         for (name, value) in headers {
-            let is_application_metadata = name.len() > "X-Temps-".len()
-                && name
-                    .get(.."X-Temps-".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("X-Temps-"))
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && !value.bytes().any(|byte| byte == b'\r' || byte == b'\n');
-            if !is_application_metadata {
+            if !crate::custom_headers::is_allowed(name, value) {
                 return Err(EmailError::Smtp(
                     "A custom header is not allowed; only single-line X-Temps-* metadata headers are accepted"
                         .to_string(),

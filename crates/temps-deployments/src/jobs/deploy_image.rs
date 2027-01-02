@@ -1286,7 +1286,15 @@ async fn confirm_tcp_probe_connection(
 }
 
 impl ReadinessProbeState {
-    fn record_transport_error(&mut self, error: &reqwest::Error) {
+    /// Record a probe that got no usable response within `budget`. The startup
+    /// deadline can leave the last probe less time than a refused connection
+    /// takes, so running out of that little says nothing about the application
+    /// and must not replace what an earlier probe established.
+    fn record_transport_error(&mut self, error: &reqwest::Error, budget: Duration) {
+        const SHORTEST_TELLING_BUDGET: Duration = Duration::from_secs(1);
+        if error.is_timeout() && budget < SHORTEST_TELLING_BUDGET && self.last_failure.is_some() {
+            return;
+        }
         self.last_was_connect_error = error.is_connect();
         self.last_was_request_error = error.is_request() && !error.is_timeout();
         self.last_failure = Some(if error.is_connect() {
