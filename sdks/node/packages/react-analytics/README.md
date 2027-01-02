@@ -502,12 +502,13 @@ A failed session-replay request is reported once per page as a console warning (
 
 ### How It Works
 
-1. `SessionRecorder` initializes a session via `POST /api/_temps/session-replay/init` with device metadata
-2. DOM mutations are captured by rrweb, packed with `@rrweb/packer`, and batched (100 events or 10s)
-3. Batches are base64-encoded and sent to `POST /api/_temps/session-replay/events`
-4. On page unload, remaining events are flushed via `navigator.sendBeacon` for reliability
-5. Failed sends use exponential backoff (up to 5 retries before dropping)
-6. Full DOM snapshots are taken every 30s or every 200 events for replay accuracy
+1. `SessionRecorder` downloads the replay library as its own chunk: pages that do not record never load it. To build a single IIFE or UMD file with Rollup, set `output.inlineDynamicImports: true`
+2. It initializes a session via `POST /api/_temps/session-replay/init` with device metadata
+3. DOM mutations are captured by rrweb, packed with `@rrweb/packer`, and batched (100 events or 10s)
+4. Batches are base64-encoded and sent to `POST /api/_temps/session-replay/events`
+5. On page unload, remaining events are flushed via `navigator.sendBeacon` for reliability
+6. Failed sends use exponential backoff (up to 5 retries before dropping)
+7. Full DOM snapshots are taken every 30s or every 200 events for replay accuracy
 
 ## Standalone Engagement Tracker
 
