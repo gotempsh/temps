@@ -3506,6 +3506,7 @@ async fn an_approved_rollback_or_promotion_is_refused_when_the_project_changed(
         request_id: 41,
         action: "deploy_to_protected_environment".to_string(),
         held_state: Some(rebuild_state(&source, &project)),
+        run: Default::default(),
     };
     let mut changed: projects::ActiveModel = project.clone().into();
     changed.repo_name = Set("elsewhere".to_string());

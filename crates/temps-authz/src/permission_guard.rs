@@ -294,9 +294,20 @@ macro_rules! project_access_guard {
 ///    - `Ok(Some(perms))` → the permission must be present in `perms`, else
 ///      403. An empty `perms` denies every project-scoped permission.
 ///    - `Err(_)` → fail-closed, 500. Never a silent allow.
+///
+/// `role_also: [..]` names permissions the project role must include as well,
+/// for a change that touches more than its own permission covers. They are
+/// checked against the same answer, and only there: an account or key without
+/// them keeps working where no project role restricts it.
 #[macro_export]
 macro_rules! project_permission_guard {
-    ($auth:expr, $permission:ident, $project_id:expr, $checker:expr) => {{
+    ($auth:expr, $permission:ident, $project_id:expr, $checker:expr) => {
+        $crate::project_permission_guard!($auth, $permission, $project_id, $checker, role_also: [])
+    };
+    (
+        $auth:expr, $permission:ident, $project_id:expr, $checker:expr,
+        role_also: [$($also:ident),*]
+    ) => {{
         // Step 1: instance-wide ceiling — identical to permission_guard!.
         if !$auth.has_permission(&$crate::permissions::Permission::$permission) {
             return Err($crate::__private::temps_core::error_builder::ErrorBuilder::new(
@@ -355,6 +366,10 @@ macro_rules! project_permission_guard {
                                             "Your team membership does not include access to \
                                              this project",
                                         )
+                                        .permission_denial(
+                                            $crate::__private::temps_core::problemdetails::PermissionDenialKind::ProjectAccess,
+                                            None,
+                                        )
                                         .build());
                                     }
                                     Err(__e) => {
@@ -379,9 +394,16 @@ macro_rules! project_permission_guard {
                                 }
                             }
                             Ok(Some(__perms)) => {
-                                let __required =
-                                    $crate::permissions::Permission::$permission.to_string();
-                                if !__perms.iter().any(|__p| __p == &__required) {
+                                // All against the one answer: a role that changes
+                                // between two lookups could pass half of each.
+                                for __needed in [
+                                    $crate::permissions::Permission::$permission,
+                                    $($crate::permissions::Permission::$also,)*
+                                ] {
+                                    let __required = __needed.to_string();
+                                    if __perms.iter().any(|__p| __p == &__required) {
+                                        continue;
+                                    }
                                     return Err($crate::__private::temps_core::error_builder::ErrorBuilder::new(
                                         $crate::__private::axum::http::StatusCode::FORBIDDEN,
                                     )
@@ -392,10 +414,10 @@ macro_rules! project_permission_guard {
                                          permission",
                                         __required
                                     ))
-                                    .value("required_permission", __required)
+                                    .value("required_permission", __required.clone())
                                     .permission_denial(
                                         $crate::__private::temps_core::problemdetails::PermissionDenialKind::ProjectPermission,
-                                        Some($crate::permissions::Permission::$permission.to_string()),
+                                        Some(__required),
                                     )
                                     .build());
                                 }
@@ -793,43 +815,33 @@ mod tests {
     /// `user_can_access_project` is a trivial always-allow stub — these tests
     /// never exercise it.
     struct MockPermissionChecker {
-        result: fn() -> EffectivePermissionsResult,
+        result: Box<dyn Fn() -> EffectivePermissionsResult + Send + Sync>,
     }
 
     impl MockPermissionChecker {
         fn unrestricted() -> Arc<dyn ProjectAccessChecker> {
             Arc::new(MockPermissionChecker {
-                result: || Ok(None),
+                result: Box::new(|| Ok(None)),
             })
         }
 
         fn with_perms(perms: &'static [&'static str]) -> Arc<dyn ProjectAccessChecker> {
-            // fn pointers can't capture `perms` by closure, so encode the
-            // fixed sets this test file actually needs directly.
-            if perms == ["deployments:create"] {
-                Arc::new(MockPermissionChecker {
-                    result: || Ok(Some(vec!["deployments:create".to_string()])),
-                })
-            } else if perms == ["deployments:delete"] {
-                Arc::new(MockPermissionChecker {
-                    result: || Ok(Some(vec!["deployments:delete".to_string()])),
-                })
-            } else {
-                Arc::new(MockPermissionChecker {
-                    result: || Ok(Some(vec!["projects:read".to_string()])),
-                })
-            }
+            Arc::new(MockPermissionChecker {
+                result: Box::new(move || {
+                    Ok(Some(perms.iter().map(|perm| perm.to_string()).collect()))
+                }),
+            })
         }
 
         fn empty() -> Arc<dyn ProjectAccessChecker> {
             Arc::new(MockPermissionChecker {
-                result: || Ok(Some(vec![])),
+                result: Box::new(|| Ok(Some(vec![]))),
             })
         }
 
         fn error() -> Arc<dyn ProjectAccessChecker> {
             Arc::new(MockPermissionChecker {
-                result: || Err(Box::new(std::io::Error::other("simulated DB failure"))),
+                result: Box::new(|| Err(Box::new(std::io::Error::other("simulated DB failure")))),
             })
         }
     }
@@ -1014,6 +1026,88 @@ mod tests {
             1,
             "project_permission_guard! must fall back to user_can_access_project() on Ok(None)"
         );
+        let marker = denial_marker(err).expect("project access denial marker");
+        assert_eq!(marker.kind(), PermissionDenialKind::ProjectAccess);
+        assert_eq!(marker.required_permission(), None);
+    }
+
+    /// A role that is edited while a request runs: it allows one of two
+    /// permissions, and then only the other.
+    #[derive(Default)]
+    struct EditedRoleChecker {
+        lookups: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProjectAccessChecker for EditedRoleChecker {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(true)
+        }
+
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            let allowed = match self.lookups.fetch_add(1, Ordering::SeqCst) {
+                0 => "environments:write",
+                _ => "domains:write",
+            };
+            Ok(Some(vec![allowed.to_string()]))
+        }
+    }
+
+    async fn run_hostname_guard(
+        auth: &AuthContext,
+        checker: Option<Arc<dyn ProjectAccessChecker>>,
+    ) -> Result<(), Problem> {
+        project_permission_guard!(
+            auth,
+            EnvironmentsWrite,
+            1,
+            checker,
+            role_also: [DomainsWrite]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn permission_guard_reads_the_role_once_for_all_it_needs() {
+        let checker = Arc::new(EditedRoleChecker::default());
+        let err = run_hostname_guard(&user_auth(Role::User), Some(checker.clone()))
+            .await
+            .expect_err("neither version of the role allows both");
+        assert_eq!(checker.lookups.load(Ordering::SeqCst), 1);
+        let marker = denial_marker(err).expect("project permission denial marker");
+        assert_eq!(marker.required_permission(), Some("domains:write"));
+    }
+
+    /// `role_also` is about the project role. What the account or key itself
+    /// may do stays with the guard's own permission.
+    #[tokio::test]
+    async fn permission_guard_asks_only_the_role_for_what_it_also_needs() {
+        let reader = user_auth(Role::Reader);
+        let err = run_hostname_guard(&reader, None)
+            .await
+            .expect_err("a reader changes no environment");
+        let marker = denial_marker(err).expect("permission denial marker");
+        assert_eq!(marker.required_permission(), Some("environments:write"));
+
+        let both = MockPermissionChecker::with_perms(&["environments:write", "domains:write"]);
+        for (auth, checker) in [
+            (user_auth(Role::User), Some(both)),
+            (user_auth(Role::User), None),
+            (
+                user_auth(Role::Admin),
+                Some(MockPermissionChecker::with_perms(&["projects:read"])),
+            ),
+        ] {
+            assert!(run_hostname_guard(&auth, checker).await.is_ok());
+        }
     }
 
     #[tokio::test]

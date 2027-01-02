@@ -9,7 +9,7 @@ use super::audit::{
     EnvironmentVariableValueRevealedAudit, EnvironmentVariableValuesRevealedAudit,
     EnvironmentVariableWrittenAudit, ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
-use super::domain_changes::{record_domain_change, require_domain_role};
+use super::domain_changes::record_domain_change;
 use super::granted_project::{
     require_granted_project_write_authority, settings_change_granted_runtime,
 };
@@ -400,10 +400,10 @@ pub async fn add_environment_domain(
         auth,
         EnvironmentsWrite,
         project_id,
-        state.project_access_checker
+        state.project_access_checker,
+        role_also: [DomainsWrite]
     );
     project_scope_guard!(auth, project_id);
-    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
     // ADR 045: attaching a public hostname to a granted project's environment
     // is one of the two controls (with `password`/`security`, gated on
     // update_environment_settings) on whether the platform proxy serves this
@@ -480,10 +480,10 @@ pub async fn delete_environment_domain(
         auth,
         EnvironmentsDelete,
         project_id,
-        state.project_access_checker
+        state.project_access_checker,
+        role_also: [DomainsWrite]
     );
     project_scope_guard!(auth, project_id);
-    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
 
     let domain = state
         .environment_service
@@ -1938,10 +1938,10 @@ pub async fn update_environment_subdomain(
         auth,
         EnvironmentsWrite,
         project_id,
-        state.project_access_checker
+        state.project_access_checker,
+        role_also: [DomainsWrite]
     );
     project_scope_guard!(auth, project_id);
-    require_domain_role(state.project_access_checker.as_ref(), &auth, project_id).await?;
     // ADR 045: the same public-reachability control as add_environment_domain.
     require_granted_project_write_authority(
         &state.environment_service,
@@ -2568,8 +2568,8 @@ pub async fn create_environment(
     let environment = created.environment;
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
-            "Failed to create audit log for the creation of environment {} in project {project_id}: {e}",
-            environment.id
+            project_id, environment_id = environment.id, operation = audit.operation, error = %e,
+            "Failed to create audit log for a new environment"
         );
     }
 

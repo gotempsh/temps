@@ -397,6 +397,7 @@ impl From<&ProjectSource> for crate::services::CheckedSource {
             main_branch: source.branch.clone(),
             build_state: None,
             held_state: None,
+            approved: None,
         }
     }
 }
@@ -541,7 +542,12 @@ where
         })
         .await?;
     Ok(match clearance {
-        Clearance::Approved { .. } => SourceCheck::Against(checked),
+        approved @ Clearance::Approved { .. } => {
+            SourceCheck::Against(crate::services::CheckedSource {
+                approved: Some(Box::new(approved)),
+                ..checked
+            })
+        }
         // Approvals were turned off since the first question: nobody was
         // asked, so the write asks again.
         Clearance::NotAsked { .. } | Clearance::Settled => SourceCheck::ApprovalsOff,

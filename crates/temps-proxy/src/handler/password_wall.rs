@@ -293,17 +293,6 @@ pub fn validate_cookie(cookie_value: &str, environment_id: i32, password_hash: &
     constant_time_eq(provided_signature.as_bytes(), expected_signature.as_bytes())
 }
 
-/// Verify a plaintext password against an argon2 hash.
-pub fn verify_password(password: &str, hash: &str) -> bool {
-    use argon2::{Argon2, PasswordHash, PasswordVerifier};
-    let Ok(parsed_hash) = PasswordHash::new(hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed_hash)
-        .is_ok()
-}
-
 /// Build the Set-Cookie header value for a password protection cookie.
 pub fn build_set_cookie_header(environment_id: i32, password_hash: &str, host: &str) -> String {
     build_set_cookie_header_for_path(environment_id, password_hash, host, "/")

@@ -390,7 +390,7 @@ pub async fn update_approval_settings(
     if approved.is_some() || (current.enabled && wanted != current) {
         // `update` confirms more than this clearance does: under the settings
         // lock, that they are still the ones this was decided from.
-        let _: temps_core::Clearance = state
+        let clearance: temps_core::Clearance = state
             .gate
             .require(
                 &auth,
@@ -435,6 +435,7 @@ pub async fn update_approval_settings(
                 },
             )
             .await?;
+        clearance.start()?;
     }
 
     // A replay runs as the approver; somebody else has to be able to approve
