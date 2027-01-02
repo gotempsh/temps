@@ -188,7 +188,7 @@ test('no font file ships that no stylesheet declares', () => {
 
 // The sandbox imports this stylesheet, so its build bundles the fonts as well,
 // and only the console's build configuration copies their licence.
-test('a build that bundles this stylesheet from outside web/ ships the font licence', () => {
+test('a build that bundles this stylesheet from outside web/ ships the font licence', async () => {
   const globals = path.resolve(import.meta.dir, 'globals.css')
   const bundlesConsoleStyles = sandboxStylesheets().some((file) =>
     importsOf(readFileSync(file, 'utf8')).some(
@@ -196,11 +196,27 @@ test('a build that bundles this stylesheet from outside web/ ships the font lice
     )
   )
   if (!bundlesConsoleStyles) return
+
+  // What the sandbox's plugin adds to the build: the licence, whole, next to
+  // the fonts.
+  const { fontLicence } = await import(
+    path.join(sandboxRoot, 'font-licence.ts')
+  )
+  const emitted: { type: string; fileName: string; source: Uint8Array }[] = []
+  fontLicence().generateBundle.call({
+    emitFile: (file: (typeof emitted)[number]) => emitted.push(file),
+  })
+  expect(emitted.map(({ type, fileName }) => ({ type, fileName }))).toEqual([
+    { type: 'asset', fileName: 'assets/geist-OFL.txt' },
+  ])
+  expect(Buffer.from(emitted[0].source).toString('utf8')).toBe(
+    readFileSync(path.join(import.meta.dir, 'fonts/geist/OFL.txt'), 'utf8')
+  )
+
+  // And the build runs it: defining the plugin is not enough.
   const config = withoutComments(
     readFileSync(path.join(sandboxRoot, 'vite.config.ts'), 'utf8')
   )
-  expect(config).toContain('web/src/fonts/geist/OFL.txt')
-  // Defining the plugin is not enough: the build emits the licence only when
-  // the plugin is in the list it runs.
+  expect(config).toMatch(/import \{ fontLicence \} from '\.\/font-licence'/)
   expect(config).toMatch(/plugins:\s*\[[^\]]*\bfontLicence\(\)/)
 })
