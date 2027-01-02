@@ -23,6 +23,10 @@ init({
 trackEvent("signup", { plan: "pro" });
 ```
 
+The session-replay library is loaded with a dynamic `import()` when a recording
+starts, so bundlers put it in a separate chunk. To build a single IIFE or UMD
+file with Rollup, set `output.inlineDynamicImports: true`.
+
 After `init()`, a global `window.temps` handle is exposed for convenience.
 
 ## CDN script tag (zero config)
@@ -51,6 +55,32 @@ All `data-*` attributes on the script tag map to `AnalyticsOptions`
 For apps deployed on Temps, `/api/_temps/*` is handled by the platform. For
 external apps, add a same-origin rewrite or proxy for `/api/_temps/*` to the
 Temps instance.
+
+### The light script
+
+`temps.min.js` is one complete file. Most of it is the session-replay library,
+which a page needs only while it records. `temps.light.min.js` leaves the
+library out, which makes the script less than a third of the size, and takes
+the same attributes:
+
+```html
+<script
+  defer
+  src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@<version>/dist/temps.light.min.js"
+></script>
+```
+
+Replace `<version>` with a release after `0.1.0-beta.71`; earlier ones do not
+have this file.
+
+When a recording starts, the light script loads `temps.recorder.min.js` from
+next to itself. Keep `temps.min.js` if that second file cannot load, for
+example because you host a copy of a single file or your content security policy
+allows one exact URL. If it is blocked anyway, analytics keeps working, nothing
+is recorded, and the browser console says why, once.
+
+With `integrity` on the script tag, the second file is checked against a hash
+built into the first one. The tag's `nonce` and `crossorigin` are passed on too.
 
 ### Attributes
 
@@ -93,6 +123,7 @@ import { createAnalytics } from "@temps-sdk/analytics-browser"; // re-exported f
 
 - `dist/index.js` and `dist/auto.js` for ESM imports
 - `dist/temps.js` and `dist/temps.min.js` for CDN script tags
+- `dist/temps.light.min.js` and `dist/temps.recorder.min.js` for the light script
 
 Before publishing, run:
 
