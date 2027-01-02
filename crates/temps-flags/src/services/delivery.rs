@@ -89,6 +89,17 @@ impl EnvironmentFlags {
             .map(|index| &self.flags[index])
     }
 
+    /// Whether a targeting rule tests the context attribute `name`. With
+    /// `client_only`, looks only at the flags a browser may be served.
+    pub fn targets_attribute(&self, name: &str, client_only: bool) -> bool {
+        self.flags
+            .iter()
+            .filter(|flag| flag.client_visible || !client_only)
+            .flat_map(|flag| &flag.snapshot.rules)
+            .flat_map(|rule| &rule.conditions)
+            .any(|condition| condition.attribute == name)
+    }
+
     fn is_fresh(&self) -> bool {
         self.loaded_at.elapsed() < TTL
     }

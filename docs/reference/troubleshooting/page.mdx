@@ -192,10 +192,12 @@ A restored administrator can approve changes once their second factor and their 
 ### The GeoLite2 database is missing
 
 ```
-❌ GeoLite2-City.mmdb not found and automatic download failed
+GeoLite2-City.mmdb not found and could not be downloaded; starting without geolocation
 ```
 
-Temps looks for `GeoLite2-City.mmdb` in the working directory and the data directory, and downloads it when it is missing. If the server has no outbound internet access, copy the file into the data directory (`~/.temps` by default) yourself. The error message lists the steps. To download it directly from MaxMind, add a MaxMind license key in the console under **Settings → Metrics Monitoring**.
+Temps looks for `GeoLite2-City.mmdb` in the working directory and the data directory, and downloads it when it is missing. If the server has no outbound internet access, copy the file into the data directory (`~/.temps` by default) yourself. No restart is needed. To download it directly from MaxMind, add a MaxMind license key in the console under **Settings → Metrics Monitoring**.
+
+Temps does not wait for the file: it serves your apps and the console right away, without locations. For the first 30 seconds after such a start, requests to a project with an enforced edge rule on country, continent, AS number or hosting network get `503` with `Retry-After`, because the rule cannot tell yet who it applies to. Browser requests for feature flags get the same answer when a flag targets a country, so pages use their fallback values, and surveys shown by such a flag stay hidden. After that, those conditions do not match until the file is there. If you rely on a country rule, make sure the file is in place.
 
 ---
 

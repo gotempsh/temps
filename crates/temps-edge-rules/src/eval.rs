@@ -897,13 +897,22 @@ impl RequestView for ParsedSample {
 /// Whether any enabled rule needs GeoIP facts, so the proxy can skip the
 /// lookup otherwise.
 pub fn needs_geo(rules: &[RuleDefinition]) -> bool {
-    fn any_geo(g: &Group) -> bool {
-        g.children.iter().any(|child| match child {
-            Expression::Condition(c) => spec(c.field).geo,
-            Expression::Group(inner) => any_geo(inner),
-        })
-    }
-    rules.iter().any(|r| r.enabled && any_geo(&r.expression))
+    rules.iter().any(|r| r.enabled && tests_geo(&r.expression))
+}
+
+/// Whether an enabled rule acts on GeoIP facts, so what happens to a request
+/// can depend on where it comes from. Log-only rules observe and never decide.
+pub fn decides_by_geo(rules: &[RuleDefinition]) -> bool {
+    rules
+        .iter()
+        .any(|r| r.enabled && r.mode == Mode::Enforce && tests_geo(&r.expression))
+}
+
+fn tests_geo(group: &Group) -> bool {
+    group.children.iter().any(|child| match child {
+        Expression::Condition(c) => spec(c.field).geo,
+        Expression::Group(inner) => tests_geo(inner),
+    })
 }
 
 /// Whether the value kind of a field is enumerated (used by describe).

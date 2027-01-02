@@ -50,32 +50,19 @@ impl TempsPlugin for GeoPlugin {
             // Get required dependencies from the service registry
             let db = context.require_service::<sea_orm::DatabaseConnection>();
 
-            // `temps serve`'s console-API startup path downloads
-            // GeoLite2-City.mmdb in the background (see
-            // `validate_geolite2_database` in temps-cli's serve/console.rs)
-            // concurrently with plugin registration. `GeoIpService::new()`
-            // itself only opens whatever's on disk right now -- it doesn't
-            // download -- so on a fresh instance with no pre-provisioned
-            // database, registration can race the download and start without
-            // a database even though the file appears moments later. Wait for
-            // it (bounded) before handing off to the sync constructor, unless
-            // mock mode is enabled (which never touches the filesystem). If it
-            // is still missing the service starts degraded and the file
-            // watcher below loads the file when it arrives.
+            // A missing GeoLite2-City.mmdb does not hold up registration: the
+            // proxy registers this plugin before it binds its listeners, so
+            // waiting here would refuse every request to every application.
+            // The service starts without locations, and the file watcher below
+            // loads the file when it arrives: `temps serve` downloads it in the
+            // background (`download_missing_geolite2_databases` in temps-cli), and a
+            // standalone `temps proxy` gets it from the console process or the
+            // operator. Until `startup_download_deadline`, which starts here,
+            // whatever decides by location asks
+            // `GeoIpService::location_pending_for` instead of letting the
+            // visitor through unplaced.
             let use_mock = crate::geoip_service::geo_mock_requested();
-            if !use_mock {
-                let city_db_path = crate::geoip_service::resolve_mmdb_path("GeoLite2-City.mmdb");
-                if !city_db_path.exists() {
-                    tracing::info!(
-                        path = %city_db_path.display(),
-                        "GeoLite2-City.mmdb not present yet -- waiting for the concurrent startup \
-                         download to finish before registering the geo plugin, until the startup \
-                         deadline"
-                    );
-                    wait_for_file_until(&city_db_path, crate::refresh::startup_download_deadline())
-                        .await;
-                }
-            }
+            refresh::startup_download_deadline();
 
             // Create GeoIpService
             let geo_ip_service = Arc::new(GeoIpService::new().map_err(|e| {
@@ -178,51 +165,52 @@ impl TempsPlugin for GeoPlugin {
     }
 }
 
-/// Wait for `path` to appear, no later than `deadline`.
-async fn wait_for_file_until(path: &std::path::Path, deadline: std::time::Instant) {
-    while !path.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The proxy registers this plugin before it binds its listeners, so a
+    /// missing database must not hold registration up, whoever is or is not
+    /// downloading it. It used to wait 30 s here.
     #[tokio::test]
-    async fn a_passed_deadline_does_not_wait_for_a_missing_file() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn registration_does_not_wait_for_a_missing_database() {
+        if refresh::city_db_path().exists() {
+            println!("this machine has a city database where the test looks; skipping");
+            return;
+        }
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let config = Arc::new(
+            temps_config::ServerConfig::new(
+                "127.0.0.1:3000".to_string(),
+                "postgresql://test".to_string(),
+                None,
+                None,
+            )
+            .expect("valid test server config"),
+        );
+        let context = ServiceRegistrationContext::new();
+        context.register_service(db.clone());
+        context.register_service(Arc::new(temps_config::ConfigService::new(config, db)));
 
         tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            wait_for_file_until(&dir.path().join("missing"), std::time::Instant::now()),
+            std::time::Duration::from_secs(10),
+            GeoPlugin::new().register_services(&context),
         )
         .await
-        .expect("the deadline has already passed");
-    }
+        .expect("registration waited for the missing database")
+        .expect("a missing database is not an error");
 
-    #[tokio::test]
-    async fn waiting_ends_when_the_file_arrives() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("arrives");
-        let writer = {
-            let path = path.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                std::fs::write(path, b"").unwrap();
-            })
-        };
-
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_file_until(
-                &path,
-                std::time::Instant::now() + std::time::Duration::from_secs(60),
-            ),
-        )
-        .await
-        .expect("the file arrived well before the deadline");
-        writer.await.unwrap();
+        // It runs without locations, and says that they may still come.
+        let service = context.require_service::<GeoIpService>();
+        let visitor: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        assert!(matches!(
+            service.geolocate(visitor).await,
+            Err(crate::GeoIpError::DatabaseNotLoaded { .. })
+        ));
+        assert!(service.location_pending_for(visitor));
+        assert!(!service.location_pending_for("10.0.0.5".parse().unwrap()));
     }
 
     #[tokio::test]

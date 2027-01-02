@@ -30,8 +30,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails;
 use temps_core::RequestMetadata;
-use temps_flags::handlers::public::{anonymous_subject, check_context, implicit_context, merge};
+use temps_flags::handlers::public::{
+    anonymous_subject, check_context, country_is_pending, implicit_context, merge,
+};
 use temps_flags::handlers::rate_limit::SlotRateLimiter;
+use temps_flags::services::EnvironmentFlags;
 use temps_flags::{AttributeValue, EvalContext, FlagService};
 use temps_geo::GeoIpService;
 use temps_routes::CachedPeerTable;
@@ -250,17 +253,6 @@ pub async fn public_surveys(
         &metadata,
     )
     .await;
-    let implicit = implicit_context(
-        &metadata,
-        &subject,
-        host,
-        environment.id,
-        &environment.slug,
-        deployment_id,
-        state.geoip.as_deref(),
-    )
-    .await;
-    let ctx = merge(implicit, explicit);
 
     // Only loaded when a survey has a flag condition. If it cannot be loaded,
     // those surveys fail closed and the rest are still served.
@@ -270,7 +262,7 @@ pub async fn public_surveys(
             .environment_flags(project.id, environment.id)
             .await
         {
-            Ok(flags) => Some(flags),
+            Ok(flags) => decidable_flags(flags, state.geoip.as_deref(), &metadata),
             Err(error) => {
                 warn!(
                     project_id = project.id,
@@ -285,6 +277,20 @@ pub async fn public_surveys(
         None
     };
 
+    // Looks the visitor's country up after the check above, so a location
+    // database that is loaded in between is used.
+    let implicit = implicit_context(
+        &metadata,
+        &subject,
+        host,
+        environment.id,
+        &environment.slug,
+        deployment_id,
+        state.geoip.as_deref(),
+    )
+    .await;
+    let ctx = merge(implicit, explicit);
+
     let visible = select(&surveys.surveys, flags.as_deref(), &ctx)
         .into_iter()
         .map(PublicSurvey::from)
@@ -292,10 +298,22 @@ pub async fn public_surveys(
     no_store(Json(PublicSurveysResponse { surveys: visible }).into_response())
 }
 
+/// The flags to decide survey conditions with, or `None` while one of them
+/// targets a country and this visitor's is still on its way after a start:
+/// flag-conditioned surveys are then hidden, as when the flags cannot be loaded.
+fn decidable_flags(
+    flags: Arc<EnvironmentFlags>,
+    geoip: Option<&GeoIpService>,
+    metadata: &RequestMetadata,
+) -> Option<Arc<EnvironmentFlags>> {
+    (!country_is_pending(&flags, false, geoip, metadata)).then_some(flags)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{QuestionKind, SurveyTargeting};
+    use temps_flags::{services::DeliveredFlag, CompiledPatterns};
 
     #[test]
     fn an_empty_body_is_an_empty_request() {
@@ -344,5 +362,58 @@ mod tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+    }
+
+    /// A survey shown by a flag that targets a country must not be decided for
+    /// a visitor whose country is only not known yet.
+    #[test]
+    fn surveys_on_a_country_flag_wait_for_the_location_database() {
+        let targeting = |attribute: &str| {
+            let snapshot = serde_json::from_value(serde_json::json!({
+                "key": "beta", "value_type": "bool", "default_value": false,
+                "enabled": true, "environment_value": true, "salt": "salt", "variants": [],
+                "rules": [{
+                    "conditions": [{"attribute": attribute, "operator": "eq", "value": "DE"}],
+                    "serve": {"kind": "value", "value": false}
+                }]
+            }))
+            .expect("a flag snapshot");
+            Arc::new(EnvironmentFlags::new(
+                1,
+                2,
+                vec![DeliveredFlag {
+                    patterns: CompiledPatterns::default(),
+                    snapshot,
+                    client_visible: false,
+                    exposure_sample_rate: 0.0,
+                }],
+            ))
+        };
+        let missing = std::path::Path::new("/nonexistent/temps-geo.mmdb");
+        let geo = |wait| {
+            GeoIpService::open(
+                missing,
+                missing,
+                std::time::Instant::now() + std::time::Duration::from_secs(wait),
+            )
+            .expect("a missing database is not an error")
+        };
+        let visitor = RequestMetadata {
+            ip_address: "8.8.8.8".into(),
+            user_agent: "test".into(),
+            headers: axum::http::HeaderMap::new(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "https://site.example.test".into(),
+            scheme: "https".into(),
+            host: "site.example.test".into(),
+            is_secure: true,
+        };
+        let decides = |attribute, wait| {
+            decidable_flags(targeting(attribute), Some(&geo(wait)), &visitor).is_some()
+        };
+        assert!(!decides("country", 600));
+        assert!(decides("country", 0), "the database is not coming");
+        assert!(decides("plan", 600), "no flag depends on the country");
     }
 }

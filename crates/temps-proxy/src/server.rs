@@ -653,6 +653,19 @@ pub fn setup_proxy_server(
         preflight_check_listen_addresses(&proxy_config)?;
     }
 
+    // A process that is taking over serves nobody yet, and the one it replaces
+    // keeps answering until it does, so waiting for a missing location database
+    // costs no request here. Taking over at once would: requests that an edge
+    // rule decides by location are refused while the database is expected. Any
+    // other process serves first and loads the database when it arrives.
+    if proxy_config
+        .graceful_upgrade
+        .as_ref()
+        .is_some_and(|upgrade| upgrade.receive)
+    {
+        block_on_refresh_runtime(temps_geo::refresh::wait_for_city_database())?;
+    }
+
     // Setup plugin system (async operation in sync context)
     let context = block_on_refresh_runtime(setup_proxy_plugins(db.clone(), config.clone()))??;
 

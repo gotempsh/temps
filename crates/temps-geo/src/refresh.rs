@@ -1072,17 +1072,51 @@ pub fn spawn_refresh_job(
 /// whatever the download cadence is. One `stat` a minute is not measurable.
 pub const DB_FILE_WATCH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long startup waits for missing geo databases before carrying on while
-/// they download. Long enough for a normal first download to be loaded straight
-/// away, short enough that a stalled one cannot keep the console down.
+/// How often the watcher looks for a database that has not arrived yet, while
+/// the startup download may still deliver it ([`MISSING_DB_WATCH_WINDOW`]).
+/// Temps serves without waiting for that download, so this is the time between
+/// the file being there and locations being known. One `stat` per look.
+const MISSING_DB_WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long the watcher looks that often: the two startup downloads run one
+/// after the other, each up to [`DOWNLOAD_TIMEOUT`]. A file that shows up later
+/// was put there by somebody and is found at [`DB_FILE_WATCH_INTERVAL`].
+const MISSING_DB_WATCH_WINDOW: Duration = Duration::from_secs(2 * DOWNLOAD_TIMEOUT.as_secs());
+
+/// How long after startup a missing city database is still expected. Nothing
+/// waits for it: Temps serves at once. Until then, a decision that depends on
+/// the visitor's location is refused instead of made without one
+/// ([`GeoIpService::location_pending_for`]). Long enough for a normal first
+/// download, short enough that a stalled one, or a server that can never
+/// download, does not keep refusing.
 pub const STARTUP_DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
 
-/// When startup stops waiting for missing geo databases. There is one deadline
-/// per process, counted from the first caller, so the console's wait and plugin
-/// registration's wait do not add up.
+/// When a missing city database stops being expected. There is one deadline
+/// per process, counted from the first caller, so every reader agrees on it.
 pub fn startup_download_deadline() -> std::time::Instant {
     static DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *DEADLINE.get_or_init(|| std::time::Instant::now() + STARTUP_DOWNLOAD_WAIT)
+}
+
+/// Wait until the city database is there, no later than
+/// [`startup_download_deadline`]. Returns at once when it already is, or in
+/// mock mode.
+///
+/// Only for a process that is not serving yet and is not missed: the successor
+/// of a zero-downtime upgrade, whose predecessor keeps answering until it takes
+/// over. Any other process serves first and loads the file when it arrives.
+pub async fn wait_for_city_database() {
+    if crate::geoip_service::geo_mock_requested() {
+        return;
+    }
+    wait_for_file_until(&city_db_path(), startup_download_deadline()).await;
+}
+
+/// Wait for `path` to appear, no later than `deadline`.
+async fn wait_for_file_until(path: &Path, deadline: std::time::Instant) {
+    while !path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(MISSING_DB_WATCH_INTERVAL).await;
+    }
 }
 
 /// Ensures at most one file watcher per process, for the same reason
@@ -1108,7 +1142,7 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
 
 /// Watch the database files and hot-reload `service` whenever a file on disk
 /// turns out to hold a different build than the one loaded, including a file that
-/// was missing at startup: a slow download finishes after startup stops waiting.
+/// was missing at startup: Temps serves without waiting for its download.
 ///
 /// This is what makes a **split-role** deployment (ADR-017) correct. `temps
 /// proxy` and `temps serve --role=console` are separate OS processes, each with
@@ -1200,6 +1234,8 @@ struct WatchedDatabase {
     /// The fingerprint a failure was already reported for, so a permanently
     /// broken file warns once instead of every poll.
     reported_failure: Option<FileFingerprint>,
+    /// What the last look at a missing database found. See [`Self::look_for_arrival`].
+    arriving: Option<FileFingerprint>,
 }
 
 impl WatchedDatabase {
@@ -1214,6 +1250,30 @@ impl WatchedDatabase {
             path,
             loaded_from,
             reported_failure: None,
+            arriving: None,
+        }
+    }
+
+    fn is_loaded(&self, service: &GeoIpService) -> bool {
+        match self.kind {
+            GeoDatabaseKind::City => service.build_epoch().is_some(),
+            GeoDatabaseKind::Asn => service.has_asn_database(),
+        }
+    }
+
+    /// The frequent look at a database that is not loaded. Opening one copies
+    /// the whole file, so a file is opened only once two looks found it the
+    /// same (somebody may still be copying it into place), and one that could
+    /// not be loaded is left to the next [`Self::poll`] until it changes.
+    fn look_for_arrival(&mut self, service: &GeoIpService) {
+        let found = file_fingerprint(&self.path);
+        if found.is_none() || found == self.reported_failure {
+            return;
+        }
+        if found == self.arriving {
+            self.poll(service);
+        } else {
+            self.arriving = found;
         }
     }
 
@@ -1284,16 +1344,39 @@ fn watch_db_files(
             .collect()
     };
 
+    let started = std::time::Instant::now();
+    let mut last_poll = started;
     loop {
-        std::thread::sleep(interval);
+        // Everything is loaded in the usual case, and then this is one sleep
+        // and one `stat` per database every `interval`.
+        let expecting = started.elapsed() < MISSING_DB_WATCH_WINDOW
+            && service.upgrade().is_some_and(|service| {
+                databases
+                    .iter()
+                    .any(|database| !database.is_loaded(&service))
+            });
+        std::thread::sleep(if expecting {
+            interval.min(MISSING_DB_WATCH_INTERVAL)
+        } else {
+            interval
+        });
 
         let Some(service) = service.upgrade() else {
             debug!("the geo service was dropped; stopping the database file watcher");
             return;
         };
 
-        for database in &mut databases {
-            database.poll(&service);
+        if last_poll.elapsed() >= interval {
+            last_poll = std::time::Instant::now();
+            for database in &mut databases {
+                database.poll(&service);
+            }
+        } else {
+            for database in &mut databases {
+                if !database.is_loaded(&service) {
+                    database.look_for_arrival(&service);
+                }
+            }
         }
     }
 }
@@ -1302,6 +1385,39 @@ fn watch_db_files(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn a_passed_deadline_does_not_wait_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_file_until(&dir.path().join("missing"), std::time::Instant::now()),
+        )
+        .await
+        .expect("the deadline has already passed");
+    }
+
+    #[tokio::test]
+    async fn waiting_ends_when_the_file_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arrives");
+        let writer = {
+            let path = path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                std::fs::write(path, b"").unwrap();
+            })
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_file_until(&path, std::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .await
+        .expect("the file arrived well before the deadline");
+        writer.await.unwrap();
+    }
 
     #[test]
     fn every_caller_shares_one_startup_download_deadline() {
@@ -1966,7 +2082,93 @@ mod tests {
         drop(service);
     }
 
-    /// Startup stops waiting for a slow download, so the ASN database can arrive
+    /// Temps serves before the download is done, so a database that was missing
+    /// is loaded right after it arrives, not at the next regular look a minute
+    /// later.
+    #[tokio::test]
+    async fn a_database_that_was_missing_is_loaded_long_before_the_regular_look() {
+        let Some(base) = bundled_city_db() else {
+            println!("{} is not in this checkout; skipping", CITY_DB_FILENAME);
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CITY_DB_FILENAME);
+        let service = std::sync::Arc::new(
+            GeoIpService::open(
+                &path,
+                &dir.path().join(ASN_DB_FILENAME),
+                std::time::Instant::now() + Duration::from_secs(600),
+            )
+            .expect("a missing file must not fail startup"),
+        );
+        let visitor: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        assert!(service.location_pending_for(visitor));
+
+        let _watcher = spawn_db_file_watcher_every(
+            &service,
+            vec![(GeoDatabaseKind::City, path.clone())],
+            Duration::from_secs(3600),
+        )
+        .expect("start the watcher");
+        write_mmdb_atomically(&path, shared(base.to_vec()))
+            .await
+            .expect("provide the database");
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while service.build_epoch().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the database arrived but was left for the regular look an hour later");
+        assert!(!service.location_pending_for(visitor));
+        assert!(service.geolocate(visitor).await.is_ok());
+    }
+
+    /// A file somebody is copying into place is there before it is complete.
+    /// It is not loaded, does not stop the watcher, and is loaded once whole.
+    #[test]
+    fn a_half_written_database_is_loaded_only_once_it_is_complete() {
+        let Some(base) = bundled_city_db() else {
+            println!("{} is not in this checkout; skipping", CITY_DB_FILENAME);
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CITY_DB_FILENAME);
+        let service = GeoIpService::open(
+            &path,
+            &dir.path().join(ASN_DB_FILENAME),
+            std::time::Instant::now(),
+        )
+        .expect("a missing file must not fail startup");
+        let mut watched = WatchedDatabase::new(GeoDatabaseKind::City, path.clone(), Some(&service));
+        watched.look_for_arrival(&service);
+
+        let (first, rest) = base.split_at(base.len() / 2);
+        let mut file = std::fs::File::create(&path).expect("create the file");
+        file.write_all(first).expect("write half");
+        file.sync_all().expect("flush half");
+        // Seen once: it may still be growing, so it is not opened.
+        watched.look_for_arrival(&service);
+        assert!(watched.reported_failure.is_none());
+        // Unchanged, so it is tried; half a database is not one.
+        watched.look_for_arrival(&service);
+        assert!(!watched.is_loaded(&service));
+        let failed = watched.reported_failure.clone();
+        assert!(failed.is_some());
+        // And it is not opened again while it stays the same.
+        watched.look_for_arrival(&service);
+        assert_eq!(watched.reported_failure, failed);
+
+        file.write_all(rest).expect("write the rest");
+        file.sync_all().expect("flush the rest");
+        watched.look_for_arrival(&service);
+        assert!(!watched.is_loaded(&service));
+        watched.look_for_arrival(&service);
+        assert_eq!(service.build_epoch(), Some(build_epoch_of(&base)));
+    }
+
+    /// Startup does not wait for a download, so the ASN database can arrive
     /// long after the service looked for it. Hosting classification must turn on
     /// when it does, or datacenter traffic counts as human until a restart.
     #[tokio::test]

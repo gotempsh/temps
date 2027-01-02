@@ -494,6 +494,22 @@ async fn resolve_public_scope(
             )
         })?;
 
+    if country_is_pending(&flags, true, state.geoip.as_deref(), metadata) {
+        let mut response = public_problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Flags Unavailable",
+            format!(
+                "A feature flag for host '{host}' targets a country, and the location database \
+                 is still being loaded after a start; serve your fallbacks and try again in a \
+                 few seconds."
+            ),
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return Err(Box::new(response));
+    }
+
     let subject = anonymous_subject(
         &state.cookieless_identity,
         project.id,
@@ -565,6 +581,22 @@ pub async fn anonymous_subject(
             AnonymousSubject::default()
         }
     }
+}
+
+/// Whether a flag targets a country while this visitor's is unknown only
+/// because the location database is still expected after a start. Evaluating
+/// then would skip the rule and serve the value meant for everyone else, so the
+/// caller answers as it does when the flags could not be loaded.
+pub fn country_is_pending(
+    flags: &EnvironmentFlags,
+    client_only: bool,
+    geoip: Option<&GeoIpService>,
+    metadata: &RequestMetadata,
+) -> bool {
+    let (Some(geoip), Ok(address)) = (geoip, metadata.ip_address.parse::<IpAddr>()) else {
+        return false;
+    };
+    geoip.location_pending_for(address) && flags.targets_attribute("country", client_only)
 }
 
 /// The attributes a same-origin request carries without the page sending
@@ -1206,6 +1238,46 @@ mod tests {
             host: "site.example.test".to_string(),
             is_secure: true,
         }
+    }
+
+    /// A flag that targets a country must not be evaluated for a visitor whose
+    /// country is only not known yet: the rule would be skipped and the value
+    /// meant for everyone else served.
+    #[test]
+    fn only_a_flag_that_targets_a_country_waits_for_the_location_database() {
+        let missing = std::path::Path::new("/nonexistent/temps-geo.mmdb");
+        let geo = |wait| {
+            GeoIpService::open(
+                missing,
+                missing,
+                std::time::Instant::now() + std::time::Duration::from_secs(wait),
+            )
+            .unwrap()
+        };
+        let (expected, not_coming) = (geo(600), geo(0));
+        let visitor = browser_request("8.8.8.8", None);
+        let pending = |flags: &EnvironmentFlags, client_only, geo: &GeoIpService, metadata| {
+            country_is_pending(flags, client_only, Some(geo), metadata)
+        };
+
+        let env = environment();
+        assert!(pending(&env, true, &expected, &visitor));
+        assert!(!pending(&env, true, &not_coming, &visitor));
+        assert!(!country_is_pending(&env, true, None, &visitor));
+        // No database can place a private address, so nothing is coming.
+        let private = browser_request("10.0.0.5", None);
+        assert!(!pending(&env, true, &expected, &private));
+
+        // A server-only flag must not show on the public surface, but decides
+        // for a survey conditioned on it.
+        let server_only = EnvironmentFlags::new(1, 10, vec![delivered("server.only", false, 0.0)]);
+        assert!(!pending(&server_only, true, &expected, &visitor));
+        assert!(pending(&server_only, false, &expected, &visitor));
+
+        let mut plan = delivered("plan.flag", true, 0.0);
+        plan.snapshot.rules[0].conditions[0].attribute = "plan".into();
+        let plan = EnvironmentFlags::new(1, 10, vec![plan]);
+        assert!(!pending(&plan, true, &expected, &visitor));
     }
 
     fn half_rollout() -> crate::eval::FlagSnapshot {
