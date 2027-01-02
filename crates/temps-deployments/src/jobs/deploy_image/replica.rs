@@ -1546,8 +1546,16 @@ impl DeployImageJob {
         self.log(context, format!("Health check URL: {}", health_check_url))
             .await?;
 
+        // Whether the current probe was answered with a redirect: the error of
+        // one that leads nowhere does not say that the application served it.
+        let redirected = Arc::new(AtomicBool::new(false));
+        let saw_redirect = redirected.clone();
         let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                saw_redirect.store(true, Ordering::Relaxed);
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
             .build()
             .map_err(|e| {
                 WorkflowError::JobExecutionFailed(format!("Failed to create HTTP client: {}", e))
@@ -1594,6 +1602,7 @@ impl DeployImageJob {
             }
 
             let request_budget = clock.remaining().min(Duration::from_secs(5));
+            redirected.store(false, Ordering::Relaxed);
             match client
                 .get(&health_check_url)
                 .timeout(request_budget)
@@ -1656,7 +1665,7 @@ impl DeployImageJob {
                 }
                 Err(e) => {
                     consecutive_successes = 0; // Reset counter on connection error
-                    probe.record_transport_error(&e);
+                    probe.record_transport_error(&e, request_budget);
                     if unreachable_report.due() {
                         self.log(
                             context,
@@ -1664,8 +1673,8 @@ impl DeployImageJob {
                         )
                         .await?;
                     }
-                    if e.is_timeout() {
-                        // The application took the request and is working on it.
+                    if e.is_timeout() || redirected.load(Ordering::Relaxed) {
+                        // The application served this probe.
                         unhealthy_probes += 1;
                         clock.pause(unhealthy_retry_delay(unhealthy_probes)).await;
                     } else {

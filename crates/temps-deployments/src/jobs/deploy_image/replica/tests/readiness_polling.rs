@@ -159,6 +159,26 @@ async fn an_app_listening_just_after_the_first_probe_is_ready_without_a_long_pau
     assert_eq!(app.requests(), 2, "ready means two probes, no fewer");
 }
 
+/// A refused connection costs the application nothing, so its probes do not
+/// back off the way those of an unhealthy application do.
+#[tokio::test]
+async fn an_app_that_takes_seconds_to_listen_is_still_noticed_at_once() {
+    let app = App::start(AppScript {
+        listens_after: Duration::from_millis(3_600),
+        ..Default::default()
+    })
+    .await;
+
+    let outcome = deploy_probed(app.port, Vec::new(), 30).await;
+
+    outcome.result.expect("the app is healthy");
+    assert!(
+        outcome.elapsed < Duration::from_secs(8),
+        "backing off would have looked again at 7.5 s, it took {:?}",
+        outcome.elapsed
+    );
+}
+
 #[tokio::test]
 async fn a_container_docker_starts_late_is_noticed_without_a_long_pause() {
     for not_running in [
@@ -300,28 +320,91 @@ async fn an_app_that_answers_unhealthy_is_probed_less_and_less() {
     })
     .await;
 
-    let outcome = deploy_probed(app.port, Vec::new(), 3).await;
+    let outcome = deploy_probed(app.port, Vec::new(), 5).await;
 
     let message = outcome.failure();
     assert!(message.contains("HTTP 503"), "{message}");
     assert!(
-        (2..=3).contains(&app.requests()),
-        "at 0, 0.5 and 1.5 s: {}",
+        (2..=4).contains(&app.requests()),
+        "at 0, 0.5, 1.5 and 3.5 s: {}",
         app.requests()
     );
     assert_eq!(outcome.lines_with("Health check failed"), 1);
 }
 
+/// Following a redirect costs the application requests too, and the error it
+/// ends in must not pass for an application that is not listening yet.
+#[tokio::test]
+async fn a_probe_path_that_redirects_nowhere_is_probed_less_and_less() {
+    for (redirect, requests_per_probe) in [
+        ("302 Found\r\nLocation: /ready", 11),
+        ("302 Found\r\nLocation: http://127.0.0.1:1/", 1),
+    ] {
+        let answers: &'static [&'static str] = Box::leak(Box::new([redirect]));
+        let app = App::start(AppScript {
+            answers,
+            ..Default::default()
+        })
+        .await;
+
+        let outcome = deploy_probed(app.port, Vec::new(), 5).await;
+
+        outcome.failure();
+        assert!(
+            (1..=4 * requests_per_probe).contains(&app.requests()),
+            "{redirect}: {} requests, expected probes at 0, 0.5, 1.5 and 3.5 s",
+            app.requests()
+        );
+    }
+}
+
+/// The last probe gets what is left of the startup timeout. Running out of
+/// that says nothing new, and the port hint must survive it.
+#[tokio::test]
+async fn a_last_probe_cut_short_keeps_the_reason_found_before_it() {
+    // Connections queue up here and are never answered.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = temps_core::http_client::client_builder().build().unwrap();
+    let probe = |port: u16, budget: Duration| {
+        client
+            .get(format!("http://127.0.0.1:{port}/ready"))
+            .timeout(budget)
+            .send()
+    };
+    let full = Duration::from_secs(5);
+    let refused = probe(closed_port().await, full).await.unwrap_err();
+    let silent_port = silent.local_addr().unwrap().port();
+    let unanswered = probe(silent_port, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(refused.is_connect() && unanswered.is_timeout());
+
+    let message_after = |last_budget| {
+        let mut probe = ReadinessProbeState::default();
+        probe.record_transport_error(&refused, full);
+        probe.record_transport_error(&unanswered, last_budget);
+        probe.timeout_message(3000, "/ready", 30, 30)
+    };
+
+    let cut_short = message_after(Duration::from_millis(40));
+    assert!(
+        cut_short.contains("never accepted connections on port 3000"),
+        "{cut_short}"
+    );
+    let too_slow = message_after(full);
+    assert!(too_slow.contains("no response within 5s"), "{too_slow}");
+}
+
 #[tokio::test]
 async fn an_app_that_starts_answering_with_an_error_is_reported_at_once() {
     let app = App::start(AppScript {
-        listens_after: Duration::from_millis(600),
+        listens_after: Duration::from_secs(3),
         answers: &["503 Service Unavailable"],
         ..Default::default()
     })
     .await;
 
-    let outcome = deploy_probed(app.port, Vec::new(), 3).await;
+    let outcome = deploy_probed(app.port, Vec::new(), 6).await;
 
     outcome.failure();
     assert_eq!(outcome.lines_with("Connectivity check failed"), 1);
