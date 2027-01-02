@@ -4,9 +4,9 @@
 import { describe, expect, test } from 'bun:test'
 import { useEffect, useState } from 'react'
 import { PassThrough } from 'node:stream'
-import { render, Text } from 'ink'
+import { Box, render, Text } from 'ink'
 import Spinner from 'ink-spinner'
-import { DeploymentWatcher, WATCH_RENDER_OPTIONS, showsLiveLogs, fetchControlPlaneReach, formatDuration, lastLogLines, logRowsByJob, mergeLogTail, readJobStates, type JobState } from './deployment-watcher.js'
+import { DeploymentWatcher, WATCH_RENDER_OPTIONS, showsLiveLogs, fetchControlPlaneReach, formatDuration, lastLogLines, logRowsByJob, mergeLogTail, readJobStates, wrappedRows, type JobState } from './deployment-watcher.js'
 
 type Answer = () => Response | Promise<Response>
 
@@ -449,11 +449,76 @@ describe('how many log lines each job shows', () => {
     expect(total(logRowsByJob([state(1, 'failure', 30, tall), state(2, 'running', 30)], 24))).toBe(0)
   })
 
+  test('a reason made of long words takes the rows it is drawn in, not its length over the width', () => {
+    // Ten digests of 43 characters on rows of 76: one fits a row, two do
+    // not, so each takes a row of its own (ten rows, where the length of
+    // the line over the width says six).
+    const digests = Array.from({ length: 10 }, (_, index) => `sha256:${String(index).repeat(36)}`).join(' ')
+    // 24 - 8 - 2 jobs - 10 rows of reason = 4 for the running job.
+    expect(Object.fromEntries(logRowsByJob([state(1, 'failure', 30, digests), state(2, 'running', 30)], 24, 80))).toEqual({ job_1: 0, job_2: 4 })
+  })
+
   test('a terminal that does not say its height is taken for 24 rows', () => {
     const jobs = [state(1, 'running', 30), state(2, 'running', 30)]
     expect(logRowsByJob(jobs, undefined)).toEqual(logRowsByJob(jobs, 24))
     expect(logRowsByJob(jobs, 0)).toEqual(logRowsByJob(jobs, 24))
   })
+})
+
+describe('the rows a line of text is drawn in', () => {
+  /** What Ink draws for `text` in a box `width` columns wide: its rows. */
+  function drawn(text: string, width: number): string[] {
+    const frames: string[] = []
+    const output = Object.assign(new PassThrough(), { columns: 200, rows: 100 })
+    output.on('data', (chunk) => frames.push(String(chunk)))
+    const instance = render(<Box width={width}><Text>{text}</Text></Box>, {
+      stdout: output as unknown as NodeJS.WriteStream,
+      stdin: new PassThrough() as unknown as NodeJS.ReadStream,
+      exitOnCtrlC: false,
+      patchConsole: false,
+      // Every frame is written whole, with nothing to erase the one before.
+      debug: true,
+    })
+    instance.unmount()
+    output.destroy()
+    return (frames.at(-1) ?? '').replace(/\n$/, '').split('\n')
+  }
+
+  test('a line that fits takes one row, and an empty one too', () => {
+    expect(wrappedRows('', 76)).toBe(1)
+    expect(wrappedRows('Error: exit code 1', 76)).toBe(1)
+    expect(wrappedRows('x'.repeat(76), 76)).toBe(1)
+    expect(wrappedRows('x'.repeat(77), 76)).toBe(2)
+  })
+
+  test('a row ends before a word that does not fit in what is left of it', () => {
+    const line = `Error: ${Array.from({ length: 10 }, (_, index) => `sha256:${String(index).repeat(36)}`).join(' ')}`
+    expect(Math.ceil(line.length / 76)).toBe(6)
+    expect(drawn(line, 76)).toHaveLength(10)
+    expect(wrappedRows(line, 76)).toBe(10)
+  })
+
+  test('the rows counted are the rows drawn, for words of every length', () => {
+    // A seeded generator: the same lines on every run.
+    let seed = 20260601
+    const random = (below: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      return seed % below
+    }
+    for (let sample = 0; sample < 60; sample++) {
+      const width = 8 + random(90)
+      const words = Array.from({ length: 1 + random(40) }, () => {
+        const kind = random(10)
+        // Mostly short words, some longer than a row, and a few empty ones
+        // (two spaces in a row).
+        const length = kind === 0 ? 0 : kind < 8 ? 1 + random(12) : 1 + random(width * 3)
+        return 'x'.repeat(length)
+      })
+      if (words[0] === '') words[0] = 'x'
+      const line = words.join(' ').replace(/ +$/, '')
+      expect({ line, width, rows: wrappedRows(line, width) }).toEqual({ line, width, rows: drawn(line, width).length })
+    }
+  }, 60_000)
 })
 
 describe('how often the live view is drawn', () => {

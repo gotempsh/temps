@@ -291,6 +291,46 @@ const DEFAULT_TERMINAL_ROWS = 24
 const DEFAULT_TERMINAL_COLUMNS = 80
 
 /**
+ * The rows a line of text takes when it is drawn `width` columns wide. Ink
+ * breaks a line between words, and a word longer than a row wherever the row
+ * ends, so a row can end before it is full: dividing the length by the width
+ * counts too few. This follows the same steps (`wrap-ansi` with `hard` on and
+ * `trim` off), by characters.
+ */
+export function wrappedRows(line: string, width: number): number {
+  let rows = 1
+  let used = 0
+  line.split(' ').forEach((word, index) => {
+    if (index > 0) {
+      // The space before the word stays on the row, or opens the next one.
+      if (used >= width) {
+        rows++
+        used = 0
+      }
+      used++
+    }
+    const length = word.length
+    if (length > width) {
+      // Broken over several rows, from this row when that takes no more of
+      // them than starting on a row of its own.
+      if (Math.floor((length - 1) / width) < 1 + Math.floor((length - (width - used) - 1) / width)) {
+        rows++
+        used = 0
+      }
+      rows += Math.floor((used + length - 1) / width)
+      used = ((used + length - 1) % width) + 1
+      return
+    }
+    if (used + length > width && used > 0 && length > 0) {
+      rows++
+      used = 0
+    }
+    used += length
+  })
+  return rows
+}
+
+/**
  * The rows the reason of a failed job takes. It is shown whole, whatever its
  * length: every line of it, and every row a line too long for the terminal
  * runs over.
@@ -300,8 +340,9 @@ function errorRows(job: DeploymentJobResponse, columns: number): number {
   // Indented by four columns.
   const width = Math.max(1, columns - 4)
   return `Error: ${job.error_message}`
+    .replaceAll('\r\n', '\n')
     .split('\n')
-    .reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / width)), 0)
+    .reduce((rows, line) => rows + wrappedRows(line, width), 0)
 }
 
 /**
