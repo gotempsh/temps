@@ -396,8 +396,11 @@ const ProjectDetail = lazy(() => {
     default: m.ProjectDetail,
   }))
 })
-// Opened by its address: start now rather than once the session is checked.
-if (projectPageFor(window.location.pathname)) void ProjectDetail.preload()
+// Opened by its address: start now rather than once the session is checked. A
+// host may import this module on its server, where there is no address.
+if (typeof window !== 'undefined' && projectPageFor(window.location.pathname)) {
+  void ProjectDetail.preload()
+}
 const Settings = lazy(() =>
   import('./pages/Settings').then((m) => ({ default: m.Settings }))
 )
