@@ -153,6 +153,121 @@ async fn delete_s3_source_refuses_a_source_holding_per_database_backups() {
     );
 }
 
+/// A source that holds the files of drives, and nothing else.
+fn source_with_drives() -> s3_sources::Model {
+    s3_sources::Model {
+        id: 23,
+        backing_service_id: None,
+        name: "shared-files".to_string(),
+        bucket_name: "files".to_string(),
+        bucket_path: String::new(),
+        access_key_id: "key".to_string(),
+        secret_key: "secret".to_string(),
+        session_token: None,
+        credentials_expire_at: None,
+        region: "us-east-1".to_string(),
+        endpoint: None,
+        force_path_style: Some(true),
+        is_default: false,
+        managed_by_cloud: false,
+        lifecycle_reconcile_failed_at: None,
+        lifecycle_reconcile_generation: 0,
+        worker_credentials: "scoped".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+fn counted(count: i64) -> Vec<Vec<std::collections::BTreeMap<String, sea_orm::Value>>> {
+    vec![vec![std::collections::BTreeMap::from([(
+        "num_items".to_string(),
+        sea_orm::Value::BigInt(Some(count)),
+    )])]]
+}
+
+fn wrote(db: Arc<sea_orm::DatabaseConnection>, verb: &str) -> bool {
+    Arc::try_unwrap(db)
+        .expect("service must release the mock database")
+        .into_transaction_log()
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .any(|statement| statement.sql.starts_with(verb))
+}
+
+#[tokio::test]
+async fn delete_s3_source_refuses_a_source_that_holds_drives() {
+    let source = source_with_drives();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source.clone()]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_results(vec![vec![source]])
+            // No schedules, backups or dumps; two drives.
+            .append_query_results(counted(0))
+            .append_query_results(counted(0))
+            .append_query_results(counted(0))
+            .append_query_results(counted(2))
+            .into_connection(),
+    );
+    let service = make_scope_test_service(db.clone());
+
+    let error = service
+        .delete_s3_source(23)
+        .await
+        .expect_err("drives keep their files in it");
+
+    assert!(
+        matches!(&error, BackupError::Validation(message)
+            if message.contains("shared-files") && message.contains("2 drive(s)")),
+        "{error}"
+    );
+    drop(service);
+    assert!(!wrote(db, "DELETE"), "validation must stop before DELETE");
+}
+
+#[tokio::test]
+async fn update_s3_source_refuses_to_move_drives_to_another_bucket() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source_with_drives()]])
+            // No per-database dumps, one drive.
+            .append_query_results(counted(0))
+            .append_query_results(counted(1))
+            .into_connection(),
+    );
+    let service = make_scope_test_service(db.clone());
+
+    let error = service
+        .update_s3_source(
+            23,
+            crate::handlers::backup_handler::UpdateS3SourceRequest {
+                name: None,
+                bucket_name: Some("other-files".to_string()),
+                bucket_path: None,
+                access_key_id: None,
+                secret_key: None,
+                region: None,
+                endpoint: None,
+                use_tls: None,
+                force_path_style: None,
+                worker_credentials: None,
+            },
+        )
+        .await
+        .expect_err("its drives would be found empty");
+
+    assert!(
+        matches!(&error, BackupError::Validation(message)
+            if message.contains("1 drive(s)") && message.contains("'files'")),
+        "{error}"
+    );
+    drop(service);
+    assert!(!wrote(db, "UPDATE"), "nothing is saved");
+}
+
 #[tokio::test]
 async fn update_s3_source_refuses_to_move_per_database_dumps_to_another_bucket() {
     let source = s3_sources::Model {
@@ -877,8 +992,10 @@ async fn test_update_s3_source_to_an_unreachable_endpoint_saves_nothing() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![operator_s3_source(&encryption)]])
-            // The source holds no per-database dumps, so it may move.
+            // The source holds no per-database dumps and no drives, so it
+            // may move.
             .append_query_results(vec![vec![no_database_backups()]])
+            .append_query_results(counted(0))
             .into_connection(),
     );
     let Ok(service) = build_service_for_mock(db.clone()) else {
@@ -922,8 +1039,8 @@ async fn test_update_s3_source_to_an_unreachable_endpoint_saves_nothing() {
     let db = Arc::try_unwrap(db).expect("service must release the mock database");
     assert_eq!(
         db.into_transaction_log().len(),
-        2,
-        "only the source lookup and the per-database dump count run; nothing is written"
+        3,
+        "only the source lookup and the dump and drive counts run; nothing is written"
     );
 }
 
@@ -941,8 +1058,10 @@ async fn test_update_s3_source_replaces_credentials_that_cannot_be_decrypted() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![source]])
-            // The source holds no per-database dumps, so it may move.
+            // The source holds no per-database dumps and no drives, so it
+            // may move.
             .append_query_results(vec![vec![no_database_backups()]])
+            .append_query_results(counted(0))
             .into_connection(),
     );
     let Ok(service) = build_service_for_mock(db.clone()) else {
@@ -1227,8 +1346,10 @@ async fn test_update_s3_source_tls_alone_probes_the_stored_endpoint_with_https()
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![source]])
-            // The source holds no per-database dumps, so it may move.
+            // The source holds no per-database dumps and no drives, so it
+            // may move.
             .append_query_results(vec![vec![no_database_backups()]])
+            .append_query_results(counted(0))
             .into_connection(),
     );
     let Ok(service) = build_service_for_mock(db.clone()) else {
@@ -1250,8 +1371,8 @@ async fn test_update_s3_source_tls_alone_probes_the_stored_endpoint_with_https()
     let db = Arc::try_unwrap(db).expect("service must release the mock database");
     assert_eq!(
         db.into_transaction_log().len(),
-        2,
-        "only the source lookup and the per-database dump count run; nothing is written"
+        3,
+        "only the source lookup and the dump and drive counts run; nothing is written"
     );
 }
 

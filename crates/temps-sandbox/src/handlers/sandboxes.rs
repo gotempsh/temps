@@ -681,8 +681,10 @@ pub struct ResourcesBody {
     pub vcpus: Option<f64>,
 }
 
-/// One drive to mount into a new sandbox.
+/// One drive to mount into a new sandbox. An unknown field is refused: a
+/// misspelled `read_only` would mount shared files writable.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxDriveBody {
     /// The drive's name or id (`drv_...`).
     #[schema(example = "team-datasets")]
@@ -694,6 +696,25 @@ pub struct SandboxDriveBody {
     /// Mount it read-only: the sandbox can read the files but not change them.
     #[serde(default)]
     pub read_only: bool,
+}
+
+/// Whether `auth` may mount `drives`. Mounting one read-write lets the
+/// sandbox change and delete shared files, so it needs the drives' own write
+/// permission, and an identity that owns drives.
+fn may_mount(
+    auth: &temps_auth::context::AuthContext,
+    drives: &[SandboxDriveBody],
+) -> Result<(), Problem> {
+    if drives.is_empty() {
+        return Ok(());
+    }
+    temps_auth::deny_deployment_token!(auth);
+    if drives.iter().all(|drive| drive.read_only) {
+        temps_auth::permission_guard!(auth, DrivesRead);
+    } else {
+        temps_auth::permission_guard!(auth, DrivesWrite);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, ToSchema, Default)]
@@ -1622,17 +1643,7 @@ pub async fn create_sandbox(
     // the request so the service can call `provider.create_from_snapshot`.
     let user_id = auth.user_id();
     let from_snapshot_id = body.from_snapshot.clone();
-    // Mounting a drive read-write lets the sandbox change and delete shared
-    // files, so it needs the drive's own write permission, and an identity
-    // that owns drives.
-    if !body.drives.is_empty() {
-        temps_auth::deny_deployment_token!(auth);
-        if body.drives.iter().all(|drive| drive.read_only) {
-            temps_auth::permission_guard!(auth, DrivesRead);
-        } else {
-            temps_auth::permission_guard!(auth, DrivesWrite);
-        }
-    }
+    may_mount(&auth, &body.drives)?;
     let mut req: crate::services::sandbox_service::CreateSandboxRequest = body.into();
     validate_resource_limits(&req)?;
     // A project-attached workspace gets a deployment token of its own only
@@ -3753,6 +3764,56 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use temps_auth::context::AuthContext;
+
+    fn drives(modes: &[bool]) -> Vec<SandboxDriveBody> {
+        modes
+            .iter()
+            .map(|read_only| SandboxDriveBody {
+                drive: "datasets".to_string(),
+                mount_path: None,
+                read_only: *read_only,
+            })
+            .collect()
+    }
+
+    /// Writing to shared files needs the drive's own write permission, and
+    /// one writable mount among read-only ones is enough to need it.
+    #[test]
+    fn a_reader_mounts_drives_read_only_and_a_user_either_way() {
+        let refused = |role, modes: &[bool]| {
+            may_mount(&AuthContext::new_session(test_user(), role), &drives(modes))
+                .err()
+                .map(|problem| problem.status_code)
+        };
+        assert_eq!(refused(Role::Reader, &[true, true]), None);
+        for modes in [&[false][..], &[true, false]] {
+            assert_eq!(
+                refused(Role::Reader, modes),
+                Some(StatusCode::FORBIDDEN),
+                "{modes:?}"
+            );
+            assert_eq!(refused(Role::User, modes), None, "{modes:?}");
+        }
+        assert_eq!(
+            refused(Role::MetricsIngest, &[true]),
+            Some(StatusCode::FORBIDDEN)
+        );
+        // Asking for no drive needs no drive permission.
+        assert_eq!(refused(Role::MetricsIngest, &[]), None);
+    }
+
+    #[test]
+    fn a_misspelled_read_only_is_refused_not_ignored() {
+        let parse = serde_json::from_str::<SandboxDriveBody>;
+        assert!(
+            parse(r#"{"drive":"d","read_only":true}"#)
+                .unwrap()
+                .read_only
+        );
+        assert!(!parse(r#"{"drive":"d"}"#).unwrap().read_only);
+        let error = parse(r#"{"drive":"d","readOnly":true}"#).unwrap_err();
+        assert!(error.to_string().contains("readOnly"), "{error}");
+    }
     use temps_auth::permissions::Role;
     use temps_entities::users;
 

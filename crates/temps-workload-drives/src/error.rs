@@ -12,7 +12,7 @@ pub enum DriveError {
     NotFound { drive: String },
 
     #[error(
-        "drive name '{name}' is invalid: expected 2-64 characters of [a-z0-9_.-], starting with a letter or digit"
+        "drive name '{name}' is invalid: expected 2-64 characters of [a-z0-9_.-], starting with a letter or digit, not starting with 'drv_' and not 'capability'"
     )]
     InvalidName { name: String },
 

@@ -1426,6 +1426,104 @@ async fn resume_boots_a_running_row_whose_vm_is_down() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// A drive service over a database that answers one attachment query with
+/// one drive, and with no node runtime: nothing can be mounted.
+fn drives_that_cannot_be_mounted() -> Arc<temps_workload_drives::DriveService> {
+    let now = Utc::now();
+    let attachment = temps_entities::drive_attachments::Model {
+        id: 1,
+        drive_id: 7,
+        workload_kind: "sandbox".to_string(),
+        workload_id: 1,
+        mount_path: "/mnt/drives/shared".to_string(),
+        read_only: false,
+        created_at: now,
+    };
+    let drive = temps_entities::drives::Model {
+        id: 7,
+        public_id: "drv_7".to_string(),
+        name: "shared".to_string(),
+        user_id: Some(1),
+        s3_source_id: 1,
+        prefix: "drives/drv_7".to_string(),
+        created_at: now,
+        updated_at: now,
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![(attachment, drive)]])
+        .into_connection();
+    Arc::new(temps_workload_drives::DriveService::new(
+        Arc::new(db),
+        Arc::new(temps_core::EncryptionService::new_from_password("drives")),
+    ))
+}
+
+/// Started without its drive, the sandbox would find an empty directory that
+/// looks like it: both ways to start one again refuse instead.
+#[tokio::test]
+async fn a_sandbox_is_not_started_again_without_its_drive() {
+    for status in ["stopped", "running"] {
+        let data_root = unique_data_root(&format!("drive-{status}"));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![row_with(PUBLIC_ID, "ephemeral", status)]])
+            .into_connection();
+        let provider = FakeProvider::new();
+        let lifecycle = provider.lifecycle_calls.clone();
+        let (service, _) = build_service(db, provider, data_root.clone());
+        service.set_drives(drives_that_cannot_be_mounted());
+
+        let error = match status {
+            "stopped" => service.resume_sandbox(PUBLIC_ID, 1).await,
+            _ => service.restart_sandbox(PUBLIC_ID, 1).await,
+        }
+        .expect_err("its drive is not mounted");
+
+        assert!(
+            matches!(
+                error,
+                SandboxError::Drive(temps_workload_drives::DriveError::NoNodeRuntime)
+            ),
+            "{status}: {error:?}"
+        );
+        assert!(lifecycle.lock().expect("calls").is_empty(), "{status}");
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+}
+
+#[tokio::test]
+async fn only_the_docker_backend_is_given_drives() {
+    use temps_sandbox_providers::SandboxBackend;
+    let data_root = unique_data_root("drive-backend");
+    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let wanted = || {
+        vec![temps_workload_drives::RequestedAttachment {
+            drive: "shared".to_string(),
+            mount_path: None,
+            read_only: true,
+        }]
+    };
+    for backend in [SandboxBackend::Firecracker, SandboxBackend::Microsandbox] {
+        let error = service
+            .resolve_drives(1, Some(backend), wanted())
+            .await
+            .expect_err("this backend cannot mount drives");
+        assert!(
+            matches!(&error, SandboxError::Validation { message }
+                if message.contains("docker") && message.contains(&backend.to_string())),
+            "{error:?}"
+        );
+    }
+    // Docker is past that check: what is missing here is the drive service.
+    assert!(matches!(
+        service
+            .resolve_drives(1, Some(SandboxBackend::Docker), wanted())
+            .await,
+        Err(SandboxError::Drive(_))
+    ));
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 #[tokio::test]
 async fn resume_of_a_running_row_with_a_live_vm_stays_a_no_op() {
     let data_root = unique_data_root("resume-live-running");

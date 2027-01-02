@@ -158,6 +158,7 @@ impl SandboxService {
         caller: &std::sync::Weak<()>,
         kind: StartKind,
     ) -> Result<sandboxes::Model, SandboxError> {
+        self.ready_drives(row).await?;
         let was_down = self.compute_is_down(row).await;
         let start = self.registry.start(row.id, &row.public_id);
         let started = match tokio::time::timeout(START_DEADLINE, start).await {
@@ -307,6 +308,7 @@ impl SandboxService {
                 operation: "restart".into(),
             });
         }
+        self.ready_drives(&row).await?;
         self.jobs.abort_all(row.id).await;
         self.registry
             .restart(row.id, public_id_value)

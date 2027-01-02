@@ -188,7 +188,9 @@ fn path_error(owner: WorkloadRef, index: usize, path: &str, reason: &str) -> Vol
     }
 }
 
-/// Checks one mount path and returns it without a trailing `/`. `Err` is the
+/// Checks one mount path and returns it as the kernel reads it: without a
+/// trailing `/` or repeated ones, which would otherwise hide a reserved path
+/// (`//run/secrets`) from the checks here and from its callers'. `Err` is the
 /// reason it cannot be used, for the caller's own error type.
 ///
 /// A path must be absolute, free of `.`/`..` segments, `:` and NUL, and may
@@ -207,12 +209,8 @@ pub fn normalize_mount_path(path: &str) -> Result<String, String> {
     if path.contains('\0') || path.contains(':') {
         return Err("it must not contain ':' or NUL".to_string());
     }
-    let normalized = path.trim_end_matches('/');
-    let normalized = if normalized.is_empty() {
-        "/"
-    } else {
-        normalized
-    };
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let normalized = format!("/{}", segments.join("/"));
     let overlaps = |reserved: &str| {
         if reserved == "/" {
             return normalized == "/";
@@ -226,7 +224,7 @@ pub fn normalize_mount_path(path: &str) -> Result<String, String> {
             "it overlaps '{reserved}', which Temps or the kernel provides"
         ));
     }
-    Ok(normalized.to_string())
+    Ok(normalized)
 }
 
 /// Checks a spec's mounts against the volumes its owner has. Returns the

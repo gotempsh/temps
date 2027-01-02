@@ -41113,7 +41113,8 @@ export type SandboxDomainResponse = {
 };
 
 /**
- * One drive to mount into a new sandbox.
+ * One drive to mount into a new sandbox. An unknown field is refused: a
+ * misspelled `read_only` would mount shared files writable.
  */
 export type SandboxDriveBody = {
     /**

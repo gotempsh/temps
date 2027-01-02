@@ -16,10 +16,10 @@ use std::path::Path;
 
 use crate::error::DriveError;
 
-/// The device (`major:minor`) of what is mounted at exactly `mount_point`,
-/// the topmost mount when several are stacked there. Two mounts of one
-/// filesystem share it; a remount never does.
-pub(crate) fn mount_device(mountinfo: &str, mount_point: &Path) -> Option<String> {
+/// What is mounted at exactly `mount_point`, the topmost mount when several
+/// are stacked there: its device (`major:minor`), which two mounts of one
+/// filesystem share and a remount never does, and whether it is read-only.
+pub(crate) fn mounted_at(mountinfo: &str, mount_point: &Path) -> Option<(String, bool)> {
     let wanted = mount_point.to_string_lossy();
     let mut found = None;
     for line in mountinfo.lines() {
@@ -27,31 +27,48 @@ pub(crate) fn mount_device(mountinfo: &str, mount_point: &Path) -> Option<String
             continue;
         };
         let mut fields = left.split(' ');
-        let (Some(device), Some(_root), Some(point)) =
-            (fields.nth(2), fields.next(), fields.next())
+        let (Some(device), Some(_root), Some(point), Some(options)) =
+            (fields.nth(2), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
         if crate::host::unescape_mountinfo(point) == wanted {
-            found = Some(device.to_string());
+            let read_only = options.split(',').any(|option| option == "ro");
+            found = Some((device.to_string(), read_only));
         }
     }
     found
 }
 
 /// Whether process `pid` sees at `target` the mount this node now holds at
-/// `source`. `None` when that cannot be told: the process is gone, its
+/// `source`, read-only when it must be. `None` when that cannot be told: the process is gone, its
 /// mounts are not readable (this node is not root), or `source` is not
 /// mounted.
-pub async fn holds_current_mount(source: &Path, pid: u32, target: &Path) -> Option<bool> {
+pub async fn holds_current_mount(
+    source: &Path,
+    pid: u32,
+    target: &Path,
+    read_only: bool,
+) -> Option<bool> {
     let ours = tokio::fs::read_to_string("/proc/self/mountinfo")
         .await
         .ok()?;
     let theirs = tokio::fs::read_to_string(format!("/proc/{pid}/mountinfo"))
         .await
         .ok()?;
-    let current = mount_device(&ours, source)?;
-    Some(mount_device(&theirs, target).as_deref() == Some(current.as_str()))
+    let (current, _) = mounted_at(&ours, source)?;
+    Some(is_current(
+        &current,
+        mounted_at(&theirs, target).as_ref(),
+        read_only,
+    ))
+}
+
+/// Whether what a workload has mounted is the node's mount, on device
+/// `current`. A writable mount where a read-only one was asked for is not:
+/// it must be replaced even though it is the same drive.
+fn is_current(current: &str, theirs: Option<&(String, bool)>, read_only: bool) -> bool {
+    theirs.is_some_and(|(device, is_read_only)| device == current && (*is_read_only || !read_only))
 }
 
 /// Replaces what process `pid` has mounted at `target` with the mount this
@@ -295,12 +312,17 @@ mod tests {
     #[test]
     fn the_device_is_read_from_the_mount_at_exactly_that_point() {
         assert_eq!(
-            mount_device(NODE, Path::new("/data/drives/mounts/7")).as_deref(),
+            mounted_at(NODE, Path::new("/data/drives/mounts/7"))
+                .map(|m| m.0)
+                .as_deref(),
             Some("0:71")
         );
-        assert_eq!(mount_device(NODE, Path::new("/")).as_deref(), Some("8:1"));
-        assert_eq!(mount_device(NODE, Path::new("/data/drives/mounts")), None);
-        assert_eq!(mount_device("not a mount table", Path::new("/")), None);
+        assert_eq!(
+            mounted_at(NODE, Path::new("/")),
+            Some(("8:1".to_string(), false))
+        );
+        assert_eq!(mounted_at(NODE, Path::new("/data/drives/mounts")), None);
+        assert_eq!(mounted_at("not a mount table", Path::new("/")), None);
     }
 
     #[test]
@@ -310,7 +332,9 @@ mod tests {
 901 900 0:71 / /mnt/drives/shared rw,nosuid,nodev,relatime - fuse.rclone temps-drive-7 rw
 ";
         assert_eq!(
-            mount_device(stacked, Path::new("/mnt/drives/shared")).as_deref(),
+            mounted_at(stacked, Path::new("/mnt/drives/shared"))
+                .map(|m| m.0)
+                .as_deref(),
             Some("0:71")
         );
     }
@@ -319,16 +343,38 @@ mod tests {
     fn a_mount_point_with_a_space_is_matched_unescaped() {
         let spaced = "77 36 0:50 / /mnt/my\\040drive rw - fuse.rclone temps-drive-1 rw\n";
         assert_eq!(
-            mount_device(spaced, Path::new("/mnt/my drive")).as_deref(),
+            mounted_at(spaced, Path::new("/mnt/my drive"))
+                .map(|m| m.0)
+                .as_deref(),
             Some("0:50")
         );
+    }
+
+    #[test]
+    fn a_writable_mount_is_not_current_where_a_read_only_one_was_asked_for() {
+        // The node mounted the drive after the container started, and the
+        // mount travelled into it with the node's own, writable, options.
+        let travelled = "\
+900 800 8:1 /mounts/7 /data/in ro,relatime master:1 - ext4 /dev/sda1 rw
+901 900 0:71 / /data/in rw,nosuid,nodev,relatime master:220 - fuse.rclone temps-drive-7 rw
+";
+        let seen = mounted_at(travelled, Path::new("/data/in"));
+        assert_eq!(seen, Some(("0:71".to_string(), false)));
+        assert!(!is_current("0:71", seen.as_ref(), true));
+        assert!(is_current("0:71", seen.as_ref(), false));
+
+        let read_only = ("0:71".to_string(), true);
+        assert!(is_current("0:71", Some(&read_only), true));
+        // Another device is the old mount, whatever its mode.
+        assert!(!is_current("0:72", Some(&read_only), true));
+        assert!(!is_current("0:71", None, false));
     }
 
     #[tokio::test]
     async fn a_process_that_is_gone_cannot_be_told() {
         // No process has this id: the kernel's maximum is far below it.
         assert_eq!(
-            holds_current_mount(Path::new("/"), u32::MAX, Path::new("/")).await,
+            holds_current_mount(Path::new("/"), u32::MAX, Path::new("/"), false).await,
             None
         );
     }
@@ -339,7 +385,7 @@ mod tests {
             return;
         }
         assert_eq!(
-            holds_current_mount(Path::new("/"), std::process::id(), Path::new("/")).await,
+            holds_current_mount(Path::new("/"), std::process::id(), Path::new("/"), false).await,
             Some(true)
         );
     }

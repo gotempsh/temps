@@ -133,7 +133,7 @@ impl SandboxService {
     /// The mounts a create asked for, checked: each drive exists and is the
     /// caller's, the paths are valid and apart, and the backend can mount
     /// them. Stores nothing.
-    async fn resolve_drives(
+    pub(super) async fn resolve_drives(
         &self,
         user_id: i32,
         backend: Option<temps_sandbox_providers::SandboxBackend>,

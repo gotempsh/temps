@@ -55,8 +55,13 @@ pub const SETUP_COMMAND: &str = "temps drives setup";
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an unmount waits for queued uploads before giving up on them.
-/// The cache is kept when it gives up, so they finish on the next mount.
+/// The cache is kept while it holds any, so they finish on the next mount.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same wait before a mount is replaced: the next mounter takes over the
+/// cache, so nothing is lost by not waiting longer.
+const REPLACE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a mounter told to stop may take before it is killed.
+const MOUNTER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_TAIL_BYTES: u64 = 2048;
 /// Bumped when the mounter's flags change, so running mounts are replaced.
@@ -82,7 +87,7 @@ pub struct DriveHost {
 impl DriveHost {
     pub fn new(data_dir: &Path, owner: DriveOwner) -> Self {
         Self {
-            root: Some(data_dir.join("drives")),
+            root: Some(resolved_root(data_dir)),
             owner,
             ops: tokio::sync::Mutex::new(()),
         }
@@ -146,6 +151,17 @@ impl DriveHost {
             return DriveHostCapability::unavailable(
                 "fusermount3 is not installed; install the fuse3 package",
                 None,
+            );
+        }
+        if !writable(root) {
+            return DriveHostCapability::unavailable(
+                format!(
+                    "{} is not writable by the user this process runs as, so no drive can be mounted in it",
+                    root.display()
+                ),
+                shell_safe(&root.to_string_lossy())
+                    .then(|| format!("sudo {SETUP_COMMAND} --data-dir {}", root.parent().unwrap_or(root).display()))
+                    .as_deref(),
             );
         }
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -277,14 +293,33 @@ impl DriveHost {
                     return Ok(mount_point);
                 }
                 info!(drive_id = id, "drive source changed; remounting");
-                unmount(id, &mount_point, root).await?;
+                let control = root.join("run").join(format!("{id}.rc"));
+                drain(&Self::mounter(root), &control, REPLACE_DRAIN_TIMEOUT).await;
+                unmount(id, &mount_point).await?;
             }
             MountState::Dead => {
                 warn!(drive_id = id, "drive mounter is gone; remounting");
-                unmount(id, &mount_point, root).await?;
+                unmount(id, &mount_point).await?;
+            }
+            MountState::Unresponsive => {
+                // Replacing it would cut off the sandboxes that use it, and
+                // its files may still be on their way to the bucket.
+                return Err(DriveError::MountFailed {
+                    drive_id: id,
+                    name: spec.name.clone(),
+                    reason: format!(
+                        "its mount does not answer within {}s; it is left in place and checked again",
+                        HEALTH_TIMEOUT.as_secs()
+                    ),
+                });
             }
             MountState::Absent => {}
         }
+        let cache = root.join("cache").join(id.to_string());
+        // A container keeps its own copy of a mount, which keeps the mounter
+        // behind it running after the unmount above. Two mounters on one
+        // cache corrupt it, and the old one holds the old credential.
+        stop_mounters(id, &mount_point, &cache).await?;
 
         let io = |operation: &'static str, path: &Path| {
             let path = path.display().to_string();
@@ -302,7 +337,6 @@ impl DriveHost {
                 .map_err(io("create directory", &dir))?;
         }
         set_mode(root, 0o700).map_err(io("restrict directory", root))?;
-        let cache = root.join("cache").join(id.to_string());
         tokio::fs::create_dir_all(&cache)
             .await
             .map_err(io("create cache directory", &cache))?;
@@ -344,36 +378,19 @@ impl DriveHost {
             reason: format!("start {}: {e}", Self::mounter(root).display()),
         })?;
 
-        let deadline = tokio::time::Instant::now() + MOUNT_TIMEOUT;
-        loop {
-            if mount_state(&mount_point).await == MountState::Healthy {
-                break;
+        if let Err(reason) = await_mount(&mut child, &mount_point, &log).await {
+            // Nothing of a failed attempt stays: its mount would look like
+            // the drive, and its mounter would hold the cache.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            if let Err(error) = unmount(id, &mount_point).await {
+                warn!(drive_id = id, %error, "a failed drive mount could not be removed");
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(DriveError::MountFailed {
-                    drive_id: id,
-                    name: spec.name.clone(),
-                    reason: {
-                        let said = log_tail(&log).await;
-                        let hint = mount_refusal_hint(&said, &mount_point);
-                        format!("the mounter exited ({status}): {said}{hint}")
-                    },
-                });
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(DriveError::MountFailed {
-                    drive_id: id,
-                    name: spec.name.clone(),
-                    reason: format!(
-                        "not mounted after {}s: {}",
-                        MOUNT_TIMEOUT.as_secs(),
-                        log_tail(&log).await
-                    ),
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            return Err(DriveError::MountFailed {
+                drive_id: id,
+                name: spec.name.clone(),
+                reason,
+            });
         }
         // Reap the mounter when it ends; the next sync sees the dead mount.
         tokio::spawn(async move {
@@ -396,30 +413,73 @@ impl DriveHost {
         };
         let mount_point = root.join("mounts").join(drive_id.to_string());
         let control = root.join("run").join(format!("{drive_id}.rc"));
-        let mut drained = true;
-        if mount_state(&mount_point).await == MountState::Healthy {
-            drained = drain(&Self::mounter(root), &control).await;
-            if !drained {
-                warn!(
-                    drive_id,
-                    "uploads still queued after {}s; unmounting and keeping the cache so they finish on the next mount",
-                    DRAIN_TIMEOUT.as_secs()
-                );
-            }
+        if mount_state(&mount_point).await == MountState::Healthy
+            && !drain(&Self::mounter(root), &control, DRAIN_TIMEOUT).await
+        {
+            warn!(
+                drive_id,
+                "uploads still queued after {}s; unmounting without them",
+                DRAIN_TIMEOUT.as_secs()
+            );
         }
-        unmount(drive_id, &mount_point, root).await?;
+        unmount(drive_id, &mount_point).await?;
+        let cache = root.join("cache").join(drive_id.to_string());
+        stop_mounters(drive_id, &mount_point, &cache).await?;
         for record in ["fp", "log", "log.1"] {
             let _ =
                 tokio::fs::remove_file(root.join("run").join(format!("{drive_id}.{record}"))).await;
         }
         let _ = tokio::fs::remove_file(&control).await;
-        if drained {
-            let _ = tokio::fs::remove_dir_all(root.join("cache").join(drive_id.to_string())).await;
+        // Asked of the cache itself, now that no mounter writes to it. How
+        // the mount ended says nothing: one whose mounter died, or that was
+        // already gone, can have left files that never reached the bucket.
+        let scanned = cache.clone();
+        let unsent = match tokio::task::spawn_blocking(move || unsent_files(&scanned)).await {
+            Ok(unsent) => unsent,
+            Err(error) => Err(std::io::Error::other(error)),
+        };
+        match unsent {
+            Ok(0) => {
+                let _ = tokio::fs::remove_dir_all(&cache).await;
+            }
+            Ok(files) => warn!(
+                drive_id,
+                files,
+                cache = %cache.display(),
+                "files written to the drive never reached the bucket; they are kept here and uploaded when the drive is next mounted on this node"
+            ),
+            Err(error) => warn!(
+                drive_id,
+                cache = %cache.display(),
+                %error,
+                "the drive's cache could not be checked for files that never reached the bucket; it is kept"
+            ),
         }
         let _ = tokio::fs::remove_dir(&mount_point).await;
         info!(drive_id, "drive unmounted");
         Ok(())
     }
+}
+
+/// `<data dir>/drives` as the kernel names it. Mounts are found by comparing
+/// paths with the kernel's mount table, which holds no symbolic link and no
+/// relative path.
+fn resolved_root(data_dir: &Path) -> PathBuf {
+    let absolute = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let root = absolute.join("drives");
+    root.canonicalize()
+        .or_else(|_| absolute.canonicalize().map(|dir| dir.join("drives")))
+        .unwrap_or(root)
+}
+
+/// Whether this process may create entries in `dir`.
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 /// AppArmor's own files for the profile some distributions ship for
@@ -592,6 +652,11 @@ fn mount_args(
 }
 
 /// The mounter's whole environment: its S3 remote, and nothing of ours.
+///
+/// The credential goes in the AWS variables, not among the remote's settings:
+/// the mounter names its cache directory after a digest of those, so a
+/// rotated key would start an empty cache and leave files that were still to
+/// be uploaded behind in the old one.
 fn mounter_env(source: &DriveSource, root: &Path) -> Vec<(String, String)> {
     let mut env = vec![
         (
@@ -615,11 +680,15 @@ fn mounter_env(source: &DriveSource, root: &Path) -> Vec<(String, String)> {
             source.region.clone(),
         ),
         (
-            "RCLONE_CONFIG_DRIVE_ACCESS_KEY_ID".to_string(),
+            "RCLONE_CONFIG_DRIVE_ENV_AUTH".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "AWS_ACCESS_KEY_ID".to_string(),
             source.access_key_id.clone(),
         ),
         (
-            "RCLONE_CONFIG_DRIVE_SECRET_ACCESS_KEY".to_string(),
+            "AWS_SECRET_ACCESS_KEY".to_string(),
             source.secret_access_key.clone(),
         ),
         (
@@ -631,10 +700,7 @@ fn mounter_env(source: &DriveSource, root: &Path) -> Vec<(String, String)> {
         env.push(("RCLONE_CONFIG_DRIVE_ENDPOINT".to_string(), endpoint.clone()));
     }
     if let Some(token) = &source.session_token {
-        env.push((
-            "RCLONE_CONFIG_DRIVE_SESSION_TOKEN".to_string(),
-            token.clone(),
-        ));
+        env.push(("AWS_SESSION_TOKEN".to_string(), token.clone()));
     }
     env
 }
@@ -668,6 +734,9 @@ enum MountState {
     Healthy,
     /// Mounted, but its mounter is gone ("transport endpoint is not connected").
     Dead,
+    /// Mounted, with a mounter that does not answer, or answers with another
+    /// error. It may recover, and may hold files not uploaded yet.
+    Unresponsive,
 }
 
 async fn mount_state(path: &Path) -> MountState {
@@ -677,10 +746,155 @@ async fn mount_state(path: &Path) -> MountState {
     if mount_fs_type(&mountinfo, path).is_none() {
         return MountState::Absent;
     }
-    match tokio::time::timeout(HEALTH_TIMEOUT, tokio::fs::read_dir(path)).await {
-        Ok(Ok(_)) => MountState::Healthy,
-        Ok(Err(_)) | Err(_) => MountState::Dead,
+    // The root's own attributes: the mounter answers them itself. Listing it
+    // would ask the bucket, and a slow or failing bucket is no reason to
+    // replace a mount that sandboxes are using.
+    match tokio::time::timeout(HEALTH_TIMEOUT, tokio::fs::metadata(path)).await {
+        Ok(answer) => answered(answer.map(|_| ())),
+        Err(_) => MountState::Unresponsive,
     }
+}
+
+/// What a mount's answer to a question about its root says about it.
+fn answered(answer: std::io::Result<()>) -> MountState {
+    match answer {
+        Ok(()) => MountState::Healthy,
+        Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => MountState::Dead,
+        Err(_) => MountState::Unresponsive,
+    }
+}
+
+/// Waits until a mounter just started has mounted the drive and can list it.
+/// `Err` is why it did not. A new mount must reach the bucket once: a wrong
+/// credential would otherwise show a sandbox a drive that fails every read.
+async fn await_mount(
+    child: &mut tokio::process::Child,
+    mount_point: &Path,
+    log: &Path,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + MOUNT_TIMEOUT;
+    loop {
+        if mount_state(mount_point).await == MountState::Healthy {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let said = log_tail(log).await;
+            let hint = mount_refusal_hint(&said, mount_point);
+            return Err(format!("the mounter exited ({status}): {said}{hint}"));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "not mounted after {}s: {}",
+                MOUNT_TIMEOUT.as_secs(),
+                log_tail(log).await
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    match tokio::time::timeout_at(deadline, tokio::fs::read_dir(mount_point)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!(
+            "its bucket could not be listed ({error}): {}",
+            log_tail(log).await
+        )),
+        Err(_) => Err(format!(
+            "its bucket could not be listed within {}s: {}",
+            MOUNT_TIMEOUT.as_secs(),
+            log_tail(log).await
+        )),
+    }
+}
+
+/// The process ids of every mounter running on `cache`, from the process
+/// table at `proc`. A mounter started by an earlier run of this process
+/// counts: the cache directory on its command line is what identifies it.
+fn mounters_of(proc: &Path, cache: &Path) -> Vec<libc::pid_t> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(entries) = std::fs::read_dir(proc) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_string_lossy().parse().ok()?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let args: Vec<&[u8]> = line.split(|byte| *byte == 0).collect();
+            let mounts = args.get(1) == Some(&b"mount".as_slice());
+            let here = args
+                .windows(2)
+                .any(|pair| pair[0] == b"--cache-dir" && pair[1] == cache.as_os_str().as_bytes());
+            (mounts && here).then_some(pid)
+        })
+        .collect()
+}
+
+/// Ends every mounter running on `cache`, so that the next one, or the
+/// removal of the cache, has it alone. Files not uploaded yet stay in it.
+async fn stop_mounters(drive_id: i64, mount_point: &Path, cache: &Path) -> Result<(), DriveError> {
+    let proc = Path::new("/proc");
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let running = mounters_of(proc, cache);
+        if running.is_empty() {
+            return Ok(());
+        }
+        for pid in running {
+            // SAFETY: kill has no memory preconditions. The process was just
+            // identified by its command line; one that is gone gives ESRCH.
+            unsafe { libc::kill(pid, signal) };
+        }
+        let deadline = tokio::time::Instant::now() + MOUNTER_EXIT_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            if mounters_of(proc, cache).is_empty() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    Err(DriveError::UnmountFailed {
+        drive_id,
+        path: mount_point.display().to_string(),
+        reason: format!(
+            "its mounter (process {}) does not stop, and a second one on the same cache would corrupt it",
+            mounters_of(proc, cache)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })
+}
+
+/// What the mounter records about one cached file, as far as it matters here.
+#[derive(serde::Deserialize)]
+struct CachedFile {
+    /// Changed since it was last uploaded.
+    #[serde(rename = "Dirty", default)]
+    dirty: bool,
+}
+
+/// How many files in a mounter's cache never reached the bucket. A record
+/// that cannot be understood counts as one: it is not proof of an upload.
+fn unsent_files(cache: &Path) -> std::io::Result<u64> {
+    let mut unsent = 0;
+    let mut pending = vec![cache.join("vfsMeta")];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            let record = std::io::BufReader::new(std::fs::File::open(entry.path())?);
+            let sent = serde_json::from_reader::<_, CachedFile>(record).is_ok_and(|f| !f.dirty);
+            unsent += u64::from(!sent);
+        }
+    }
+    Ok(unsent)
 }
 
 /// The filesystem type mounted exactly at `path`, from `/proc/self/mountinfo`
@@ -750,7 +964,7 @@ pub(crate) fn unescape_mountinfo(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn unmount(drive_id: i64, mount_point: &Path, root: &Path) -> Result<(), DriveError> {
+async fn unmount(drive_id: i64, mount_point: &Path) -> Result<(), DriveError> {
     if mount_state(mount_point).await == MountState::Absent {
         return Ok(());
     }
@@ -803,14 +1017,13 @@ async fn unmount(drive_id: i64, mount_point: &Path, root: &Path) -> Result<(), D
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = root;
     Ok(())
 }
 
 /// Wait until the mounter has nothing left to upload. `false` when it still
-/// has after [`DRAIN_TIMEOUT`], or cannot be asked.
-async fn drain(mounter: &Path, control: &Path) -> bool {
-    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+/// has after `patience`, or cannot be asked.
+async fn drain(mounter: &Path, control: &Path, patience: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + patience;
     loop {
         let output = Command::new(mounter)
             .arg("rc")
@@ -921,10 +1134,15 @@ fn failure_lines(log: &str) -> String {
     if telling.is_empty() { lines } else { telling }.join(" | ")
 }
 
+/// Reported when a mount failed and its log is empty, which is what a storage
+/// endpoint that never answers looks like: the mounter is still retrying.
+const SILENT_MOUNTER: &str = "the mounter reported no error, which usually means the storage \
+     endpoint did not answer; check that this machine can reach it";
+
 async fn log_tail(log: &Path) -> String {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let Ok(mut file) = tokio::fs::File::open(log).await else {
-        return "the mounter wrote no log".to_string();
+        return SILENT_MOUNTER.to_string();
     };
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let _ = file
@@ -941,7 +1159,7 @@ async fn log_tail(log: &Path) -> String {
         tail = failure_lines(&String::from_utf8_lossy(&bytes));
     }
     if tail.is_empty() {
-        "the mounter wrote no log".to_string()
+        SILENT_MOUNTER.to_string()
     } else {
         tail
     }
@@ -1047,24 +1265,37 @@ mod tests {
         );
         let env = mounter_env(&source(), Path::new("/data/drives"));
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        assert_eq!(
-            get("RCLONE_CONFIG_DRIVE_ACCESS_KEY_ID"),
-            Some("AKIDEXAMPLE")
-        );
-        assert_eq!(
-            get("RCLONE_CONFIG_DRIVE_SECRET_ACCESS_KEY"),
-            Some("s3cr3t-value")
-        );
+        assert_eq!(get("AWS_ACCESS_KEY_ID"), Some("AKIDEXAMPLE"));
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), Some("s3cr3t-value"));
         assert_eq!(
             get("RCLONE_CONFIG_DRIVE_ENDPOINT"),
             Some("http://s3.internal.test:9000")
         );
         assert_eq!(get("RCLONE_CONFIG_DRIVE_PROVIDER"), Some("Other"));
-        assert_eq!(get("RCLONE_CONFIG_DRIVE_SESSION_TOKEN"), None);
+        assert_eq!(get("AWS_SESSION_TOKEN"), None);
         // Nothing of this process leaks into the mounter.
-        assert!(env
-            .iter()
-            .all(|(k, _)| k == "PATH" || k == "HOME" || k.starts_with("RCLONE_")));
+        assert!(env.iter().all(|(k, _)| k == "PATH"
+            || k == "HOME"
+            || k.starts_with("AWS_")
+            || k.starts_with("RCLONE_")));
+    }
+
+    #[test]
+    fn a_rotated_credential_keeps_the_cache_and_its_unsent_files() {
+        // The mounter names its cache after the remote's settings.
+        let settings = |source: &DriveSource| -> Vec<(String, String)> {
+            mounter_env(source, Path::new("/data/drives"))
+                .into_iter()
+                .filter(|(key, _)| key.starts_with("RCLONE_"))
+                .collect()
+        };
+        let mut rotated = source();
+        rotated.access_key_id = "AKIDROTATED".into();
+        rotated.secret_access_key = "another".into();
+        rotated.session_token = Some("token".into());
+        assert_eq!(settings(&source()), settings(&rotated));
+        // It is still a change, so the mounter is replaced.
+        assert_ne!(fingerprint(&source()), fingerprint(&rotated));
     }
 
     #[test]
@@ -1076,7 +1307,7 @@ mod tests {
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
         assert_eq!(get("RCLONE_CONFIG_DRIVE_PROVIDER"), Some("AWS"));
         assert_eq!(get("RCLONE_CONFIG_DRIVE_ENDPOINT"), None);
-        assert_eq!(get("RCLONE_CONFIG_DRIVE_SESSION_TOKEN"), Some("tok"));
+        assert_eq!(get("AWS_SESSION_TOKEN"), Some("tok"));
     }
 
     #[test]
@@ -1385,5 +1616,167 @@ mod tests {
         // An empty mount point is left alone.
         move_strays_aside(3, &mount_point, &root).await.unwrap();
         assert_eq!(std::fs::read_dir(root.join("stray")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_a_mount_whose_mounter_is_gone_is_dead() {
+        let failed = |code| answered(Err(std::io::Error::from_raw_os_error(code)));
+        assert_eq!(answered(Ok(())), MountState::Healthy);
+        assert_eq!(failed(libc::ENOTCONN), MountState::Dead);
+        // A bucket that fails or a mounter that is busy is not a dead mount:
+        // replacing it would cut off the sandboxes that use it.
+        for code in [libc::EIO, libc::EACCES, libc::ETIMEDOUT] {
+            assert_eq!(failed(code), MountState::Unresponsive, "errno {code}");
+        }
+    }
+
+    fn record(cache: &Path, file: &str, contents: &str) {
+        let path = cache.join("vfsMeta/drive/bucket/drives/drv_1").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn files_that_never_reached_the_bucket_are_found_in_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("7");
+        // No cache at all, then one whose files are all uploaded.
+        assert_eq!(unsent_files(&cache).unwrap(), 0);
+        record(&cache, "sent.txt", r#"{"Size":3,"Rs":[],"Dirty":false}"#);
+        assert_eq!(unsent_files(&cache).unwrap(), 0);
+
+        record(&cache, "a/b/unsent.txt", r#"{"Size":3,"Dirty":true}"#);
+        assert_eq!(unsent_files(&cache).unwrap(), 1);
+        // A record cut short by a crash proves no upload.
+        record(&cache, "torn.txt", r#"{"Size":3,"Dir"#);
+        assert_eq!(unsent_files(&cache).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn releasing_a_mount_that_is_gone_keeps_files_that_were_never_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DriveHost::new(dir.path(), DriveOwner { uid: 1, gid: 1 });
+        let root = host.root().unwrap().to_path_buf();
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        for id in [7, 8] {
+            std::fs::write(root.join("run").join(format!("{id}.fp")), "x").unwrap();
+            let dirty = id == 7;
+            record(
+                &root.join("cache").join(id.to_string()),
+                "file.txt",
+                &format!(r#"{{"Dirty":{dirty}}}"#),
+            );
+        }
+
+        assert!(host.sync(&[]).await.is_empty());
+
+        // Neither drive is mounted any more: one left a file behind.
+        assert!(root.join("cache/7/vfsMeta").exists());
+        assert!(!root.join("cache/8").exists());
+        assert!(!root.join("run/7.fp").exists());
+    }
+
+    #[test]
+    fn mounters_are_found_by_the_cache_they_run_on() {
+        let proc = tempfile::tempdir().unwrap();
+        let process = |pid: &str, args: &[&str]| {
+            let dir = proc.path().join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cmdline"), args.join("\0") + "\0").unwrap();
+        };
+        let cache = Path::new("/data/drives/cache/7");
+        process(
+            "10",
+            &[
+                "/d/rclone",
+                "mount",
+                "r:",
+                "/m",
+                "--cache-dir",
+                "/data/drives/cache/7",
+            ],
+        );
+        process(
+            "11",
+            &[
+                "/d/rclone",
+                "mount",
+                "r:",
+                "/m",
+                "--cache-dir",
+                "/data/drives/cache/70",
+            ],
+        );
+        process(
+            "12",
+            &["/d/rclone", "rc", "--cache-dir", "/data/drives/cache/7"],
+        );
+        process("13", &["ls", "/data/drives/cache/7"]);
+        process(
+            "self",
+            &["/d/rclone", "mount", "--cache-dir", "/data/drives/cache/7"],
+        );
+        assert_eq!(mounters_of(proc.path(), cache), vec![10]);
+        assert!(mounters_of(Path::new("/nonexistent"), cache).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mounter_left_on_a_cache_is_stopped_before_it_is_used_again() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        // A stand-in with a mounter's command line that only waits.
+        let script = dir.path().join("mount");
+        std::fs::write(&script, "while :; do sleep 0.1; done").unwrap();
+        let mut mounter = Command::new("sh")
+            .current_dir(dir.path())
+            .arg("mount")
+            .arg("--cache-dir")
+            .arg(&cache)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let reaped = tokio::spawn(async move { mounter.wait().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mounters_of(Path::new("/proc"), &cache).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        stop_mounters(7, Path::new("/m"), &cache).await.unwrap();
+
+        assert!(mounters_of(Path::new("/proc"), &cache).is_empty());
+        assert!(!reaped.await.unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn the_root_is_named_as_the_kernel_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("disk");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("data");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Before and after the directory exists.
+        assert_eq!(resolved_root(&link), real.join("drives"));
+        std::fs::create_dir(real.join("drives")).unwrap();
+        assert_eq!(resolved_root(&link), real.join("drives"));
+        assert!(resolved_root(Path::new("relative")).is_absolute());
+    }
+
+    #[test]
+    fn a_directory_of_another_user_is_not_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(writable(dir.path()));
+        assert!(!writable(&dir.path().join("missing")));
+        // Root writes anywhere.
+        if !is_root() {
+            set_mode(dir.path(), 0o500).unwrap();
+            assert!(!writable(dir.path()));
+            set_mode(dir.path(), 0o700).unwrap();
+        }
     }
 }

@@ -844,8 +844,7 @@ impl DockerSandboxProvider {
         Ok(())
     }
 
-    /// One bind per drive, of the host's own mount of it. `rslave` so that
-    /// nothing mounted in the container travels back to the host. A remount
+    /// One bind per drive, of the host's own mount of it. A remount
     /// on the host (the mounter restarted, a credential rotated) does not
     /// reach a running container through it: `hand_drives_to_running_sandboxes`
     /// does that.
@@ -1385,9 +1384,16 @@ mod tests {
     }
 }
 
-/// The Docker bind of a drive's host mount at `mount_path`.
+/// The Docker bind of a drive's host mount at `mount_path`. Nothing mounted
+/// in the container travels back to the host.
+///
+/// A writable bind follows the host: a drive mounted after its container
+/// started (Docker restarts containers at boot, before this process mounts
+/// anything) appears in it. A read-only one must not, because a mount that
+/// travels in keeps the host's own options and would be writable:
+/// `hand_drives_to_running_sandboxes` puts it in place read-only instead.
 fn drive_bind(source: &std::path::Path, mount_path: &str, read_only: bool) -> String {
-    let options = if read_only { "ro,rslave" } else { "rslave" };
+    let options = if read_only { "ro,rprivate" } else { "rslave" };
     format!("{}:{}:{}", source.display(), mount_path, options)
 }
 
@@ -1397,7 +1403,7 @@ mod drive_bind_tests {
     use std::path::Path;
 
     #[test]
-    fn a_drive_is_bound_with_live_propagation_and_its_access_mode() {
+    fn a_writable_drive_follows_the_host_and_a_read_only_one_never_does() {
         let source = Path::new("/data/drives/mounts/7");
         assert_eq!(
             drive_bind(source, "/mnt/drives/shared", false),
@@ -1405,7 +1411,7 @@ mod drive_bind_tests {
         );
         assert_eq!(
             drive_bind(source, "/mnt/drives/shared", true),
-            "/data/drives/mounts/7:/mnt/drives/shared:ro,rslave"
+            "/data/drives/mounts/7:/mnt/drives/shared:ro,rprivate"
         );
     }
 }

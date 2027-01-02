@@ -119,6 +119,35 @@ fn mounter_from_archive(archive: &[u8], stem: &str) -> anyhow::Result<Vec<u8>> {
     Ok(binary)
 }
 
+/// What this command creates belongs to whoever owns the data directory: run
+/// with `sudo` it would otherwise leave directories the server or agent,
+/// running as its own user, cannot mount drives in.
+#[cfg(unix)]
+fn give_to_data_dir_owner(data_dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(data_dir)
+        .map_err(|e| anyhow::anyhow!("read the owner of {}: {e}", data_dir.display()))?;
+    let drives = data_dir.join("drives");
+    let bin = drives.join("bin");
+    for path in [drives, bin.clone(), bin.join("rclone"), bin.join("VERSION")] {
+        let Ok(current) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if (current.uid(), current.gid()) == (owner.uid(), owner.gid()) {
+            continue;
+        }
+        std::os::unix::fs::lchown(&path, Some(owner.uid()), Some(owner.gid())).map_err(|e| {
+            anyhow::anyhow!(
+                "give {} to the owner of {} (uid {}): {e}",
+                path.display(),
+                data_dir.display(),
+                owner.uid()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn installed_version(bin: &Path) -> Option<String> {
     std::fs::read_to_string(bin.join("VERSION"))
         .ok()
@@ -171,6 +200,8 @@ impl DrivesSetupCommand {
         let bin = data_dir.join("drives").join("bin");
         if !self.check {
             self.install_mounter(&bin).await?;
+            #[cfg(unix)]
+            give_to_data_dir_owner(&data_dir)?;
         }
 
         // The same check the server and the agent make before they mount.
@@ -306,6 +337,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("not a zip file"), "{error}");
+    }
+
+    /// Only root can give files away, so the change of owner is checked when
+    /// the tests run as root; anyone can check that nothing is refused.
+    #[cfg(unix)]
+    #[test]
+    fn what_setup_creates_belongs_to_the_data_directorys_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("drives/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("rclone"), "x").unwrap();
+        let wanted = match std::os::unix::fs::chown(dir.path(), Some(12_345), Some(12_346)) {
+            Ok(()) => (12_345, 12_346),
+            Err(_) => {
+                let meta = std::fs::metadata(dir.path()).unwrap();
+                (meta.uid(), meta.gid())
+            }
+        };
+        give_to_data_dir_owner(dir.path()).unwrap();
+        for path in [dir.path().join("drives"), bin.clone(), bin.join("rclone")] {
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), wanted, "{}", path.display());
+        }
     }
 
     #[test]

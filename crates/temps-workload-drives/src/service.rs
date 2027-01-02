@@ -516,39 +516,56 @@ impl DriveService {
             .await
             .map_err(DriveError::db("attaching drives"))?;
 
-        let mounted = match self.sync_node(node).await {
-            Ok(statuses) => attachments
-                .iter()
-                .find_map(|attachment| {
-                    let status = statuses.iter().find(|s| s.drive_id == attachment.drive_id);
-                    match status {
-                        Some(status) if status.mounted => None,
-                        Some(status) => Some(DriveError::MountFailed {
-                            drive_id: attachment.drive_id,
-                            name: attachment.name.clone(),
-                            reason: format!(
-                                "on {}: {}",
-                                node_label(node),
-                                status.error.as_deref().unwrap_or("it did not say why")
-                            ),
-                        }),
-                        None => Some(DriveError::MountFailed {
-                            drive_id: attachment.drive_id,
-                            name: attachment.name.clone(),
-                            reason: format!("{} did not report it", node_label(node)),
-                        }),
-                    }
-                })
-                .map_or(Ok(()), Err),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = mounted {
+        if let Err(error) = self.mount_all(node, attachments).await {
             if let Err(cleanup) = self.detach(workload).await {
                 warn!(%workload, %cleanup, "drives left attached after a failed mount; the next reconcile removes them with the workload");
             }
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Makes `node` hold its drives, and fails unless every one of
+    /// `attachments` is mounted there.
+    async fn mount_all(
+        &self,
+        node: Option<i32>,
+        attachments: &[DriveAttachment],
+    ) -> Result<(), DriveError> {
+        let statuses = self.sync_node(node).await?;
+        for attachment in attachments {
+            let status = statuses.iter().find(|s| s.drive_id == attachment.drive_id);
+            let reason = match status {
+                Some(status) if status.mounted => continue,
+                Some(status) => format!(
+                    "on {}: {}",
+                    node_label(node),
+                    status.error.as_deref().unwrap_or("it did not say why")
+                ),
+                None => format!("{} did not report it", node_label(node)),
+            };
+            return Err(DriveError::MountFailed {
+                drive_id: attachment.drive_id,
+                name: attachment.name.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    /// Before a stopped `workload` starts again on `node`: its drives are
+    /// mounted there, or it is told why not. Started without them it would
+    /// find empty directories that look like its drives.
+    pub async fn ready_to_start(
+        &self,
+        workload: WorkloadRef,
+        node: Option<i32>,
+    ) -> Result<(), DriveError> {
+        let attachments = self.attachments_of(workload).await?;
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        self.mount_all(node, &attachments).await
     }
 
     /// Forgets everything `workload` attaches. Its node drops the drives
@@ -588,7 +605,7 @@ impl DriveService {
         Ok(removed)
     }
 
-    /// What `workload` attaches, for whoever starts it.
+    /// What `workload` attaches.
     pub async fn attachments_of(
         &self,
         workload: WorkloadRef,

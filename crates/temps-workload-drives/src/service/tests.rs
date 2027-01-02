@@ -238,7 +238,14 @@ async fn names_are_validated_and_unique_per_owner() {
     let Some(rig) = rig().await else { return };
     rig.source("store", "", true).await;
 
-    for bad in ["", "A", "Bad Name", "-x", "drv_looks-like-an-id"] {
+    for bad in [
+        "",
+        "A",
+        "Bad Name",
+        "-x",
+        "drv_looks-like-an-id",
+        "capability",
+    ] {
         assert!(
             matches!(
                 rig.service.create(1, bad, None).await,
@@ -623,4 +630,37 @@ async fn capability_says_what_is_missing_and_where_to_fix_it() {
     assert!(!worker.configured);
     assert_eq!(worker.reason.as_deref(), Some("node 4 is a test"));
     assert_eq!(worker.setup_path, None);
+}
+
+#[tokio::test]
+async fn a_workload_starts_again_only_with_its_drives_mounted() {
+    let Some(rig) = rig().await else { return };
+    rig.source("store", "", true).await;
+    let drive = rig.service.create(1, "shared", None).await.unwrap();
+    rig.attach(7, None, "shared").await.unwrap();
+
+    rig.service.ready_to_start(sandbox(7), None).await.unwrap();
+
+    rig.nodes
+        .failing
+        .lock()
+        .unwrap()
+        .insert(drive.id, "the credential was revoked".to_string());
+    let error = rig
+        .service
+        .ready_to_start(sandbox(7), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriveError::MountFailed { drive_id, reason, .. }
+            if *drive_id == drive.id && reason.contains("revoked")),
+        "{error}"
+    );
+    // It stays attached: the next start tries again.
+    assert_eq!(rig.attachment_count().await, 1);
+
+    // A workload without drives costs its node nothing.
+    let syncs = rig.nodes.syncs.lock().unwrap().len();
+    rig.service.ready_to_start(sandbox(8), None).await.unwrap();
+    assert_eq!(rig.nodes.syncs.lock().unwrap().len(), syncs);
 }

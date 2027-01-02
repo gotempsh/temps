@@ -84945,7 +84945,8 @@
         "type": "object"
       },
       "SandboxDriveBody": {
-        "description": "One drive to mount into a new sandbox.",
+        "additionalProperties": false,
+        "description": "One drive to mount into a new sandbox. An unknown field is refused: a\nmisspelled `read_only` would mount shared files writable.",
         "properties": {
           "drive": {
             "description": "The drive's name or id (`drv_...`).",

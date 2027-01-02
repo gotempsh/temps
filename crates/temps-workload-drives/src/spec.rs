@@ -107,6 +107,13 @@ impl DriveHostCapability {
 
 /// Drive names become directory names and object key segments.
 pub fn validate_drive_name(name: &str) -> Result<(), DriveError> {
+    // A drive is addressed by name at `/drives/{name}`, where this one is
+    // another endpoint.
+    if name == "capability" {
+        return Err(DriveError::InvalidName {
+            name: name.to_string(),
+        });
+    }
     temps_workload_volumes::validate_name(name).map_err(|_| DriveError::InvalidName {
         name: name.to_string(),
     })
@@ -227,6 +234,20 @@ mod tests {
             assert!(error.contains(needle), "{path}: {error}");
             assert!(error.contains(path), "{path}: {error}");
         }
+    }
+
+    #[test]
+    fn repeated_slashes_do_not_hide_a_path() {
+        for hidden in ["//workspace/data", "/run//temps-runtime", "//run/secrets"] {
+            assert!(
+                matches!(
+                    validate_mount_path(hidden),
+                    Err(DriveError::InvalidMountPath { path, .. }) if path == hidden
+                ),
+                "{hidden}"
+            );
+        }
+        assert_eq!(validate_mount_path("//data//in/").unwrap(), "/data/in");
     }
 
     #[test]

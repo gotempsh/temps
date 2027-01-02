@@ -716,6 +716,17 @@ impl SandboxService {
         let _ = self.drives.set(drives);
     }
 
+    /// The sandbox's drives are mounted on its node, or the start that asks
+    /// is refused with the reason.
+    pub(super) async fn ready_drives(&self, row: &sandboxes::Model) -> Result<(), SandboxError> {
+        let Some(drives) = self.drives.get() else {
+            return Ok(());
+        };
+        Ok(drives
+            .ready_to_start(crate::services::drives::workload_ref(row.id), row.node_id)
+            .await?)
+    }
+
     /// Lets go of every drive sandbox row `id` attaches, once it is
     /// destroyed. Never fails the destroy: what this misses, the drive
     /// service's reconcile removes with the destroyed row.

@@ -97,7 +97,8 @@ impl DockerSandboxProvider {
             for bind in binds {
                 // `None`: its mounts cannot be read (this node is not root),
                 // so nothing can be put into them either.
-                if graft::holds_current_mount(&bind.source, pid, &bind.target).await != Some(false)
+                if graft::holds_current_mount(&bind.source, pid, &bind.target, bind.read_only).await
+                    != Some(false)
                 {
                     continue;
                 }
@@ -108,7 +109,7 @@ impl DockerSandboxProvider {
                         "running sandbox given the drive's new mount"
                     ),
                     Err(error) => {
-                        tracing::warn!(container = %id, %error, "running sandbox keeps a dead drive mount")
+                        tracing::warn!(container = %id, %error, "running sandbox keeps a drive mount that should be replaced")
                     }
                 }
             }
