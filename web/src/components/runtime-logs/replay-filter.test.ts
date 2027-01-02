@@ -119,3 +119,67 @@ test('a cleared buffer shows the same lines again', () => {
   filter.replayStarts(100)
   expect(shown(filter, [at(1), at(2)])).toEqual([at(1), at(2)])
 })
+
+/** What a relayed stream leaves on screen, frame by frame. */
+const shownFrames = (
+  filter: ReturnType<typeof createReplayFilter>,
+  frames: string[]
+) => frames.flatMap((frame) => shown(filter, filter.linesOf(frame)))
+
+test('a line cut anywhere inside its timestamp is joined, and a new one is kept', () => {
+  const stamp = at(5, '').trimEnd()
+  for (let cut = 1; cut < stamp.length; cut++) {
+    const filter = createReplayFilter()
+    shownFrames(filter, [`${at(1)}\n${at(2)}\n`])
+    filter.replayStarts(100)
+    const tail = [at(1), at(2), at(5, 'started'), at(6)].join('\n') + '\n'
+    const split = tail.indexOf(stamp) + cut
+    expect(
+      shownFrames(filter, [tail.slice(0, split), tail.slice(split)])
+    ).toEqual([at(5, 'started'), at(6)])
+  }
+})
+
+test('a replayed line cut inside its timestamp is still recognised', () => {
+  const filter = createReplayFilter()
+  shownFrames(filter, [`${at(1)}\n`, `${at(2)}\n`])
+  filter.replayStarts(100)
+  const line = `${at(2)}\n`
+  expect(
+    shownFrames(filter, [
+      `${at(1)}\n${line.slice(0, 3)}`,
+      line.slice(3, 15),
+      line.slice(15),
+    ])
+  ).toEqual([])
+})
+
+test('a cut timestamp nothing completes does not swallow what comes next', () => {
+  const filter = createReplayFilter()
+  const error = '{"error":"worker unreachable"}'
+  expect(shownFrames(filter, [`${at(1)}\n2026-01`, error])).toEqual([
+    at(1),
+    '2026-01',
+    error,
+  ])
+  // Cut off by the connection itself: the replay brings the line whole.
+  shownFrames(filter, ['2026-01-01T00:00'])
+  filter.replayStarts(100)
+  expect(shownFrames(filter, [`${at(1)}\n${at(2)}\n`])).toEqual([at(2)])
+})
+
+test('a line is the same line alone and inside a frame of several', () => {
+  const filter = createReplayFilter()
+  shownFrames(filter, [`${at(1)}\n`, `${at(2)}\n`])
+  filter.replayStarts(100)
+  expect(shownFrames(filter, [`${at(1)}\n${at(2)}\n`])).toEqual([])
+  filter.replayStarts(100)
+  expect(shownFrames(filter, [`${at(2)}\r\n`, `${at(3)}\n`])).toEqual([at(3)])
+})
+
+test('a whole line never waits for a line end', () => {
+  const filter = createReplayFilter()
+  expect(
+    shownFrames(filter, [at(1), at(2, ''), 'ERROR: stream reset'])
+  ).toEqual([at(1), at(2, ''), 'ERROR: stream reset'])
+})

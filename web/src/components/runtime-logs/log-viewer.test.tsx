@@ -348,6 +348,33 @@ test('one container lost to an outage is named while the others stream', async (
   expect(view.queryByText(/Connection lost/)).toBeNull()
 })
 
+test('All containers says what to check when only the streams fail to open', async () => {
+  const view = renderViewer([container('a'), container('b')], undefined, () =>
+    jsonResponse({ container_id: 'a' })
+  )
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(2))
+  for (let round = 1; round <= 6; round++) {
+    await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(round * 2))
+    act(() => {
+      for (const ws of FakeWebSocket.opened.slice(-2)) {
+        ws.onclose?.({ code: 1006 })
+      }
+    })
+    // Lets the access checks of this round answer.
+    await act(() => Bun.sleep(20))
+    if (round < 6) {
+      act(() => void window.dispatchEvent(new Event('online')))
+    }
+  }
+  await view.findByText(/the proxy in front of Temps passes WebSockets/)
+  act(() => void window.dispatchEvent(new Event('online')))
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(14))
+  act(() => {
+    for (const ws of FakeWebSocket.opened.slice(-2)) ws.onopen?.()
+  })
+  await waitFor(() => expect(view.queryByText(/passes WebSockets/)).toBeNull())
+})
+
 test('an environment with no containers says so instead of connecting forever', async () => {
   const view = renderViewer([])
 

@@ -814,25 +814,16 @@ export default function LogViewer({
     [flushPending]
   )
 
-  // One frame of a log stream. Timestamps are always requested, because they
+  // One line of a log stream. Timestamps are always requested, because they
   // are what tells a replayed line from a new one; they are dropped here when
   // the row should not carry them.
-  const enqueueFrame = useCallback(
+  const enqueueLine = useCallback(
     (
       data: string,
       replay: ReplayFilter,
       keepTimestamp: boolean,
       source?: string
     ) => {
-      // A stream relayed from another node carries whatever the network read,
-      // often several lines; each is judged and shown on its own.
-      const lines = data.split(/\r?\n/).filter((line) => line !== '')
-      if (lines.length > 1) {
-        for (const line of lines) {
-          enqueueFrame(line, replay, keepTimestamp, source)
-        }
-        return
-      }
       const verdict = replay.verdict(data)
       if (verdict === 'repeated') return
       if (verdict === 'after-gap') {
@@ -859,6 +850,20 @@ export default function LogViewer({
       }
     },
     [enqueueLog]
+  )
+
+  const enqueueFrame = useCallback(
+    (
+      data: string,
+      replay: ReplayFilter,
+      keepTimestamp: boolean,
+      source?: string
+    ) => {
+      for (const line of replay.linesOf(data)) {
+        enqueueLine(line, replay, keepTimestamp, source)
+      }
+    },
+    [enqueueLine]
   )
 
   // Drive the Interval mode poll + countdown. Also drives the 1Hz "now" tick
@@ -1174,6 +1179,8 @@ export default function LogViewer({
     const streams = new Map<ContainerInfoResponse, LogStreamStatus>(
       containers.map((c) => [c, 'connecting'])
     )
+    // Why a stream is not back yet, where that is known.
+    const hints = new Map<ContainerInfoResponse, string>()
     const reportStatus = () => {
       const status = mergedStreamStatus([...streams.values()])
       const sourcesIn = (wanted: LogStreamStatus) =>
@@ -1182,7 +1189,11 @@ export default function LogViewer({
           .map(containerSourceLabel)
       setConnectionStatus(status)
       setErrorMessage(
-        status === 'error' ? 'Could not connect to the log streams' : ''
+        status === 'error'
+          ? 'Could not connect to the log streams'
+          : status === 'reconnecting'
+            ? ([...hints.values()].find(Boolean) ?? '')
+            : ''
       )
       setFailedSources(sourcesIn('error'))
       setReconnectingSources(sourcesIn('reconnecting'))
@@ -1213,8 +1224,9 @@ export default function LogViewer({
           replay.replayStarts(perTail)
           return new WebSocket(containerLogsUrl(streamPath, params))
         },
-        (status) => {
+        (status, message = '') => {
           streams.set(c, status)
+          hints.set(c, status === 'reconnecting' ? message : '')
           reportStatus()
         },
         (event) => enqueueFrame(event.data, replay, true, source),

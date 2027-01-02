@@ -2,9 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  waitFor,
+} from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { useLogStream } from '@/hooks/useLogStream'
 import { ContainerLogs } from './ContainerLogs'
 
 installBrowserWindow()
@@ -79,4 +86,20 @@ test('a refused stream stops and says why', async () => {
   expect(view.getByText('Disconnected')).toBeTruthy()
   act(() => void window.dispatchEvent(new Event('online')))
   expect(FakeWebSocket.opened).toHaveLength(3)
+})
+
+test('a line keeps its indentation once its timestamp has its own column', async () => {
+  const { result } = renderHook(() => useLogStream({ wsUrl: '/api/logs' }))
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  act(() => {
+    lastSocket().onopen?.()
+    lastSocket().onmessage?.({
+      data: '2026-01-01T00:00:01.5Z     at handler (app.js:10)',
+    })
+  })
+  await waitFor(() => expect(result.current.logs).toHaveLength(1))
+  expect(result.current.logs[0]).toMatchObject({
+    timestamp: '2026-01-01T00:00:01.5Z',
+    message: '    at handler (app.js:10)',
+  })
 })

@@ -14,6 +14,16 @@ function timestampKey(line: string): string | undefined {
   return match ? `${match[1]}.${(match[2] ?? '').padEnd(9, '0')}` : undefined
 }
 
+const STAMP_SHAPE = '0000-00-00T00:00:00'
+
+/** Whether a piece of text ends before the timestamp it starts with does. */
+function endsInsideTimestamp(piece: string): boolean {
+  if (piece === '' || TIMESTAMP.test(piece)) return false
+  const rest =
+    piece.length < STAMP_SHAPE.length ? STAMP_SHAPE.slice(piece.length) : '.0'
+  return TIMESTAMP.test(`${piece}${rest}Z`) || TIMESTAMP.test(`${piece}0Z`)
+}
+
 /** What the server itself writes into the stream: why it failed. */
 const SERVER_MESSAGE = /^(?:ERROR: |\{.*"error":)/
 
@@ -36,13 +46,35 @@ export function createReplayFilter() {
   let replayLeft = 0
   let firstOfReplay = false
   let droppedLast = false
+  let cutStamp = ''
 
   return {
+    /**
+     * The lines one frame completes, without their line ends. A stream relayed
+     * from another node carries whatever the network read: several lines, or a
+     * piece of one. A piece that ends inside its timestamp waits for the rest,
+     * because until then nothing tells a new line from a replayed one.
+     */
+    linesOf(frame: string): string[] {
+      const held = cutStamp
+      cutStamp = ''
+      const joined = held + frame
+      // Something else came next, such as the server saying the stream failed.
+      const continues =
+        timestampKey(joined) !== undefined || endsInsideTimestamp(joined)
+      const lines = (continues ? joined : `${held}\n${frame}`).split(/\r?\n/)
+      if (endsInsideTimestamp(lines[lines.length - 1]!)) {
+        cutStamp = lines.pop()!
+      }
+      return lines.filter((line) => line !== '')
+    },
     /** A new socket is about to replay up to `tail` lines. */
     replayStarts(tail: number) {
       replayLeft = newest === '' ? 0 : tail
       firstOfReplay = replayLeft > 0
       droppedLast = false
+      // The line it began is replayed whole.
+      cutStamp = ''
     },
     verdict(line: string): ReplayVerdict {
       const key = timestampKey(line)
@@ -80,6 +112,7 @@ export function createReplayFilter() {
       replayLeft = 0
       firstOfReplay = false
       droppedLast = false
+      cutStamp = ''
     },
   }
 }
