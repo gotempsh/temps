@@ -687,7 +687,9 @@ impl GeoIpService {
         expected_until: std::time::Instant,
     ) -> Result<Self, GeoIpError> {
         let mut service = MaxMindGeoIpService::load(city_db_path, asn_db_path)?;
-        service.expected_until = expected_until;
+        if service.reader.load().is_none() {
+            service.expected_until = expected_until;
+        }
         Ok(Self::MaxMind(Arc::new(service)))
     }
 
@@ -704,6 +706,20 @@ impl GeoIpService {
     pub fn location_pending_for(&self, ip: IpAddr) -> bool {
         match self {
             Self::MaxMind(service) => service.location_pending_for(ip),
+            Self::Mock(_) => false,
+        }
+    }
+
+    /// Whether the network of `ip` (its AS number, and whether it is a hosting
+    /// provider) is unknown only because the ASN database is still expected.
+    ///
+    /// The startup download fetches it after the city database, so it can be
+    /// missing for a moment when [`Self::location_pending_for`] no longer is. A
+    /// process that started with a city database and no ASN database runs
+    /// without one on purpose or has for long, so nothing is expected then.
+    pub fn network_pending_for(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::MaxMind(service) => service.network_pending_for(ip),
             Self::Mock(_) => false,
         }
     }
@@ -857,8 +873,9 @@ pub struct MaxMindGeoIpService {
     /// with less data than there is now. Replacing a loaded database does not
     /// count: its answers were complete and stay valid until they expire.
     databases_arrived: std::sync::atomic::AtomicU64,
-    /// Until when a missing city database is expected to arrive from the
-    /// startup download. See [`GeoIpService::location_pending_for`].
+    /// Until when the databases are expected to arrive from the startup
+    /// download. Already past when the city database was there at the start. See
+    /// [`GeoIpService::location_pending_for`].
     expected_until: std::time::Instant,
 }
 
@@ -916,11 +933,16 @@ impl MaxMindGeoIpService {
             }
         };
 
+        let expected_until = if reader.is_none() {
+            crate::refresh::startup_download_deadline()
+        } else {
+            std::time::Instant::now()
+        };
         Ok(Self {
             reader: ArcSwapOption::new(reader.map(Arc::new)),
             asn_reader: ArcSwapOption::new(asn_reader.map(Arc::new)),
             databases_arrived: std::sync::atomic::AtomicU64::new(0),
-            expected_until: crate::refresh::startup_download_deadline(),
+            expected_until,
         })
     }
 
@@ -944,6 +966,13 @@ impl MaxMindGeoIpService {
     /// checked first, so a server with a database pays one atomic read.
     pub fn location_pending_for(&self, ip: IpAddr) -> bool {
         self.reader.load().is_none()
+            && std::time::Instant::now() < self.expected_until
+            && is_geolocatable(ip)
+    }
+
+    /// See [`GeoIpService::network_pending_for`].
+    pub fn network_pending_for(&self, ip: IpAddr) -> bool {
+        self.asn_reader.load().is_none()
             && std::time::Instant::now() < self.expected_until
             && is_geolocatable(ip)
     }

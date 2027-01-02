@@ -38,13 +38,15 @@ impl LoadBalancer {
         if crate::edge_rules::is_exempt_path(&ctx.path) {
             return Ok(false);
         }
-        // Asked before the lookup: a database that is loaded in between is then
-        // used by the lookup, and never missed by both.
-        let location_pending = rules.decides_by_geo
-            && matches!(
-                (&self.edge_geo, client_ip),
-                (Some(geo), Some(ip)) if geo.location_pending_for(ip)
-            );
+        // Asked before the lookup, so a database that is loaded in between is
+        // used by it. Costs a loaded database one atomic read.
+        if let (true, Some(geo), Some(ip)) = (rules.decides_by_geo, &self.edge_geo, client_ip) {
+            if geo.location_pending_for(ip)
+                || (rules.decides_by_network && geo.network_pending_for(ip))
+            {
+                return self.answer_location_pending(session, ctx).await;
+            }
+        }
         let geo = match (&self.edge_geo, client_ip) {
             (Some(geo), Some(ip)) if rules.needs_geo => geo
                 .geolocate(ip)
@@ -53,9 +55,6 @@ impl LoadBalancer {
                 .map(crate::edge_rules::GeoSnapshot::from),
             _ => None,
         };
-        if geo.is_none() && location_pending {
-            return self.answer_location_pending(session, ctx).await;
-        }
         let ja4 = ctx
             .client_fingerprint
             .and_then(|fingerprint| fingerprint.ja4);
@@ -382,6 +381,57 @@ mod edge_rules_tests {
         let (answered, response) = enforce_rule(block_us(), "/", Some(geo), us_visitor()).await?;
         assert!(answered);
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        Ok(())
+    }
+
+    /// The startup download fetches the ASN database after the city one. A rule
+    /// on the visitor's network must not open in between.
+    #[tokio::test]
+    async fn a_network_rule_waits_for_the_asn_database_too() -> anyhow::Result<()> {
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../temps-cli");
+        let city = bundled.join(temps_geo::CITY_DB_FILENAME);
+        let asn = bundled.join(temps_geo::ASN_DB_FILENAME);
+        if !city.exists() || !asn.exists() {
+            println!("the bundled databases are not in this checkout; skipping");
+            return Ok(());
+        }
+        let block_network = || project_edge_rules::Model {
+            name: "block a network".into(),
+            expression: serde_json::json!({"combinator": "all", "children": [
+                {"kind": "condition", "field": "asn", "op": "in", "values": ["15169"]}
+            ]}),
+            ..block_admin()
+        };
+        let dir = TempDir::new()?;
+        let geo = geo_without_database(&dir, EXPECTED)?;
+        geo.refresh_from_path(&city)?;
+
+        let (_, response) =
+            enforce_rule(block_network(), "/", Some(geo.clone()), us_visitor()).await?;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        // The country is known by now, so a country rule decides.
+        let (_, response) = enforce_rule(block_us(), "/", Some(geo.clone()), us_visitor()).await?;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+        geo.refresh_asn_from_path_if_changed(&asn)?;
+        let (_, response) = enforce_rule(block_network(), "/", Some(geo), us_visitor()).await?;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+        // A server that runs without an ASN database does not wait for one at
+        // every start: its network conditions do not match, as before.
+        let without_asn = temps_geo::GeoIpService::open(
+            &city,
+            &dir.path().join(temps_geo::ASN_DB_FILENAME),
+            std::time::Instant::now() + EXPECTED,
+        )?;
+        let (answered, _) = enforce_rule(
+            block_network(),
+            "/",
+            Some(Arc::new(without_asn)),
+            us_visitor(),
+        )
+        .await?;
+        assert!(!answered);
         Ok(())
     }
 

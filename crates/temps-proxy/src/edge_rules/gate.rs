@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use temps_edge_rules::{
-    eval::{decides_by_geo, needs_geo},
+    eval::{decides_by_geo, decides_by_network, needs_geo},
     Program, RuleDefinition,
 };
 use temps_entities::project_edge_rules;
@@ -97,6 +97,9 @@ pub struct ProjectRules {
     /// One of those rules is enforced, so a request must not be let through
     /// while its location is still on its way.
     pub decides_by_geo: bool,
+    /// One of them tests the AS number or hosting network, which come from a
+    /// database of their own.
+    pub decides_by_network: bool,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -420,11 +423,13 @@ fn compile_project(project_id: i32, rows: &[project_edge_rules::Model]) -> Optio
     }
     let needs_geo = needs_geo(&definitions);
     let decides_by_geo = decides_by_geo(&definitions);
+    let decides_by_network = decides_by_network(&definitions);
     match Program::compile(&definitions) {
         Ok(program) => Some(ProjectRules {
             program,
             needs_geo,
             decides_by_geo,
+            decides_by_network,
         }),
         Err(e) => {
             // Every rule compiled alone, so this cannot happen; keep enforcing
@@ -546,6 +551,7 @@ mod tests {
         assert_eq!(decides(11), Some(false));
         assert_eq!(decides(12), Some(false), "a disabled rule decides nothing");
         assert!(gate.rules_for(11).is_some_and(|r| r.needs_geo));
+        assert!(gate.rules_for(10).is_some_and(|r| !r.decides_by_network));
     }
 
     #[tokio::test]
