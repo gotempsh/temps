@@ -236,8 +236,8 @@ row becomes due again by itself.
 A failed commit is still read because a re-run can pass. When a failed check runs
 again, the row goes back to `waiting` with a new time limit, since the first one
 may be over by then. If the re-run passes, and the commit is still the newest one,
-it deploys. The 24 hours count from the push. After that, "Check again" looks once
-more.
+it deploys. The 24 hours count from the push. After that, "Check again" starts a new
+wait (D10).
 
 One look at GitHub is about three requests, so an hour of waiting is about 210
 requests, against a limit of at least 5,000 an hour. Environments that hold the
@@ -275,6 +275,10 @@ sent again, once. If its deployment was cut short, a new one replaces it, and th
 usual check for a duplicate commit does not count the one left behind. These are
 the rules of ADR-140 D10.
 
+A restart after the jobs are planned, but before the deployment starts, still
+leaves it `pending`. Every push has that gap today. It is not closed here, because
+a deployment that a `DeploymentGate` holds on purpose looks the same.
+
 From there on the deployment is like that of any other push, and it cancels
 deployments in progress as a push does today.
 
@@ -289,6 +293,10 @@ deployment yet: the consumer takes the same lock, finds the row stopped and
 creates nothing (D8). If the consumer was first, the person's deployment cancels
 the new one, as it does today.
 
+A push that arrives after the rollback is held like any other and can deploy, also
+when its webhook was only late: Temps cannot tell it from a new push, which is
+often the fix. That is how pushes behave today.
+
 Turning automatic deploys off stops the held commit. Turning `wait_for_checks`
 off does not release it: a commit pushed under the setting is decided under it.
 
@@ -299,8 +307,8 @@ and reason, how long it has waited, and each check with its result and link.
 
 - **Deploy anyway** starts an ordinary manual deployment of that commit, with the
   approval rules that go with one (ADR-136).
-- **Check again** reads the checks now. A stopped commit is held again first, with a
-  new time limit.
+- **Check again** reads the checks now. A failed or stopped commit first goes back to
+  `waiting` with a new time limit, so the second look that D6 asks for follows.
 
 Reading needs `deployments:read`, both actions need `deployments:create`, and
 both are audited. An action names the `hold_seq` it was made for. If the row has
