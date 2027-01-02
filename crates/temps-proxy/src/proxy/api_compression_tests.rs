@@ -140,7 +140,7 @@ impl Client {
             }
         })
         .await
-        .expect("the proxy held the bytes back")
+        .map_err(|_| anyhow::anyhow!("the proxy held the bytes back"))?
     }
 
     async fn read_head(&mut self) -> Result<Head> {
@@ -250,7 +250,9 @@ async fn exchange(
     let raw = client.read_to_end().await?;
     upstream.await??;
     let body = match head.header("transfer-encoding").as_deref() {
-        Some("chunked") if method != "HEAD" => dechunk(&raw).expect("an unfinished body"),
+        Some("chunked") if method != "HEAD" => {
+            dechunk(&raw).ok_or_else(|| anyhow::anyhow!("an unfinished body"))?
+        }
         _ => raw,
     };
     Ok(Reply { head, body })
