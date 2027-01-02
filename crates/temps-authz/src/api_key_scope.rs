@@ -124,8 +124,19 @@ impl ApiKeyScope {
     pub fn allows_request(&self, method: &Method, path: &str) -> bool {
         let path = relative_api_path(path);
         self.allows_path(path)
+            || self.inspects_own_archive(method, path)
             || follows_own_approvals(method, path)
             || (matches!(*method, Method::GET | Method::HEAD) && self.allows_read(path))
+    }
+
+    /// `POST /drop/inspect`, the step before a source upload: it detects the
+    /// presets in the archive the request itself carries, and neither reads
+    /// nor stores anything of any project. Only a project key may ask, and the
+    /// handler requires `deployments:create` in the key's own project. An
+    /// environment key stays refused: it may not read the project's build
+    /// settings the detected preset has to match.
+    fn inspects_own_archive(&self, method: &Method, path: &str) -> bool {
+        self.environment_id.is_none() && *method == Method::POST && path == "drop/inspect"
     }
 
     /// The reviewed reads whose path does not say on its own what they are
@@ -218,8 +229,11 @@ impl ApiKeyScope {
         match segments.next() {
             None => true,
             Some("deploy") => match segments.next() {
-                Some("source" | "image" | "static") => segments.next().is_none(),
-                Some("image-upload") => match segments.next() {
+                Some("image" | "static") => segments.next().is_none(),
+                // An upload, and by its `upload_request_id` the deployment it
+                // started in this environment, for a client that lost the
+                // answer.
+                Some("source" | "image-upload") => match segments.next() {
                     None => true,
                     Some(request_id) => !request_id.is_empty() && segments.next().is_none(),
                 },
@@ -474,6 +488,7 @@ mod tests {
             };
             for suffix in [
                 "source",
+                "source/attempt",
                 "image",
                 "static",
                 "image-upload",
@@ -501,6 +516,8 @@ mod tests {
                 "credential",
                 "new-route",
                 "image/extra",
+                "source/",
+                "source/attempt/extra",
                 "image-upload/attempt/extra",
             ] {
                 assert!(!scope.allows_request(
@@ -590,6 +607,77 @@ mod tests {
                     .allows_request(&Method::GET, "/api/projects/7/environments/8/deploy/static"));
             }
         }
+    }
+
+    /// Every request `temps drop --project 7` makes with a key of project 7,
+    /// and the same ones for another project.
+    #[test]
+    fn project_keys_drop_source_into_their_own_project_only() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: None,
+        };
+        assert!(scope.allows_request(&Method::POST, "/api/drop/inspect"));
+        for (method, path) in [
+            (Method::GET, "projects/7"),
+            (Method::GET, "projects/7/environments"),
+            (Method::POST, "projects/7/environments/9/deploy/source"),
+            (
+                Method::GET,
+                "projects/7/environments/9/deploy/source/attempt",
+            ),
+            (Method::POST, "projects/7/upload/static"),
+            (Method::POST, "projects/7/environments/9/deploy/static"),
+            (Method::GET, "projects/7/deployments/42"),
+        ] {
+            assert!(
+                scope.allows_request(&method, &format!("/api/{path}")),
+                "{method} {path}"
+            );
+            let other = path.replace("projects/7", "projects/8");
+            assert!(
+                !scope.allows_request(&method, &format!("/api/{other}")),
+                "{method} {other}"
+            );
+        }
+        for (method, path) in [
+            // A bare `drop` creates a project, and looking one up by name
+            // would say whether another project has that name.
+            (Method::POST, "projects"),
+            (Method::GET, "projects/by-slug/web"),
+            // Build settings stay as they are.
+            (Method::POST, "projects/7/settings"),
+        ] {
+            assert!(
+                !scope.allows_request(&method, &format!("/api/{path}")),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_inspection_is_one_exact_request_for_project_keys() {
+        let scope = |environment_id| ApiKeyScope {
+            project_id: 7,
+            environment_id,
+        };
+        for (method, path) in [
+            (Method::GET, "/api/drop/inspect"),
+            (Method::HEAD, "/api/drop/inspect"),
+            (Method::PUT, "/api/drop/inspect"),
+            (Method::DELETE, "/api/drop/inspect"),
+            (Method::POST, "/api/drop"),
+            (Method::POST, "/api/drop/inspect/"),
+            (Method::POST, "/api/drop/inspect/extra"),
+            (Method::POST, "/api/drop/other"),
+            (Method::POST, "/api/projects/7/drop/inspect"),
+        ] {
+            assert!(
+                !scope(None).allows_request(&method, path),
+                "{method} {path}"
+            );
+        }
+        assert!(!scope(Some(9)).allows_request(&Method::POST, "/api/drop/inspect"));
     }
 
     #[test]

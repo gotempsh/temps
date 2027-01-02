@@ -18,7 +18,7 @@ import {
 } from '../../api/sdk.gen.js'
 import type { EnvironmentResponse, ProjectResponse, SourceType } from '../../api/types.gen.js'
 import { requireAuth, config, credentials } from '../../config/store.js'
-import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
+import { client, getErrorMessage, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
@@ -28,6 +28,7 @@ import { makeTemporaryDirectory } from '../../lib/temporary-directory.js'
 import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
 import { InspectionArchive } from './drop-inspection.js'
 import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
+import { refusal, scopeRefused } from './target.js'
 
 interface DropOptions {
   name?: string
@@ -226,10 +227,19 @@ const COMMAND_BY_SOURCE_TYPE: Partial<Record<SourceType, string>> = {
   manual: 'deploy:image',
 }
 
-/** A project's build directory as the API stores it: `.`-relative, no leading `./`. */
+/**
+ * A build directory in one spelling, to compare what a project stores with what
+ * the server detects: relative to the source root, which is `.`. Projects can
+ * still have `/`, `./` or `apps/web/` stored, which are the same directories.
+ */
 export function normalizeDirectory(directory?: string | null): string {
-  return (directory || '.').replace(/^\.\/+/, '') || '.'
+  const path = (directory ?? '').trim().replace(/\\/g, '/')
+  return path.replace(/^(?:\.?\/)+/, '').replace(/\/+$/, '') || '.'
 }
+
+/** What to pass instead of a project name the API key may not look up. */
+const PASS_PROJECT_ID =
+  "Pass the project's numeric ID with --project instead: an API key limited to one project may not look projects up by name."
 
 /**
  * Look up an existing project by slug or numeric ID.
@@ -246,7 +256,20 @@ async function resolveExistingProject(reference: string): Promise<ProjectRespons
     ? await getProjectBySlug({ client, path: { slug: reference } })
     : await getProject({ client, path: { id: numericId } })
   if (result.error || !result.data) {
-    throw new Error(`Project "${reference}" not found`)
+    const status = result.response?.status
+    if (status === 403) {
+      const byName = numericId === null && scopeRefused(result.error)
+      throw new Error(
+        `Could not look up project "${reference}": ${refusal(result.error)}` +
+          (byName ? `\n${PASS_PROJECT_ID}` : '')
+      )
+    }
+    if (status === undefined || status === 404) {
+      throw new Error(
+        `Project "${reference}" not found. It does not exist, or you are not a member of it`
+      )
+    }
+    throw new Error(`Could not look up project "${reference}": ${getErrorMessage(result.error)}`)
   }
   return result.data as ProjectResponse
 }
@@ -280,29 +303,25 @@ export function assertUploadable(
 /**
  * Choose which detected project inside the archive to deploy.
  *
- * `--preset`/`--directory` filter, exactly as they always have. When neither
- * is given and we're targeting an existing project, prefer the candidate that
- * matches the project's current build directory so a re-drop of the same
- * folder stays on the same subproject instead of jumping to whichever
- * candidate the server happened to rank first. Mirrors the console's
- * `ProjectDrop` page.
+ * `--preset`/`--directory` filter. Among what they leave, an existing project
+ * keeps what it is configured to build: the candidate with its directory and
+ * its preset (one directory can offer several), then one with its directory.
+ * So a re-drop of the same folder stays on the same build instead of jumping
+ * to whichever candidate the server happened to rank first.
  */
 export function selectCandidate(
   candidates: Candidate[],
   options: Pick<DropOptions, 'preset' | 'directory'>,
-  currentDirectory?: string,
+  current?: Pick<ProjectResponse, 'directory' | 'preset'>,
 ): Candidate | undefined {
   const matches = candidates.filter((item) =>
     (!options.preset || item.preset === options.preset) &&
     (!options.directory || item.directory === options.directory)
   )
-  if (currentDirectory !== undefined && !options.preset && !options.directory) {
-    const sameDirectory = matches.find(
-      (item) => normalizeDirectory(item.directory) === normalizeDirectory(currentDirectory)
-    )
-    if (sameDirectory) return sameDirectory
-  }
-  return matches[0]
+  if (!current) return matches[0]
+  const directory = normalizeDirectory(current.directory)
+  const sameDirectory = matches.filter((item) => normalizeDirectory(item.directory) === directory)
+  return sameDirectory.find((item) => item.preset === current.preset) ?? sameDirectory[0] ?? matches[0]
 }
 
 /**
@@ -328,6 +347,15 @@ async function syncBuildConfig(project: ProjectResponse, candidate: Candidate): 
         : {}),
     },
   })
+  if (updated.error && updated.response?.status === 403 && scopeRefused(updated.error)) {
+    // A key limited to the project deploys it as it is configured.
+    throw new Error(
+      `The archive does not match how project "${project.slug}" builds (${changes.join(', ')}), ` +
+        `and this API key may not change that: ${refusal(updated.error)}\n` +
+        `Choose what the project builds with --preset and --directory, or change its build ` +
+        `settings once with a login or key that is not limited to the project.`
+    )
+  }
   if (updated.error) throw new Error(JSON.stringify(updated.error))
   succeedSpinner(`Build config updated: ${changes.join(', ')}`)
 
@@ -440,11 +468,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     const existing = options.project ? await resolveExistingProject(options.project) : null
     if (existing) assertUploadable(existing)
 
-    const candidate = selectCandidate(
-      inspection.candidates,
-      options,
-      existing ? existing.directory : undefined,
-    )
+    const candidate = selectCandidate(inspection.candidates, options, existing ?? undefined)
     if (!candidate) throw new Error('No detected project matches --preset/--directory')
     succeedSpinner(`${candidate.label} (${candidate.confidence}): ${candidate.reason}`)
 
@@ -455,6 +479,12 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
       target = existing
 
       const environments = await getEnvironments({ client, path: { project_id: existing.id } })
+      if (environments.error) {
+        const why = environments.response?.status === 403
+          ? refusal(environments.error)
+          : getErrorMessage(environments.error)
+        throw new Error(`Could not list the environments of project "${existing.slug}": ${why}`)
+      }
       const environmentList = Array.isArray(environments.data) ? environments.data : []
       environment = selectEnvironment(environmentList, options.environment, existing.slug)
       info(`Deploying into ${existing.slug} (${environment.name})`)

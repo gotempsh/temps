@@ -5,6 +5,7 @@ mod api_access;
 mod approval_gates;
 pub(crate) mod audit;
 pub mod custom_domains;
+mod drop_access;
 #[allow(clippy::module_inception)]
 mod handlers;
 pub mod ingest_setup;
