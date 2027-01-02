@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Command } from 'commander'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import {
   __resetMaturityNotices,
   announceCommandMaturity,
@@ -11,6 +14,7 @@ import {
   topLevelCommandName,
   type FeatureMaturity,
 } from './feature-maturity'
+import { MAX_SERVERS, maturityCachePath, recallMaturity, REMEMBER_MS, rememberMaturity } from './feature-maturity-cache'
 import { getProjects } from '../api/sdk.gen.js'
 import { runWithApi } from './mock-api'
 
@@ -81,11 +85,20 @@ describe('CLI feature maturity notices', () => {
 })
 
 describe('the request behind the notice', () => {
-  afterEach(__resetMaturityNotices)
+  const savedHome = process.env.HOME
+  const homes = mkdtempSync(join(tmpdir(), 'temps-maturity-'))
+  // What one test remembers must not answer for the next, or touch a real home.
+  beforeEach(() => void (process.env.HOME = mkdtempSync(join(homes, 'home-'))))
+  afterEach(() => {
+    __resetMaturityNotices()
+    if (savedHome === undefined) delete process.env.HOME
+    else process.env.HOME = savedHome
+  })
+  afterAll(() => rmSync(homes, { recursive: true, force: true }))
 
   const REGISTRY = 'GET /v1/platform/feature-maturity'
   /** Run `argv` in a program whose every action reads the projects, as `run()` would. */
-  const runAnnounced = (argv: string[], answer: unknown = registry) =>
+  const runAnnounced = (argv: string[], answer: unknown = registry, apiUrl?: string) =>
     runWithApi(
       (program) => {
         program.hook('preAction', async (root, action) => announceCommandMaturity(action, root))
@@ -97,6 +110,7 @@ describe('the request behind the notice', () => {
       },
       argv,
       { [REGISTRY]: answer, 'GET /projects': { projects: [] } },
+      { apiUrl },
     )
 
   test('is not made for a command that can have no notice', async () => {
@@ -124,5 +138,68 @@ describe('the request behind the notice', () => {
 
   test('is never made during setup', async () => {
     expect((await runAnnounced(['setup'])).requests).toEqual([])
+  })
+
+  /** Like the next `temps` process: nothing is announced yet, the file is still there. */
+  const nextRun = (argv: string[], answer?: unknown, apiUrl?: string) => {
+    __resetMaturityNotices()
+    return runAnnounced(argv, answer, apiUrl)
+  }
+
+  test('is made once a day, and the notice is printed every time', async () => {
+    const first = await nextRun(['analytics', 'overview'])
+    const second = await nextRun(['analytics', 'overview'])
+    expect(first.requests).toEqual([REGISTRY, 'GET /projects'])
+    expect(second.requests).toEqual(['GET /projects'])
+    expect(second.stderr).toBe(first.stderr)
+    expect(second.stderr).toContain('[temps] Beta: analytics')
+  })
+
+  test("never shows one server's notice for another", async () => {
+    await nextRun(['analytics', 'overview'], registry, 'http://127.0.0.1:9')
+    const stable = registry.map((feature) => ({ ...feature, maturity: 'stable' as const }))
+    const other = await nextRun(['analytics', 'overview'], stable, 'http://127.0.0.1:7')
+    expect(other.requests).toEqual([REGISTRY, 'GET /projects'])
+    expect(other.stderr).toBe('')
+    // Both are remembered, the one without notices too.
+    expect((await nextRun(['analytics', 'overview'], undefined, 'http://127.0.0.1:7')).requests).toEqual(['GET /projects'])
+    expect((await nextRun(['analytics', 'overview'], undefined, 'http://127.0.0.1:9')).stderr).toContain('Beta')
+  })
+
+  test('an answer that is no registry is asked for again', async () => {
+    await nextRun(['analytics', 'overview'], new Response('not found', { status: 404 }))
+    expect(existsSync(maturityCachePath())).toBe(false)
+    expect((await nextRun(['analytics', 'overview'])).stderr).toContain('Beta')
+  })
+
+  test('a damaged file, or one that cannot be written, only costs the request', async () => {
+    mkdirSync(dirname(maturityCachePath()), { recursive: true })
+    for (const content of ['', '{', '[]', 'null', '{"http://127.0.0.1:9/api":{"fetchedAt":"x"}}', `{"http://127.0.0.1:9/api":{"fetchedAt":${Date.now()},"features":[1]}}`]) {
+      writeFileSync(maturityCachePath(), content)
+      const run = await nextRun(['analytics', 'overview'])
+      expect({ content, error: run.error, requests: run.requests }).toEqual({ content, error: undefined, requests: [REGISTRY, 'GET /projects'] })
+    }
+    // `.temps` is a file here, so nothing can be written below it.
+    process.env.HOME = mkdtempSync(join(homes, 'blocked-'))
+    writeFileSync(join(process.env.HOME, '.temps'), '')
+    const run = await nextRun(['analytics', 'overview'])
+    expect(run.error).toBeUndefined()
+    expect(run.stderr).toContain('Beta')
+  })
+
+  test('is remembered for a day, for a limited number of servers, and holds no credential', async () => {
+    const now = Date.now()
+    await rememberMaturity('https://user:secret@a.example.test/api/?token=secret', registry, now)
+    const recalled = await recallMaturity('https://a.example.test/api', now + REMEMBER_MS - 1)
+    expect(recalled?.map((feature) => feature.key)).toEqual(['web-analytics', 'project-groups'])
+    expect(await recallMaturity('https://a.example.test/api', now + REMEMBER_MS)).toBeUndefined()
+    expect(await recallMaturity('https://a.example.test/api', now - 1)).toBeUndefined()
+    expect(readFileSync(maturityCachePath(), 'utf8')).not.toContain('secret')
+    expect(statSync(maturityCachePath()).mode & 0o777).toBe(0o600)
+
+    for (let i = 1; i <= MAX_SERVERS; i++) await rememberMaturity(`https://${i}.example.test/api`, registry, now + i)
+    expect(Object.keys(JSON.parse(readFileSync(maturityCachePath(), 'utf8')))).toHaveLength(MAX_SERVERS)
+    expect(await recallMaturity('https://a.example.test/api', now + MAX_SERVERS)).toBeUndefined()
+    expect(readdirSync(dirname(maturityCachePath()))).toEqual(['feature-maturity.json'])
   })
 })
