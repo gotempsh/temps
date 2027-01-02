@@ -793,6 +793,49 @@ async fn a_deployment_knows_which_tcp_ports_it_closes() {
     assert!(f.service.closing_tcp(f.second).await.unwrap().is_empty());
 }
 
+/// Freeing one port and failing on the other would leave it to a deployment
+/// that no longer runs.
+#[tokio::test]
+async fn closing_a_workloads_ports_happens_as_a_whole() {
+    use sea_orm::ConnectionTrait;
+    let Some(f) = fixture().await else { return };
+    f.open(None, &[(7777, 7779)]).await;
+    let mut ids = Vec::new();
+    for port in [7777, 7778] {
+        let claimed = f.service.claim(f.first, ask(&[UDP], port, Some(port)));
+        ids.push(claimed.await.unwrap().claims[0].id);
+    }
+    f.service.take_up(f.first, 10).await.unwrap();
+    f.service
+        .settle(f.first, 10, &Outcome::Published)
+        .await
+        .unwrap();
+    f.service.remove(f.first, ids[0]).await.unwrap();
+    let before = f.states(f.first).await;
+
+    let db = f.db();
+    for statement in [
+        "CREATE FUNCTION refuse_update() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+        "CREATE TRIGGER refuse_update BEFORE UPDATE ON workload_public_ports \
+         FOR EACH ROW EXECUTE FUNCTION refuse_update()",
+    ] {
+        db.execute_unprepared(statement).await.unwrap();
+    }
+    let error = f.service.stopped(f.first).await.unwrap_err();
+    assert_eq!(code(&error), "database", "{error}");
+    assert_eq!(f.states(f.first).await, before);
+
+    db.execute_unprepared("DROP TRIGGER refuse_update ON workload_public_ports")
+        .await
+        .unwrap();
+    f.service.stopped(f.first).await.unwrap();
+    assert_eq!(
+        f.states(f.first).await,
+        [(7778, PublicPortState::Pending, None)]
+    );
+}
+
 #[tokio::test]
 async fn a_port_removed_during_its_own_deployment_is_not_freed_by_it() {
     let Some(f) = fixture().await else { return };

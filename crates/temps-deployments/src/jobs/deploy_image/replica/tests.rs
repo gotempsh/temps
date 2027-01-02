@@ -1902,6 +1902,88 @@ async fn a_tcp_probe_does_not_keep_the_port_it_used_open() {
     );
 }
 
+/// After the port is gone: a rollback or a failover runs the same image with
+/// the same setting, and nobody can edit it first. A website that forgot to
+/// declare its port would lose its route, so that one still fails.
+#[tokio::test]
+async fn a_tcp_probe_without_a_port_passes_only_after_a_version_without_one() {
+    use std::collections::BTreeMap;
+    for (last_port, ready) in [(None, true), (Some(3000), false)] {
+        let now = chrono::Utc::now();
+        let last: temps_entities::deployments::Model = serde_json::from_value(serde_json::json!({
+            "id": 6, "project_id": 2, "environment_id": 3, "slug": "last", "state": "completed",
+            "created_at": now, "updated_at": now, "docker_socket_mounted": false,
+        }))
+        .unwrap();
+        let port = BTreeMap::from([("container_port", sea_orm::Value::Int(last_port))]);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![last]])
+                .append_query_results([vec![port]])
+                .into_connection(),
+        );
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://test:test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let (queue, _jobs) =
+            temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(1);
+        let rollout = crate::services::public_ports::PublicPortRollout::new(
+            db.clone(),
+            Arc::new(temps_workload_ports::PublicPortService::new(
+                db.clone(),
+                Default::default(),
+                temps_host_policy::LocalHostPolicy::unrestricted(),
+            )),
+            Arc::new(ScriptedDeployer::default()),
+            Arc::new(temps_config::ConfigService::new(
+                Arc::new(server_config),
+                db,
+            )),
+            Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap()),
+            queue,
+        );
+        let job = builder()
+            .configured_port(None)
+            .public_ports(Some(Arc::new(rollout)))
+            .build(Arc::new(ScriptedDeployer::default()))
+            .unwrap();
+        let deployer: Arc<dyn ContainerDeployer> = Arc::new(ScriptedDeployer::inspecting([state(
+            DeployerContainerStatus::Running,
+        )]));
+        let context = context_writing_to(&Arc::default());
+        let replica = CreatedReplica {
+            context: &context,
+            deployer: &deployer,
+            assignment: &NodeAssignment::Local,
+            result: DeployResult {
+                container_id: CONTAINER_ID.to_string(),
+                container_name: "web".to_string(),
+                container_port: 0,
+                host_port: 0,
+                status: DeployerContainerStatus::Running,
+                docker_socket_mounted: false,
+            },
+            container_port: None,
+            public_tcp: None,
+            closes_tcp: false,
+        };
+        let health = HealthCheckConfig {
+            probe_type: Some("tcp".to_string()),
+            stable_for: 1,
+            ..Default::default()
+        };
+        let clock = StartupClock::start(Duration::from_secs(5));
+        let result = job
+            .wait_for_replica_ready(&replica, &health, None, &clock)
+            .await;
+        assert_eq!(result.is_ok(), ready, "{last_port:?}: {result:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_exec_probe_writes_the_startup_logs_and_stays_tracked() {
     let deployer = Arc::new(ScriptedDeployer {

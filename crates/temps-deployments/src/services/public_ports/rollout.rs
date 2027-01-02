@@ -301,6 +301,42 @@ impl PublicPortRollout {
         Ok(self.ports.closing_tcp(workload(environment_id)).await?)
     }
 
+    /// Whether the last version that ran, before `deployment_id`, had no web
+    /// port either. One that failed says nothing: it never ran.
+    pub async fn last_version_had_no_web_port(
+        &self,
+        environment_id: i32,
+        deployment_id: i32,
+    ) -> Result<bool, RolloutError> {
+        let failed = db("reading the last version that ran", environment_id);
+        let last = deployments::Entity::find()
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .filter(deployments::Column::Id.ne(deployment_id))
+            .filter(deployments::Column::State.is_in([
+                "completed",
+                "deployed",
+                "paused",
+                "stopped",
+            ]))
+            .order_by_desc(deployments::Column::Id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(&failed)?;
+        let Some(last) = last.filter(|last| last.static_dir_location.is_none()) else {
+            return Ok(false);
+        };
+        // Also those that are gone: this asks what it was, not what runs.
+        let ports: Vec<Option<i32>> = deployment_containers::Entity::find()
+            .select_only()
+            .column(deployment_containers::Column::ContainerPort)
+            .filter(deployment_containers::Column::DeploymentId.eq(last.id))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await
+            .map_err(&failed)?;
+        Ok(!ports.is_empty() && ports.iter().all(Option::is_none))
+    }
+
     /// How long the running version gets to save and exit.
     pub async fn stop_grace(&self, environment_id: i32) -> Duration {
         crate::jobs::mark_deployment_complete::environment_stop_grace(

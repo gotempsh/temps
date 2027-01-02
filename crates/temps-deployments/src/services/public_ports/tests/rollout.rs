@@ -768,3 +768,42 @@ async fn a_torn_down_environment_keeps_its_ports_closed() {
     rig.rollout.torn_down(STAGING).await;
     assert_eq!(rig.ports().await, [(20007, PublicPortState::Pending, None)]);
 }
+
+/// Decides whether a TCP check may go without a port: only what really ran
+/// counts, or trying a broken deployment again would pass it.
+#[tokio::test]
+async fn the_last_version_that_ran_says_whether_there_is_a_web_port() {
+    let Some((rig, first)) = Rig::serving().await else {
+        return;
+    };
+    let no_web_port = |id: i32| rig.rollout.last_version_had_no_web_port(STAGING, id);
+    let set_port = |container: &'static str, port: Option<i32>| {
+        let rig = &rig;
+        async move {
+            let mut row: deployment_containers::ActiveModel = rig.container(container).await.into();
+            row.container_port = Set(port);
+            row.update(rig.f.db().as_ref()).await.unwrap();
+        }
+    };
+    let next = rig.begin().await;
+    assert!(!no_web_port(next).await.unwrap(), "the first one has one");
+    set_port("first", None).await;
+    assert!(no_web_port(next).await.unwrap());
+
+    // Gone by the time the next one starts, or stopped with its environment.
+    let mut row: deployment_containers::ActiveModel = rig.container("first").await.into();
+    row.deleted_at = Set(Some(chrono::Utc::now()));
+    row.update(rig.f.db().as_ref()).await.unwrap();
+    for state in ["stopped", "paused", "completed"] {
+        rig.state(first, state).await;
+        assert!(no_web_port(next).await.unwrap(), "{state}");
+    }
+
+    // A website that forgot its port failed once: trying again fails too.
+    set_port("first", Some(3000)).await;
+    rig.add(next, "second").await;
+    set_port("second", None).await;
+    rig.state(next, "failed").await;
+    let again = rig.begin().await;
+    assert!(!no_web_port(again).await.unwrap());
+}

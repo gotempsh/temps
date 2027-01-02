@@ -1568,13 +1568,15 @@ impl DeployImageJob {
         // that a `tcp` check can knock on.
         let listens =
             replica.container_port.is_some() || (kind == "tcp" && replica.public_tcp.is_some());
-        if kind == "tcp" && !listens && replica.closes_tcp {
-            // Failing here would bring back the version that has it open.
+        if kind == "tcp" && !listens && self.may_run_without_a_port(replica).await? {
+            // Failing here would bring back the version that has the port
+            // open, and later ones, which cannot all be edited first: a
+            // rollback, or a move away from a server that is down.
             self.log(
                 replica.context,
-                "health.type: tcp has no port left to connect to, because this deployment closes \
-                 the public one: checking that the container stays up instead. Set health.type: \
-                 process before the next deployment"
+                "health.type: tcp has no port left to connect to, because the public one was \
+                 removed: checking that the container stays up instead. Set health.type: process \
+                 to make that the check"
                     .to_string(),
             )
             .await?;
@@ -1602,6 +1604,28 @@ impl DeployImageJob {
             )
             .await
         }
+    }
+
+    /// Whether a `tcp` check without a port is what removing a public port
+    /// leaves behind, and not a website that forgot to declare its own: that
+    /// one would lose its route, so it still fails.
+    async fn may_run_without_a_port(
+        &self,
+        replica: &CreatedReplica<'_>,
+    ) -> Result<bool, WorkflowError> {
+        if replica.closes_tcp {
+            return Ok(true);
+        }
+        let Some(rollout) = &self.public_ports else {
+            return Ok(false);
+        };
+        rollout
+            .last_version_had_no_web_port(
+                replica.context.environment_id,
+                replica.context.deployment_id,
+            )
+            .await
+            .map_err(|error| WorkflowError::JobExecutionFailed(error.to_string()))
     }
 
     async fn probe_replica_without_http(

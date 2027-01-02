@@ -161,6 +161,8 @@ The existing kinds are enough: `http`, `tcp`, `process` and `exec`.
 - `exec` is recommended for a real check, such as a query tool in the image.
 - There is no UDP check. A server that ignores an unknown packet looks the same as one that is down.
 - `health.type: tcp` uses the HTTP port when there is one, and otherwise the first claimed TCP port, on the address it is published on.
+- Once the last claimed TCP port is removed, `health.type: tcp` has nothing to connect to. The deployment that closes the port, and later ones after a version without a web port, check that the container stays up instead and say so in the log. Failing would keep the port open, and a rollback or a failover cannot be edited first. An app whose last running version had a web port still fails, because it would lose its route.
+- The continuous health monitor connects to the web port only. With `tcp` and no web port it watches the container.
 - `tcp` on a claimed port is weak where Docker's userspace relay accepts connections before the process listens. The form says so.
 
 ### D7. Compose, then Dockerfile

@@ -1003,10 +1003,17 @@ impl PublicPortService {
     /// The workload was torn down and runs nowhere: its ports wait for the
     /// next deployment, and released ones are free.
     pub async fn stopped(&self, workload: WorkloadRef) -> Result<(), PublicPortError> {
+        // Together: freeing some and leaving the others to a deployment that
+        // is gone would show ports as open that nothing publishes.
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(PublicPortError::db("closing a workload's public ports"))?;
         claims::Entity::delete_many()
             .filter(of_workload(workload))
             .filter(claims::Column::State.eq(PublicPortState::Releasing))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await
             .map_err(PublicPortError::db("freeing released public ports"))?;
         claims::Entity::update_many()
@@ -1019,9 +1026,12 @@ impl PublicPortService {
             .col_expr(claims::Column::UpdatedAt, Expr::value(chrono::Utc::now()))
             .filter(of_workload(workload))
             .filter(claims::Column::DeploymentId.is_not_null())
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await
             .map_err(PublicPortError::db("marking public ports closed"))?;
+        txn.commit()
+            .await
+            .map_err(PublicPortError::db("committing closed public ports"))?;
         Ok(())
     }
 
