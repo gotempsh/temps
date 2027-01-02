@@ -345,7 +345,7 @@ pub async fn verify_fallback_provider(
 /// Remove a fallback provider from an email domain
 ///
 /// The domain stays registered at the provider unless
-/// `delete_from_provider=true`.
+/// `delete_from_provider=true`, which needs `email_domains:delete` too.
 #[utoipa::path(
     tag = "Email Domains",
     delete,
@@ -373,6 +373,10 @@ pub async fn remove_fallback_provider(
     Query(query): Query<DeleteDomainQuery>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
+    // Others can send through the domain at the provider, outside Temps too.
+    if query.delete_from_provider {
+        permission_guard!(auth, EmailDomainsDelete);
+    }
     let operation = format!("remove fallback provider {provider_id} from email domain {id}");
     run_to_completion(operation.clone(), async move {
         let removed = state

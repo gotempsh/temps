@@ -40,7 +40,7 @@ pub(super) fn session(role: Role) -> AuthContext {
 
 /// A key with its own permission list. Such a key carries no role, so one an
 /// administrator owns looks the same as anyone else's.
-fn custom_key(permissions: Vec<Permission>) -> AuthContext {
+pub(super) fn custom_key(permissions: Vec<Permission>) -> AuthContext {
     AuthContext::new_api_key(
         test_user(),
         None,

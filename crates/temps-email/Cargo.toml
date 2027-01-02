@@ -44,6 +44,11 @@ aws-sdk-sesv2 = { workspace = true }
 # rustls-webpki 0.101 stack (RUSTSEC-2026-0098/0099/0104).
 aws-sdk-sns = { workspace = true }
 aws-config = { workspace = true }
+# Which failed sends the SES client may repeat: one whose connection never
+# opened (an error of hyper-util, which the client sends with) but not one that
+# was cut.
+aws-smithy-runtime-api = { workspace = true }
+hyper-util = { workspace = true, features = ["client", "client-legacy"] }
 
 # Generic SMTP transport
 lettre = { workspace = true }

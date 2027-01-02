@@ -288,7 +288,12 @@ function fallbackState(fallback: FallbackProviderResponse): string {
 /** The DNS records to publish: one value where a name has to serve all. */
 function printFallbackRecords(fallback: FallbackProviderResponse): void {
   for (const record of fallback.dns_records) {
-    keyValue(record.record_type, `${record.name} -> ${record.combined_value ?? record.value}`)
+    // An MX record is not complete without it, and 0 is one.
+    const priority = record.priority == null ? '' : ` (priority ${record.priority})`
+    keyValue(
+      record.record_type,
+      `${record.name} -> ${record.combined_value ?? record.value}${priority}`
+    )
     if (record.note) warning(record.note)
   }
 }

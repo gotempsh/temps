@@ -142144,7 +142144,7 @@
     },
     "/email-domains/{id}/fallback-providers/{provider_id}": {
       "delete": {
-        "description": "The domain stays registered at the provider unless\n`delete_from_provider=true`.",
+        "description": "The domain stays registered at the provider unless\n`delete_from_provider=true`, which needs `email_domains:delete` too.",
         "operationId": "remove_fallback_provider",
         "parameters": [
           {

@@ -102,9 +102,14 @@ impl Ses {
             }
             Answer::HangUp => return,
         };
+        let error = if status == 429 {
+            "TooManyRequestsException"
+        } else {
+            "MessageRejected"
+        };
         let response = format!(
             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
-             x-amzn-errortype: MessageRejected\r\ncontent-length: {}\r\n\
+             x-amzn-errortype: {error}\r\ncontent-length: {}\r\n\
              connection: close\r\n\r\n{body}",
             body.len()
         );
@@ -279,13 +284,13 @@ async fn an_email_the_first_provider_may_have_sent_is_never_sent_by_another() {
         (Answer::Status(503), "captured"),
         (Answer::Status(504), "captured"),
     ] {
-        // The provider's client tries again by itself, three times at most.
-        let Some(sender) = Sender::new(&[&[answer; 3], &[]]).await else {
+        let Some(sender) = Sender::new(&[&[answer], &[]]).await else {
             return;
         };
         let email = sender.send().await;
         assert_eq!(email.status, status, "{answer:?}");
-        assert_eq!(sender.handed()[1], 0, "{answer:?}");
+        // Nor by the same one again, which would accept it now.
+        assert_eq!(sender.handed(), [1, 0], "{answer:?}");
         assert_eq!(sender.attempts(&email), [(0, Unclear)], "{answer:?}");
         if status != "captured" {
             continue;
@@ -306,23 +311,22 @@ async fn an_email_the_first_provider_may_have_sent_is_never_sent_by_another() {
     }
 }
 
-/// The provider's client repeats a failed call by itself and reports only the
-/// last answer, a clear refusal here.
+/// Sending too fast is a clear refusal, and the same provider may take it a
+/// moment later.
 #[tokio::test]
-async fn a_refusal_after_a_cut_connection_is_not_a_clear_one() {
-    let script = [Answer::HangUp, Answer::Status(400)];
-    let Some(sender) = Sender::new(&[&script, &[]]).await else {
+async fn a_provider_that_is_too_busy_is_asked_again() {
+    let Some(sender) = Sender::new(&[&[Answer::Status(429)], &[]]).await else {
         return;
     };
     let email = sender.send().await;
+    assert_eq!(email.status, "sent");
     assert_eq!(sender.handed(), [2, 0]);
-    assert_eq!(email.status, "captured");
-    assert_eq!(sender.attempts(&email), [(0, Unclear)]);
+    assert_eq!(sender.attempts(&email), [(0, Accepted)]);
 }
 
 #[tokio::test]
 async fn a_fallback_that_may_have_sent_an_email_is_the_only_one_to_send_it_again() {
-    let scripts: [&[Answer]; 2] = [&[Answer::Status(400)], &[Answer::Status(500); 3]];
+    let scripts: [&[Answer]; 2] = [&[Answer::Status(400)], &[Answer::Status(500)]];
     let Some(sender) = Sender::new(&scripts).await else {
         return;
     };
@@ -340,7 +344,7 @@ async fn a_fallback_that_may_have_sent_an_email_is_the_only_one_to_send_it_again
 
 #[tokio::test]
 async fn nobody_sends_what_a_removed_provider_may_have_sent() {
-    let scripts: [&[Answer]; 2] = [&[Answer::Status(400)], &[Answer::Status(500); 3]];
+    let scripts: [&[Answer]; 2] = [&[Answer::Status(400)], &[Answer::Status(500)]];
     let Some(sender) = Sender::new(&scripts).await else {
         return;
     };
@@ -463,7 +467,7 @@ async fn fallbacks_that_cannot_be_read_are_reported() {
 #[tokio::test]
 async fn a_captured_email_says_whether_it_may_have_been_sent() {
     let refusal: &[Answer] = &[Answer::Status(400)];
-    for (second, may_have_been_sent) in [(refusal, false), (&[Answer::Status(503); 3], true)] {
+    for (second, may_have_been_sent) in [(refusal, false), (&[Answer::Status(503)], true)] {
         let Some(sender) = Sender::new(&[refusal, second]).await else {
             return;
         };
@@ -481,8 +485,8 @@ async fn an_email_without_history_keeps_no_answer_that_names_its_recipient() {
     for (second, status) in [
         (&[][..], "sent"),
         (refusal, "captured"),
-        (&[Answer::Status(500); 3], "captured"),
-        (&[Answer::HangUp; 3], "delivery_unknown"),
+        (&[Answer::Status(500)], "captured"),
+        (&[Answer::HangUp], "delivery_unknown"),
     ] {
         let Some(sender) = Sender::new(&[refusal, second]).await else {
             return;

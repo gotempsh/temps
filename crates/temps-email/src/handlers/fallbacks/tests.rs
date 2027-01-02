@@ -7,10 +7,10 @@
 use axum::http::StatusCode;
 use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder};
 use serde_json::{json, Value};
-use temps_authz::Role;
+use temps_authz::{Permission, Role};
 use temps_entities::{email_domain_fallbacks, email_domains};
 
-use crate::handlers::access_tests::{session, Env, StandIn};
+use crate::handlers::access_tests::{custom_key, session, Env, StandIn};
 use crate::services::MAX_FALLBACK_PROVIDERS;
 
 /// A domain at a provider of its own, and another provider to fall back to.
@@ -264,7 +264,7 @@ async fn a_removed_provider_keeps_the_domain_unless_asked() {
     setup.add(setup.other).await;
     let connections = setup.aws.connections();
     let asked = format!("{one}?delete_from_provider=true");
-    let (status, _) = setup.call(Role::User, "DELETE", &asked, None).await;
+    let (status, _) = setup.call(Role::Admin, "DELETE", &asked, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(setup.aws.connections() > connections);
 
@@ -279,7 +279,7 @@ async fn a_removed_provider_keeps_the_domain_unless_asked() {
         .await
         .unwrap();
     let asked = format!("/{kept}?delete_from_provider=true");
-    let (status, problem) = setup.call(Role::User, "DELETE", &asked, None).await;
+    let (status, problem) = setup.call(Role::Admin, "DELETE", &asked, None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{problem}");
     assert!(setup.stored().await.is_empty());
     let removals = setup.env.audit.operations();
@@ -287,6 +287,28 @@ async fn a_removed_provider_keeps_the_domain_unless_asked() {
         .iter()
         .filter(|operation| *operation == "EMAIL_DOMAIN_FALLBACK_REMOVED");
     assert_eq!(removals.count(), 3);
+}
+
+/// Deleting the domain at the provider also stops whoever sends through it
+/// outside Temps, so changing the fallbacks is not enough for it.
+#[tokio::test]
+async fn deleting_a_domain_at_a_fallback_needs_the_permission_to_delete() {
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    setup.add(setup.other).await;
+    let connections = setup.aws.connections();
+    let uri = setup.uri(&format!("/{}", setup.other));
+    let writer = || Some(custom_key(vec![Permission::EmailDomainsWrite]));
+    let asked = format!("{uri}?delete_from_provider=true");
+    let (status, problem) = setup.env.call(writer(), "DELETE", &asked, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(setup.aws.connections(), connections);
+    assert_eq!(setup.stored_ids().await, [setup.other]);
+
+    let (status, _) = setup.env.call(writer(), "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(setup.stored().await.is_empty());
 }
 
 #[tokio::test]

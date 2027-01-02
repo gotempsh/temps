@@ -555,6 +555,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_email",
     "get_email_stats",
     "list_email_domains",
+    // Statuses and DNS records, as `list_email_domains`.
+    "list_fallback_providers",
     "get_global_event_stats",
     "get_global_events",
     "get_email_tracking",
@@ -1668,6 +1670,12 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // `email_domains:write` and `dns_providers:write`: it publishes the
     // domain's records through a DNS provider, and audits what it created.
     "setup_dns",
+    // Another provider for a domain: provider ids, no credential.
+    // `email_domains:write`; an SMTP one is verified only by an instance
+    // administrator.
+    "add_fallback_provider",
+    "order_fallback_providers",
+    "verify_fallback_provider",
     // A project's own sender domain: a domain name and a provider id, no
     // credential. The handlers need `email_domains:create` / `:write` on that
     // project and audit the write, as the instance routes above do.

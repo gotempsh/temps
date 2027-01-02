@@ -184,9 +184,8 @@ pub enum EmailError {
     /// provider's `send()` method; never used for domain-verification paths.
     ///
     /// `may_have_accepted` says that the answer does not prove it: an error
-    /// inside the provider can come after it took the message, and so can an
-    /// earlier try of the same call that got no clear answer. Such a message
-    /// is never handed to another provider.
+    /// inside the provider can come after it took the message. Such a message
+    /// is not sent again by itself, and never handed to another provider.
     #[error("Provider '{provider}' send rejected: {message}")]
     SendFailed {
         provider: String,

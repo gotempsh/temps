@@ -6,17 +6,18 @@
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_sesv2::{
-    config::{
-        interceptors::FinalizerInterceptorContextRef, ConfigBag, Credentials, Intercept, Region,
-        RuntimeComponents,
-    },
-    error::{BoxError, ProvideErrorMetadata},
+    config::{Credentials, Region},
+    error::ProvideErrorMetadata,
     primitives::Blob,
     types::{
         Attachment, AttachmentContentDisposition, AttachmentContentTransferEncoding, Body, Content,
         Destination, EmailContent, IdentityType, Message, MessageHeader,
     },
     Client,
+};
+use aws_smithy_runtime_api::client::{
+    interceptors::context::InterceptorContext,
+    retries::classifiers::{ClassifyRetry, RetryAction},
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
@@ -274,11 +275,10 @@ fn extract_ses_error_details<E: std::fmt::Display + std::fmt::Debug>(
 /// The retryability classification uses typed enum variant matching, never
 /// string-matching on error message text.
 ///
-/// The SDK repeats a failed call by itself, and the error is the one of its last
-/// try. `an_answer_was_open` says that one of them may have been accepted.
+/// The SDK repeats a failed call by itself and returns the error of its last
+/// try. [`NeverSendTwice`] makes that the only one that can be unclear.
 fn classify_ses_send_retryability(
     error: aws_sdk_sesv2::error::SdkError<aws_sdk_sesv2::operation::send_email::SendEmailError>,
-    an_answer_was_open: bool,
 ) -> EmailError {
     use aws_sdk_sesv2::error::SdkError;
 
@@ -294,7 +294,7 @@ fn classify_ses_send_retryability(
             EmailError::SendFailed {
                 provider: "ses".to_string(),
                 retryable: false,
-                may_have_accepted: an_answer_was_open,
+                may_have_accepted: false,
                 message: details,
             }
         }
@@ -306,8 +306,9 @@ fn classify_ses_send_retryability(
             EmailError::SendFailed {
                 provider: "ses".to_string(),
                 retryable,
-                may_have_accepted: an_answer_was_open
-                    || answer_leaves_acceptance_open(service_err.raw().status().as_u16()),
+                may_have_accepted: answer_leaves_acceptance_open(
+                    service_err.raw().status().as_u16(),
+                ),
                 message: details,
             }
         }
@@ -317,40 +318,42 @@ fn classify_ses_send_retryability(
     }
 }
 
-/// Watches every try the SDK makes at one send.
-#[derive(Debug, Clone, Default)]
-struct SendTries {
-    left_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
+/// Keeps the SDK from repeating a send that may have gone through. By itself it
+/// repeats a call after a cut connection, a timeout or a server error, up to
+/// three times, and each of them could be delivered.
+#[derive(Debug)]
+struct NeverSendTwice;
 
-impl SendTries {
-    /// Whether one of them may have been accepted without Temps knowing.
-    fn left_open(&self) -> bool {
-        self.left_open.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl Intercept for SendTries {
+impl ClassifyRetry for NeverSendTwice {
     fn name(&self) -> &'static str {
-        "SendTries"
+        "NeverSendTwice"
     }
 
-    fn read_after_attempt(
-        &self,
-        context: &FinalizerInterceptorContextRef<'_>,
-        _runtime_components: &RuntimeComponents,
-        _cfg: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        let open = match context.response() {
-            Some(response) => answer_leaves_acceptance_open(response.status().as_u16()),
-            None => true,
+    fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
+        let surely_not_sent = match context.response() {
+            Some(response) => !answer_leaves_acceptance_open(response.status().as_u16()),
+            None => context
+                .output_or_error()
+                .and_then(|result| result.err())
+                .and_then(|error| error.as_connector_error())
+                .is_some_and(|error| never_connected(error)),
         };
-        if open {
-            self.left_open
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        if surely_not_sent {
+            // The SDK decides, as it does for any other call.
+            RetryAction::NoActionIndicated
+        } else {
+            RetryAction::RetryForbidden
         }
-        Ok(())
     }
+}
+
+/// Whether `error` came before there was a connection to send anything over.
+fn never_connected(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(|error| error.is_connect())
+    })
 }
 
 fn require_ses_message_id(message_id: Option<&str>) -> Result<String, EmailError> {
@@ -923,14 +926,15 @@ impl EmailProvider for SesProvider {
         // Attach SES Configuration Set for event notifications (bounces, complaints, deliveries)
         send_request = send_request.configuration_set_name(&self.configuration_set_name);
 
-        let tries = SendTries::default();
         let sent = send_request
             .customize()
-            .interceptor(tries.clone())
+            .config_override(
+                aws_sdk_sesv2::config::Config::builder().retry_classifier(NeverSendTwice),
+            )
             .send()
             .await;
         let result = sent.map_err(|error| {
-            let mapped = classify_ses_send_retryability(error, tries.left_open());
+            let mapped = classify_ses_send_retryability(error);
             error!("Failed to send email via SES: {mapped}");
             mapped
         })?;

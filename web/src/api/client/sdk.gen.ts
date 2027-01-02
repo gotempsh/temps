@@ -4316,7 +4316,7 @@ export const orderFallbackProviders = <ThrowOnError extends boolean = false>(opt
  * Remove a fallback provider from an email domain
  *
  * The domain stays registered at the provider unless
- * `delete_from_provider=true`.
+ * `delete_from_provider=true`, which needs `email_domains:delete` too.
  */
 export const removeFallbackProvider = <ThrowOnError extends boolean = false>(options: Options<RemoveFallbackProviderData, ThrowOnError>): RequestResult<RemoveFallbackProviderResponses, RemoveFallbackProviderErrors, ThrowOnError> => (options.client ?? client).delete<RemoveFallbackProviderResponses, RemoveFallbackProviderErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

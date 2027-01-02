@@ -79,6 +79,13 @@ describe('fallback providers', () => {
         note: 'A name can have only one SPF record',
         status: 'pending',
       },
+      {
+        record_type: 'MX',
+        name: 'send.example.com',
+        value: 'feedback.two.example',
+        priority: 0,
+        status: 'pending',
+      },
     ],
     created_at: '2026-12-03T10:30:00Z',
   }
@@ -92,6 +99,8 @@ describe('fallback providers', () => {
     expect(added.error).toBeUndefined()
     expect(added.bodies[0]?.body).toEqual({ provider_id: 4, existing: false, provider_identity_id: null })
     expect(added.stdout).toContain('v=spf1 include:one.example include:two.example ~all')
+    expect(added.stdout).toContain('feedback.two.example (priority 0)')
+    expect(added.stdout).not.toContain('~all (priority')
     expect(added.stdout).toContain('verify-fallback --id 31 --provider-id 4')
   })
 

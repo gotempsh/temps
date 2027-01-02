@@ -8662,7 +8662,7 @@ export const orderFallbackProvidersMutation = (options?: Partial<Options<OrderFa
  * Remove a fallback provider from an email domain
  *
  * The domain stays registered at the provider unless
- * `delete_from_provider=true`.
+ * `delete_from_provider=true`, which needs `email_domains:delete` too.
  */
 export const removeFallbackProviderMutation = (options?: Partial<Options<RemoveFallbackProviderData>>): UseMutationOptions<RemoveFallbackProviderResponse, DefaultError, Options<RemoveFallbackProviderData>> => {
     const mutationOptions: UseMutationOptions<RemoveFallbackProviderResponse, DefaultError, Options<RemoveFallbackProviderData>> = {

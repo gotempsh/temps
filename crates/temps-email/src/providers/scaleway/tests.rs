@@ -163,17 +163,17 @@ fn unchecked_domain_rejection_explains_the_fix() {
 }
 
 #[test]
-fn scaleway_5xx_is_retryable() {
+fn scaleway_5xx_is_not_retryable() {
     let err = make_scaleway_send_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "server error");
     assert!(
         matches!(
             err,
             EmailError::SendFailed {
-                retryable: true,
+                retryable: false,
                 ..
             }
         ),
-        "5xx must be retryable, got: {err:?}"
+        "5xx may have been sent, so it must not be retryable, got: {err:?}"
     );
 }
 

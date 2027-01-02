@@ -283,13 +283,14 @@ struct ScalewayListDomainsResponse {
     domains: Vec<ScalewayDomainResponse>,
 }
 
-/// The error for a send Scaleway answered with `status`. 5xx and 429 are
-/// transient and tried again; other 4xx rejections are definitive (bad
-/// recipient, quota exceeded on account level, etc.).
+/// The error for a send Scaleway answered with `status`. 429 is transient and
+/// tried again. Other 4xx rejections are definitive (bad recipient, quota
+/// exceeded on account level, etc.), and after a 5xx the email may be on its
+/// way, so neither is.
 fn scaleway_send_rejection(status: reqwest::StatusCode, body: &str) -> EmailError {
     EmailError::SendFailed {
         provider: "scaleway".to_string(),
-        retryable: status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+        retryable: status == reqwest::StatusCode::TOO_MANY_REQUESTS,
         may_have_accepted: answer_leaves_acceptance_open(status.as_u16()),
         message: scaleway_send_rejection_message(status, body),
     }

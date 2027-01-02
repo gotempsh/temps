@@ -193,29 +193,6 @@ const OUTCOME_WRITE_ATTEMPTS: u32 = 3;
 /// another worker steal the claim mid-send.
 const RETRY_OUTER_TIMEOUT_SECS: u64 = 45;
 
-/// `error` of a provider that may have accepted the email in an earlier call.
-fn may_have_been_accepted(provider: &dyn EmailProvider, error: EmailError) -> EmailError {
-    match error {
-        EmailError::SendFailed {
-            provider,
-            retryable,
-            message,
-            ..
-        } => EmailError::SendFailed {
-            provider,
-            retryable,
-            may_have_accepted: true,
-            message,
-        },
-        other => EmailError::SendFailed {
-            provider: provider.provider_type().to_string(),
-            retryable: false,
-            may_have_accepted: true,
-            message: other.to_string(),
-        },
-    }
-}
-
 /// Attempt `provider.send(request)` up to two times when the first attempt
 /// yields a retryable rejection.
 ///
@@ -223,7 +200,8 @@ fn may_have_been_accepted(provider: &dyn EmailProvider, error: EmailError) -> Em
 ///
 /// `ProviderDeliveryUnknown` is **never** retried.  Once a request has left
 /// the process, a transport failure cannot prove the provider did not accept
-/// it; retrying that outcome risks delivering the same email twice.
+/// it; retrying that outcome risks delivering the same email twice. The same
+/// goes for an error answer that `may_have_accepted` the email.
 ///
 /// # Timeout budget
 ///
@@ -258,7 +236,7 @@ async fn send_with_retry(
             }
         };
 
-        let first_left_open = match first_result {
+        match first_result {
             Ok(response) => return (ProviderDeliveryOutcome::Accepted(response), 1u32),
             Err(EmailError::ProviderDeliveryUnknown(reason)) => {
                 // Ambiguous outcome — never retry.
@@ -271,14 +249,14 @@ async fn send_with_retry(
             // Retryable throttle — on to attempt 2.
             Err(EmailError::SendFailed {
                 retryable: true,
-                may_have_accepted,
+                may_have_accepted: false,
                 ..
-            }) => may_have_accepted,
+            }) => {}
             Err(err) => {
-                // Non-retryable rejection.
+                // Non-retryable rejection, or one that may not be one.
                 return (ProviderDeliveryOutcome::Rejected(err), 1u32);
             }
-        };
+        }
 
         // ── 500 ms back-off ─────────────────────────────────────────────────
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -302,14 +280,7 @@ async fn send_with_retry(
             }
         };
 
-        let outcome = match classify_provider_result(second_result) {
-            // Refusing the second call says nothing about the first.
-            ProviderDeliveryOutcome::Rejected(error) if first_left_open => {
-                ProviderDeliveryOutcome::Rejected(may_have_been_accepted(provider, error))
-            }
-            outcome => outcome,
-        };
-        (outcome, 2u32)
+        (classify_provider_result(second_result), 2u32)
     };
 
     match tokio::time::timeout(
@@ -2550,25 +2521,22 @@ mod tests {
         assert_eq!(provider.send_call_count(), 2);
     }
 
-    /// Refusing the second call does not take back what the first may have done.
+    /// The first call may have sent it, so a second could send it twice.
     #[tokio::test]
-    async fn a_refusal_after_an_unclear_answer_is_not_a_clear_refusal() {
-        for (second, calls) in [
-            (MockSendResult::Fail { retryable: false }, 2),
-            (MockSendResult::Fail { retryable: true }, 2),
-        ] {
-            let provider = MockEmailProvider::new()
-                .with_scripted_responses([MockSendResult::FailUnclear { retryable: true }, second]);
-            let (outcome, made) = send_with_retry(&provider, &test_provider_send_request()).await;
-            assert_eq!(made, calls);
-            assert!(matches!(
-                outcome,
-                ProviderDeliveryOutcome::Rejected(EmailError::SendFailed {
-                    may_have_accepted: true,
-                    ..
-                })
-            ));
-        }
+    async fn an_unclear_answer_is_not_tried_again() {
+        let provider = MockEmailProvider::new().with_scripted_responses([
+            MockSendResult::FailUnclear { retryable: true },
+            MockSendResult::Succeed,
+        ]);
+        let (outcome, made) = send_with_retry(&provider, &test_provider_send_request()).await;
+        assert_eq!((made, provider.send_call_count()), (1, 1));
+        assert!(matches!(
+            outcome,
+            ProviderDeliveryOutcome::Rejected(EmailError::SendFailed {
+                may_have_accepted: true,
+                ..
+            })
+        ));
     }
 
     fn test_send_request(subject: &str) -> SendEmailRequest {
