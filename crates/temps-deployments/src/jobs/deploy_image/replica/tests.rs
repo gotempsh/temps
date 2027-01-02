@@ -1903,12 +1903,17 @@ async fn a_tcp_probe_does_not_keep_the_port_it_used_open() {
 }
 
 /// After the port is gone: a rollback or a failover runs the same image with
-/// the same setting, and nobody can edit it first. A website that forgot to
-/// declare its port would lose its route, so that one still fails.
+/// the same setting, and nobody can edit it first. A worker that never had a
+/// public port still fails, and so does a website that forgot to declare its
+/// own: it would lose its route.
 #[tokio::test]
-async fn a_tcp_probe_without_a_port_passes_only_after_a_version_without_one() {
+async fn a_tcp_probe_without_a_port_passes_only_after_a_public_one_was_removed() {
     use std::collections::BTreeMap;
-    for (last_port, ready) in [(None, true), (Some(3000), false)] {
+    for (was_public, last_port, ready) in [
+        (true, None, true),
+        (true, Some(3000), false),
+        (false, None, false),
+    ] {
         let now = chrono::Utc::now();
         let last: temps_entities::deployments::Model = serde_json::from_value(serde_json::json!({
             "id": 6, "project_id": 2, "environment_id": 3, "slug": "last", "state": "completed",
@@ -1916,8 +1921,10 @@ async fn a_tcp_probe_without_a_port_passes_only_after_a_version_without_one() {
         }))
         .unwrap();
         let port = BTreeMap::from([("container_port", sea_orm::Value::Int(last_port))]);
+        let public = BTreeMap::from([("found", sea_orm::Value::Int(Some(1)))]);
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([if was_public { vec![public] } else { vec![] }])
                 .append_query_results([vec![last]])
                 .append_query_results([vec![port]])
                 .into_connection(),
@@ -1980,7 +1987,11 @@ async fn a_tcp_probe_without_a_port_passes_only_after_a_version_without_one() {
         let result = job
             .wait_for_replica_ready(&replica, &health, None, &clock)
             .await;
-        assert_eq!(result.is_ok(), ready, "{last_port:?}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            ready,
+            "{was_public} {last_port:?}: {result:?}"
+        );
     }
 }
 

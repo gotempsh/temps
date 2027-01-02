@@ -772,11 +772,14 @@ async fn a_torn_down_environment_keeps_its_ports_closed() {
 /// Decides whether a TCP check may go without a port: only what really ran
 /// counts, or trying a broken deployment again would pass it.
 #[tokio::test]
-async fn the_last_version_that_ran_says_whether_there_is_a_web_port() {
+async fn a_lost_public_tcp_port_is_told_from_one_that_was_never_there() {
+    use crate::services::runtime_health::{save_revision, EffectiveProbeRevision};
+    use temps_core::repo_config::HealthCheckConfig;
+
     let Some((rig, first)) = Rig::serving().await else {
         return;
     };
-    let no_web_port = |id: i32| rig.rollout.last_version_had_no_web_port(STAGING, id);
+    let lost = |id: i32| rig.rollout.lost_its_public_tcp_port(STAGING, id);
     let set_port = |container: &'static str, port: Option<i32>| {
         let rig = &rig;
         async move {
@@ -785,25 +788,51 @@ async fn the_last_version_that_ran_says_whether_there_is_a_web_port() {
             row.update(rig.f.db().as_ref()).await.unwrap();
         }
     };
-    let next = rig.begin().await;
-    assert!(!no_web_port(next).await.unwrap(), "the first one has one");
-    set_port("first", None).await;
-    assert!(no_web_port(next).await.unwrap());
+    let checked = |id: i32, kind: &'static str| {
+        let db = rig.f.db();
+        async move {
+            let health = HealthCheckConfig {
+                probe_type: Some(kind.to_string()),
+                ..Default::default()
+            };
+            let revision = EffectiveProbeRevision::resolve(&health, None, None, "repository", 1);
+            save_revision(db.as_ref(), PROJECT, STAGING, id, revision)
+                .await
+                .unwrap();
+        }
+    };
 
-    // Gone by the time the next one starts, or stopped with its environment.
-    let mut row: deployment_containers::ActiveModel = rig.container("first").await.into();
+    // A worker: no web port, and never checked on a public one.
+    set_port("first", None).await;
+    checked(first, "process").await;
+    let second = rig.begin().await;
+    assert!(!lost(second).await.unwrap(), "a plain worker");
+
+    // A version checked on a public port counts once it ran, also when its
+    // container is gone or its environment was stopped.
+    rig.add(second, "second").await;
+    set_port("second", None).await;
+    checked(second, "tcp").await;
+    let third = rig.begin().await;
+    rig.state(second, "failed").await;
+    assert!(!lost(third).await.unwrap(), "it never ran");
+    let mut row: deployment_containers::ActiveModel = rig.container("second").await.into();
     row.deleted_at = Set(Some(chrono::Utc::now()));
     row.update(rig.f.db().as_ref()).await.unwrap();
-    for state in ["stopped", "paused", "completed"] {
-        rig.state(first, state).await;
-        assert!(no_web_port(next).await.unwrap(), "{state}");
+    for state in ["completed", "deployed", "paused", "stopped"] {
+        rig.state(second, state).await;
+        assert!(lost(third).await.unwrap(), "{state}");
     }
 
-    // A website that forgot its port failed once: trying again fails too.
-    set_port("first", Some(3000)).await;
-    rig.add(next, "second").await;
-    set_port("second", None).await;
-    rig.state(next, "failed").await;
-    let again = rig.begin().await;
-    assert!(!no_web_port(again).await.unwrap());
+    // Checking the process instead, and then rolling back, still works.
+    rig.add(third, "third").await;
+    set_port("third", None).await;
+    checked(third, "process").await;
+    rig.state(third, "completed").await;
+    let rollback = rig.begin().await;
+    assert!(lost(rollback).await.unwrap());
+
+    // By now it is a website: one without its port would lose its route.
+    set_port("third", Some(3000)).await;
+    assert!(!lost(rollback).await.unwrap());
 }

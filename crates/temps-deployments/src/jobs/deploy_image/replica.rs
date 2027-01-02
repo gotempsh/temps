@@ -1607,8 +1607,8 @@ impl DeployImageJob {
     }
 
     /// Whether a `tcp` check without a port is what removing a public port
-    /// leaves behind, and not a website that forgot to declare its own: that
-    /// one would lose its route, so it still fails.
+    /// leaves behind. A worker that never had one still fails, and so does a
+    /// website that forgot to declare its own: it would lose its route.
     async fn may_run_without_a_port(
         &self,
         replica: &CreatedReplica<'_>,
@@ -1620,7 +1620,7 @@ impl DeployImageJob {
             return Ok(false);
         };
         rollout
-            .last_version_had_no_web_port(
+            .lost_its_public_tcp_port(
                 replica.context.environment_id,
                 replica.context.deployment_id,
             )

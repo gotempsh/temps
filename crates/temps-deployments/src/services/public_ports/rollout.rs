@@ -301,14 +301,25 @@ impl PublicPortRollout {
         Ok(self.ports.closing_tcp(workload(environment_id)).await?)
     }
 
-    /// Whether the last version that ran, before `deployment_id`, had no web
-    /// port either. One that failed says nothing: it never ran.
-    pub async fn last_version_had_no_web_port(
+    /// Whether a `tcp` check without a port is what removing a public port
+    /// left behind: a version that ran was checked on one, and the last one
+    /// had no web port to lose. One that failed says nothing: it never ran.
+    pub async fn lost_its_public_tcp_port(
         &self,
         environment_id: i32,
         deployment_id: i32,
     ) -> Result<bool, RolloutError> {
         let failed = db("reading the last version that ran", environment_id);
+        if !crate::services::runtime_health::had_a_public_tcp_check(
+            self.db.as_ref(),
+            environment_id,
+            deployment_id,
+        )
+        .await
+        .map_err(&failed)?
+        {
+            return Ok(false);
+        }
         let last = deployments::Entity::find()
             .filter(deployments::Column::EnvironmentId.eq(environment_id))
             .filter(deployments::Column::Id.ne(deployment_id))
