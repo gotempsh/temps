@@ -158,7 +158,9 @@ export interface UseLogStreamReturn {
 // asked for ?timestamps=true. Docker emits `2025-05-30T10:40:00.123456789Z `
 // (RFC 3339 with nano precision). We strip it off the body and keep it as a
 // structured field so the Timestamp column can render without a second parse.
-const TIMESTAMP_PREFIX = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+/
+// Only the separating space goes with it: the line's own indentation stays.
+const TIMESTAMP_PREFIX =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)(?: |$)/
 
 // Severity inference. Container stdout has no native level — we look for the
 // shape most loggers emit: a bracketed [LEVEL] token, an UPPERCASE level word

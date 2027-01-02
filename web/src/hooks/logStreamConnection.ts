@@ -22,15 +22,32 @@ export type LogStreamStatus =
  */
 export type StreamAccess =
   | { kind: 'unreachable' }
-  /** The server answered; `refusal` says why it will not serve the stream. */
-  | { kind: 'answered'; refusal?: string }
+  /** The server will not serve this stream, for a reason the user can act on. */
+  | { kind: 'refused'; reason: string }
+  /** The server would serve it, so only the upgrade is failing. */
+  | { kind: 'available' }
+
+/**
+ * Said while requests work and upgrades do not. A proxy being reloaded does
+ * that for a moment; one that never passes WebSockets does it for good.
+ */
+export const UPGRADE_FAILING =
+  'Temps answers, but the log stream does not open. If this lasts, check that the proxy in front of Temps passes WebSockets.'
 
 /** Failures in a row that the server answered before the stream gives up. */
 export const MAX_REFUSED_ATTEMPTS = 3
+/** Failed upgrades before that is said: about 20 s, longer than a reload. */
+const FAILED_UPGRADES_BEFORE_HINT = 6
 /** An upgrade nobody answers stays pending for minutes; stop waiting here. */
 export const STREAM_CONNECT_TIMEOUT_MS = 10_000
-/** A connection that lasts this long works, whatever happened before it. */
+/** A connection that lasts this long was up: losing it then is an outage. */
 export const STABLE_STREAM_MS = 2_000
+/**
+ * Only after this long does a stream prove that the server can serve it. The
+ * server accepts the socket before it prepares the stream, and may take 90 s
+ * to say that it cannot.
+ */
+export const SERVED_STREAM_MS = 120_000
 
 export interface LogStreamOptions extends ReconnectOptions {
   checkAccess?: (signal: AbortSignal) => Promise<StreamAccess>
@@ -51,8 +68,12 @@ export interface LogStreamOptions extends ReconnectOptions {
 // the caller decides which frame starts the replay (an error frame does not).
 //
 // An outage is retried for as long as it lasts (see `createReconnector`).
-// Only failures the server itself answered count towards giving up: it
-// refused the upgrade, accepted and dropped it, or closed it with an error.
+// Only failures the server itself stated count towards giving up: it refuses
+// this reader, accepted and dropped the socket, or closed it with an error.
+// An upgrade that fails while requests work is not one: a proxy does that
+// while it reloads.
+// One of those is forgotten once a stream is lost to an outage or has been
+// served for a while, not as soon as a socket opens.
 export function connectLogStream(
   create: () => WebSocket,
   status: (state: LogStreamStatus, message?: string) => void,
@@ -66,6 +87,7 @@ export function connectLogStream(
   let socketTimer: ReturnType<typeof setTimeout> | undefined
   let accessCheck: AbortController | undefined
   let refusals = 0
+  let failedUpgrades = 0
   let sockets = 0
 
   const detach = () => {
@@ -90,7 +112,12 @@ export function connectLogStream(
   }
 
   const retry = () => {
-    status('reconnecting')
+    status(
+      'reconnecting',
+      failedUpgrades >= FAILED_UPGRADES_BEFORE_HINT
+        ? UPGRADE_FAILING
+        : undefined
+    )
     reconnector.schedule()
   }
 
@@ -104,8 +131,12 @@ export function connectLogStream(
     void checkAccess(check.signal).then(
       (access) => {
         if (disposed || check.signal.aborted) return
-        if (access.kind === 'answered') {
-          gaveUp(access.refusal ?? 'The log stream could not be opened')
+        if (access.kind === 'refused') {
+          gaveUp(access.reason)
+        } else if (access.kind === 'unreachable') {
+          failedUpgrades = 0
+        } else if (++failedUpgrades >= FAILED_UPGRADES_BEFORE_HINT) {
+          status('reconnecting', UPGRADE_FAILING)
         }
       },
       () => {
@@ -119,6 +150,7 @@ export function connectLogStream(
     if (sockets === 0) status('connecting')
     const replacement = sockets++ > 0
     let opened = false
+    let stable = false
     let received = false
     let ws: WebSocket
     try {
@@ -140,12 +172,16 @@ export function connectLogStream(
     ws.onopen = () => {
       if (!current()) return
       opened = true
+      failedUpgrades = 0
       accessCheck?.abort()
       if (socketTimer !== undefined) clearTimer(socketTimer)
       socketTimer = setTimer(() => {
-        socketTimer = undefined
-        refusals = 0
+        stable = true
         reconnector.reset()
+        socketTimer = setTimer(() => {
+          socketTimer = undefined
+          refusals = 0
+        }, SERVED_STREAM_MS - STABLE_STREAM_MS)
       }, STABLE_STREAM_MS)
       status('connected')
     }
@@ -160,7 +196,6 @@ export function connectLogStream(
     ws.onerror = () => {}
     ws.onclose = (event) => {
       if (!current()) return
-      const brief = socketTimer !== undefined
       detach()
       if (event.code === 1000 && (received || emptyEndIsFinal)) {
         status('complete')
@@ -172,7 +207,8 @@ export function connectLogStream(
         return
       }
       // Dropped while it was working: an outage until shown otherwise.
-      if (event.code === 1006 && !brief) {
+      if (event.code === 1006 && stable) {
+        refusals = 0
         retry()
         return
       }

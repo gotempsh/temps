@@ -9,6 +9,7 @@ import {
   STREAM_CONNECT_TIMEOUT_MS,
   type LogStreamOptions,
   type StreamAccess,
+  UPGRADE_FAILING,
 } from './logStreamConnection'
 
 installBrowserWindow()
@@ -100,13 +101,13 @@ test.each([
   ['signed out', 'Sign in again'],
   ['forbidden', 'No access'],
   ['not found', 'No longer exists'],
-])('a stream refused as %s stops, and says why', async (_name, refusal) => {
+])('a stream refused as %s stops, and says why', async (_name, reason) => {
   const h = harness({
-    checkAccess: async () => ({ kind: 'answered', refusal }),
+    checkAccess: async () => ({ kind: 'refused', reason }),
   })
   await outage(h, 10 * 60_000)
   expect(h.state()).toBe('error')
-  expect(h.messages).toEqual([refusal])
+  expect(h.messages).toEqual([reason])
   expect(h.sockets).toHaveLength(3)
   expect(h.timers.pending()).toBe(0)
   window.dispatchEvent(new Event('online'))
@@ -118,7 +119,7 @@ test.each([
 test('a proxy answering 404 once while its server restarts does not stop the stream', async () => {
   const answers: StreamAccess[] = [
     { kind: 'unreachable' },
-    { kind: 'answered', refusal: 'gone' },
+    { kind: 'refused', reason: 'gone' },
     { kind: 'unreachable' },
   ]
   const h = harness({
@@ -126,6 +127,23 @@ test('a proxy answering 404 once while its server restarts does not stop the str
   })
   await outage(h, 120_000)
   expect(h.state()).toBe('reconnecting')
+  h.dispose()
+})
+
+test('upgrades failing while requests work are retried, with a hint', async () => {
+  const h = harness({ checkAccess: async () => ({ kind: 'available' }) })
+  await outage(h, 10_000)
+  expect(h.messages).not.toContain(UPGRADE_FAILING)
+  await outage(h, 10 * 60_000)
+  expect(h.state()).toBe('reconnecting')
+  expect(h.messages[h.messages.length - 1]).toBe(UPGRADE_FAILING)
+  // The proxy finished reloading.
+  h.open()
+  expect(h.state()).toBe('connected')
+  h.timers.advance(5_000)
+  const said = h.messages.length
+  h.close()
+  expect(h.messages).toHaveLength(said)
   h.dispose()
 })
 
@@ -143,7 +161,7 @@ test('a slow answer about access neither delays nor ends a stream that connects'
   expect(h.sockets).toHaveLength(2)
   h.open()
   expect(signal?.aborted).toBe(true)
-  for (let i = 0; i < 5; i++) answer({ kind: 'answered', refusal: 'no' })
+  for (let i = 0; i < 5; i++) answer({ kind: 'refused', reason: 'no' })
   await settle()
   expect(h.state()).toBe('connected')
   h.dispose()
@@ -225,6 +243,55 @@ test('an explicit server failure after an error payload does not retry forever',
   expect(h.state()).toBe('error')
   expect(h.messages).toEqual(['container logs unavailable'])
   expect(h.sockets).toHaveLength(3)
+  h.dispose()
+})
+
+// The server accepts the socket first and then may take 90 s to prepare the
+// stream, so a failing one looks open and quiet for that long.
+test.each([3_000, 90_000])(
+  'a stream that fails %d ms after opening stops too',
+  (failsAfter) => {
+    const h = harness()
+    for (let i = 0; i < 10 && h.state() !== 'error'; i++) {
+      h.open()
+      h.timers.advance(failsAfter)
+      h.send('{"error":"unavailable"}')
+      h.close(1011, 'container logs unavailable')
+      h.timers.advance(10_000)
+    }
+    expect(h.state()).toBe('error')
+    expect(h.sockets).toHaveLength(3)
+    h.dispose()
+  }
+)
+
+test('failures far apart do not add up', () => {
+  const h = harness()
+  for (let i = 0; i < 10; i++) {
+    h.open()
+    h.send('hello')
+    h.timers.advance(5 * 60_000)
+    h.close(1011, 'log stream failed')
+    h.timers.advance(10_000)
+  }
+  expect(h.state()).toBe('reconnecting')
+  h.dispose()
+})
+
+test('an outage after a working stream clears earlier failures', () => {
+  const h = harness()
+  for (let i = 0; i < 2; i++) {
+    h.open()
+    h.close(1011)
+    h.timers.advance(10_000)
+  }
+  h.open()
+  h.timers.advance(3_000)
+  h.close(1006)
+  h.timers.advance(10_000)
+  h.open()
+  h.close(1011)
+  expect(h.state()).toBe('reconnecting')
   h.dispose()
 })
 

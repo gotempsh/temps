@@ -80,6 +80,28 @@ test("the server's own messages pass and do not count as the replay's start", ()
   expect(shown(filter, [error, at(1), at(2)])).toEqual([error, at(2)])
 })
 
+test('the second half of a line cut in two goes with the first', () => {
+  const filter = createReplayFilter()
+  shown(filter, [at(1, 'long line'), at(2)])
+  filter.replayStarts(100)
+  expect(
+    shown(filter, [
+      at(1, 'long'),
+      ' line',
+      at(2),
+      '{"detail":"no such container","error":"Failed"}',
+      'ERROR: stream reset',
+      at(3, 'long'),
+      ' line',
+    ])
+  ).toEqual([
+    '{"detail":"no such container","error":"Failed"}',
+    'ERROR: stream reset',
+    at(3, 'long'),
+    ' line',
+  ])
+})
+
 test('a clock set back hides at most one tail of lines', () => {
   const filter = createReplayFilter()
   shown(filter, [at(50)])

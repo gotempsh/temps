@@ -24,9 +24,10 @@ export async function checkContainerStreamAccess(
     },
     signal,
   })
-  // A 5xx or a bare 404 is what the proxy in front of a restarting server sends.
-  if (!response || response.status >= 500 || isProxyNotFound(error)) {
-    return { kind: 'unreachable' }
-  }
-  return { kind: 'answered', refusal: REFUSALS[response.status] }
+  if (response?.ok) return { kind: 'available' }
+  // A 5xx or a bare 404 is what the proxy in front of a restarting server
+  // sends, and a 408 or 429 passes too.
+  const reason =
+    response && !isProxyNotFound(error) && REFUSALS[response.status]
+  return reason ? { kind: 'refused', reason } : { kind: 'unreachable' }
 }

@@ -72,14 +72,18 @@ test('a later deployment is in the list only', async () => {
 })
 
 /** A list that loaded, and then whatever `next` answers to a refresh. */
-async function refreshAfterLoad(next: () => Response) {
-  const loaded = [deployment(2, 'completed')]
-  let respond = () => jsonResponse({ deployments: loaded, total: 1 })
+async function refreshAfterLoad(
+  next: () => Response,
+  loaded = [deployment(2, 'completed')]
+) {
+  let respond = () =>
+    jsonResponse({ deployments: loaded, total: loaded.length })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   const view = show(loaded, () => respond(), client)
-  await view.findByRole('list', { name: 'Deployments' })
+  if (loaded.length > 0) await view.findByRole('list', { name: 'Deployments' })
+  else await view.findByText('No deployments')
   const refresh = (answer: () => Response) => {
     respond = answer
     return act(() => client.refetchQueries())
@@ -110,6 +114,14 @@ test('a server error on refresh is a note too; a lost permission takes the list 
   await refresh(() => jsonResponse({ title: 'Forbidden' }, 403))
   await view.findByText('Failed to load deployments')
   expect(view.queryByRole('list', { name: 'Deployments' })).toBeNull()
+})
+
+test('a failed refresh of an empty list says so', async () => {
+  const { view } = await refreshAfterLoad(() => {
+    throw new TypeError('Failed to fetch')
+  }, [])
+  await view.findByText(/Latest deployments unavailable/)
+  expect(view.getByText('No deployments')).toBeTruthy()
 })
 
 test('a list that never loaded shows the error, not an empty list', async () => {

@@ -23,24 +23,25 @@ test.each([401, 403, 404])(
   'a %i from the server is a refusal with a reason',
   async (status) => {
     const access = await ask(() => jsonResponse({ title: 'x' }, status))
-    expect(access.kind).toBe('answered')
-    expect('refusal' in access && access.refusal).toBeTruthy()
+    expect(access.kind).toBe('refused')
+    expect('reason' in access && access.reason).toBeTruthy()
   }
 )
 
 test('a server that answers normally refuses nothing', async () => {
   expect(await ask(() => jsonResponse({ container_id: 'abc' }))).toEqual({
-    kind: 'answered',
-    refusal: undefined,
+    kind: 'available',
   })
 })
 
-test('no answer, a server error and a proxy 404 are all an outage', async () => {
+test('no answer, a passing error and a proxy 404 are all an outage', async () => {
   for (const respond of [
     () => {
       throw new TypeError('Failed to fetch')
     },
     () => jsonResponse({ title: 'x' }, 503),
+    () => jsonResponse({ title: 'x' }, 408),
+    () => jsonResponse({ title: 'x' }, 429),
     () => new Response('Bad gateway', { status: 502 }),
     () => new Response('404 page not found', { status: 404 }),
   ]) {

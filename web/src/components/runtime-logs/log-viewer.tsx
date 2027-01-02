@@ -96,7 +96,9 @@ const LEVEL_OPTIONS: LiveLogLevel[] = [
 
 // Leading ISO timestamp the server prepends when ?timestamps=true is on.
 // Docker emits RFC 3339 with nano precision (`2025-05-30T10:40:00.123456789Z`).
-const TIMESTAMP_PREFIX = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+/
+// Only the separating space belongs to it: the line's own indentation stays.
+const TIMESTAMP_PREFIX =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)(?: |$)/
 
 // Severity inference — see useLogStream.ts for the matching version. Scans
 // only the first ~120 chars so a stack trace containing the word "warning"
@@ -822,6 +824,15 @@ export default function LogViewer({
       keepTimestamp: boolean,
       source?: string
     ) => {
+      // A stream relayed from another node carries whatever the network read,
+      // often several lines; each is judged and shown on its own.
+      const lines = data.split(/\r?\n/).filter((line) => line !== '')
+      if (lines.length > 1) {
+        for (const line of lines) {
+          enqueueFrame(line, replay, keepTimestamp, source)
+        }
+        return
+      }
       const verdict = replay.verdict(data)
       if (verdict === 'repeated') return
       if (verdict === 'after-gap') {
@@ -994,15 +1005,16 @@ export default function LogViewer({
       t: tail,
       ts: showTimestamps,
     })
-    const sourceUnchanged = sourceSigRef.current === sourceSig
-    sourceSigRef.current = sourceSig
-
     // Pause mode: don't open the WS at all. The cleanup from the previous
     // effect run (if any) has already closed any existing socket. We keep the
-    // visible logs intact so the user can read what's on screen.
+    // visible logs intact so the user can read what's on screen, and the
+    // signature with them: a container picked meanwhile is a new source when
+    // the stream resumes.
     if (mode.kind === 'pause') {
       return
     }
+    const sourceUnchanged = sourceSigRef.current === sourceSig
+    sourceSigRef.current = sourceSig
 
     // Interval mode: don't open the WS either. A separate polling effect
     // calls /api/logs/search every N seconds and replaces the visible buffer
@@ -1143,6 +1155,8 @@ export default function LogViewer({
     if (containers.length > MAX_LIVE_ALL_CONTAINERS) return
 
     // Fresh buffer whenever we (re)enter all-mode or the container set changes.
+    // It no longer holds what the single-container stream last showed.
+    sourceSigRef.current = ''
     setLogs([])
     pendingLogsRef.current = []
     setBufferedCount(0)
@@ -1334,7 +1348,9 @@ export default function LogViewer({
         {mode.kind === 'live' && connectionStatus === 'reconnecting' && (
           <Alert variant="destructive" className="m-4 w-auto">
             <AlertCircle className="h-4 w-4" />
-            <AlertDescription>Connection lost. Reconnecting…</AlertDescription>
+            <AlertDescription>
+              {errorMessage || 'Connection lost. Reconnecting…'}
+            </AlertDescription>
           </Alert>
         )}
 

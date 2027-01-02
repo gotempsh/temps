@@ -14,6 +14,9 @@ function timestampKey(line: string): string | undefined {
   return match ? `${match[1]}.${(match[2] ?? '').padEnd(9, '0')}` : undefined
 }
 
+/** What the server itself writes into the stream: why it failed. */
+const SERVER_MESSAGE = /^(?:ERROR: |\{.*"error":)/
+
 export type ReplayVerdict = 'show' | 'repeated' | 'after-gap'
 
 /**
@@ -32,17 +35,24 @@ export function createReplayFilter() {
   let atNewest = new Set<string>()
   let replayLeft = 0
   let firstOfReplay = false
+  let droppedLast = false
 
   return {
     /** A new socket is about to replay up to `tail` lines. */
     replayStarts(tail: number) {
       replayLeft = newest === '' ? 0 : tail
       firstOfReplay = replayLeft > 0
+      droppedLast = false
     },
     verdict(line: string): ReplayVerdict {
       const key = timestampKey(line)
-      // The server's own messages carry no timestamp and are never a replay.
-      if (key === undefined) return 'show'
+      if (key === undefined) {
+        // The server's own messages carry no timestamp and are never a replay.
+        // Anything else without one is the rest of the line before it, which a
+        // stream relayed from another node can cut in two.
+        return droppedLast && !SERVER_MESSAGE.test(line) ? 'repeated' : 'show'
+      }
+      droppedLast = false
       const first = firstOfReplay
       firstOfReplay = false
       if (replayLeft > 0) {
@@ -50,6 +60,7 @@ export function createReplayFilter() {
         // cannot hide new lines for longer than one replay.
         replayLeft -= 1
         if (key < newest || (key === newest && atNewest.has(line))) {
+          droppedLast = true
           return 'repeated'
         }
         if (key > newest) replayLeft = 0
@@ -68,6 +79,7 @@ export function createReplayFilter() {
       atNewest = new Set()
       replayLeft = 0
       firstOfReplay = false
+      droppedLast = false
     },
   }
 }

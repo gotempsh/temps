@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  waitFor,
+  fireEvent,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
@@ -180,8 +186,8 @@ async function failAndRedial() {
   })
   expect(FakeWebSocket.opened).toHaveLength(dialed + 1)
 }
-const line = (second: number) =>
-  `2026-01-01T00:00:${String(second).padStart(2, '0')}.000000000Z line ${second}`
+const line = (second: number, text = `line ${second}`) =>
+  `2026-01-01T00:00:${String(second).padStart(2, '0')}.000000000Z ${text}`
 
 test('a stream lost to an outage keeps trying, never says Live, and resumes without repeating lines', async () => {
   const view = renderViewer([container('a')], undefined, serverDown)
@@ -208,6 +214,97 @@ test('a stream lost to an outage keeps trying, never says Live, and resumes with
   })
   await view.findByText(/^Live · 5 lines/)
   expect(view.queryByText(/Connection lost/)).toBeNull()
+})
+
+/** Picks an entry of the container menu. */
+async function pickContainer(
+  view: ReturnType<typeof renderViewer>,
+  current: string | RegExp,
+  next: string | RegExp
+) {
+  const trigger = view
+    .getAllByRole('combobox')
+    .find((box) => box.textContent?.match(current))!
+  act(() => void fireEvent.keyDown(trigger, { key: 'Enter' }))
+  const option = await view.findByRole('option', { name: next })
+  act(() => void fireEvent.keyDown(option, { key: 'Enter' }))
+}
+
+/** Opens the newest socket and sends it the lines of these seconds. */
+const stream = (seconds: number[], text?: string) =>
+  act(() => {
+    lastSocket().onopen?.()
+    for (const second of seconds)
+      lastSocket().onmessage?.({ data: line(second, text) })
+  })
+
+test('a container shows its own lines again after All containers', async () => {
+  const view = renderViewer([container('a'), container('b')])
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(2))
+  await pickContainer(view, /All containers/, /example-a/)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(3))
+  stream([1, 2, 3])
+  await view.findByText(/^Live · 3 lines/)
+
+  await pickContainer(view, /example-a/, /All containers/)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(5))
+  stream([1, 2, 3, 4, 5])
+  await view.findByText(/^Live · .*5 lines/)
+
+  await pickContainer(view, /All containers/, /example-a/)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(6))
+  stream([1, 2, 3])
+  await view.findByText(/^Live · 3 lines/)
+}, 15_000)
+
+test('a container picked while paused shows its own lines on resume', async () => {
+  const view = renderViewer([container('a'), container('b')])
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(2))
+  await pickContainer(view, /All containers/, /example-a/)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(3))
+  stream([30, 31, 32])
+  await view.findByText(/^Live · 3 lines/)
+
+  act(() => void fireEvent.click(view.getByRole('button', { name: /Pause/ })))
+  await pickContainer(view, /example-a/, /example-b/)
+  act(() => void fireEvent.click(view.getByRole('button', { name: /Live/ })))
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(4))
+  expect(lastSocket().url).toContain('/containers/b/')
+  // Older than anything the first container wrote.
+  stream([1, 2])
+  await view.findByText(/^Live · 2 lines/)
+}, 15_000)
+
+test('a relayed frame of several lines is judged line by line', async () => {
+  const view = renderViewer([container('a')], undefined, serverDown)
+  await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+  stream([1, 2])
+  await view.findByText(/^Live · 2 lines/)
+  await failAndRedial()
+  act(() => {
+    lastSocket().onopen?.()
+    // One frame: a line already shown, then two new ones.
+    lastSocket().onmessage?.({ data: [2, 3, 4].map((s) => line(s)).join('\n') })
+  })
+  await view.findByText(/^Live · 4 lines/)
+})
+
+test('hiding the timestamp keeps the indentation of the line', async () => {
+  // The list renders only rows that fit, and the test DOM has no layout.
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get: () => 400,
+  })
+  try {
+    const view = renderViewer([container('a')])
+    await waitFor(() => expect(FakeWebSocket.opened).toHaveLength(1))
+    stream([1], '    at handler (app.js:10)')
+    const row = await view.findByText(/at handler/)
+    expect(row.textContent).toBe('    at handler (app.js:10)')
+  } finally {
+    // Back to the one inherited from Element.
+    Reflect.deleteProperty(HTMLElement.prototype, 'clientHeight')
+  }
 })
 
 test('a stream the server refuses stops, says why, and is not dialed again', async () => {
