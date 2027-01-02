@@ -4,7 +4,7 @@
 //! The project service's own check that a creation passed the approval gate
 //! (ADR-136).
 
-use temps_core::ClearanceRefused;
+use temps_core::{Clearance, ClearanceRefused};
 
 use super::ProjectService;
 use crate::services::types::{ProjectError, SlugClaimCaller};
@@ -32,8 +32,9 @@ pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
         None => None,
         Some(clearance) => match clearance.not_asked() {
             Some(action) => Some(action),
-            // Nothing may be created once its time is over.
-            None => return Ok(clearance.start()?),
+            // Nothing may be created once its time is over. The insert starts
+            // the run where it commits.
+            None => return Ok(clearance.in_time()?),
         },
     };
     let enabled = temps_entities::approval_settings::enabled_for_write(conn)
@@ -64,23 +65,35 @@ pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// The clearance a creation for `caller` begins and commits with.
+pub(super) fn of<'a>(caller: &'a SlugClaimCaller<'_>) -> &'a Clearance {
+    caller
+        .clearance
+        .as_ref()
+        .unwrap_or(&super::source_check::NO_APPROVAL)
+}
+
 impl ProjectService {
     /// The creation's clearance as it stands now, for a caller about to do
     /// something for the project that cannot be undone: a repository created
-    /// at the Git provider would stay behind when the insert is refused.
+    /// at the Git provider would stay behind when the insert is refused. An
+    /// approved creation starts here, and can no longer be stopped.
     pub async fn ensure_creation_cleared(
         &self,
         project_name: &str,
         caller: &SlugClaimCaller<'_>,
     ) -> Result<(), ProjectError> {
-        require_creation_clearance(self.db.as_ref(), project_name, caller).await
+        require_creation_clearance(self.db.as_ref(), project_name, caller).await?;
+        Ok(of(caller).start()?)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
-    use temps_core::{ApprovedChange, Clearance};
+    use temps_core::ApprovedChange;
     use temps_entities::approval_settings;
 
     use super::*;
@@ -140,6 +153,32 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// A creation is looked at long before it is inserted, and may wait for
+    /// its name after that. A repository made at the Git provider stays.
+    #[tokio::test]
+    async fn an_approved_creation_starts_with_what_cannot_be_undone() {
+        let db = Arc::new(mock().into_connection());
+        let approval = ApprovedChange::new(5, "create_project");
+        let caller = SlugClaimCaller::project_writer().cleared(Clearance::approved(&approval));
+        require_creation_clearance(db.as_ref(), "shop", &caller)
+            .await
+            .expect("in time");
+        assert!(approval.run().end(), "looking does not start it");
+
+        let approval = ApprovedChange::new(5, "create_project");
+        let caller = SlugClaimCaller::project_writer().cleared(Clearance::approved(&approval));
+        let service = super::super::tests::create_test_services(
+            db,
+            Arc::new(super::super::tests::MockJobQueue::new()),
+        )
+        .await;
+        service
+            .ensure_creation_cleared("shop", &caller)
+            .await
+            .expect("in time");
+        assert!(!approval.run().end(), "the repository is being created");
     }
 
     #[tokio::test]

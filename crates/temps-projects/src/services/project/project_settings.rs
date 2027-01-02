@@ -473,7 +473,7 @@ impl ProjectService {
                 )
                 .await?;
             }
-            let txn = self.db.begin().await?;
+            let txn = super::source_check::begin(&self.db, &checked_source).await?;
             project = projects::Entity::find_by_id(project_id)
                 .lock_exclusive()
                 .one(&txn)
@@ -604,7 +604,7 @@ impl ProjectService {
                         })?;
                 }
 
-                txn.commit().await?;
+                super::source_check::commit(txn, &checked_source).await?;
             } else {
                 txn.rollback().await?;
             }
@@ -629,7 +629,7 @@ impl ProjectService {
         // Update git_provider_connection_id if provided and nothing else of
         // the source is.
         if let Some(requested) = git_provider_connection_id.filter(|_| !needs_git_update) {
-            let txn = self.db.begin().await?;
+            let txn = super::source_check::begin(&self.db, &checked_source).await?;
             super::source_check::order_with_protection(&txn, &checked_source, project_id).await?;
             let project = self
                 .lock_project_for_source_write(
@@ -663,7 +663,7 @@ impl ProjectService {
             let updated = active_project.update(&txn).await?;
             super::source_check::ensure_nobody_to_ask(&txn, &checked_source, &project, &updated)
                 .await?;
-            txn.commit().await?;
+            super::source_check::commit(txn, &checked_source).await?;
         }
 
         // ADR 066: the Shield mode and the attack-mode column it replaces
@@ -689,7 +689,7 @@ impl ProjectService {
                 let mut active_project: projects::ActiveModel = project.into();
                 active_project.shield_mode = Set(mode.as_str().to_string());
                 active_project.attack_mode = Set(attack);
-                active_project.update(self.db.as_ref()).await?;
+                super::source_check::save(&self.db, &checked_source, active_project).await?;
             }
         }
 
@@ -729,7 +729,7 @@ impl ProjectService {
                 active_project.error_source_root =
                     Set(if v.trim().is_empty() { None } else { Some(v) });
             }
-            active_project.update(self.db.as_ref()).await?;
+            super::source_check::save(&self.db, &checked_source, active_project).await?;
         }
 
         // Update cross_project_trace_sharing if provided (ADR-027 Phase 3 opt-out).
@@ -743,7 +743,7 @@ impl ProjectService {
                 )))?;
             let mut active_project: projects::ActiveModel = project.into();
             active_project.cross_project_trace_sharing = Set(sharing);
-            active_project.update(self.db.as_ref()).await?;
+            super::source_check::save(&self.db, &checked_source, active_project).await?;
         }
 
         // Whether the project's own app answers `/api/_temps` and `/api/otel`.
@@ -759,7 +759,7 @@ impl ProjectService {
                 )))?;
             let mut active_project: projects::ActiveModel = project.into();
             active_project.serves_own_temps_api = Set(serves);
-            active_project.update(self.db.as_ref()).await?;
+            super::source_check::save(&self.db, &checked_source, active_project).await?;
         }
 
         // Update preview environment settings and image retention if any are provided
@@ -772,7 +772,7 @@ impl ProjectService {
             || log_ingest_kib_per_sec.is_some();
 
         if needs_project_row_update {
-            let txn = self.db.begin().await?;
+            let txn = super::source_check::begin(&self.db, &checked_source).await?;
             let project = projects::Entity::find_by_id(project_id)
                 .lock_exclusive()
                 .one(&txn)
@@ -823,13 +823,13 @@ impl ProjectService {
             }
 
             active_project.update(&txn).await?;
-            txn.commit().await?;
+            super::source_check::commit(txn, &checked_source).await?;
         }
 
         // Update git-related fields and preset configuration atomically so a
         // config submitted with a new preset is parsed against that new preset.
         if needs_git_update {
-            let txn = self.db.begin().await?;
+            let txn = super::source_check::begin(&self.db, &checked_source).await?;
             super::source_check::order_with_protection(&txn, &checked_source, project_id).await?;
             let project = self
                 .lock_project_for_source_write(
@@ -992,7 +992,7 @@ impl ProjectService {
                 )
                 .await?;
             }
-            txn.commit().await?;
+            super::source_check::commit(txn, &checked_source).await?;
             if ports_changed {
                 self.enqueue_route_reload(project_id).await;
             }
@@ -1033,7 +1033,7 @@ impl ProjectService {
         // the "after" half of a transition whose "before" half came from here.
         let mut rename = None;
         let final_project = if let Some(name_value) = new_name {
-            let txn = self.db.begin().await?;
+            let txn = super::source_check::begin(&self.db, &checked_source).await?;
             rename = match self.locked_rename(&txn, project_id, &name_value).await {
                 Ok(rename) => rename,
                 Err(error) => {
@@ -1057,7 +1057,7 @@ impl ProjectService {
                     "Project {} not found",
                     project_id
                 )))?;
-            txn.commit().await?;
+            super::source_check::commit(txn, &checked_source).await?;
             final_project
         } else {
             // No mutation to lose here, so a plain read is enough.

@@ -170,10 +170,16 @@ async fn refusal_reason(
     // deploys the image once approvals or the protection are off.
     match refuse_unasked(transaction, environment).await {
         Ok(()) => {}
-        Err(refused @ DeploymentInsertError::NeedsSecondPerson { .. }) => {
+        Err(
+            refused @ (DeploymentInsertError::NeedsSecondPerson { .. }
+            | DeploymentInsertError::Clearance(_)),
+        ) => {
             return Ok(Some(refused.to_string()));
         }
-        Err(DeploymentInsertError::Database { source, .. }) => return Err(source),
+        Err(
+            DeploymentInsertError::Database { source, .. }
+            | DeploymentInsertError::Number { source, .. },
+        ) => return Err(source),
     }
     // Read with the environment locked and no pause in progress, so what is
     // found here is still true when the deployment is created.

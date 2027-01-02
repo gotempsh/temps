@@ -258,7 +258,7 @@ impl ProjectService {
         // Same rollback-together reasoning as `update_project_settings`: publish
         // the reload on the transaction that carries the write, so a failure to
         // signal leaves nothing persisted.
-        let txn = self.db.begin().await?;
+        let txn = super::source_check::begin(&self.db, checked_source).await?;
         super::source_check::order_with_protection(&txn, checked_source, project_id).await?;
         let locked_project = projects::Entity::find_by_id(project_id)
             .lock_exclusive()
@@ -357,7 +357,7 @@ impl ProjectService {
             self.publish_route_reload(&txn, project_id, "No changes were saved.")
                 .await?;
         }
-        txn.commit().await?;
+        super::source_check::commit(txn, checked_source).await?;
         if enable_hosting {
             self.notify_hosting_enabled(project_id).await;
         }

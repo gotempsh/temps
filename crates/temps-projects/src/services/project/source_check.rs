@@ -19,8 +19,9 @@
 //! write nobody approved asks again under its own lock, from what it is
 //! about to leave ([`ensure_nobody_to_ask`]).
 
-use sea_orm::DatabaseTransaction;
+use sea_orm::{ActiveModelTrait, DatabaseConnection, DatabaseTransaction};
 use temps_core::Clearance;
+use temps_entities::approval_settings;
 use temps_entities::projects;
 use temps_entities::source_type::SourceType;
 
@@ -43,7 +44,7 @@ pub struct CheckedSource {
     pub build_state: Option<String>,
     /// For a replayed approval, the [`project_state`] it was held against.
     pub held_state: Option<String>,
-    /// For a replayed approval, its clearance: the write starts its run.
+    /// For a replayed approval, its clearance: [`commit`] starts its run.
     pub approved: Option<Box<Clearance>>,
 }
 
@@ -70,7 +71,18 @@ enum Unasked {
     Build,
 }
 
+/// There is no approval behind the write whose time could be over.
+pub(super) static NO_APPROVAL: Clearance = Clearance::Settled;
+
 impl SourceCheck {
+    /// The clearance of the approved change behind the write, when it is one.
+    pub(super) fn clearance(&self) -> &Clearance {
+        match self {
+            Self::NotGated | Self::ApprovalsOff => &NO_APPROVAL,
+            Self::Against(checked) => checked.approved.as_deref().unwrap_or(&NO_APPROVAL),
+        }
+    }
+
     fn unasked(&self) -> Option<Unasked> {
         match self {
             Self::NotGated => None,
@@ -221,10 +233,40 @@ impl CheckedSource {
             });
         }
         if let Some(approved) = &self.approved {
-            approved.start()?;
+            approved.in_time()?;
         }
         Ok(())
     }
+}
+
+/// Begin one transaction of a save `check` covers. Every transaction of such a
+/// save begins here and ends in [`commit`].
+pub(super) async fn begin(
+    db: &DatabaseConnection,
+    check: &SourceCheck,
+) -> Result<DatabaseTransaction, ProjectError> {
+    Ok(approval_settings::begin_cleared(db, check.clearance()).await?)
+}
+
+/// Commit one transaction of a save `check` covers. The first of them starts
+/// the run of an approved save: one that only waited until its time was over
+/// saves nothing, and one that saved something saves the rest.
+pub(super) async fn commit(
+    transaction: DatabaseTransaction,
+    check: &SourceCheck,
+) -> Result<(), ProjectError> {
+    approval_settings::commit_cleared(transaction, check.clearance()).await
+}
+
+/// Save `project` in a transaction of its own, as [`commit`] does.
+pub(super) async fn save(
+    db: &DatabaseConnection,
+    check: &SourceCheck,
+    project: projects::ActiveModel,
+) -> Result<(), ProjectError> {
+    let transaction = begin(db, check).await?;
+    project.update(&transaction).await?;
+    commit(transaction, check).await
 }
 
 /// [`CheckedSource::ensure_unchanged`] when the gate read a source.
@@ -379,8 +421,9 @@ mod tests {
             .is_ok());
     }
 
-    /// Its request has been recorded as interrupted by then. A save that had
-    /// started in time makes its later steps all the same.
+    /// Its request has been recorded as interrupted by then. Comparing starts
+    /// nothing: the save may still wait for a lock. One that has started makes
+    /// its later steps all the same.
     #[test]
     fn an_approved_save_is_refused_once_its_time_is_over() {
         let checked = |approved: &temps_core::ApprovedChange| {
@@ -403,8 +446,26 @@ mod tests {
         let in_time = change();
         let check = checked(&in_time);
         assert!(ensure_source_unchanged(&check, &row(), SourceParts::All).is_ok());
+        check.clearance().start().unwrap();
         assert!(!in_time.run().end(), "the save has started");
         assert!(ensure_source_unchanged(&check, &row(), SourceParts::SourceOnly).is_ok());
+    }
+
+    /// A settings save is several transactions, and the first that commits
+    /// starts the run. One that began or committed by itself would save
+    /// something after the time was over.
+    #[test]
+    fn every_write_of_a_settings_save_goes_through_the_check() {
+        let source = include_str!("project_settings.rs");
+        let from = source.find("ADR-136: a save checked against").unwrap();
+        let to = source
+            .find("pub async fn update_automatic_deploy(")
+            .unwrap();
+        let save = &source[from..to];
+        for raw in ["self.db.begin()", "txn.commit()", ".update(self.db"] {
+            assert!(!save.contains(raw), "{raw}");
+        }
+        assert!(save.contains("source_check::commit(txn, &checked_source)"));
     }
 
     #[test]

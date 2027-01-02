@@ -378,7 +378,9 @@ async fn lock_for_source_drop(
                 environment_id,
                 environment_name,
             },
-            error @ DeploymentInsertError::Database { .. } => SourceDropError::Database {
+            error @ (DeploymentInsertError::Database { .. }
+            | DeploymentInsertError::Number { .. }
+            | DeploymentInsertError::Clearance(_)) => SourceDropError::Database {
                 reason: format!("could not lock deployment generation: {error}"),
             },
         })?;

@@ -3524,22 +3524,53 @@ async fn approvals_stay_on_only_under_settings_somebody_else_meets() {
         );
     };
 
-    refused(settings.update(actor, actor, off, wanted(24)).await, 24);
+    refused(
+        settings
+            .update(
+                actor,
+                actor,
+                off,
+                wanted(24),
+                &temps_core::Clearance::Settled,
+            )
+            .await,
+        24,
+    );
     assert_eq!(settings.get().await.expect("read settings"), off);
 
     real_administrator(db.as_ref(), "settled@example.test", 48, 48).await;
     settings
-        .update(actor, actor, off, wanted(24))
+        .update(
+            actor,
+            actor,
+            off,
+            wanted(24),
+            &temps_core::Clearance::Settled,
+        )
         .await
         .expect("one other administrator meets 24 hours");
     // Raised while on: nobody else is that old, so it is refused too.
     refused(
-        settings.update(actor, actor, wanted(24), wanted(72)).await,
+        settings
+            .update(
+                actor,
+                actor,
+                wanted(24),
+                wanted(72),
+                &temps_core::Clearance::Settled,
+            )
+            .await,
         72,
     );
     // Turning them off is never refused for want of an approver.
     settings
-        .update(actor, actor, wanted(24), off)
+        .update(
+            actor,
+            actor,
+            wanted(24),
+            off,
+            &temps_core::Clearance::Settled,
+        )
         .await
         .expect("turned off");
 }
@@ -3578,7 +3609,7 @@ async fn an_administrator_who_holds_the_others_password_does_not_count_as_an_app
             .expect("record the reset");
         assert_eq!(count().await.expect("count"), 0);
         let refused = settings
-            .update(actor, actor, off, on)
+            .update(actor, actor, off, on, &temps_core::Clearance::Settled)
             .await
             .expect_err("nobody could approve for them");
         assert!(
@@ -3591,7 +3622,7 @@ async fn an_administrator_who_holds_the_others_password_does_not_count_as_an_app
             .expect("forget the reset");
     }
     settings
-        .update(actor, actor, off, on)
+        .update(actor, actor, off, on, &temps_core::Clearance::Settled)
         .await
         .expect("neither holds the other's password");
 }
@@ -3730,6 +3761,64 @@ async fn ending_every_session_of_an_account_withdraws_what_it_asked_for() {
     assert_eq!(status(kept.id).await, "pending");
 }
 
+/// Another save holds the settings when an approved one gets to them. It is
+/// made if they are free again in time, and not once its time is over.
+#[tokio::test]
+async fn an_approved_save_still_waiting_for_the_settings_when_its_time_is_over_is_not_made() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let actor = real_requester(db.as_ref(), "turns-off@example.test").await;
+    let settings = crate::approvals::ApprovalSettingsService::new(db.clone());
+    let current = settings.get().await.expect("read settings");
+    let wanted = crate::approvals::ApprovalSettings {
+        request_ttl_hours: current.request_ttl_hours + 1,
+        ..current
+    };
+    for in_time in [false, true] {
+        let approved = ApprovedChange::new(41, "change_approval_settings");
+        let clearance = temps_core::Clearance::approved(&approved);
+        let holder = db.begin().await.expect("transaction");
+        crate::approvals::settings::lock_settings(&holder)
+            .await
+            .expect("hold the settings");
+        let pid = crate::test_locks::backend_pid(&holder).await;
+        let (answer, ()) = tokio::join!(
+            settings.update(actor, actor, current, wanted, &clearance),
+            async {
+                crate::test_locks::wait_until_blocked_by(
+                    db.as_ref(),
+                    pid,
+                    crate::test_locks::REACHES_LOCK_WITHIN,
+                )
+                .await;
+                if !in_time {
+                    assert!(approved.run().end(), "it only waits");
+                }
+                holder.rollback().await.expect("let go of the settings");
+            }
+        );
+        let stored = settings.get().await.expect("read settings");
+        if in_time {
+            answer.expect("approved, and in time");
+            assert_eq!(stored, wanted);
+            assert!(!approved.run().end(), "it is made already");
+        } else {
+            assert!(
+                matches!(
+                    answer,
+                    Err(ApprovalError::Clearance(
+                        temps_core::ClearanceRefused::RunEnded { request_id: 41, .. }
+                    ))
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(stored, current, "nothing was saved");
+        }
+    }
+}
+
 #[tokio::test]
 async fn turning_approvals_on_needs_only_one_pooled_connection() {
     // The save holds its transaction (and the settings lock) while it counts
@@ -3765,6 +3854,7 @@ async fn turning_approvals_on_needs_only_one_pooled_connection() {
                 enabled: true,
                 ..current
             },
+            &temps_core::Clearance::Settled,
         ),
     )
     .await

@@ -112,14 +112,37 @@ impl Clearance {
     /// The write of an approved change is about to be made. Refused when the
     /// time its approval had is over; from here on the approval waits for it
     /// (see [`ApprovalRun`]). A later step of the same change may ask again.
+    ///
+    /// Called once nothing is left to wait for: right before a commit
+    /// (`temps_entities::approval_settings::commit_cleared`), or before
+    /// something a rollback does not undo. Started any earlier, a change that
+    /// only waits for a lock could no longer be stopped.
     pub fn start(&self) -> Result<(), ClearanceRefused> {
+        self.refuse_unless(ApprovalRun::start)
+    }
+
+    /// Refuse an approved change whose time is over. Starts nothing.
+    pub fn in_time(&self) -> Result<(), ClearanceRefused> {
+        self.refuse_unless(|run| !run.has_ended())
+    }
+
+    /// Whether this is an approved change whose write has not started, so that
+    /// it is stopped when its time is over.
+    pub fn can_be_stopped(&self) -> bool {
+        matches!(self, Self::Approved { run, .. } if !run.has_started())
+    }
+
+    fn refuse_unless(
+        &self,
+        allowed: impl FnOnce(&ApprovalRun) -> bool,
+    ) -> Result<(), ClearanceRefused> {
         match self {
             Self::Approved {
                 request_id,
                 action,
                 run,
                 ..
-            } if !run.start() => Err(ClearanceRefused::RunEnded {
+            } if !allowed(run) => Err(ClearanceRefused::RunEnded {
                 request_id: *request_id,
                 action: action.clone(),
             }),
@@ -127,11 +150,12 @@ impl Clearance {
         }
     }
 
-    /// Refuse an approved change whose target is no longer what the approver
-    /// read about. `now` builds the fingerprint the request was held with; it
-    /// is only called when there is one to compare. Starts nothing, so it is
-    /// for a look before the write.
+    /// Refuse an approved change whose time is over, or whose target is no
+    /// longer what the approver read about. `now` builds the fingerprint the
+    /// request was held with; it is only called when there is one to compare.
+    /// Starts nothing, so it is for a look before the write.
     pub fn still_current(&self, now: impl FnOnce() -> String) -> Result<(), ClearanceRefused> {
+        self.in_time()?;
         match self {
             Self::Approved {
                 request_id,
@@ -242,6 +266,7 @@ mod tests {
                 clearance.ensure_current(|| panic!("nothing to compare")),
                 Ok(())
             );
+            assert!(!clearance.can_be_stopped(), "{clearance:?}");
         }
 
         let approved = approved.with_precondition(Some("before".to_string()));
@@ -265,15 +290,24 @@ mod tests {
             let clearance = Clearance::approved(&approved);
             // A look before the write does not start it.
             assert_eq!(clearance.still_current(|| "before".to_string()), Ok(()));
+            assert_eq!(clearance.in_time(), Ok(()));
+            assert!(clearance.can_be_stopped());
 
             assert!(approved.run().end(), "nothing was being written");
-            assert_eq!(
+            for refused in [
                 clearance.ensure_current(|| "before".to_string()),
-                Err(ClearanceRefused::RunEnded {
-                    request_id: 41,
-                    action: "update_oidc_provider".to_string(),
-                })
-            );
+                clearance.still_current(|| "before".to_string()),
+                clearance.in_time(),
+                clearance.start(),
+            ] {
+                assert_eq!(
+                    refused,
+                    Err(ClearanceRefused::RunEnded {
+                        request_id: 41,
+                        action: "update_oidc_provider".to_string(),
+                    })
+                );
+            }
         }
     }
 
@@ -285,8 +319,10 @@ mod tests {
         // Refused, so not started.
         assert!(clearance.ensure_current(|| "after".to_string()).is_err());
         assert!(!approved.run().has_ended());
+        assert!(clearance.can_be_stopped());
 
         assert_eq!(clearance.ensure_current(|| "before".to_string()), Ok(()));
+        assert!(!clearance.can_be_stopped());
         assert!(!approved.run().end(), "its write goes on");
         assert!(!approved.run().has_ended());
         // So does the next step of the same change.

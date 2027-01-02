@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, Set, Statement, TransactionTrait,
+    QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 use serde_json::json;
 use temps_core::problemdetails::{PermissionDenialKind, PermissionDenialMarker};
@@ -530,8 +530,9 @@ async fn deleting_a_domain_that_is_being_renamed_logs_the_name_it_removed() {
 }
 
 /// An approved restore on another branch meets another transaction's claim on
-/// the same hostname, and its time runs out while it waits. Its request is
-/// recorded as interrupted by then, so it must not be made after all.
+/// the same hostname, or a retried deletion that holds the environment, and
+/// its time runs out while it waits. Its request is recorded as interrupted by
+/// then, so it must not be made after all.
 #[tokio::test]
 async fn an_approved_restore_still_waiting_when_its_time_is_over_is_not_made() {
     let Some(test_db) = test_database().await else {
@@ -583,18 +584,35 @@ async fn an_approved_restore_still_waiting_when_its_time_is_over_is_not_made() {
             .unwrap();
         claim
     };
+    let deletion = || async {
+        let deletion = test_db.connection().begin().await.unwrap();
+        environments::Entity::find_by_id(environment_id)
+            .lock_exclusive()
+            .one(&deletion)
+            .await
+            .unwrap();
+        deletion
+    };
 
-    let late = approval();
-    let over = || assert!(late.run().end(), "the restore has not started");
-    let refused = held_up_by_while(&test_db, claim().await, over, restore(&late)).await;
-    let problem = temps_core::problemdetails::Problem::from(refused.expect_err("too late"));
-    assert_eq!(problem.status_code, StatusCode::CONFLICT);
-    assert_eq!(problem.body["error_code"], "APPROVAL_RUN_ENDED");
-    let now = environments::Entity::find_by_id(environment_id)
-        .one(test_db.connection())
-        .await
-        .unwrap();
-    assert_eq!(now, Some(deleted.clone()), "nothing was changed");
+    for deleting in [true, false] {
+        // One at a time: the restore needs both.
+        let held = if deleting {
+            deletion().await
+        } else {
+            claim().await
+        };
+        let late = approval();
+        let over = || assert!(late.run().end(), "the restore has not started");
+        let refused = held_up_by_while(&test_db, held, over, restore(&late)).await;
+        let problem = temps_core::problemdetails::Problem::from(refused.expect_err("too late"));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVAL_RUN_ENDED");
+        let now = environments::Entity::find_by_id(environment_id)
+            .one(test_db.connection())
+            .await
+            .unwrap();
+        assert_eq!(now, Some(deleted.clone()), "nothing was changed");
+    }
 
     // The same wait, in time.
     let in_time = approval();
@@ -603,6 +621,57 @@ async fn an_approved_restore_still_waiting_when_its_time_is_over_is_not_made() {
     assert_eq!(restored.id, environment_id);
     assert_eq!(restored.branch.as_deref(), Some("release"));
     assert!(!in_time.run().end(), "it is made already");
+}
+
+/// A stopped restore keeps the project's row until PostgreSQL has answered the
+/// wait it was stopped in, so that wait has a limit.
+#[tokio::test]
+async fn an_approved_change_does_not_wait_for_a_lock_for_ever() {
+    let Some(test_db) = test_database().await else {
+        return;
+    };
+    // One connection, so that every look below is at the same session.
+    let mut options = temps_database::connect_options(test_db.database_url.clone());
+    options.max_connections(1).min_connections(1);
+    let db = sea_orm::Database::connect(options).await.unwrap();
+    async fn limit(db: &impl ConnectionTrait) -> String {
+        let limit = Statement::from_string(DatabaseBackend::Postgres, "SHOW lock_timeout");
+        let row = db.query_one(limit).await.unwrap().unwrap();
+        row.try_get::<String>("", "lock_timeout").unwrap()
+    }
+    let approved = || {
+        temps_core::Clearance::approved(&temps_core::ApprovedChange::new(
+            41,
+            "change_project_source",
+        ))
+    };
+
+    // None, a shorter and a longer one than an approved change is given.
+    for (configured, expected) in [("0", "1min"), ("5s", "5s"), ("5min", "1min")] {
+        db.execute_unprepared(&format!("SET lock_timeout = '{configured}'"))
+            .await
+            .unwrap();
+        let started = approved();
+        started.start().unwrap();
+        for (clearance, expected) in [
+            (approved(), expected),
+            // Nobody stops these, so they wait as the database is set to.
+            (started, configured),
+            (temps_core::Clearance::Settled, configured),
+        ] {
+            let change = temps_entities::approval_settings::begin_cleared(&db, &clearance)
+                .await
+                .unwrap();
+            assert_eq!(
+                limit(&change).await,
+                expected,
+                "{configured}, {clearance:?}"
+            );
+            change.commit().await.unwrap();
+            // The connection goes back to the pool as it was.
+            assert_eq!(limit(&db).await, configured);
+        }
+    }
 }
 
 /// A client generated from the API description can tell a refusal apart from

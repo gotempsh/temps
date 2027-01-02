@@ -656,7 +656,8 @@ async fn an_approved_settings_change_is_saved() {
         .append_query_results([vec![settings_row(true)]])
         // The actor's account, locked in the order an account change takes.
         .append_query_results([Vec::<temps_entities::users::Model>::new()])
-        .append_exec_results([wrote(1), wrote(1)])
+        // The limit on lock waits, the settings lock and the save.
+        .append_exec_results([wrote(0), wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
     let approved = ApprovedChange::new(1, "change_approval_settings".to_string());
@@ -685,6 +686,86 @@ async fn an_approved_settings_change_is_saved() {
         .contains(r#"INSERT INTO "approval_settings""#));
 }
 
+/// An audit log that takes until `release` to answer.
+struct SlowAudit {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    written: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for SlowAudit {
+    async fn create_audit_log(
+        &self,
+        _operation: &dyn temps_core::audit::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        self.reached.notify_one();
+        self.release.notified().await;
+        self.written.notify_one();
+        Ok(())
+    }
+}
+
+/// An approval gives up on a change that started and does not answer, and
+/// drops its request. A save that is committed by then is still audited.
+#[tokio::test]
+async fn a_saved_settings_change_is_audited_after_its_approval_gave_up() {
+    let db = Arc::new(
+        mock()
+            .append_query_results([vec![settings_row(true)]])
+            .append_query_results([vec![settings_row(true)]])
+            .append_query_results([Vec::<temps_entities::users::Model>::new()])
+            .append_exec_results([wrote(0), wrote(1), wrote(1)])
+            .append_query_results([count(1)])
+            .into_connection(),
+    );
+    let audit = Arc::new(SlowAudit {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        written: tokio::sync::Notify::new(),
+    });
+    let gate = ApprovalGate::new(
+        ScriptedAuthorizer::new(SensitiveActionDecision::RequireApproval),
+        Arc::new(MemoryApprovals::default()),
+        audit.clone(),
+    );
+    let replay = Arc::new(ApprovalReplayHandle::new());
+    let router = configure_routes()
+        .with_state(Arc::new(ApprovalsState {
+            approvals: Arc::new(ApprovalService::new(db.clone(), encryption(), replay)),
+            settings: Arc::new(ApprovalSettingsService::new(db)),
+            gate,
+            audit_service: audit.clone(),
+        }))
+        .layer(axum::middleware::from_fn(
+            crate::http_test_support::insert_request_metadata,
+        ));
+    let mut request = Request::builder()
+        .method(Method::PUT)
+        .uri("/approvals/settings")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(settings_body(false, 24, 24).to_string()))
+        .expect("a valid request");
+    request.extensions_mut().insert(admin());
+    request
+        .extensions_mut()
+        .insert(ApprovedChange::new(1, "change_approval_settings"));
+
+    let within = std::time::Duration::from_secs(10);
+    let answer = router.oneshot(request);
+    tokio::select! {
+        _ = answer => panic!("answered before its audit entry was written"),
+        reached = tokio::time::timeout(within, audit.reached.notified()) => {
+            reached.expect("the save is audited");
+        }
+    }
+    // The request is dropped by now.
+    audit.release.notify_one();
+    tokio::time::timeout(within, audit.written.notified())
+        .await
+        .expect("the entry is written all the same");
+}
+
 #[tokio::test]
 async fn an_approved_settings_change_needs_an_approver_for_who_asked_not_for_who_approved() {
     // The only administrator who can approve just did. That person can also
@@ -693,7 +774,8 @@ async fn an_approved_settings_change_needs_an_approver_for_who_asked_not_for_who
     let db = mock()
         .append_query_results([vec![settings_row(true)]])
         .append_query_results([vec![settings_row(true)]])
-        .append_exec_results([wrote(1), wrote(1)])
+        // The limit on lock waits, the settings lock and the save.
+        .append_exec_results([wrote(0), wrote(1), wrote(1)])
         .append_query_results([count(1)])
         // The actor's account, locked in the order an account change takes.
         .append_query_results([Vec::<temps_entities::users::Model>::new()])
@@ -1269,6 +1351,14 @@ fn every_approval_error_maps_to_its_status_and_code() {
             },
             StatusCode::BAD_REQUEST,
             None,
+        ),
+        (
+            ApprovalError::Clearance(temps_core::ClearanceRefused::RunEnded {
+                request_id: 1,
+                action: "change_approval_settings".to_string(),
+            }),
+            StatusCode::CONFLICT,
+            Some("APPROVAL_RUN_ENDED"),
         ),
         (
             ApprovalError::ReplayUnavailable { request_id: 1 },

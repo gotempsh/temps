@@ -345,7 +345,8 @@ impl ProjectService {
                 )
             })?;
 
-        clearance.ensure_current(|| {
+        // Only looked at: the run starts where the deployment is queued.
+        clearance.still_current(|| {
             super::source_check::deploy_state(
                 &Self::map_db_project_to_project(project.clone()),
                 &environment,
@@ -578,7 +579,9 @@ impl ProjectService {
             clearance: clearance.queued(|| project.built_from()),
         };
 
-        // Send the job to the queue
+        // Send the job to the queue, unless the approval's time ran out while
+        // the Git provider answered.
+        clearance.start()?;
         self.queue_service
             .send(temps_core::Job::GitPushEvent(git_push_job))
             .await
@@ -605,6 +608,25 @@ impl ProjectService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Git provider is asked between the comparison and the queue, and may
+    /// take long to answer. A trigger that had started by then could no longer
+    /// be stopped (ADR-136).
+    #[test]
+    fn an_approved_trigger_starts_where_it_is_queued() {
+        let source = include_str!("pipeline.rs");
+        let from = source.find("pub async fn trigger_pipeline_as(").unwrap();
+        let to = source.find("#[cfg(test)]").unwrap();
+        let trigger = &source[from..to];
+        let position = |text: &str| trigger.find(text).unwrap_or_else(|| panic!("{text}"));
+        let compared = position("clearance.still_current(");
+        let asked = position(".get_branch_latest_commit(");
+        let started = position("clearance.start()?;");
+        let queued = position(".send(temps_core::Job::GitPushEvent(");
+        assert!(compared < asked && asked < started && started < queued);
+        assert!(!trigger[started..queued].contains(".await"));
+        assert!(!trigger.contains("ensure_current("));
+    }
 
     #[tokio::test]
     async fn pipeline_environment_lookup_is_project_bound_and_contextual() {

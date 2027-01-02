@@ -410,6 +410,7 @@ impl DeploymentService {
                         continues_deployment_id: Some(deployment_id),
                         // Temps moves what already runs there.
                         clearance: temps_core::QueuedClearance::Settled,
+                        starts: temps_core::Clearance::Settled,
                     },
                 )
                 .await

@@ -592,12 +592,16 @@ impl JobProcessorService {
             super::services::refuse_unasked(&transaction, &environment)
                 .await
                 .map_err(|error| match error {
-                    super::services::DeploymentInsertError::Database { source, .. } => {
+                    super::services::DeploymentInsertError::Database { source, .. }
+                    | super::services::DeploymentInsertError::Number { source, .. } => {
                         creation_error("read the approval settings before creating", source)
                     }
-                    refused @ super::services::DeploymentInsertError::NeedsSecondPerson {
+                    refused @ (super::services::DeploymentInsertError::NeedsSecondPerson {
                         ..
-                    } => JobProcessorError::NeedsSecondPerson(refused),
+                    }
+                    | super::services::DeploymentInsertError::Clearance(_)) => {
+                        JobProcessorError::NeedsSecondPerson(refused)
+                    }
                 })?;
         }
 
@@ -4800,6 +4804,128 @@ mod tests {
         assert_eq!(created.state, "pending");
     }
 
+    /// A save of the environment's settings holds its row when an approved
+    /// deployment gets to it, or another deployment of the project holds the
+    /// row their numbers come from. The deployment is created if the row is
+    /// free again in time, and not once its approval's time is over.
+    #[tokio::test]
+    async fn an_approved_deployment_still_waiting_when_its_time_is_over_is_not_created() {
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping approved deployment deadline test");
+            return;
+        }
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("create test database");
+        let db = test_db.connection_arc();
+        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
+            .await
+            .expect("seed project and environment");
+        for (numbering, in_time) in [(false, false), (true, false), (false, true), (true, true)] {
+            let before = deployments::Entity::find()
+                .all(db.as_ref())
+                .await
+                .expect("read deployments")
+                .len();
+            let approved = temps_core::ApprovedChange::new(41, "deploy_to_protected_environment");
+            let clearance = temps_core::Clearance::approved(&approved);
+            let holder = db.begin().await.expect("transaction");
+            if numbering {
+                temps_entities::project_deployment_counters::next_deployment_number(
+                    &holder, project_id,
+                )
+                .await
+                .expect("hold the project's number");
+            } else {
+                super::super::services::lock_environment_for_deployment_generation(
+                    &holder,
+                    project_id,
+                    environment_id,
+                )
+                .await
+                .expect("hold the environment");
+            }
+            let pid: i32 = holder
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT pg_backend_pid() AS pid",
+                ))
+                .await
+                .expect("read the holder's process")
+                .expect("one row")
+                .try_get("", "pid")
+                .expect("an integer");
+            let meanwhile = async {
+                let waiting = sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                    [pid.into()],
+                );
+                while db
+                    .query_one(waiting.clone())
+                    .await
+                    .expect("read the blocked queries")
+                    .is_none()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if !in_time {
+                    assert!(approved.run().end(), "it only waits");
+                }
+                holder.commit().await.expect("let go of the row");
+            };
+            let insert = super::super::services::insert_deployment_with_generation_lock(
+                db.as_ref(),
+                project_id,
+                environment_id,
+                &clearance,
+                "approved",
+                generation_model(
+                    project_id,
+                    environment_id,
+                    "approved",
+                    "pending",
+                    "approved-commit",
+                    Utc::now(),
+                ),
+            );
+            let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(insert, meanwhile)
+            })
+            .await
+            .expect("the insert waits for the row, and then answers");
+            let created = deployments::Entity::find()
+                .all(db.as_ref())
+                .await
+                .expect("read deployments");
+            if in_time {
+                let slug = answer.expect("approved, and in time").slug;
+                // One number for the deployment that held up a refused one,
+                // and none for what was refused.
+                assert_eq!(
+                    slug,
+                    if numbering {
+                        "approved-4"
+                    } else {
+                        "approved-2"
+                    }
+                );
+                assert_eq!(created.len(), before + 1);
+            } else {
+                assert!(
+                    matches!(
+                        answer,
+                        Err(super::super::services::DeploymentInsertError::Clearance(
+                            temps_core::ClearanceRefused::RunEnded { request_id: 41, .. }
+                        ))
+                    ),
+                    "{answer:?}"
+                );
+                assert_eq!(created.len(), before, "nothing was created");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_shared_generation_insert_makes_later_recovery_stale() {
         if !database_integration_tests_available().await {
@@ -4836,6 +4962,7 @@ mod tests {
             project_id,
             environment_id,
             &crate::services::NOBODY_ASKED,
+            "direct",
             generation_model(
                 project_id,
                 environment_id,

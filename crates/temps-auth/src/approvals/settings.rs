@@ -133,15 +133,20 @@ impl ApprovalSettingsService {
     /// `checked_against`. The write is refused when the settings are no
     /// longer those: a save that needed no approval against them could
     /// otherwise undo an approved change committed in between.
+    /// `clearance` is what the gate answered, [`Clearance::Settled`] when it
+    /// was not asked.
+    ///
+    /// [`Clearance::Settled`]: temps_core::Clearance::Settled
     pub async fn update(
         &self,
         actor_id: i32,
         requester_id: i32,
         checked_against: ApprovalSettings,
         wanted: ApprovalSettings,
+        clearance: &temps_core::Clearance,
     ) -> Result<ApprovalSettingsChange, ApprovalError> {
         wanted.validate()?;
-        let txn = self.db.begin().await?;
+        let txn = approval_settings::begin_cleared(self.db.as_ref(), clearance).await?;
         lock_settings(&txn).await?;
         let previous = load_approval_settings(&txn).await?;
         if previous != checked_against {
@@ -189,7 +194,7 @@ impl ApprovalSettingsService {
             )
             .exec_without_returning(&txn)
             .await?;
-        txn.commit().await?;
+        approval_settings::commit_cleared::<ApprovalError>(txn, clearance).await?;
 
         Ok(ApprovalSettingsChange {
             previous,
@@ -231,7 +236,7 @@ pub async fn disable_approvals_from_host(db: &DatabaseConnection) -> Result<bool
 
 /// The row may not exist yet, so a row lock could not cover the first save:
 /// every save takes this lock instead.
-async fn lock_settings<C: ConnectionTrait>(conn: &C) -> Result<(), sea_orm::DbErr> {
+pub(super) async fn lock_settings<C: ConnectionTrait>(conn: &C) -> Result<(), sea_orm::DbErr> {
     conn.execute(Statement::from_string(
         DatabaseBackend::Postgres,
         "SELECT pg_advisory_xact_lock(hashtextextended('approval-settings', 0))",

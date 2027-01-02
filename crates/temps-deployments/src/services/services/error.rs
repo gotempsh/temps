@@ -340,6 +340,10 @@ impl DeploymentError {
                 environment_id,
                 environment_name,
             },
+            DeploymentInsertError::Clearance(refused) => Self::Clearance(refused),
+            DeploymentInsertError::Number { project_id, source } => {
+                Self::DeploymentNumberAllocation { project_id, source }
+            }
             error @ DeploymentInsertError::Database { .. } => {
                 Self::Other(format!("Failed to create {kind} deployment: {error}"))
             }

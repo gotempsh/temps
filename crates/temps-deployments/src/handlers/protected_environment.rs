@@ -219,6 +219,13 @@ pub(crate) fn insert_problem(error: DeploymentInsertError, upload: Option<Upload
         (DeploymentInsertError::NeedsSecondPerson { .. }, None) => became_protected_problem(
             format!("{error}. Nothing was deployed; send the request again to have it held for approval"),
         ),
+        (DeploymentInsertError::Clearance(refused), _) => refused.clone().into(),
+        (DeploymentInsertError::Number { .. }, _) => {
+            tracing::error!(%error, "Failed to number a deployment");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Deployment Number Allocation Failed")
+                .with_detail(error.to_string())
+        }
         (DeploymentInsertError::Database { .. }, _) => {
             tracing::error!(%error, "Failed to create a deployment");
             problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -238,7 +245,12 @@ pub(crate) async fn uploaded_image_insert_problem(
     image_tag: &str,
     error: DeploymentInsertError,
 ) -> Problem {
-    if matches!(error, DeploymentInsertError::NeedsSecondPerson { .. }) {
+    if matches!(
+        error,
+        DeploymentInsertError::NeedsSecondPerson { .. }
+            | DeploymentInsertError::Clearance(_)
+            | DeploymentInsertError::Number { .. }
+    ) {
         if let Err(remove_error) = image_builder.remove_image(image_tag).await {
             tracing::warn!(
                 image = %image_tag,
@@ -1325,6 +1337,26 @@ mod tests {
             assert!(detail.contains("send the request again"), "{detail}");
         }
 
+        let late = insert_problem(
+            DeploymentInsertError::Clearance(temps_core::ClearanceRefused::RunEnded {
+                request_id: 3,
+                action: "deploy_to_protected_environment".to_string(),
+            }),
+            None,
+        );
+        assert_eq!(late.status_code, StatusCode::CONFLICT);
+        assert_eq!(late.body["error_code"], "APPROVAL_RUN_ENDED");
+
+        let number = insert_problem(
+            DeploymentInsertError::Number {
+                project_id: 5,
+                source: sea_orm::DbErr::Custom("connection reset".to_string()),
+            },
+            None,
+        );
+        assert_eq!(number.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(number.body["title"], "Deployment Number Allocation Failed");
+
         let failed = insert_problem(
             DeploymentInsertError::Database {
                 project_id: 5,
@@ -1408,28 +1440,6 @@ mod tests {
                 "{handler} asks before its permission checks"
             );
             assert!(asked < acted, "{handler} acts before it asks");
-        }
-    }
-
-    /// An approved deployment starts its run before its row is created: once
-    /// its request is recorded as interrupted, none is (ADR-136). A rollback
-    /// and a promotion do so where they compare what was approved.
-    #[test]
-    fn an_approved_deployment_is_not_created_once_its_time_is_over() {
-        let remote = include_str!("remote_deployments.rs");
-        for handler in [
-            "pub async fn deploy_from_image(",
-            "pub async fn deploy_from_static(",
-        ] {
-            let start = remote.find(handler).unwrap_or_else(|| panic!("{handler}"));
-            let body = &remote[start..];
-            let inserted = body
-                .find("insert_deployment_with_generation_lock(")
-                .unwrap_or_else(|| panic!("{handler} inserts"));
-            assert!(
-                body[..inserted].contains("    clearance.start()?;\n"),
-                "{handler} creates a deployment without starting its run"
-            );
         }
     }
 

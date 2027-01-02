@@ -9,6 +9,8 @@ pub mod custom_domains;
 mod handlers;
 pub mod ingest_setup;
 pub mod operations;
+#[cfg(test)]
+mod pipeline_audit_tests;
 mod preset_configs;
 pub mod templates;
 mod types;
