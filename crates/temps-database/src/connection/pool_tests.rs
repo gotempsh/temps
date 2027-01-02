@@ -16,9 +16,7 @@ use sqlx::postgres::{PgConnection, PgPool, PgSslMode};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use temps_test_containers::TestContainerExt;
 use temps_test_utils::TestDatabase;
-use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -108,66 +106,41 @@ impl FrontendMessages {
 }
 
 /// A TCP relay in front of PostgreSQL that records every round trip the
-/// client starts, can cut every connection at once, and can be pointed at a
-/// new upstream address.
+/// client starts, and can cut or silence every connection at once.
 struct WireTap {
     port: u16,
-    upstream: Arc<Mutex<(String, u16)>>,
     round_trips: Arc<Mutex<Vec<RoundTrip>>>,
     relays: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Connections accepted from the client so far.
     accepted: Arc<AtomicUsize>,
-    /// Connections relayed to the upstream right now.
-    open: Arc<AtomicUsize>,
     /// Set once the connections accepted so far have gone silent; replaced
     /// by a new flag for the connections accepted after that.
     silent: Arc<Mutex<Arc<AtomicBool>>>,
     accept_loop: tokio::task::JoinHandle<()>,
 }
 
-/// Counts a relayed connection as open until its relay ends or is aborted.
-struct OpenConnection(Arc<AtomicUsize>);
-
-impl OpenConnection {
-    fn count(open: &Arc<AtomicUsize>) -> Self {
-        open.fetch_add(1, Ordering::SeqCst);
-        Self(open.clone())
-    }
-}
-
-impl Drop for OpenConnection {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 impl WireTap {
     async fn start(upstream_host: &str, upstream_port: u16) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let upstream = Arc::new(Mutex::new((upstream_host.to_owned(), upstream_port)));
+        let upstream = (upstream_host.to_owned(), upstream_port);
         let round_trips = Arc::new(Mutex::new(Vec::new()));
         let relays = Arc::new(Mutex::new(Vec::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
-        let open = Arc::new(AtomicUsize::new(0));
         let silent = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let accept_loop = tokio::spawn({
-            let upstream = upstream.clone();
             let round_trips = round_trips.clone();
             let relays = relays.clone();
             let accepted = accepted.clone();
-            let open = open.clone();
             let silent = silent.clone();
             async move {
                 while let Ok((client, _)) = listener.accept().await {
                     accepted.fetch_add(1, Ordering::SeqCst);
-                    let target = upstream.lock().unwrap().clone();
                     let silent = silent.lock().unwrap().clone();
                     let relay = tokio::spawn(Self::relay(
                         client,
-                        target,
+                        upstream.clone(),
                         round_trips.clone(),
-                        open.clone(),
                         silent,
                     ));
                     relays.lock().unwrap().push(relay);
@@ -176,11 +149,9 @@ impl WireTap {
         });
         Ok(Self {
             port,
-            upstream,
             round_trips,
             relays,
             accepted,
-            open,
             silent,
             accept_loop,
         })
@@ -192,14 +163,12 @@ impl WireTap {
         client: TcpStream,
         upstream: (String, u16),
         round_trips: Arc<Mutex<Vec<RoundTrip>>>,
-        open: Arc<AtomicUsize>,
         silent: Arc<AtomicBool>,
     ) {
         // An unreachable upstream closes the client connection.
         let Ok(server) = TcpStream::connect((upstream.0.as_str(), upstream.1)).await else {
             return;
         };
-        let _open = OpenConnection::count(&open);
         let (mut from_client, mut to_client) = client.into_split();
         let (mut from_server, mut to_server) = server.into_split();
         let client_to_server = async {
@@ -259,14 +228,6 @@ impl WireTap {
         self.accepted.load(Ordering::SeqCst)
     }
 
-    fn open_connections(&self) -> usize {
-        self.open.load(Ordering::SeqCst)
-    }
-
-    fn set_upstream(&self, host: &str, port: u16) {
-        *self.upstream.lock().unwrap() = (host.to_owned(), port);
-    }
-
     /// The round trips recorded since the last call, in the order sent.
     fn take_round_trips(&self) -> Vec<RoundTrip> {
         std::mem::take(&mut *self.round_trips.lock().unwrap())
@@ -283,8 +244,7 @@ impl WireTap {
     }
 
     /// The server pool, built as [`connect_pooled`] builds it except for the
-    /// idle threshold, connecting through this tap. No sentinel runs: `watch`
-    /// says what the test wants the pool to believe about the link.
+    /// idle threshold, connecting through this tap.
     async fn pool(
         &self,
         direct: &PgConnectOptions,
@@ -297,26 +257,6 @@ impl WireTap {
                 .connect_with(self.through_tap(direct))
                 .await?,
         )
-    }
-
-    /// The same pool with its sentinel running through this tap, once the
-    /// sentinel has its connection.
-    async fn pool_with_sentinel(
-        &self,
-        direct: &PgConnectOptions,
-        settings: &PoolSettings,
-        idle_check_threshold: Duration,
-    ) -> anyhow::Result<(PgPool, Arc<LinkWatch>)> {
-        let watch = LinkWatch::new();
-        let pool = self
-            .pool(direct, settings, watch.clone(), idle_check_threshold)
-            .await?;
-        liveness::spawn_sentinel(watch.clone(), self.through_tap(direct), pool.close_event());
-        wait_until("the sentinel is connected", || {
-            watch.sentinel_up_since().is_some()
-        })
-        .await?;
-        Ok((pool, watch))
     }
 }
 
@@ -346,14 +286,6 @@ async fn test_database(test: &str) -> anyhow::Result<Option<TestDatabase>> {
         }
         Err(error) => Err(error),
     }
-}
-
-/// A watch whose sentinel has been up since now: connections opened from
-/// here on are vouched for.
-fn link_up() -> Arc<LinkWatch> {
-    let watch = LinkWatch::new();
-    watch.sentinel_connected();
-    watch
 }
 
 async fn wait_until(what: &str, mut reached: impl FnMut() -> bool) -> anyhow::Result<()> {
@@ -488,7 +420,12 @@ async fn a_recently_used_connection_runs_a_statement_without_a_ping_first() -> a
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
     let pool = tap
-        .pool(&direct, &pool_settings(1, 30), link_up(), NEVER_IDLE_ENOUGH)
+        .pool(
+            &direct,
+            &pool_settings(1, 30),
+            LinkWatch::new(),
+            NEVER_IDLE_ENOUGH,
+        )
         .await?;
     let db = SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone());
     let select_one = || Statement::from_string(DatabaseBackend::Postgres, "SELECT 1".to_owned());
@@ -514,63 +451,8 @@ async fn a_recently_used_connection_runs_a_statement_without_a_ping_first() -> a
     Ok(())
 }
 
-/// Without a sentinel nothing says the link is intact, so every hand-out is
-/// pinged first, as sqlx does by default.
-#[tokio::test]
-async fn without_a_sentinel_every_hand_out_is_pinged_first() -> anyhow::Result<()> {
-    let Some(database) = test_database("no sentinel fallback test").await? else {
-        return Ok(());
-    };
-    let direct = pooled_connect_options(&database.database_url)?;
-    let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let watch = LinkWatch::new();
-    let pool = tap
-        .pool(
-            &direct,
-            &pool_settings(1, 30),
-            watch.clone(),
-            NEVER_IDLE_ENOUGH,
-        )
-        .await?;
-
-    backend_pid(&pool).await?;
-    wait_for_idle(&pool, 1).await?;
-    tap.take_round_trips();
-
-    for _ in 0..3 {
-        backend_pid(&pool).await?;
-        wait_for_idle(&pool, 1).await?;
-    }
-    assert_eq!(
-        tap.take_round_trips(),
-        [RoundTrip::Ping, RoundTrip::Statement, RoundTrip::Ping].repeat(3)
-    );
-
-    // The sentinel connects: what is seen working from now on is trusted.
-    watch.sentinel_connected();
-    backend_pid(&pool).await?;
-    wait_for_idle(&pool, 1).await?;
-    tap.take_round_trips();
-    backend_pid(&pool).await?;
-    wait_for_idle(&pool, 1).await?;
-    assert_eq!(
-        tap.take_round_trips(),
-        vec![RoundTrip::Statement, RoundTrip::Ping]
-    );
-
-    // It loses its connection: back to a ping on every hand-out.
-    watch.sentinel_lost();
-    backend_pid(&pool).await?;
-    wait_for_idle(&pool, 1).await?;
-    assert_eq!(
-        tap.take_round_trips(),
-        vec![RoundTrip::Ping, RoundTrip::Statement, RoundTrip::Ping]
-    );
-    Ok(())
-}
-
 /// A connection that sat idle past the threshold is pinged before it is
-/// handed out, whatever the sentinel says, and a live one is kept.
+/// handed out, and a live one is kept.
 #[tokio::test]
 async fn a_connection_that_sat_idle_is_checked_before_it_is_handed_out() -> anyhow::Result<()> {
     let Some(database) = test_database("idle connection check test").await? else {
@@ -579,7 +461,12 @@ async fn a_connection_that_sat_idle_is_checked_before_it_is_handed_out() -> anyh
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
     let pool = tap
-        .pool(&direct, &pool_settings(1, 30), link_up(), SHORT_THRESHOLD)
+        .pool(
+            &direct,
+            &pool_settings(1, 30),
+            LinkWatch::new(),
+            SHORT_THRESHOLD,
+        )
         .await?;
 
     let first_pid = backend_pid(&pool).await?;
@@ -609,7 +496,12 @@ async fn a_connection_closed_while_idle_is_replaced_without_an_error() -> anyhow
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
     let pool = tap
-        .pool(&direct, &pool_settings(2, 30), link_up(), SHORT_THRESHOLD)
+        .pool(
+            &direct,
+            &pool_settings(2, 30),
+            LinkWatch::new(),
+            SHORT_THRESHOLD,
+        )
         .await?;
     let mut admin = direct.connect().await?;
 
@@ -633,11 +525,10 @@ async fn a_connection_closed_while_idle_is_replaced_without_an_error() -> anyhow
     Ok(())
 }
 
-/// What is left of the trade: one connection closed on its own moments after
-/// it was last used, while the sentinel's connection is untouched, is handed
-/// out unchecked. The statement that finds out fails, the connection is
-/// discarded, and the next statement gets a new one: one failure per such
-/// connection, not a pool that stays broken.
+/// What is left of the trade: a connection closed moments after it was last
+/// used is handed out unchecked. The statement that finds out fails, the
+/// connection is discarded, and the next statement gets a new one: the pool
+/// does not stay broken.
 #[tokio::test]
 async fn one_connection_closed_right_after_use_fails_one_statement_and_is_discarded(
 ) -> anyhow::Result<()> {
@@ -647,7 +538,12 @@ async fn one_connection_closed_right_after_use_fails_one_statement_and_is_discar
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
     let pool = tap
-        .pool(&direct, &pool_settings(1, 30), link_up(), NEVER_IDLE_ENOUGH)
+        .pool(
+            &direct,
+            &pool_settings(1, 30),
+            LinkWatch::new(),
+            NEVER_IDLE_ENOUGH,
+        )
         .await?;
     let mut admin = direct.connect().await?;
 
@@ -667,11 +563,11 @@ async fn one_connection_closed_right_after_use_fails_one_statement_and_is_discar
     Ok(())
 }
 
-/// Connections do not die in the same instant, and the sentinel's can be the
-/// last to go, or survive. Here it never notices: every pooled connection is
-/// cut moments after its last use while the watch keeps vouching. The first
-/// statement finds out and fails; that failure is what makes the pool check
-/// the other connections, so no second statement fails.
+/// The case the ping on every hand-out existed for: a restart, a failover or
+/// a network drop closes every pooled connection at once, moments after its
+/// last use. The first statement finds out and fails; that failure is what
+/// makes the pool check the other connections, so no second statement fails:
+/// one statement per event, not one per connection.
 #[tokio::test]
 async fn one_failed_statement_makes_the_pool_check_every_other_connection() -> anyhow::Result<()> {
     let Some(database) = test_database("failed statement signal test").await? else {
@@ -680,7 +576,7 @@ async fn one_failed_statement_makes_the_pool_check_every_other_connection() -> a
     const CONNECTIONS: usize = 4;
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let watch = link_up();
+    let watch = LinkWatch::new();
     let pool = tap
         .pool(
             &direct,
@@ -694,10 +590,6 @@ async fn one_failed_statement_makes_the_pool_check_every_other_connection() -> a
     let statement = || Statement::from_string(DatabaseBackend::Postgres, "SELECT pg_backend_pid()");
 
     tap.cut_every_connection();
-    assert!(
-        watch.sentinel_up_since().is_some(),
-        "the sentinel still vouches"
-    );
 
     let mut failed = 0;
     let mut pids_after = HashSet::new();
@@ -761,9 +653,7 @@ async fn a_link_that_goes_silent_holds_only_the_hand_outs_nothing_answered_since
     assert_eq!(unconfirmed, 1);
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    // The sentinel is up and never notices: it would need a heartbeat.
     let watch = LinkWatch::for_pool(CONNECTIONS as u32);
-    watch.sentinel_connected();
     let pool = tap
         .pool(
             &direct,
@@ -845,7 +735,12 @@ async fn the_pool_keeps_its_size_limit_and_acquire_timeout() -> anyhow::Result<(
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
     let pool = tap
-        .pool(&direct, &pool_settings(2, 1), link_up(), SHORT_THRESHOLD)
+        .pool(
+            &direct,
+            &pool_settings(2, 1),
+            LinkWatch::new(),
+            SHORT_THRESHOLD,
+        )
         .await?;
     let mut admin = direct.connect().await?;
 
@@ -890,233 +785,57 @@ async fn the_pool_keeps_its_size_limit_and_acquire_timeout() -> anyhow::Result<(
     Ok(())
 }
 
-/// The sentinel is one recognisable connection, it reconnects when it loses
-/// that connection, and it ends with the pool.
+/// A connection found dead by the check on an idle connection is the same
+/// sign as a failed statement: the connections used a moment ago are checked
+/// too. A cut the pool discovers this way fails no statement at all.
 #[tokio::test]
-async fn the_sentinel_reconnects_and_ends_with_the_pool() -> anyhow::Result<()> {
-    let Some(database) = test_database("sentinel lifecycle test").await? else {
+async fn a_dead_connection_found_by_a_check_has_the_recently_used_ones_checked(
+) -> anyhow::Result<()> {
+    let Some(database) = test_database("dead idle connection signal test").await? else {
         return Ok(());
     };
+    const THRESHOLD: Duration = Duration::from_secs(2);
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let (pool, watch) = tap
-        .pool_with_sentinel(&direct, &pool_settings(2, 30), NEVER_IDLE_ENOUGH)
-        .await?;
-    let mut admin = direct.connect().await?;
-    let first_up = watch.sentinel_up_since();
-    assert!(first_up.is_some());
-    let listed: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")
-            .bind(liveness::SENTINEL_APPLICATION_NAME)
-            .fetch_one(&mut admin)
-            .await?;
-    assert!(listed >= 1, "the sentinel is not listed by its name");
-
-    // Its connection is cut: it notices, and comes back with a new one.
-    tap.cut_every_connection();
-    wait_until(
-        "the sentinel has a new connection",
-        || matches!(watch.sentinel_up_since(), Some(up) if Some(up) != first_up),
-    )
-    .await?;
-
-    // The pool closes: the sentinel stops vouching, closes its connection
-    // and does not reconnect.
-    pool.close().await;
-    wait_until("the sentinel has stopped", || {
-        watch.sentinel_up_since().is_none()
-    })
-    .await?;
-    wait_until("every connection is closed", || tap.open_connections() == 0).await?;
-    let accepted = tap.accepted_connections();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(watch.sentinel_up_since(), None);
-    assert_eq!(tap.accepted_connections(), accepted);
-    Ok(())
-}
-
-/// The sentinel has a connection of its own: with a pool of one, the single
-/// pooled connection is still there for callers.
-#[tokio::test]
-async fn the_sentinel_does_not_take_a_pooled_connection() -> anyhow::Result<()> {
-    let Some(database) = test_database("sentinel connection budget test").await? else {
-        return Ok(());
-    };
-    let direct = pooled_connect_options(&database.database_url)?;
-    let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let (pool, _watch) = tap
-        .pool_with_sentinel(&direct, &pool_settings(1, 1), NEVER_IDLE_ENOUGH)
-        .await?;
-
-    let mut only = pool.acquire().await?;
-    let value: i32 = sqlx::query_scalar("SELECT 7").fetch_one(&mut *only).await?;
-    assert_eq!(value, 7);
-    assert_eq!(pool.size(), 1);
-    // The pooled connection and the sentinel's, nothing else.
-    assert_eq!(tap.open_connections(), 2);
-    drop(only);
-    wait_for_idle(&pool, 1).await?;
-    backend_pid(&pool).await?;
-    Ok(())
-}
-
-/// While the database is unreachable the sentinel retries with a growing
-/// delay instead of hammering it, vouches for nothing, and still stops with
-/// the pool. Needs no database: nothing listens on the upstream port.
-#[tokio::test]
-async fn the_sentinel_backs_off_while_the_database_is_unreachable() -> anyhow::Result<()> {
-    let closed_port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.local_addr()?.port()
-    };
-    let tap = WireTap::start("127.0.0.1", closed_port).await?;
-    let options = tap.through_tap(&pooled_connect_options(
-        "postgresql://temps@127.0.0.1/temps",
-    )?);
-    // Only its close event is used.
-    let pool = PgPoolOptions::new().connect_lazy_with(options.clone());
-    let watch = LinkWatch::new();
-    liveness::spawn_sentinel(watch.clone(), options, pool.close_event());
-
-    // Attempts at about 0, 0.1, 0.3, 0.7 and 1.5 s: the delay doubles.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let attempts = tap.accepted_connections();
-    assert!(
-        (2..=6).contains(&attempts),
-        "{attempts} connection attempts in 2 seconds"
-    );
-    assert_eq!(watch.sentinel_up_since(), None);
-
-    pool.close().await;
-    // One more attempt may already have been under way.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let attempts = tap.accepted_connections();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(tap.accepted_connections(), attempts, "still retrying");
-    assert_eq!(watch.sentinel_up_since(), None);
-    Ok(())
-}
-
-/// A sentinel whose task is gone (the runtime that ran it shut down) must
-/// stop vouching, so the pool goes back to checking every hand-out.
-#[tokio::test]
-async fn a_sentinel_whose_runtime_went_away_stops_vouching() -> anyhow::Result<()> {
-    let Some(database) = test_database("sentinel runtime shutdown test").await? else {
-        return Ok(());
-    };
-    let direct = pooled_connect_options(&database.database_url)?;
-    let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let watch = LinkWatch::new();
     let pool = tap
-        .pool(
-            &direct,
-            &pool_settings(1, 30),
-            watch.clone(),
-            NEVER_IDLE_ENOUGH,
-        )
+        .pool(&direct, &pool_settings(2, 30), LinkWatch::new(), THRESHOLD)
         .await?;
 
-    let other_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?;
-    other_runtime.spawn({
-        let (watch, options, pool_closed) =
-            (watch.clone(), tap.through_tap(&direct), pool.close_event());
-        async move { liveness::spawn_sentinel(watch, options, pool_closed) }
-    });
-    wait_until("the sentinel is connected", || {
-        watch.sentinel_up_since().is_some()
-    })
-    .await?;
-    backend_pid(&pool).await?;
+    // Two connections: the one at the front of the pool has sat idle past
+    // the threshold, the one behind it was used just now.
+    let long_idle = pool.acquire().await?;
+    let recently_used = pool.acquire().await?;
+    drop(long_idle);
     wait_for_idle(&pool, 1).await?;
+    tokio::time::sleep(THRESHOLD + Duration::from_millis(500)).await;
+    drop(recently_used);
+    wait_for_idle(&pool, 2).await?;
 
-    other_runtime.shutdown_background();
-    wait_until("the sentinel is marked lost", || {
-        watch.sentinel_up_since().is_none()
-    })
-    .await?;
-
-    tap.take_round_trips();
-    backend_pid(&pool).await?;
-    wait_for_idle(&pool, 1).await?;
-    assert_eq!(
-        tap.take_round_trips(),
-        vec![RoundTrip::Ping, RoundTrip::Statement, RoundTrip::Ping]
-    );
-    Ok(())
-}
-
-/// The case the ping on every hand-out existed for: every connection is cut
-/// at once while the pool is warm. The sentinel sees its own connection go,
-/// so each pooled connection is checked before its next use and replaced,
-/// and no statement fails, although none of them sat idle for long.
-#[tokio::test]
-async fn every_connection_cut_at_once_fails_no_statement() -> anyhow::Result<()> {
-    let Some(database) = test_database("all connections cut test").await? else {
-        return Ok(());
-    };
-    const CONNECTIONS: usize = 4;
-    let direct = pooled_connect_options(&database.database_url)?;
-    let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let (pool, watch) = tap
-        .pool_with_sentinel(
-            &direct,
-            &pool_settings(CONNECTIONS as u32, 30),
-            NEVER_IDLE_ENOUGH,
-        )
-        .await?;
-
-    let pids_before: HashSet<i32> = warm(&pool, CONNECTIONS).await?.into_iter().collect();
-    // Warm and vouched for: statements run without a ping in front.
-    tap.take_round_trips();
-    warm(&pool, CONNECTIONS).await?;
-    let round_trips = tap.take_round_trips();
-    assert_eq!(
-        round_trips
-            .iter()
-            .filter(|sent| **sent == RoundTrip::Ping)
-            .count(),
-        CONNECTIONS,
-        "only the check on release is expected: {round_trips:?}"
-    );
-
-    let up_before = watch.sentinel_up_since();
     tap.cut_every_connection();
-    wait_until("the sentinel has noticed the cut", || {
-        watch.sentinel_up_since() != up_before
-    })
-    .await?;
+    let accepted = tap.accepted_connections();
 
-    // Several callers at once, several statements each.
-    let mut callers = tokio::task::JoinSet::new();
-    for _ in 0..CONNECTIONS * 2 {
-        let pool = pool.clone();
-        callers.spawn(async move {
-            let mut pids = Vec::new();
-            for _ in 0..5 {
-                pids.push(backend_pid(&pool).await?);
-            }
-            Ok::<_, sqlx::Error>(pids)
-        });
+    // The long-idle connection is checked, found dead and replaced within
+    // the first acquire. The other one is next in line: without that dead
+    // connection being taken as a sign it would be handed out unchecked,
+    // and the second statement would fail.
+    for _ in 0..4 {
+        backend_pid(&pool).await?;
+        wait_for_idle(&pool, pool.size() as usize).await?;
     }
-    let mut pids_after = HashSet::new();
-    while let Some(caller) = callers.join_next().await {
-        pids_after.extend(caller??);
-    }
-    assert!(
-        pids_after.is_disjoint(&pids_before),
-        "a cut connection cannot have answered"
+    assert_eq!(pool.size(), 2);
+    assert_eq!(
+        tap.accepted_connections(),
+        accepted + 2,
+        "each cut connection was replaced once"
     );
-    assert!(pool.size() as usize <= CONNECTIONS);
     Ok(())
 }
 
-/// The same cut in the middle of a steady stream of statements. Statements
-/// in flight when their connection is cut fail, as they always did; the
-/// damage is bounded by one statement per connection, and every caller is
-/// served again right after.
+/// The cut in the middle of a steady stream of statements, run through
+/// Sea-ORM as the server runs them. Statements in flight when their
+/// connection is cut fail, as they always did, and so can the few handed a
+/// cut connection before the first failure is known: never more than one
+/// statement per connection, and every caller is served again right after.
 #[tokio::test]
 async fn every_connection_cut_under_load_fails_at_most_one_statement_per_connection(
 ) -> anyhow::Result<()> {
@@ -1127,36 +846,40 @@ async fn every_connection_cut_under_load_fails_at_most_one_statement_per_connect
     const CALLERS: usize = 8;
     let direct = pooled_connect_options(&database.database_url)?;
     let tap = WireTap::start(direct.get_host(), direct.get_port()).await?;
-    let (pool, _watch) = tap
-        .pool_with_sentinel(
+    let watch = LinkWatch::for_pool(CONNECTIONS as u32);
+    let pool = tap
+        .pool(
             &direct,
             &pool_settings(CONNECTIONS as u32, 30),
+            watch.clone(),
             NEVER_IDLE_ENOUGH,
         )
         .await?;
     warm(&pool, CONNECTIONS).await?;
+    let connection = Arc::new(watched_connection(pool.clone(), watch));
+    let statement = || Statement::from_string(DatabaseBackend::Postgres, "SELECT pg_backend_pid()");
 
     let succeeded = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let mut callers = tokio::task::JoinSet::new();
     for _ in 0..CALLERS {
-        let (pool, succeeded, failed, stop) = (
-            pool.clone(),
+        let (connection, succeeded, failed, stop) = (
+            connection.clone(),
             succeeded.clone(),
             failed.clone(),
             stop.clone(),
         );
         callers.spawn(async move {
             while !stop.load(Ordering::SeqCst) {
-                match backend_pid(&pool).await {
+                match connection.query_one(statement()).await {
                     Ok(_) => succeeded.fetch_add(1, Ordering::SeqCst),
                     Err(_) => failed.fetch_add(1, Ordering::SeqCst),
                 };
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             // Served again once the stream stops: the pool has recovered.
-            backend_pid(&pool).await
+            connection.query_one(statement()).await
         });
     }
 
@@ -1182,81 +905,5 @@ async fn every_connection_cut_under_load_fails_at_most_one_statement_per_connect
         "{failed} statements failed; each of the {CONNECTIONS} cut connections can fail one"
     );
     assert!(pool.size() as usize <= CONNECTIONS);
-    Ok(())
-}
-
-/// Wait until PostgreSQL at `options` accepts a login and answers.
-async fn wait_until_postgres_answers(options: &PgConnectOptions) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let attempt = async {
-            let mut connection = options.connect().await?;
-            sqlx::query_scalar::<_, i32>("SELECT 1")
-                .fetch_one(&mut connection)
-                .await
-        };
-        match timeout(Duration::from_secs(5), attempt).await {
-            Ok(Ok(_)) => return Ok(()),
-            _ if tokio::time::Instant::now() >= deadline => {
-                anyhow::bail!("PostgreSQL did not answer within 90 seconds of starting")
-            }
-            _ => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
-}
-
-/// A restarted database closes every pooled connection. Once it is back, the
-/// pool replaces them on its own and no statement fails, even though the
-/// threshold here never expires: the sentinel lost its connection too.
-#[tokio::test]
-async fn the_pool_recovers_from_a_database_restart_without_an_error() -> anyhow::Result<()> {
-    let container = match GenericImage::new("postgres", "18-alpine")
-        .with_exposed_port(testcontainers::core::ContainerPort::Tcp(5432))
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_env_var("POSTGRES_DB", "postgres")
-        .with_env_var("POSTGRES_USER", "postgres")
-        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
-        .with_test_labels()
-        .start()
-        .await
-    {
-        Ok(container) => container,
-        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
-            eprintln!("Skipping Docker-dependent database restart test: {error}");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let host = container.get_host().await?.to_string();
-    let port = container.get_host_port_ipv4(5432).await?;
-    let direct = pooled_connect_options(&format!("postgresql://postgres@{host}:{port}/postgres"))?;
-    let tap = WireTap::start(&host, port).await?;
-    let (pool, watch) = tap
-        .pool_with_sentinel(&direct, &pool_settings(2, 30), NEVER_IDLE_ENOUGH)
-        .await?;
-    warm(&pool, 2).await?;
-    let up_before = watch.sentinel_up_since();
-
-    container.stop_with_timeout(Some(10)).await?;
-    wait_until("the sentinel has noticed the database going away", || {
-        watch.sentinel_up_since() != up_before
-    })
-    .await?;
-    container.start().await?;
-    // The published port may change across a restart.
-    let port = container.get_host_port_ipv4(5432).await?;
-    tap.set_upstream(&host, port);
-    wait_until_postgres_answers(&direct.clone().port(port)).await?;
-
-    for _ in 0..6 {
-        let value: i32 = sqlx::query_scalar("SELECT 41 + 1").fetch_one(&pool).await?;
-        assert_eq!(value, 42);
-    }
-    // Two at once, so neither connection from before the restart is left.
-    let pids_after: HashSet<i32> = warm(&pool, 2).await?.into_iter().collect();
-    assert_eq!(pids_after.len(), 2);
-    assert_eq!(pool.size(), 2);
     Ok(())
 }

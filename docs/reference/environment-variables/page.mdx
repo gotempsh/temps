@@ -195,8 +195,6 @@ Control the PostgreSQL connection pool size and timeouts:
 
 Each pooled connection keeps its own prepared-statement cache and buffers, and once a traffic burst has opened a connection, background work keeps it in use, so the pool would seldom shrink back on its own; Temps closes each connection after five minutes so the pool settles back to what the load needs. The default of 30 fits a 2 GB server and leaves PostgreSQL (100 connections by default) room for backups, migrations and you. Earlier versions defaulted to 100, which could add about 300 MB to the server's memory after a burst and use up every connection the database allows. A value of 0 or one that is not a number is ignored, and `TEMPS_DB_MIN_CONNECTIONS` is capped at the maximum.
 
-Besides the pool, the server keeps one more connection open, listed as `temps_pool_sentinel` in `pg_stat_activity`. It runs no queries. Temps watches it to learn at once that the database restarted, failed over or became unreachable, and then checks every pooled connection before using it again, replacing the dead ones. While the sentinel is connected, a connection used in the last five seconds is reused without that check, which saves one round trip to the database per query. If the sentinel cannot connect (for example because the database has no connection left), Temps checks every connection before every query, as earlier versions always did.
-
 Raise `TEMPS_DB_MAX_CONNECTIONS` on a larger machine with heavy console or proxy traffic if you see `slow_acquire_threshold` warnings in the logs (the pool is saturated), and only as far as the database's own `max_connections` allows. Investigate long-running queries first.
 
 ```bash

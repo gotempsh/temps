@@ -429,9 +429,9 @@ fn pooled_connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::
 /// **Liveness.** sqlx's ping on every hand-out is replaced by
 /// [`liveness::check_before_acquire`]: a connection is handed out unchecked
 /// only when it was used within [`liveness::IDLE_CHECK_THRESHOLD`] and `watch`
-/// shows that the link has not dropped, no statement has failed since and the
-/// database is still answering; any other is pinged first, and one that does
-/// not answer is closed and replaced within the same acquire.
+/// shows that nothing has failed since and the database is still answering;
+/// any other is pinged first, and one that does not answer is closed and
+/// replaced within the same acquire.
 ///
 /// **Buffers.** A connection's I/O buffers grow to the largest statement it
 /// has sent and the largest result it has read, and sqlx keeps them that size
@@ -477,14 +477,14 @@ fn pool_options_checking_idle_after(
 
 /// The pool as the connection services use, reporting to `watch` how each
 /// statement the ORM runs ended. One that fails is the first sign that pooled
-/// connections are dying, which can come before the sentinel's own connection
-/// goes; one that returns shows the link answered a moment ago. What the ORM
-/// does not report, or reports loosely, is listed in [`liveness`].
+/// connections are dying; one that returns shows the link answered a moment
+/// ago. What the ORM does not report, or reports loosely, is listed in
+/// [`liveness`].
 fn watched_connection(pool: sqlx::PgPool, watch: Arc<LinkWatch>) -> DbConnection {
     let mut connection = SqlxPostgresConnector::from_sqlx_postgres_pool(pool);
     connection.set_metric_callback(move |statement| {
         if statement.failed {
-            watch.statement_failed();
+            watch.something_failed();
         } else {
             watch.database_answered();
         }
@@ -518,15 +518,11 @@ pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
     let watch = LinkWatch::for_pool(settings.max_connections);
     match timeout(
         CONNECTION_TIMEOUT,
-        pool_options(&settings, watch.clone()).connect_with(pg_options.clone()),
+        pool_options(&settings, watch.clone()).connect_with(pg_options),
     )
     .await
     {
-        Ok(Ok(pool)) => {
-            // Until the sentinel has its connection, every hand-out is pinged.
-            liveness::spawn_sentinel(watch.clone(), pg_options, pool.close_event());
-            Ok(watched_connection(pool, watch))
-        }
+        Ok(Ok(pool)) => Ok(watched_connection(pool, watch)),
         Ok(Err(e)) => Err(ServiceError::Database(format!(
             "Failed to connect to database: {}",
             e
