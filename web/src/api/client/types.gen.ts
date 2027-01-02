@@ -2139,6 +2139,41 @@ export type AlarmListResponse = {
 };
 
 /**
+ * What became of the latest notification of an alarm.
+ */
+export type AlarmNotificationResponse = {
+    /**
+     * Attempts made.
+     */
+    attempts: number;
+    /**
+     * What it announces: `fired`, `raised` (the severity of an open alarm)
+     * or `resolved`.
+     */
+    kind: string;
+    /**
+     * When it is sent next, while `pending`.
+     */
+    next_attempt_at?: string | null;
+    /**
+     * Why it has not been delivered.
+     */
+    reason?: string | null;
+    /**
+     * When it was delivered or given up.
+     */
+    settled_at?: string | null;
+    /**
+     * `pending`: not delivered yet, and sent again at `next_attempt_at`.
+     * `delivered`: a destination accepted it. `failed`: every attempt
+     * failed, so nobody was told. `no_destination`: no enabled destination
+     * is selected for it. `throttled`: held back as a repeat of a similar
+     * notification.
+     */
+    status: string;
+};
+
+/**
  * Full alarm representation returned by list/summary endpoints.
  */
 export type AlarmResponse = {
@@ -2168,6 +2203,7 @@ export type AlarmResponse = {
      * Arbitrary JSON metadata attached by the alarm source.
      */
     metadata?: unknown;
+    notification?: AlarmNotificationResponse | null;
     /**
      * `None` for host/control-plane-wide alarms with no associated project.
      */

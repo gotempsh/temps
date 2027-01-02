@@ -27,6 +27,7 @@ pub mod ai_secret_slots;
 pub mod ai_thread_artifacts;
 pub mod ai_usage_logs;
 pub mod ai_user_preferences;
+pub mod alarm_notifications;
 pub mod alarms;
 pub mod analytics_goals;
 // Cookieless tracking (ADR 109 D3).

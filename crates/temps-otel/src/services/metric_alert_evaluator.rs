@@ -31,7 +31,9 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 use utoipa::ToSchema;
 
-use temps_alarms::{AlarmService, AlarmSeverity, AlarmStatus, AlarmType, FireAlarmRequest};
+use temps_alarms::{
+    AlarmDigest, AlarmService, AlarmSeverity, AlarmStatus, AlarmType, FireAlarmRequest,
+};
 use temps_core::analytics_series::AnalyticsSeriesSource;
 use temps_core::log_series::{LogSeriesSample, LogSeriesSource};
 
@@ -2006,12 +2008,16 @@ impl MetricAlertEvaluator {
         let total_firing = to_fire.len();
         let grouped_threshold = rule.grouped_notification_threshold.max(1) as usize;
         if total_firing > grouped_threshold {
-            // Grouped path: persist each alarm SILENTLY (no individual
+            // Grouped path: persist each alarm for one digest (no individual
             // notification, no per-series enrichment — a digest renders no
-            // per-series charts) and send one digest afterwards.
+            // per-series charts) and send that afterwards.
+            let digest = uuid::Uuid::new_v4();
             let mut fired: Vec<(String, f64, i32)> = Vec::new();
             for (p, details) in to_fire {
-                if let Some(alarm_id) = self.fire_series(rule, p, details, false, false).await {
+                if let Some(alarm_id) = self
+                    .fire_series(rule, p, details, false, Some(digest))
+                    .await
+                {
                     self.firing_series
                         .write()
                         .await
@@ -2021,14 +2027,14 @@ impl MetricAlertEvaluator {
                 }
             }
             if !fired.is_empty() {
-                self.send_series_digest(rule, &fired).await;
+                self.send_series_digest(rule, digest, &fired).await;
             }
         } else {
             // Non-grouped path (≤ threshold): unchanged — each series fires
             // individually (notifying) with full best-effort enrichment.
             for (i, (p, details)) in to_fire.into_iter().enumerate() {
                 let enrich = should_enrich(i, total_firing, grouped_threshold);
-                if let Some(alarm_id) = self.fire_series(rule, p, details, enrich, true).await {
+                if let Some(alarm_id) = self.fire_series(rule, p, details, enrich, None).await {
                     self.firing_series
                         .write()
                         .await
@@ -2357,9 +2363,8 @@ impl MetricAlertEvaluator {
     /// present). `enrich` gates the two expensive best-effort steps (series-scoped
     /// chart SVG + AI summary); the caller passes `false` for all-but-the-first
     /// firing series once more than the rule's `grouped_notification_threshold`
-    /// fire in the same tick. `notify` gates the alarm's individual notification:
-    /// `true` for the per-series path (`fire_alarm`), `false` for the grouped path
-    /// (`fire_alarm_silent`) where one combined digest is sent instead. The alarm
+    /// fire in the same tick. `digest` is the one that announces the series in the
+    /// grouped path, and `None` when it has a notification of its own. The alarm
     /// ROW + `Job::AlarmFired` are persisted either way.
     async fn fire_series(
         &self,
@@ -2367,7 +2372,7 @@ impl MetricAlertEvaluator {
         point: &SeriesPoint,
         base: FireDetails,
         enrich: bool,
-        notify: bool,
+        digest: Option<uuid::Uuid>,
     ) -> Option<i32> {
         let title = format!("{} [{}]", base.title, point.label);
         let mut metadata = base.metadata;
@@ -2419,10 +2424,13 @@ impl MetricAlertEvaluator {
         }
 
         let request = metric_alarm_request(rule, title, message, metadata);
-        let fired = if notify {
-            self.alarm_service_dynamic.fire_alarm(request).await
-        } else {
-            self.alarm_service_dynamic.fire_alarm_silent(request).await
+        let fired = match digest {
+            None => self.alarm_service_dynamic.fire_alarm(request).await,
+            Some(digest) => {
+                self.alarm_service_dynamic
+                    .fire_alarm_for_digest(request, digest)
+                    .await
+            }
         };
         match fired {
             Ok(Some(alarm_id)) => {
@@ -2457,11 +2465,16 @@ impl MetricAlertEvaluator {
     /// Send ONE combined digest notification for a cardinality spike (more than
     /// the rule's `grouped_notification_threshold` series fired this tick). Each
     /// `fired` entry (`(series_label, value, alarm_id)`) already has its own alarm
-    /// row (persisted via `fire_alarm_silent`); this replaces the N individual
+    /// row (persisted via `fire_alarm_for_digest`); this replaces the N individual
     /// notifications with a single message. The full per-series detail is carried
     /// in `metadata.fired_series` so a JSON-consuming webhook still gets everything.
     /// Best-effort — `send_digest_notification` never fails the tick.
-    async fn send_series_digest(&self, rule: &AlertRule, fired: &[(String, f64, i32)]) {
+    async fn send_series_digest(
+        &self,
+        rule: &AlertRule,
+        digest: uuid::Uuid,
+        fired: &[(String, f64, i32)],
+    ) {
         let pairs: Vec<(String, f64)> = fired
             .iter()
             .map(|(label, value, _)| (label.clone(), *value))
@@ -2486,14 +2499,16 @@ impl MetricAlertEvaluator {
         });
 
         self.alarm_service_dynamic
-            .send_digest_notification(
-                rule.project_id,
-                rule.environment_id,
-                map_severity(&rule.severity),
+            .send_digest_notification(AlarmDigest {
+                id: digest,
+                project_id: rule.project_id,
+                environment_id: rule.environment_id,
+                severity: map_severity(&rule.severity),
                 title,
                 message,
-                Some(metadata),
-            )
+                metadata: Some(metadata),
+                alarm_ids: fired.iter().map(|(_, _, alarm_id)| *alarm_id).collect(),
+            })
             .await;
     }
 
