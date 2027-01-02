@@ -281,6 +281,29 @@ test(
 )
 
 test(
+  'another environment starts at its first page when the link named none',
+  async () => {
+    const { view } = renderPage({ current: manyVariables(200) }, '?page=3')
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
+
+    fireEvent.keyDown(view.getByLabelText('Environment'), { key: 'Enter' })
+    fireEvent.keyDown(await view.findByRole('option', { name: 'staging' }), {
+      key: 'Enter',
+    })
+
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(1, 50)))
+    expect(view.getByTestId('search').textContent).toBe('?env=staging')
+
+    fireEvent.click(view.getByText('Browser back'))
+    await waitFor(() =>
+      expect(view.getByTestId('search').textContent).toBe('?page=3')
+    )
+    await waitFor(() => expect(shownKeys(view)).toEqual(keys(101, 150)))
+  },
+  SLOW_MACHINE_MS
+)
+
+test(
   'show all values reveals a page when it is opened, not every variable at once',
   async () => {
     const { view, revealed } = renderPage({ current: manyVariables(60) })
