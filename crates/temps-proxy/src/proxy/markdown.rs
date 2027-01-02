@@ -382,6 +382,10 @@ pub(super) fn restore_client_compression(
     upstream_response: &mut ResponseHeader,
     no_body: bool,
 ) {
+    // An event stream must reach the client event by event.
+    if super::is_event_stream(upstream_response) {
+        return;
+    }
     // Same rules as every other response: a small body goes out uncompressed
     // unless the client refuses that, and the encoding is the proxy's choice
     // among those the client accepts.

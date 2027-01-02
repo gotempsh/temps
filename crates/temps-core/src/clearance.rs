@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::problemdetails::Problem;
-use crate::ApprovedChange;
+use crate::{ApprovalRun, ApprovedChange};
 
 /// What a second-person gate leaves for the write to confirm.
 #[must_use = "the write confirms this in its own transaction; see temps_core::clearance"]
@@ -40,6 +40,8 @@ pub enum Clearance {
         request_id: i32,
         action: String,
         held_state: Option<String>,
+        /// Started by the write, unless its time is over.
+        run: ApprovalRun,
     },
 }
 
@@ -54,6 +56,13 @@ pub enum ClearanceRefused {
          it stands now"
     )]
     Stale { request_id: i32, action: String },
+    /// The request has been recorded as interrupted, and its target may have
+    /// been checked since.
+    #[error(
+        "Approval request {request_id} ({action}) ran out of time before the change was made; \
+         nothing was applied. Make the change again so it can be approved again"
+    )]
+    RunEnded { request_id: i32, action: String },
     #[error(
         "'{action}' needs a second person's approval since the request was checked: approvals \
          were turned on. Nothing was applied; send the request again"
@@ -68,6 +77,7 @@ impl Clearance {
             request_id: approved.request_id(),
             action: approved.action().to_string(),
             held_state: approved.precondition().map(str::to_string),
+            run: approved.run().clone(),
         }
     }
 
@@ -92,16 +102,42 @@ impl Clearance {
         }
     }
 
-    /// Refuse an approved change whose target is no longer what the approver
-    /// read about. `now` builds the fingerprint the request was held with,
-    /// from the row the write holds; it is only called when there is one to
-    /// compare. A write calls `confirm`, which also covers the other half.
+    /// For the write: [`Self::still_current`], and then [`Self::start`]. A
+    /// write calls `confirm`, which also covers the other half.
     pub fn ensure_current(&self, now: impl FnOnce() -> String) -> Result<(), ClearanceRefused> {
+        self.still_current(now)?;
+        self.start()
+    }
+
+    /// The write of an approved change is about to be made. Refused when the
+    /// time its approval had is over; from here on the approval waits for it
+    /// (see [`ApprovalRun`]). A later step of the same change may ask again.
+    pub fn start(&self) -> Result<(), ClearanceRefused> {
+        match self {
+            Self::Approved {
+                request_id,
+                action,
+                run,
+                ..
+            } if !run.start() => Err(ClearanceRefused::RunEnded {
+                request_id: *request_id,
+                action: action.clone(),
+            }),
+            Self::Approved { .. } | Self::NotAsked { .. } | Self::Settled => Ok(()),
+        }
+    }
+
+    /// Refuse an approved change whose target is no longer what the approver
+    /// read about. `now` builds the fingerprint the request was held with; it
+    /// is only called when there is one to compare. Starts nothing, so it is
+    /// for a look before the write.
+    pub fn still_current(&self, now: impl FnOnce() -> String) -> Result<(), ClearanceRefused> {
         match self {
             Self::Approved {
                 request_id,
                 action,
                 held_state: Some(held),
+                ..
             } if *held != now() => Err(ClearanceRefused::Stale {
                 request_id: *request_id,
                 action: action.clone(),
@@ -126,6 +162,14 @@ impl From<ClearanceRefused> for Problem {
                     "APPROVED_CHANGE_STALE",
                     action,
                 )
+            }
+            ClearanceRefused::RunEnded { request_id, action } => {
+                tracing::warn!(
+                    request_id,
+                    action = %action,
+                    "An approved change was refused: its approval had run out of time"
+                );
+                ("Approval Ran Out Of Time", "APPROVAL_RUN_ENDED", action)
             }
             ClearanceRefused::NowRequired { action } => {
                 tracing::warn!(
@@ -212,6 +256,55 @@ mod tests {
         );
     }
 
+    /// Its request is recorded as interrupted by then, with or without a state
+    /// to compare.
+    #[test]
+    fn an_approved_change_is_refused_once_its_approval_stopped_waiting() {
+        for held in [None, Some("before".to_string())] {
+            let approved = ApprovedChange::new(41, "update_oidc_provider").with_precondition(held);
+            let clearance = Clearance::approved(&approved);
+            // A look before the write does not start it.
+            assert_eq!(clearance.still_current(|| "before".to_string()), Ok(()));
+
+            assert!(approved.run().end(), "nothing was being written");
+            assert_eq!(
+                clearance.ensure_current(|| "before".to_string()),
+                Err(ClearanceRefused::RunEnded {
+                    request_id: 41,
+                    action: "update_oidc_provider".to_string(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_that_started_in_time_is_not_stopped() {
+        let approved = ApprovedChange::new(41, "update_oidc_provider")
+            .with_precondition(Some("before".to_string()));
+        let clearance = Clearance::approved(&approved);
+        // Refused, so not started.
+        assert!(clearance.ensure_current(|| "after".to_string()).is_err());
+        assert!(!approved.run().has_ended());
+
+        assert_eq!(clearance.ensure_current(|| "before".to_string()), Ok(()));
+        assert!(!approved.run().end(), "its write goes on");
+        assert!(!approved.run().has_ended());
+        // So does the next step of the same change.
+        assert_eq!(clearance.start(), Ok(()));
+    }
+
+    /// Two runs in the same state are still two runs: one can end without the
+    /// other. A run is the same as its copies in every state.
+    #[test]
+    fn a_clearance_equals_only_one_of_the_same_run() {
+        let approved = ApprovedChange::new(41, "update_oidc_provider");
+        let another = ApprovedChange::new(41, "update_oidc_provider");
+        let clearance = Clearance::approved(&approved);
+        assert_ne!(clearance, Clearance::approved(&another));
+        approved.run().end();
+        assert_eq!(clearance, Clearance::approved(&approved));
+    }
+
     #[test]
     fn a_refusal_says_whether_to_ask_again_or_only_to_send_again() {
         for (refused, code) in [
@@ -221,6 +314,13 @@ mod tests {
                     action: "create_user".to_string(),
                 },
                 "APPROVED_CHANGE_STALE",
+            ),
+            (
+                ClearanceRefused::RunEnded {
+                    request_id: 4,
+                    action: "create_user".to_string(),
+                },
+                "APPROVAL_RUN_ENDED",
             ),
             (
                 ClearanceRefused::NowRequired {

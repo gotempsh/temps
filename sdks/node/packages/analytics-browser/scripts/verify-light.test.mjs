@@ -40,10 +40,8 @@ async function load(script, attributes = '', recorder = 'ok') {
   }
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('warn', (...args) => warnings.push(args.map(String).join(' ')));
-  // `data-temps`: jsdom runs deferred scripts while the document is still
-  // loading, when auto.ts cannot use `currentScript`. Browsers do not.
   const dom = new JSDOM(
-    `<!doctype html><head><script defer data-temps src="${CDN}${script}" data-ignore-localhost="false" ${attributes}></script></head><body><p>Hello</p></body>`,
+    `<!doctype html><head><script defer src="${CDN}${script}" data-ignore-localhost="false" ${attributes}></script></head><body><p>Hello</p></body>`,
     {
       url: 'https://shop.example.test/',
       runScripts: 'dangerously',

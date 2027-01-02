@@ -32,7 +32,7 @@
 		"build": "bun run build:js && bun run build:types && bun run build:cdn",
 		"clean": "rm -rf dist",
 		"test": "bun run test:run",
-		"test:cdn": "node scripts/verify-cdn-bundle.mjs && bun scripts/verify-split.mjs && node --test --test-force-exit scripts/verify-light.test.mjs",
+		"test:cdn": "node scripts/verify-cdn-bundle.mjs && bun scripts/verify-split.mjs && node --test --test-force-exit scripts/verify-light.test.mjs scripts/verify-own-tag.test.mjs",
 		"test:run": "bun run build && bun run test:cdn",
 		"prepublishOnly": "node ../../scripts/require-bun-publish.mjs && bun run clean && bun run build"
 	},

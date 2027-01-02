@@ -41,7 +41,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use dashmap::DashMap;
 use moka::future::Cache;
 use parking_lot::Mutex;
@@ -74,10 +73,17 @@ pub use temps_core::{
 
 /// Maximum number of failed auth attempts allowed per (client_ip, sandbox_hex)
 /// inside [`RATE_LIMIT_WINDOW`] before the proxy starts rejecting with 429.
-const MAX_FAILURES: u32 = 10;
+pub(crate) const MAX_FAILURES: u32 = 10;
 
 /// Sliding window for rate limiting failed auth attempts.
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The hash a password that did not match `stored` still has to be checked
+/// against: the sandbox's current one, when it is a different hash. Checking
+/// the same hash again would only cost a second slot for the same answer.
+pub(crate) fn hash_to_recheck<'a>(stored: &str, fresh: Option<&'a str>) -> Option<&'a str> {
+    fresh.filter(|fresh| *fresh != stored)
+}
 
 /// Parsed preview hostname components.
 ///
@@ -429,6 +435,17 @@ impl PreviewAuthLimiter {
         self.bump((ip, LimiterSubject::Sandbox(hex.to_string())));
     }
 
+    /// Atomically take one sandbox login attempt for (ip, sandbox). Returns
+    /// `false` when the window's attempts are used up. Like
+    /// [`Self::try_admit_password_wall`], the attempt is counted before the
+    /// password is checked: a check waits for a slot, and a burst of
+    /// concurrent guesses would all pass a limit that only looked at the
+    /// failures recorded so far. A correct password clears the entry with
+    /// [`Self::record_success`].
+    pub fn try_admit_sandbox_login(&self, ip: IpAddr, hex: &str) -> bool {
+        self.bump((ip, LimiterSubject::Sandbox(hex.to_string()))) <= MAX_FAILURES
+    }
+
     /// Atomically take one password-wall attempt for (ip, environment).
     /// Returns `false` when the window's attempts are used up. The attempt
     /// is counted before the caller verifies anything, so a burst of
@@ -528,17 +545,6 @@ impl PreviewAuthLimiter {
             None => false,
         });
     }
-}
-
-/// Verify a plaintext password against an argon2 PHC hash.
-pub fn verify_argon2(plaintext: &str, hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        warn!("preview-auth: stored password hash is malformed");
-        return false;
-    };
-    Argon2::default()
-        .verify_password(plaintext.as_bytes(), &parsed)
-        .is_ok()
 }
 
 /// How a live sandbox's preview is gated, resolved from its row once, when
@@ -921,6 +927,26 @@ impl SandboxLookupCache {
                 allowed: Vec::new(),
                 restricted: false,
                 access: PreviewGateAccess::Public,
+                public: temps_workload::CompiledPublicAccess::default(),
+                status: "running".into(),
+            })),
+        )
+        .await;
+    }
+
+    /// A running sandbox on this host that asks for a password.
+    #[cfg(test)]
+    pub(crate) async fn seed_password_local(&self, hex: &str, password_hash: &str) {
+        self.seed(
+            hex,
+            PreviewSandboxLookup::Found(Arc::new(PreviewGate {
+                sandbox_id: 42,
+                on_worker: false,
+                allowed: Vec::new(),
+                restricted: false,
+                access: PreviewGateAccess::Password {
+                    password_hash: password_hash.to_string(),
+                },
                 public: temps_workload::CompiledPublicAccess::default(),
                 status: "running".into(),
             })),
@@ -1423,6 +1449,37 @@ mod tests {
             limiter.record_failure(ip, "abc");
         }
         assert!(limiter.is_blocked(ip, "abc"));
+    }
+
+    /// A sandbox login takes its attempt before the password is checked:
+    /// the window's allowance is admitted, then nothing, for that address
+    /// and sandbox only, until a right password clears it.
+    #[test]
+    fn sandbox_login_attempts_are_admitted_up_to_the_allowance() {
+        let limiter = PreviewAuthLimiter::new();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..MAX_FAILURES {
+            assert!(limiter.try_admit_sandbox_login(ip, "abc"));
+        }
+        assert!(!limiter.try_admit_sandbox_login(ip, "abc"));
+        assert!(limiter.is_blocked(ip, "abc"));
+
+        // Another sandbox, and another address, have their own allowance.
+        assert!(limiter.try_admit_sandbox_login(ip, "def"));
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+        assert!(limiter.try_admit_sandbox_login(other, "abc"));
+
+        limiter.record_success(ip, "abc");
+        assert!(limiter.try_admit_sandbox_login(ip, "abc"));
+    }
+
+    /// A password that failed against the cached hash is checked again only
+    /// against a different current hash.
+    #[test]
+    fn only_a_changed_hash_is_checked_again() {
+        assert_eq!(hash_to_recheck("old", Some("new")), Some("new"));
+        assert_eq!(hash_to_recheck("same", Some("same")), None);
+        assert_eq!(hash_to_recheck("old", None), None);
     }
 
     #[test]

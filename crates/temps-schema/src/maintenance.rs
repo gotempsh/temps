@@ -279,6 +279,51 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         hypertable: false,
         unique: false,
     },
+    // Not a reference either: the audit log page shows the newest events
+    // first (`ORDER BY audit_date DESC, id DESC LIMIT 20`), and without an
+    // index in that order every page reads and sorts the whole history.
+    // Two indexes serve it, both with ascending keys on purpose. Audit rows
+    // arrive in time order, so an ascending index only ever grows at its
+    // right edge, where PostgreSQL leaves full pages behind. A descending
+    // one takes every new row at its left edge, splits those pages in half,
+    // and ends up close to twice the size for the same rows. The page reads
+    // them backward.
+    //
+    // First the page for one user: the audit log's user filter, and the
+    // user page's recent activity, last login and failed logins. Read
+    // backward from the end of that user's events, it costs the rows it
+    // returns. Events no user caused are left out.
+    //
+    // It is listed, and so built, before the index below, and the index
+    // below is not built until this one is valid ([`built_after`]). With
+    // only the index below, a read for a user who has fewer events than a
+    // page, or none recently, walks that whole index looking for a page that
+    // is not there, which on a server with parallel workers is several times
+    // slower than the scan it replaced.
+    ReferenceIndex {
+        name: "idx_audit_logs_user_audit_date_id",
+        table: "audit_logs",
+        column: "user_id",
+        key: Some("user_id, audit_date, id"),
+        partial: true,
+        predicate: None,
+        hypertable: false,
+        unique: false,
+    },
+    // Then the page for everyone: it walks this index backward and stops
+    // after the rows it shows, and a time window (the console's default is
+    // the last 24 hours) becomes a range of it. Every event has a date, so
+    // the index covers all rows.
+    ReferenceIndex {
+        name: "idx_audit_logs_audit_date_id",
+        table: "audit_logs",
+        column: "audit_date",
+        key: Some("audit_date, id"),
+        partial: false,
+        predicate: None,
+        hypertable: false,
+        unique: false,
+    },
 ];
 
 impl ReferenceIndex {
@@ -448,10 +493,23 @@ async fn build_index_with_retry(
     }
 }
 
+/// The index that has to be valid before `name` is built, if there is one.
+///
+/// The audit log page index is only safe next to the per-user one (see
+/// their entries in [`REFERENCE_INDEXES`]), so a failed or cancelled build of
+/// the per-user index must not leave the page index valid on its own.
+fn built_after(name: &str) -> Option<&'static str> {
+    match name {
+        "idx_audit_logs_audit_date_id" => Some("idx_audit_logs_user_audit_date_id"),
+        _ => None,
+    }
+}
+
 /// Build every [`REFERENCE_INDEXES`] entry whose column exists, on the
 /// maintenance connection. Each index is attempted even if an earlier one
-/// failed; the failures are reported together so the caller retries the set
-/// (every statement is idempotent).
+/// failed, except one that waits for another ([`built_after`]); the failures
+/// are reported together so the caller retries the set (every statement is
+/// idempotent).
 async fn build_reference_indexes<F>(
     connection: &mut sqlx::PgConnection,
     on_progress: &F,
@@ -480,6 +538,32 @@ where
                     index.name, index.table, index.column
                 ));
                 continue;
+            }
+        }
+
+        if let Some(required) = built_after(index.name) {
+            let required_is_valid = sqlx::query_scalar::<_, bool>(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+            )
+            .bind(required)
+            .fetch_optional(&mut *connection)
+            .await;
+            match required_is_valid {
+                Ok(Some(true)) => {}
+                Ok(_) => {
+                    failures.push(format!(
+                        "{} (not built: {required} has to be valid first)",
+                        index.name
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    failures.push(format!(
+                        "{} (checking that {required} is valid): {error}",
+                        index.name
+                    ));
+                    continue;
+                }
             }
         }
 
@@ -1779,6 +1863,71 @@ mod tests {
     }
 
     #[test]
+    fn the_audit_log_page_is_indexed_newest_first_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_audit_logs_audit_date_id")
+            .expect("the audit log page index is built after boot");
+        // Ascending: the page reads it backward, and time-ordered inserts
+        // only ever touch its right edge.
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_logs_audit_date_id ON \
+             audit_logs (audit_date, id)"
+        );
+        assert_eq!(
+            index.drop_invalid_sql(),
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_audit_logs_audit_date_id"
+        );
+    }
+
+    #[test]
+    fn the_per_user_audit_index_is_built_before_the_page_index() {
+        // Indexes are built in the order they are listed. With the page
+        // index alone, a read for a user with nothing recent walks all of
+        // it; the per-user index has to be valid first.
+        let position = |name: &str| {
+            REFERENCE_INDEXES
+                .iter()
+                .position(|index| index.name == name)
+                .expect("both audit indexes are built after boot")
+        };
+        assert!(
+            position("idx_audit_logs_user_audit_date_id")
+                < position("idx_audit_logs_audit_date_id")
+        );
+        // And the page index is not built while the per-user one is not
+        // valid, so a failed build of the first cannot leave it alone.
+        assert_eq!(
+            built_after("idx_audit_logs_audit_date_id"),
+            Some("idx_audit_logs_user_audit_date_id")
+        );
+        // Whatever an index waits for is listed, and so attempted, before it.
+        for index in REFERENCE_INDEXES {
+            if let Some(required) = built_after(index.name) {
+                assert!(position(required) < position(index.name), "{}", index.name);
+            }
+        }
+    }
+
+    #[test]
+    fn one_users_audit_events_are_indexed_newest_first_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_audit_logs_user_audit_date_id")
+            .expect("the per-user audit index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_logs_user_audit_date_id ON \
+             audit_logs (user_id, audit_date, id) WHERE user_id IS NOT NULL"
+        );
+        assert_eq!(
+            index.drop_invalid_sql(),
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_audit_logs_user_audit_date_id"
+        );
+    }
+
+    #[test]
     fn unfinished_log_merges_are_indexed_after_boot() {
         let index = REFERENCE_INDEXES
             .iter()
@@ -1921,7 +2070,9 @@ mod tests {
     }
 
     #[test]
-    fn reference_indexes_are_partial_except_last_seen_and_names_are_unique() {
+    fn reference_indexes_are_partial_unless_every_row_has_the_column_and_names_are_unique() {
+        // Columns set on every row: a condition on them would leave nothing out.
+        const ALWAYS_SET: &[&str] = &["last_seen", "audit_date"];
         for index in REFERENCE_INDEXES {
             let sql = index.create_sql();
             let condition = match index.predicate {
@@ -1933,7 +2084,7 @@ mod tests {
             // number repeat among the rows it leaves out.
             assert_eq!(
                 partial,
-                index.column != "last_seen" && !index.unique,
+                !ALWAYS_SET.contains(&index.column) && !index.unique,
                 "{sql}"
             );
             assert!(sql.contains("IF NOT EXISTS"), "{sql}");

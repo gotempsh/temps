@@ -65,6 +65,7 @@ use super::compute::{
     InsideCheck, PrivateBinding, PrivateFacts, Resolution, ServeEntryState, TailnetFacts,
     TunnelState, PRIVATE_COMMAND,
 };
+use super::custom_domain_hosts::{custom_domains_named, named_exactly};
 use super::edge_rules::HttpPolicy;
 use super::model::ServiceDefinition;
 use super::model::{
@@ -1501,8 +1502,7 @@ impl ReachabilityService {
     /// The recorded HTTPS-only choice of each of `hosts` that has one
     /// (ADR 070).
     pub(super) async fn http_policies(&self, hosts: &[String]) -> HashMap<String, HttpPolicy> {
-        project_custom_domains::Entity::find()
-            .filter(project_custom_domains::Column::Domain.is_in(hosts.iter().cloned()))
+        custom_domains_named(hosts)
             .all(self.deps.db.as_ref())
             .await
             .unwrap_or_else(|e| {
@@ -1512,6 +1512,7 @@ impl ReachabilityService {
                 Vec::new()
             })
             .into_iter()
+            .filter(|row| named_exactly(row, hosts))
             .filter_map(|row| {
                 let policy = row.http_policy.as_deref().and_then(HttpPolicy::parse)?;
                 Some((row.domain, policy))
@@ -1537,8 +1538,7 @@ impl ReachabilityService {
             .map(|settings| settings.preview_domain)
             .unwrap_or_default();
         let environment_names = names_with_preview_labels(hosts, &preview_domain);
-        match project_custom_domains::Entity::find()
-            .filter(project_custom_domains::Column::Domain.is_in(hosts.to_vec()))
+        match custom_domains_named(hosts)
             .filter(
                 project_custom_domains::Column::Audience.eq(temps_entities::audience::SIGNED_IN),
             )
@@ -1546,7 +1546,7 @@ impl ReachabilityService {
             .await
         {
             Ok(rows) => {
-                for row in rows {
+                for row in rows.into_iter().filter(|row| named_exactly(row, hosts)) {
                     let gate = row.gate.as_deref().map(GateKind::parse).unwrap_or_default();
                     if let Some(provider_id) = row.gate_access_provider_id {
                         bound.insert(row.domain.clone(), provider_id);

@@ -842,6 +842,7 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
             main_branch: "main".to_string(),
             build_state: None,
             held_state: None,
+            approved: None,
         })
     );
 }

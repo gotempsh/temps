@@ -177,6 +177,7 @@ mod tests {
             request_id: 3,
             action: "create_user".to_string(),
             held_state: Some("then".to_string()),
+            run: Default::default(),
         };
         assert_eq!(
             confirm::<_, Refused>(&Clearance::Settled, &db, || panic!("nothing to compare")).await,

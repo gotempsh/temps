@@ -183,9 +183,10 @@ pub mod workload_api_address;
 // Re-export commonly used types
 pub use audit::*;
 pub use change_approval::{
-    state_fingerprint, ApprovalDetail, ApprovedChange, ChangeApprovalError, ChangeApprovals,
-    ChangeRequestTicket, ChangeRequester, ChangeRequesterKind, IssuedCredential, NewChangeRequest,
-    NoChangeApprovals, ReplayableRequest, RequesterRights, MAX_HELD_REQUEST_BYTES,
+    state_fingerprint, ApprovalDetail, ApprovalRun, ApprovedChange, ChangeApprovalError,
+    ChangeApprovals, ChangeRequestTicket, ChangeRequester, ChangeRequesterKind, IssuedCredential,
+    NewChangeRequest, NoChangeApprovals, ReplayableRequest, RequesterRights,
+    MAX_HELD_REQUEST_BYTES,
 };
 pub use clearance::{Clearance, ClearanceRefused, QueuedClearance};
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
