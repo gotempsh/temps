@@ -41,7 +41,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use dashmap::DashMap;
 use moka::future::Cache;
 use parking_lot::Mutex;
@@ -74,7 +73,7 @@ pub use temps_core::{
 
 /// Maximum number of failed auth attempts allowed per (client_ip, sandbox_hex)
 /// inside [`RATE_LIMIT_WINDOW`] before the proxy starts rejecting with 429.
-const MAX_FAILURES: u32 = 10;
+pub(crate) const MAX_FAILURES: u32 = 10;
 
 /// Sliding window for rate limiting failed auth attempts.
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -530,17 +529,6 @@ impl PreviewAuthLimiter {
     }
 }
 
-/// Verify a plaintext password against an argon2 PHC hash.
-pub fn verify_argon2(plaintext: &str, hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        warn!("preview-auth: stored password hash is malformed");
-        return false;
-    };
-    Argon2::default()
-        .verify_password(plaintext.as_bytes(), &parsed)
-        .is_ok()
-}
-
 /// How a live sandbox's preview is gated, resolved from its row once, when
 /// the lookup cache is filled: a request then does no parsing, locking or
 /// I/O to decide. The same decision as the sandbox's compiled endpoint
@@ -921,6 +909,26 @@ impl SandboxLookupCache {
                 allowed: Vec::new(),
                 restricted: false,
                 access: PreviewGateAccess::Public,
+                public: temps_workload::CompiledPublicAccess::default(),
+                status: "running".into(),
+            })),
+        )
+        .await;
+    }
+
+    /// A running sandbox on this host that asks for a password.
+    #[cfg(test)]
+    pub(crate) async fn seed_password_local(&self, hex: &str, password_hash: &str) {
+        self.seed(
+            hex,
+            PreviewSandboxLookup::Found(Arc::new(PreviewGate {
+                sandbox_id: 42,
+                on_worker: false,
+                allowed: Vec::new(),
+                restricted: false,
+                access: PreviewGateAccess::Password {
+                    password_hash: password_hash.to_string(),
+                },
                 public: temps_workload::CompiledPublicAccess::default(),
                 status: "running".into(),
             })),

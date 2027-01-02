@@ -1565,6 +1565,133 @@ async fn a_password_guess_is_counted_before_the_password_is_checked() {
     .assert_answered("password_verified", "303");
 }
 
+/// A post whose password cannot be checked in time is refused as busy, and
+/// the same post is accepted once a check can run again.
+#[tokio::test]
+async fn a_password_post_is_refused_as_busy_while_no_check_can_start() {
+    use argon2::PasswordHasher;
+    let hash = argon2::Argon2::default()
+        .hash_password(b"right")
+        .expect("hash")
+        .to_string();
+    let f = fixture();
+    let walled_hash = hash.clone();
+    f.route_host(move |_, env| password_walled_with(env, &walled_hash));
+
+    let slots = Arc::new(crate::password_check::CheckSlots::new(
+        1,
+        std::time::Duration::from_millis(40),
+    ));
+    let _own = crate::password_check::test_support::use_slots(Arc::clone(&slots));
+    let in_flight = slots.occupy();
+
+    let reply = send(
+        &f.lb,
+        &post(PASSWORD_VERIFY_PATH, "password=right"),
+        CLEAN_IP,
+    )
+    .await;
+    reply.assert_answered("password_check_busy", "503");
+    let head = reply.head.to_ascii_lowercase();
+    assert!(head.contains("retry-after: 5"), "{}", reply.head);
+    assert!(head.contains("cache-control: no-store"), "{}", reply.head);
+    assert!(!head.contains("set-cookie"), "{}", reply.head);
+
+    drop(in_flight);
+    send(
+        &f.lb,
+        &post(PASSWORD_VERIFY_PATH, "password=right"),
+        CLEAN_IP,
+    )
+    .await
+    .assert_answered("password_verified", "303");
+}
+
+/// Posts a password to a sandbox preview's login form and returns the
+/// routing status with the raw response.
+async fn sandbox_login(f: &Fixture, preview: &str, password: &str) -> (String, String) {
+    use crate::handler::preview_wall::PREVIEW_LOGIN_PATH;
+    let settings = temps_config::AppSettings::default();
+    let host = crate::preview_auth::parse_preview_host(preview, "localho.st").unwrap();
+    let body = format!("password={password}");
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    client
+        .write_all(
+            format!(
+                "POST {PREVIEW_LOGIN_PATH} HTTP/1.1\r\nHost: {preview}\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = f.lb.new_ctx();
+    ctx.method = "POST".to_string();
+    ctx.path = PREVIEW_LOGIN_PATH.to_string();
+    ctx.ip_address = Some(CLEAN_IP.to_string());
+    assert!(
+        f.lb.handle_preview_request(&mut session, &mut ctx, host, &settings)
+            .await
+            .unwrap(),
+        "a login post is answered, not forwarded"
+    );
+    drop(session);
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).await.unwrap();
+    (ctx.routing_status, String::from_utf8(raw).unwrap())
+}
+
+/// A sandbox preview login whose password cannot be checked in time is
+/// refused as busy and is not a failed guess: after more refusals than the
+/// limiter allows failures, the address is not blocked and the right
+/// password still gets in.
+#[tokio::test]
+async fn a_sandbox_login_refused_as_busy_is_not_counted_as_a_failed_guess() {
+    use argon2::PasswordHasher;
+    let hash = argon2::Argon2::default()
+        .hash_password(b"right")
+        .expect("hash")
+        .to_string();
+    let f = fixture();
+    let preview = "ws-7702c56bfb804b49-3000.localho.st";
+    let host = crate::preview_auth::parse_preview_host(preview, "localho.st").unwrap();
+    f.lb.sandbox_lookup_cache
+        .seed_password_local(&host.hex, &hash)
+        .await;
+
+    let slots = Arc::new(crate::password_check::CheckSlots::new(
+        1,
+        std::time::Duration::from_millis(10),
+    ));
+    let _own = crate::password_check::test_support::use_slots(Arc::clone(&slots));
+    let in_flight = slots.occupy();
+
+    for _ in 0..=crate::preview_auth::MAX_FAILURES {
+        let (status, response) = sandbox_login(&f, preview, "right").await;
+        assert_eq!(status, "preview_check_busy");
+        let head = response.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 503 "), "{response}");
+        assert!(head.contains("retry-after: 5"), "{response}");
+        assert!(head.contains("cache-control: no-store"), "{response}");
+        assert!(!head.contains("set-cookie"), "{response}");
+    }
+    let client: IpAddr = CLEAN_IP.parse().expect("ip");
+    assert!(!f.lb.preview_auth_limiter.is_blocked(client, &host.hex));
+
+    drop(in_flight);
+    let (status, response) = sandbox_login(&f, preview, "right").await;
+    assert_eq!(status, "preview_login_ok", "{response}");
+    assert!(response.starts_with("HTTP/1.1 303 "), "{response}");
+    assert!(
+        response.to_ascii_lowercase().contains("set-cookie"),
+        "{response}"
+    );
+}
+
 /// The wall decides first; a cookie opens it for the HTTPS redirect after it.
 #[tokio::test]
 async fn the_password_wall_answers_before_the_https_redirect() {

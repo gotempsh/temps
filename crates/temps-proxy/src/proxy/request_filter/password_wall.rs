@@ -209,7 +209,32 @@ impl LoadBalancer {
             return Ok(Flow::Answered);
         }
 
-        if crate::handler::password_wall::verify_password(password, password_hash) {
+        // The check costs tens of milliseconds of CPU, so it runs off this
+        // proxy thread and only a few at a time. When none can start in time
+        // the post is refused as busy; the attempt taken above stays
+        // counted, as nothing about the password was learned either way.
+        let matches = match crate::password_check::check(password, password_hash).await {
+            Ok(matches) => matches,
+            Err(not_checked) => {
+                warn!(
+                    environment_id = env_id,
+                    error = %not_checked,
+                    "password-wall: verify POST not checked"
+                );
+                let resp = crate::password_check::busy_response(&ctx.request_id)?;
+                session.write_response_header(Box::new(resp), false).await?;
+                session
+                    .write_response_body(
+                        Some(Bytes::from_static(crate::password_check::BUSY_BODY)),
+                        true,
+                    )
+                    .await?;
+                ctx.routing_status = "password_check_busy".to_string();
+                return Ok(Flow::Answered);
+            }
+        };
+
+        if matches {
             // Password correct — set cookie and redirect
             self.preview_auth_limiter
                 .clear_password_wall(client_ip, env_id);
