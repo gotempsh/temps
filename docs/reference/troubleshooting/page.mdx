@@ -286,7 +286,7 @@ Worker nodes have no database to read the retention settings from, so they apply
 
 You can also run `docker system df` to see what is using space, and remove unused images. Do not remove images or volumes that belong to running deployments or managed services.
 
-Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed server left behind is not removed by Temps. On Linux the server log names it once, with its size, and it is listed in [`kept-directories.json`](#tmp-kept) until you remove it: nothing in `deployment-scratch` is removed but by the deployment that created it.
+Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, the log file a build writes while it runs, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed server left behind is not removed by Temps. On Linux the server log names it once, with its size, and it is listed in [`kept-directories.json`](#tmp-kept) until you remove it: nothing in `deployment-scratch` is removed but by the deployment that created it.
 
 When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the checkout or extracted source of each deployment; build contexts and image transfers are still removed. Unset it afterwards and restart Temps. The kept directories are then, on Linux, listed like any other leftover, for you to remove.
 
