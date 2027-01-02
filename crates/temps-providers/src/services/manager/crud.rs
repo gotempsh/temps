@@ -849,7 +849,7 @@ impl ExternalServiceManager {
 
         let mut result = Vec::new();
         for service in services {
-            result.push(self.get_service_info(service.id).await?);
+            result.push(self.service_info_of(service).await?);
         }
 
         Ok(result)
@@ -868,7 +868,7 @@ impl ExternalServiceManager {
 
         let mut result = Vec::new();
         for service in services {
-            result.push(self.get_service_info(service.id).await?);
+            result.push(self.service_info_of(service).await?);
         }
 
         Ok(result)
@@ -902,7 +902,7 @@ impl ExternalServiceManager {
 
         let mut result = Vec::with_capacity(services.len());
         for service in services {
-            result.push(self.get_service_info(service.id).await?);
+            result.push(self.service_info_of(service).await?);
         }
 
         Ok(result)
@@ -1953,14 +1953,23 @@ impl ExternalServiceManager {
         service_id: i32,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
+        self.service_info_of(service).await
+    }
 
+    /// [`Self::get_service_info`] of a service whose row was just read. The
+    /// lists use it, so they do not read each row a second time: a standalone
+    /// service takes no further statement.
+    async fn service_info_of(
+        &self,
+        service: external_services::Model,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         // Load cluster members if this is a cluster topology, and enrich
         // each one with the monitor's view of its FSM state. The UI uses
         // `live_state` for the role badge so failovers and promotions
         // reflect immediately, instead of being gated on the
         // `service_members.role` reconciler.
         let members = if service.topology == "cluster" {
-            self.get_service_members_with_live_state(service_id).await?
+            self.members_with_live_state_of(&service).await?
         } else {
             Vec::new()
         };
@@ -1972,7 +1981,7 @@ impl ExternalServiceManager {
             name: service.name,
             service_type: ServiceType::from_str(&service.service_type).map_err(|_| {
                 ExternalServiceError::InvalidServiceType {
-                    id: service_id,
+                    id: service.id,
                     service_type: service.service_type,
                 }
             })?,
