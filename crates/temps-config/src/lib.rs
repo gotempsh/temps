@@ -91,8 +91,8 @@ pub use service::{
     CloudAppDomain, CloudExternalUrl, ClusterCaRotationResult, ClusterNetworkState, ConfigService,
     ConfigServiceError, EffectiveTelemetryPolicies, InstallationMode, RetentionPolicy,
     SecuritySettingValues, SecuritySettingsRecorder, ServerConfig, SettingsRevisionCheck,
-    SettingsUpdateResult, TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE,
-    ENCRYPTION_KEY_FILE, PIPELINE_LOGS_DIR_NAME,
+    SettingsUnavailableReason, SettingsUpdateResult, TrustedPrivateNetworksIntent,
+    TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE, PIPELINE_LOGS_DIR_NAME,
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::{

@@ -6,6 +6,12 @@
 use super::super::*;
 use super::Flow;
 
+/// Caps "no usable settings" log lines at 20 per 10 seconds, process-wide:
+/// without them every application request is refused, and the line that says
+/// why must not become a log flood.
+static SETTINGS_UNAVAILABLE_LOG_LIMITER: crate::ip_access::DenyLogLimiter =
+    crate::ip_access::DenyLogLimiter::new(10, 20);
+
 impl LoadBalancer {
     /// The project the request belongs to: the path route's target if it has
     /// one, otherwise the host's.
@@ -65,17 +71,39 @@ impl LoadBalancer {
         // resolved the same way as the timeout settings above.
         // One TTL-cached settings read serves both the connection cap and
         // the rate limits below (an in-memory read, not a DB round-trip).
-        let (connection_limits, instance_rate_limiting) = self
-            .config_service
-            .settings()
-            .await
-            .map(|settings| {
-                (
-                    settings.connection_limits.clone(),
-                    settings.rate_limiting.clone(),
-                )
-            })
-            .unwrap_or_default();
+        //
+        // The last known settings are served through a database outage, so a
+        // failure means there are none this proxy may still use. The defaults
+        // are no substitute: they have none of the operator's limits, so the
+        // request is refused rather than served without them.
+        let (connection_limits, instance_rate_limiting) = match self.config_service.settings().await
+        {
+            Ok(settings) => (
+                settings.connection_limits.clone(),
+                settings.rate_limiting.clone(),
+            ),
+            Err(error) => {
+                // Every request of every application, until the database
+                // answers.
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Some(suppressed) = SETTINGS_UNAVAILABLE_LOG_LIMITER.admit(now_secs) {
+                    warn!(
+                        request_id = %ctx.request_id,
+                        project_id = project_ctx.project.id,
+                        environment_id = project_ctx.environment.id,
+                        error = %error,
+                        suppressed_since_last_log = suppressed,
+                        "No usable platform settings; answering 503"
+                    );
+                }
+                return self
+                    .write_service_unavailable(session, ctx, "settings_unavailable")
+                    .await;
+            }
+        };
         let project_config = project_ctx
             .project
             .deployment_config
@@ -240,28 +268,40 @@ impl LoadBalancer {
                     limit = connection_limit,
                     "Environment at concurrent-connection capacity; rejecting request"
                 );
-                let mut response = ResponseHeader::build(StatusCode::SERVICE_UNAVAILABLE, None)?;
-                response.insert_header("Retry-After", "1")?;
-                response.insert_header("Cache-Control", "no-store")?;
-                response.insert_header("X-Request-ID", &ctx.request_id)?;
-                response.insert_header("Content-Type", "application/json")?;
-                // Generic body/message: this must not be distinguishable from the
-                // proxy's other 503 responses (e.g. no upstream route found), or
-                // an unauthenticated caller could use it as an oracle to confirm
-                // that a given hostname routes to a real project/environment.
-                let body_bytes = Bytes::from_static(
-                        br#"{"status":"service_unavailable","message":"Service temporarily unavailable, please retry"}"#,
-                    );
-                session
-                    .write_response_header(Box::new(response), false)
-                    .await?;
-                session.write_response_body(Some(body_bytes), true).await?;
-                ctx.routing_status = "connection_limit_exceeded".to_string();
-                return Ok(Flow::Answered);
+                return self
+                    .write_service_unavailable(session, ctx, "connection_limit_exceeded")
+                    .await;
             }
         }
 
         Ok(Flow::Continue)
+    }
+
+    /// The generic 503 of a request the proxy cannot take right now.
+    async fn write_service_unavailable(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+        routing_status: &str,
+    ) -> Result<Flow> {
+        let mut response = ResponseHeader::build(StatusCode::SERVICE_UNAVAILABLE, None)?;
+        response.insert_header("Retry-After", "1")?;
+        response.insert_header("Cache-Control", "no-store")?;
+        response.insert_header("X-Request-ID", &ctx.request_id)?;
+        response.insert_header("Content-Type", "application/json")?;
+        // Generic body/message: this must not be distinguishable from the
+        // proxy's other 503 responses (e.g. no upstream route found), or
+        // an unauthenticated caller could use it as an oracle to confirm
+        // that a given hostname routes to a real project/environment.
+        let body_bytes = Bytes::from_static(
+            br#"{"status":"service_unavailable","message":"Service temporarily unavailable, please retry"}"#,
+        );
+        session
+            .write_response_header(Box::new(response), false)
+            .await?;
+        session.write_response_body(Some(body_bytes), true).await?;
+        ctx.routing_status = routing_status.to_string();
+        Ok(Flow::Answered)
     }
 
     /// Answer what the request policy gate refused.

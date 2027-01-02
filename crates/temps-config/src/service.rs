@@ -21,6 +21,7 @@ mod cloud_external_url;
 mod hostname_claim;
 mod new_installation;
 mod second_factor_rule;
+mod settings_snapshot;
 pub use new_installation::{
     store_new_installation_rules, turn_on_awaited_second_factor_rule,
     NEW_INSTALLATION_SESSION_IDLE_MINUTES,
@@ -31,6 +32,8 @@ pub use cloud_app_domain::{
     is_unset_preview_domain, keep_certificate_contact, rebase_on_cloud_app_domain, CloudAppDomain,
 };
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
+pub use settings_snapshot::SettingsUnavailableReason;
+use settings_snapshot::{withdraw_outbound_exceptions_under, CachedSettings, SettingsReload};
 
 // Well-known paths relative to data_dir
 pub const STATIC_DIR_NAME: &str = "static";
@@ -393,6 +396,16 @@ pub enum ConfigServiceError {
          waited, so it did not query the database again"
     )]
     SettingsReloadFailed { failed_reloads: u64 },
+
+    #[error(
+        "Settings row 1 could not be reloaded: the database did not answer within {timeout_secs}s"
+    )]
+    SettingsReloadTimedOut { timeout_secs: u64 },
+
+    #[error(
+        "Settings row 1 could not be read, and the settings in memory cannot be used: {reason}"
+    )]
+    SettingsUnavailable { reason: SettingsUnavailableReason },
 
     #[error("Invalid configuration: {details}")]
     InvalidConfiguration { details: String },
@@ -1144,12 +1157,6 @@ struct SettingsCacheState {
     generation: u64,
 }
 
-/// A cached settings row and when it was read.
-struct CachedSettings {
-    settings: Arc<AppSettings>,
-    fetched_at: std::time::Instant,
-}
-
 /// What the analytics retention sweep needs from the settings row; see
 /// [`ConfigService::get_retention_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1173,13 +1180,16 @@ pub struct ConfigService {
     /// The cached settings, read without a lock: the proxy reads settings
     /// several times per request on every data-plane thread, and a lock (even
     /// a read lock) plus a deep copy per read showed up in its profile. Only
-    /// replaced or cleared while `settings_cache` is held for writing.
+    /// changed while `settings_cache` is held for writing. How long it may be
+    /// used without the database is in [`settings_snapshot`].
     settings_snapshot: arc_swap::ArcSwapOption<CachedSettings>,
     /// Held by the one caller reloading the snapshot. While it is held,
     /// callers serve the expired snapshot, or, when there is none, wait for
     /// the reload instead of each querying the database.
-    settings_refresh: tokio::sync::Mutex<()>,
-    /// Reloads through `settings()` that failed. A caller that waited behind
+    settings_refresh: Arc<tokio::sync::Mutex<()>>,
+    /// How the last of those reloads went, for callers of `settings()`.
+    settings_reload: arc_swap::ArcSwap<SettingsReload>,
+    /// Those reloads that failed. A caller that waited behind
     /// a failed reload returns at once rather than querying again, so during
     /// a database outage waiting requests fail together, not one timeout
     /// after another.
@@ -1275,7 +1285,8 @@ impl ConfigService {
             db,
             settings_cache: tokio::sync::RwLock::new(SettingsCacheState::default()),
             settings_snapshot: arc_swap::ArcSwapOption::empty(),
-            settings_refresh: tokio::sync::Mutex::new(()),
+            settings_refresh: Arc::new(tokio::sync::Mutex::new(())),
+            settings_reload: arc_swap::ArcSwap::from_pointee(SettingsReload::Settled),
             settings_reload_failures: std::sync::atomic::AtomicU64::new(0),
             expose_platform_identity: std::sync::atomic::AtomicBool::new(false),
             listener_handle: std::sync::Mutex::new(None),
@@ -1915,31 +1926,25 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         Ok(Arc::unwrap_or_clone(self.load_settings().await?))
     }
 
-    /// Get the application settings.
+    /// Get the application settings, as the database has them (or had them
+    /// within [`SETTINGS_CACHE_TTL`]), waiting for it as long as it takes. A
+    /// caller that answers requests uses [`Self::settings`].
     pub async fn get_settings(&self) -> Result<AppSettings, ConfigServiceError> {
-        Ok(AppSettings::clone(&*self.settings().await?))
+        Ok(AppSettings::clone(&*self.confirmed_settings().await?))
     }
 
-    /// The application settings, shared rather than copied: what per-request
-    /// callers (the proxy) should use. A fresh snapshot costs a reference
-    /// count, with no lock and no copy.
-    ///
     /// Only one caller at a time reloads from the database. While it does,
-    /// the others serve the expired snapshot, so a slow database never stalls
-    /// requests that already have settings. With no snapshot at all (startup,
-    /// or an invalidation, which fails closed) they wait for that reload, and
-    /// if it fails they fail with it instead of each retrying in turn.
-    pub async fn settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
-        let snapshot = self.settings_snapshot.load_full();
-        if let Some(cached) = &snapshot {
-            if cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL {
-                return Ok(Arc::clone(&cached.settings));
-            }
+    /// the others serve the expired snapshot. With no snapshot at all, or one
+    /// that is known to be outdated, they wait for that reload, and if it
+    /// fails they fail with it instead of each retrying in turn.
+    async fn confirmed_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        if let Some(settings) = self.fresh_settings() {
+            return Ok(settings);
         }
 
-        if let Some(expired) = snapshot {
+        if let Some(expired) = self.last_read_settings() {
             let Ok(_refresh) = self.settings_refresh.try_lock() else {
-                return Ok(Arc::clone(&expired.settings));
+                return Ok(expired);
             };
             if let Some(settings) = self.fresh_settings() {
                 return Ok(settings);
@@ -1963,36 +1968,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             });
         }
         self.reload_settings().await
-    }
-
-    /// [`Self::load_settings`] for `settings()`, counting failures so callers
-    /// waiting behind this reload can tell it failed.
-    async fn reload_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
-        let loaded = self.load_settings().await;
-        if loaded.is_err() {
-            self.settings_reload_failures
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-        loaded
-    }
-
-    /// The settings as last read, however long ago, without waiting: for a
-    /// caller that cannot. `None` before the first read and right after a
-    /// change, until something reads them again.
-    pub fn last_read_settings(&self) -> Option<Arc<AppSettings>> {
-        self.settings_snapshot
-            .load()
-            .as_ref()
-            .map(|cached| Arc::clone(&cached.settings))
-    }
-
-    /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
-    fn fresh_settings(&self) -> Option<Arc<AppSettings>> {
-        self.settings_snapshot
-            .load()
-            .as_ref()
-            .filter(|cached| cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL)
-            .map(|cached| Arc::clone(&cached.settings))
     }
 
     /// Load the settings row and cache it.
@@ -2213,10 +2188,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         _cache: &tokio::sync::RwLockWriteGuard<'_, SettingsCacheState>,
         settings: Arc<AppSettings>,
     ) {
-        self.settings_snapshot.store(Some(Arc::new(CachedSettings {
-            settings,
-            fetched_at: std::time::Instant::now(),
-        })));
+        self.settings_snapshot
+            .store(Some(Arc::new(CachedSettings::read_now(settings))));
     }
 
     /// Update the application settings.
@@ -2733,28 +2706,28 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         Ok(result)
     }
 
-    /// Drop the cached `AppSettings` snapshot so the next `get_settings` call
-    /// re-reads from the database. Called by the `settings_change` LISTEN task
-    /// when another process writes settings, and on listener
-    /// reconnect-recovery (so a NOTIFY missed during a connection gap can't
-    /// strand stale data). Takes the async write lock, so it must be awaited.
+    /// The settings row changed: stop treating the cached snapshot as current,
+    /// so the next `get_settings` call re-reads from the database. Called after
+    /// a write, and by the `settings_change` LISTEN task when another process
+    /// writes settings. [`Self::settings`] may serve the previous snapshot for
+    /// [`settings_snapshot::REPLACED_SETTINGS_LIMIT`] while the new one is being read. Takes the
+    /// async write lock, so it must be awaited.
     pub async fn invalidate_settings_cache(&self) {
         {
             let mut cache = self.settings_cache.write().await;
             cache.generation = cache.generation.wrapping_add(1);
-            self.settings_snapshot.store(None);
+            self.mark_settings_replaced(&cache);
             // Fail closed until the authoritative row has been reloaded. This
             // is important when the invalidated value had insecure TLS enabled
             // or trusted private networks the operator has since removed.
-            temps_core::trusted_proxies::set_trusted_proxy_ranges(Default::default());
-            temps_core::tls::set_insecure_tls(false);
-            temps_core::url_validation::set_trusted_private_networks(Vec::new());
+            withdraw_outbound_exceptions_under(&cache);
         }
 
         // Reload immediately so cross-process settings changes (including an
         // intentional insecure-TLS opt-in) become effective when the NOTIFY is
         // processed, rather than waiting for an unrelated future caller.
         if let Err(error) = self.get_settings().await {
+            self.forget_replaced_proxy_ranges().await;
             warn!(%error, "Failed to reload AppSettings after cache invalidation; strict TLS and the default SSRF policy remain in effect");
         }
         debug!("Invalidated AppSettings cache (settings_change NOTIFY)");
@@ -2768,6 +2741,14 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             }
             Err(_) => warn!("Settings snapshot refresh timed out; retaining the last known value"),
         }
+    }
+
+    /// One round of the background loop: read the row, and when that fails stop
+    /// relying on what has been unconfirmed for too long.
+    async fn keep_settings_current(&self) {
+        self.refresh_settings_snapshot().await;
+        self.withdraw_unconfirmed_outbound_exceptions().await;
+        self.forget_replaced_proxy_ranges().await;
     }
 
     /// Spawn the background task that LISTENs on the Postgres `settings_change`
@@ -2796,7 +2777,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                     let Some(service) = refresh_service.upgrade() else {
                         return;
                     };
-                    service.refresh_settings_snapshot().await;
+                    service.keep_settings_current().await;
                     drop(service);
                     tokio::time::sleep(SETTINGS_CACHE_TTL).await;
                 }
@@ -2844,8 +2825,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 info!("Started listening for settings_change events");
 
                 // Pure event-driven loop: invalidate on each NOTIFY. After a
-                // listener error we reconnect, re-subscribe, and invalidate once to
-                // catch any change missed during the gap.
+                // listener error we reconnect, re-subscribe, and read the row once
+                // to catch any change missed during the gap.
                 loop {
                     match pg_listener.recv().await {
                         Ok(_notification) => {
@@ -2860,32 +2841,42 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                             // Back off, then attempt to reconnect.
                             tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
-                            match PgListener::connect_with(&pool).await {
+                            let reconnected = match PgListener::connect_with(&pool).await {
                                 Ok(mut new_listener) => {
                                     if let Err(e) = new_listener.listen("settings_change").await {
                                         warn!("Failed to re-subscribe to settings_change: {}", e);
+                                        false
                                     } else {
                                         pg_listener = new_listener;
                                         info!("Reconnected to settings_change listener");
+                                        true
                                     }
                                 }
                                 Err(e) => {
                                     warn!("Failed to reconnect settings_change listener: {}", e);
+                                    false
                                 }
-                            }
+                            };
 
-                            // Recovery: invalidate so a NOTIFY missed during the gap
-                            // can't leave the cache holding stale settings.
                             let Some(service) = service.upgrade() else {
                                 return;
                             };
-                            service.invalidate_settings_cache().await;
+                            // A lost connection says nothing about the settings, and
+                            // every request reads them: keep the snapshot while the
+                            // row is read, which may work even when LISTEN does not.
+                            // Only stop relying on what would be unsafe to keep.
+                            if !reconnected {
+                                service.withdraw_outbound_exceptions().await;
+                            }
+                            service.confirm_settings_after_listener_gap().await;
                         }
                     }
                 }
             };
             // Keep the atomic ingress snapshot fresh even when no requests read
-            // settings, LISTEN startup fails, or a notification reload fails.
+            // settings, LISTEN startup fails, or a notification reload fails. This
+            // is also what bounds how long a change can go unnoticed while the
+            // listener hears nothing (see `settings_snapshot`).
             tokio::join!(listen, refresh);
         });
 
@@ -3701,7 +3692,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             let mut cache = self.settings_cache.write().await;
             transaction.commit().await?;
             cache.generation = cache.generation.wrapping_add(1);
-            self.settings_snapshot.store(None);
+            self.mark_settings_replaced(&cache);
             after.publish();
         }
         self.invalidate_settings_cache().await;
@@ -7477,7 +7468,7 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![settings_row("shared")]])
             .into_connection();
-        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
 
         let first = svc.settings().await.expect("first read loads the row");
         let second = svc
@@ -7502,7 +7493,7 @@ mod tests {
         let tasks: Vec<_> = (0..callers)
             .map(|_| {
                 let svc = Arc::clone(svc);
-                tokio::spawn(async move { svc.settings().await })
+                tokio::spawn(async move { svc.confirmed_settings().await })
             })
             .collect();
         for _ in 0..16 {
@@ -7584,15 +7575,9 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![settings_row("v1")], vec![settings_row("v2")]])
             .into_connection();
-        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
         let initial = svc.settings().await.expect("initial load");
-        let expired_at = std::time::Instant::now()
-            .checked_sub(SETTINGS_CACHE_TTL + std::time::Duration::from_secs(1))
-            .expect("the test clock is past the settings TTL");
-        svc.settings_snapshot.store(Some(Arc::new(CachedSettings {
-            settings: Arc::clone(&initial),
-            fetched_at: expired_at,
-        })));
+        svc.expire_snapshot();
 
         // Another caller is reloading: this one must not wait for it.
         let refresh = svc.settings_refresh.lock().await;
