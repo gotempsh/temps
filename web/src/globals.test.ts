@@ -63,6 +63,14 @@ const consoleStylesheets = (
   return seen
 }
 
+// The design-system sandbox is its own build, next to `web/`. A source
+// archive of `web/` alone does not have it.
+const sandboxRoot = path.resolve(webRoot, '../design-system')
+const sandboxStylesheets = () =>
+  existsSync(sandboxRoot)
+    ? authoredStylesheets(path.join(sandboxRoot, 'src'))
+    : []
+
 const fontFaces = () =>
   [...consoleStylesheets()].flatMap(([file, source]) =>
     [...withoutComments(source).matchAll(/@font-face\s*\{([^}]*)\}/g)].map(
@@ -84,6 +92,7 @@ test('no stylesheet is loaded from another host', () => {
   const offenders = [
     ...authoredStylesheets(path.join(webRoot, 'src')),
     ...authoredStylesheets(path.join(webRoot, 'packages')),
+    ...sandboxStylesheets(),
   ].flatMap((file) =>
     importsOf(readFileSync(file, 'utf8'))
       .filter(isAnotherHost)
@@ -175,4 +184,19 @@ test('no font file ships that no stylesheet declares', () => {
       .filter((file) => !declared.has(file))
       .map((file) => path.relative(webRoot, file))
   ).toEqual([])
+})
+
+// The sandbox imports this stylesheet, so its build bundles the fonts as well,
+// and only the console's build configuration copies their licence.
+test('a build that bundles this stylesheet from outside web/ ships the font licence', () => {
+  const globals = path.resolve(import.meta.dir, 'globals.css')
+  const bundlesConsoleStyles = sandboxStylesheets().some((file) =>
+    importsOf(readFileSync(file, 'utf8')).some(
+      (target) => path.resolve(path.dirname(file), target) === globals
+    )
+  )
+  if (!bundlesConsoleStyles) return
+  expect(
+    readFileSync(path.join(sandboxRoot, 'vite.config.ts'), 'utf8')
+  ).toContain('web/src/fonts/geist/OFL.txt')
 })
