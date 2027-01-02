@@ -196,7 +196,11 @@ test('a build that bundles this stylesheet from outside web/ ships the font lice
     )
   )
   if (!bundlesConsoleStyles) return
-  expect(
+  const config = withoutComments(
     readFileSync(path.join(sandboxRoot, 'vite.config.ts'), 'utf8')
-  ).toContain('web/src/fonts/geist/OFL.txt')
+  )
+  expect(config).toContain('web/src/fonts/geist/OFL.txt')
+  // Defining the plugin is not enough: the build emits the licence only when
+  // the plugin is in the list it runs.
+  expect(config).toMatch(/plugins:\s*\[[^\]]*\bfontLicence\(\)/)
 })
