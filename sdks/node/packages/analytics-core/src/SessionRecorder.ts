@@ -49,6 +49,35 @@ const ACTIVITY_EVENTS = [
 /** Upper bound on how often the idle check runs, regardless of `idleTimeout`. */
 const IDLE_CHECK_CEILING_MS = 15000;
 
+/**
+ * How often a full snapshot (a copy of the whole page) is taken. Everything
+ * that changes in between is recorded as events, so playback is exact without
+ * one; what it costs follows the size of the page, not what the visitor does.
+ * These limits keep the work of jumping to any moment of a replay bounded.
+ */
+const SNAPSHOT_EVERY_MS = 300000;
+const SNAPSHOT_EVERY_EVENTS = 1000;
+
+/**
+ * The shorter interval that applies while only a new snapshot can make the
+ * replay right again (see `resyncDue`).
+ */
+const RESYNC_EVERY_MS = 30000;
+
+/** With `recordCanvas`: the console shows a canvas as it was in the last snapshot. */
+const CANVAS_SNAPSHOT_EVERY_MS = 30000;
+const CANVAS_SNAPSHOT_EVERY_EVENTS = 200;
+
+/** An upload without an answer for this long may end up lost. */
+const SLOW_UPLOAD_MS = 10000;
+
+/** rrweb's event types (its enums are in the library, which loads on demand). */
+const INCREMENTAL_EVENT = 3;
+const FULL_SNAPSHOT_EVENT = 2;
+const META_EVENT = 4;
+
+const INPUT_SOURCE = 5;
+
 function randomId(prefix: string): string {
   if (typeof crypto !== "undefined" && crypto.randomUUID) {
     return crypto.randomUUID();
@@ -141,6 +170,8 @@ export class SessionRecorder {
   private readonly pauseOnHidden: boolean;
   private readonly checkoutEveryNms: number;
   private readonly checkoutEveryNth: number;
+  private readonly resyncEveryNms: number;
+  private readonly resyncOnFailure: boolean;
   private readonly maxBufferedEvents: number;
   private readonly slimDOMOptions: Record<string, boolean>;
   private readonly maskInputOptions: { password?: boolean; email?: boolean };
@@ -154,7 +185,19 @@ export class SessionRecorder {
   private libraryLoadFailures: number = 0;
   private readonly maxLibraryLoads: number = 3;
   private stopFn: (() => void) | null = null;
-  private takeSnapshot: (() => void) | null = null;
+  /**
+   * Something happened that the recorded events do not carry (an upload that
+   * is, or may be, lost; text left in a field; a new page URL), so the next snapshot is due
+   * after the resync interval instead of the normal one.
+   */
+  private resyncDue: boolean = false;
+  /** The next event takes the snapshot, without waiting for that interval. */
+  private resyncNow: boolean = false;
+  private lastSnapshotAt: number = 0;
+  /** The page URL in the last snapshot; no other event carries it. */
+  private snapshotHref: string | null = null;
+  /** The field with text that no event or snapshot carries, and since when. */
+  private unrecordedInput: { field: Element; since: number } | null = null;
   private pending: eventWithTime[] = [];
   private inflight: InflightBatch | null = null;
   private sessionId: string = "";
@@ -218,8 +261,15 @@ export class SessionRecorder {
     this.flushInterval = options.flushInterval ?? 10000;
     this.idleTimeout = options.idleTimeout ?? 60000;
     this.pauseOnHidden = options.pauseOnHidden ?? true;
-    this.checkoutEveryNms = options.checkoutEveryNms ?? 30000;
-    this.checkoutEveryNth = options.checkoutEveryNth ?? 200;
+    this.checkoutEveryNms =
+      options.checkoutEveryNms ??
+      (this.recordCanvas ? CANVAS_SNAPSHOT_EVERY_MS : SNAPSHOT_EVERY_MS);
+    this.checkoutEveryNth =
+      options.checkoutEveryNth ??
+      (this.recordCanvas ? CANVAS_SNAPSHOT_EVERY_EVENTS : SNAPSHOT_EVERY_EVENTS);
+    // Never more often than an interval the app chose.
+    this.resyncEveryNms = options.checkoutEveryNms ?? RESYNC_EVERY_MS;
+    this.resyncOnFailure = options.checkoutEveryNms === undefined;
     this.maxBufferedEvents = options.maxBufferedEvents ?? 5000;
     this.slimDOMOptions = options.slimDOMOptions || {
       script: false,
@@ -444,6 +494,8 @@ export class SessionRecorder {
         }
         this.inflight = null;
         this.sendRetryCount = 0;
+        // Only matters if the page lives on, e.g. the visitor chose to stay.
+        this.resyncDue = true;
       } else {
         const response = await fetch(url, {
           method: "POST",
@@ -463,7 +515,7 @@ export class SessionRecorder {
           this.sendRetryCount = 0;
         } else if (!response.ok) {
           this.reportFailure("upload", `HTTP ${response.status} from ${url}`);
-          this.sendRetryCount++;
+          this.noteFailedAttempt();
           // The batch stays in flight so the next attempt resends it verbatim.
           if (this.sendRetryCount >= this.maxSendRetries) {
             this.inflight = null;
@@ -476,7 +528,7 @@ export class SessionRecorder {
       }
     } catch (error) {
       this.reportFailure("upload", error);
-      this.sendRetryCount++;
+      this.noteFailedAttempt();
       if (this.sendRetryCount >= this.maxSendRetries) {
         this.inflight = null;
         this.sendRetryCount = 0;
@@ -485,6 +537,90 @@ export class SessionRecorder {
       this.isSending = false;
     }
   }
+
+  /**
+   * The batch may end up dropped. Start what is recorded after it with a
+   * snapshot, so that the next batch to arrive plays right from its first
+   * event: one per batch, and none if the page was copied since the batch left.
+   */
+  private noteFailedAttempt(): void {
+    this.sendRetryCount++;
+    this.resyncDue = true;
+    if (this.sendRetryCount === 1 && this.resyncOnFailure) {
+      // Equal when the snapshot filled the batch: it is in there, not after it.
+      this.resyncNow = this.lastSnapshotAt <= this.lastSendAttempt;
+    }
+  }
+
+  /**
+   * Take a full snapshot when the replay needs one sooner than rrweb's own
+   * `checkoutEvery…` would. Like rrweb's, it only happens on an event.
+   */
+  private resyncIfDue(event: eventWithTime, library: ReplayLibrary): void {
+    if (event.type === META_EVENT) {
+      this.snapshotHref = event.data.href;
+      return;
+    }
+    if (event.type === FULL_SNAPSHOT_EVENT) {
+      this.lastSnapshotAt = event.timestamp;
+      this.unrecordedInput = null;
+      this.resyncNow = false;
+      // While uploads fail this snapshot can be lost too.
+      this.resyncDue = this.sendRetryCount > 0;
+      return;
+    }
+    // rrweb can still emit a throttled event after it was stopped, and a
+    // snapshot then throws.
+    if (event.type !== INCREMENTAL_EVENT || !this.stopFn) return;
+    const data = event.data as
+      | { source?: number; id?: number; isAttachIframe?: boolean }
+      | undefined;
+    // Emitted in the middle of a snapshot; rrweb does not count it either.
+    if (data?.isAttachIframe) return;
+    // Only of that field: a script may set another one while the visitor types.
+    if (
+      data?.source === INPUT_SOURCE &&
+      data.id !== undefined &&
+      library.record.mirror.getNode(data.id) === this.unrecordedInput?.field
+    ) {
+      this.unrecordedInput = null;
+    }
+
+    this.resyncDue ||=
+      window.location.href !== this.snapshotHref ||
+      (this.unrecordedInput !== null &&
+        Date.now() - this.unrecordedInput.since > RESYNC_EVERY_MS) ||
+      (this.isSending && Date.now() - this.lastSendAttempt > SLOW_UPLOAD_MS);
+    if (!this.resyncDue) return;
+    const exceedsTime =
+      this.resyncEveryNms > 0 && event.timestamp - this.lastSnapshotAt > this.resyncEveryNms;
+    if (!this.resyncNow && !exceedsTime) return;
+    // The page just moved to a path that must not be recorded, and `checkPath`
+    // is about to stop: do not copy all of it first.
+    if (matchesAnyPath(window.location.pathname, this.excludedPaths)) return;
+
+    // Before the call: an event emitted by the snapshot must not start another.
+    this.lastSnapshotAt = event.timestamp;
+    this.resyncNow = false;
+    library.record.takeFullSnapshot(true);
+  }
+
+  /**
+   * rrweb records what was typed when the visitor leaves the field
+   * (`sampling.input: "last"`); text that stays there needs a snapshot. Text
+   * in an editable element is a page change like any other.
+   */
+  private handleInput = (event: Event): void => {
+    const field = event.composedPath()[0];
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+      this.unrecordedInput ??= { field, since: Date.now() };
+    }
+  };
+
+  /** rrweb records nothing when a form is reset. */
+  private handleFormReset = (): void => {
+    this.resyncDue = true;
+  };
 
   /** True while there is anything left to transmit. */
   private hasBufferedEvents(): boolean {
@@ -569,8 +705,10 @@ export class SessionRecorder {
             const overflow = this.pending.length - this.maxBufferedEvents;
             this.pending.splice(0, overflow);
             this.droppedEvents += overflow;
+            this.resyncDue = true;
           }
           if (this.pending.length >= this.batchSize) void this.sendEvents(false);
+          this.resyncIfDue(event, library);
         },
         sampling: this.samplingConfig,
         blockSelector: this.blockSelector,
@@ -590,8 +728,6 @@ export class SessionRecorder {
 
       if (stopFn) {
         this.stopFn = stopFn;
-        const exposed = stopFn as unknown as Record<string, unknown>;
-        this.takeSnapshot = (exposed.takeFullSnapshot as () => void) || null;
       }
 
       this.paused = false;
@@ -627,7 +763,6 @@ export class SessionRecorder {
     if (!this.stopFn) return;
     this.stopFn();
     this.stopFn = null;
-    this.takeSnapshot = null;
   }
 
   /**
@@ -698,10 +833,7 @@ export class SessionRecorder {
 
     const flushAndCheck = (): void => {
       if (this.stopFn && this.hasBufferedEvents()) void this.sendEvents(false);
-      setTimeout(() => {
-        this.checkPath();
-        if (this.takeSnapshot) this.takeSnapshot();
-      }, 100);
+      setTimeout(() => this.checkPath(), 100);
     };
 
     window.history.pushState = ((...args: Parameters<History["pushState"]>) => {
@@ -723,6 +855,8 @@ export class SessionRecorder {
     for (const name of ACTIVITY_EVENTS) {
       window.addEventListener(name, this.handleActivity, { passive: true, capture: true });
     }
+    window.addEventListener("input", this.handleInput, { passive: true, capture: true });
+    window.addEventListener("reset", this.handleFormReset, { passive: true, capture: true });
   }
 
   private detachGlobalListeners(): void {
@@ -744,14 +878,13 @@ export class SessionRecorder {
     for (const name of ACTIVITY_EVENTS) {
       window.removeEventListener(name, this.handleActivity, { capture: true });
     }
+    window.removeEventListener("input", this.handleInput, { capture: true });
+    window.removeEventListener("reset", this.handleFormReset, { capture: true });
   }
 
   private handlePopState = (): void => {
     if (this.stopFn && this.hasBufferedEvents()) void this.sendEvents(false);
-    setTimeout(() => {
-      this.checkPath();
-      if (this.takeSnapshot) this.takeSnapshot();
-    }, 100);
+    setTimeout(() => this.checkPath(), 100);
   };
 
   private checkPath(): void {

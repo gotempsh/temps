@@ -406,11 +406,11 @@ Pass to the provider as `sessionRecordingConfig`:
   <Property name="pauseOnHidden" type="boolean" defaultValue="true">
     Pause recording while the tab is hidden.
   </Property>
-  <Property name="checkoutEveryNms" type="number" defaultValue="30000">
-    Take a full DOM snapshot every N milliseconds.
+  <Property name="checkoutEveryNms" type="number" defaultValue="300000">
+    Take a full DOM snapshot every N milliseconds. The default is `30000` with `recordCanvas`. Snapshots are the largest part of a recording; everything between two of them is recorded as events. By default one is also taken early when the replay needs it: after a failed upload (one per batch), and at most every 30 seconds while uploads keep failing, when the page URL changed or when typed text stays in a field. With a value set here, early snapshots keep to it as well.
   </Property>
-  <Property name="checkoutEveryNth" type="number" defaultValue="200">
-    Take a full DOM snapshot every N events.
+  <Property name="checkoutEveryNth" type="number" defaultValue="1000">
+    Take a full DOM snapshot every N events. The default is `200` with `recordCanvas`.
   </Property>
   <Property name="maxBufferedEvents" type="number" defaultValue="5000">
     Events kept in memory while the ingest endpoint is unreachable; the oldest are dropped beyond this.

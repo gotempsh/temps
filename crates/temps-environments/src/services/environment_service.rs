@@ -157,6 +157,14 @@ pub enum EnvironmentError {
     #[error(transparent)]
     Clearance(#[from] ClearanceRefused),
 
+    /// Nothing was hashed or saved: every password hashing slot stayed taken
+    /// for the whole wait (`temps_auth::password_hashing`). Retryable.
+    #[error(
+        "The password of environment {environment_id} was not set: password hashing stayed \
+         saturated for {waited_ms} ms. Nothing was saved; try again"
+    )]
+    PasswordHashingBusy { environment_id: i32, waited_ms: u64 },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -232,6 +240,26 @@ impl From<DbErr> for EnvironmentError {
     }
 }
 
+/// Why an environment's password was not hashed: a refusal for lack of a
+/// hashing slot stays retryable (`503`), anything else is the request's
+/// failure as before.
+fn password_hash_error(
+    environment_id: i32,
+    error: temps_auth::password_hashing::PasswordHashingError,
+) -> EnvironmentError {
+    match error {
+        temps_auth::password_hashing::PasswordHashingError::Busy { waited_ms, .. } => {
+            EnvironmentError::PasswordHashingBusy {
+                environment_id,
+                waited_ms,
+            }
+        }
+        failed => EnvironmentError::InvalidInput(format!(
+            "Failed to hash password for environment {environment_id}: {failed}"
+        )),
+    }
+}
+
 impl From<EnvironmentError> for Problem {
     fn from(error: EnvironmentError) -> Self {
         match error {
@@ -295,6 +323,9 @@ impl From<EnvironmentError> for Problem {
                 .title("Environment Has Active Domain Delivery")
                 .detail(error.to_string())
                 .build(),
+            EnvironmentError::PasswordHashingBusy { .. } => {
+                temps_auth::password_hashing::busy_problem()
+            }
             EnvironmentError::Other(_) => {
                 warn!("Environment error: {}", error);
                 temps_core::error_builder::internal_server_error()
@@ -1449,16 +1480,10 @@ impl EnvironmentService {
         }
         let password_hash = match settings.password.as_ref().map(SecretString::expose) {
             Some(password) if !password.is_empty() => {
-                use argon2::{Argon2, PasswordHasher};
-                let hash = Argon2::default()
-                    .hash_password(password.as_bytes())
-                    .map_err(|e| {
-                        EnvironmentError::InvalidInput(format!(
-                            "Failed to hash password for environment {}: {}",
-                            env_id, e
-                        ))
-                    })?
-                    .to_string();
+                // In the shared hashing slots, off the async workers.
+                let hash = temps_auth::password_hashing::hash_password(password)
+                    .await
+                    .map_err(|error| password_hash_error(env_id, error))?;
                 Some(hash)
             }
             _ => None,
@@ -2365,6 +2390,58 @@ fn anti_affinity_shortfall(replicas: i32, eligible_nodes: u64) -> Option<String>
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// A password that could not be hashed for lack of a slot is answered
+    /// as "try again" (`503` with the wait), never as a bad request; a
+    /// hashing failure still is one, and names the environment.
+    #[test]
+    fn a_password_refused_for_lack_of_a_hashing_slot_is_a_retryable_503() {
+        use super::{password_hash_error, EnvironmentError};
+        use temps_auth::password_hashing::PasswordHashingError;
+        use temps_core::problemdetails::Problem;
+
+        let busy = password_hash_error(
+            42,
+            PasswordHashingError::Busy {
+                slots: 2,
+                waited_ms: 10_000,
+            },
+        );
+        assert!(
+            matches!(
+                busy,
+                EnvironmentError::PasswordHashingBusy {
+                    environment_id: 42,
+                    waited_ms: 10_000
+                }
+            ),
+            "{busy:?}"
+        );
+        assert!(busy.to_string().contains("environment 42"), "{busy}");
+        let problem = Problem::from(busy);
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(problem.body["error_code"], "PASSWORD_HASHING_BUSY");
+        assert!(problem.retry_after_secs().is_some());
+
+        let failed = password_hash_error(
+            42,
+            PasswordHashingError::Hash {
+                reason: "salt too short".to_string(),
+            },
+        );
+        assert!(
+            matches!(&failed, EnvironmentError::InvalidInput(message)
+                if message.contains("environment 42") && message.contains("salt too short")),
+            "{failed:?}"
+        );
+        assert_eq!(
+            Problem::from(failed).status_code,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
 
     #[test]
     fn more_replicas_than_eligible_nodes_warns_with_both_numbers() {

@@ -16,11 +16,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 const recordCalls: Array<{ emit: (event: unknown) => void; stop: ReturnType<typeof vi.fn> }> = [];
 
 vi.mock("rrweb", () => ({
-  record: (options: { emit: (event: unknown) => void }) => {
-    const stop = vi.fn();
-    recordCalls.push({ emit: options.emit, stop });
-    return stop;
-  },
+  record: Object.assign(
+    (options: { emit: (event: unknown) => void }) => {
+      const stop = vi.fn();
+      recordCalls.push({ emit: options.emit, stop });
+      return stop;
+    },
+    { takeFullSnapshot: () => {} },
+  ),
 }));
 
 vi.mock("@rrweb/packer", () => ({

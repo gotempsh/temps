@@ -68,10 +68,19 @@ export interface SessionRecordingConfig {
   /**
    * Force a full DOM snapshot every N milliseconds. Snapshots make replay
    * seeking cheap but are by far the largest events, so raising this trades
-   * seek granularity for ingest volume. Defaults to 30000.
+   * seek time for ingest volume. Defaults to 300000 (5 minutes), or 30000 with
+   * `recordCanvas`.
+   *
+   * By default one is also taken early when the replay needs it to be right:
+   * after a failed upload (one per batch), and at most every 30 seconds while
+   * uploads keep failing, when the page URL changed or when text stays in a
+   * field. With a value set here, early snapshots keep to it as well.
    */
   checkoutEveryNms?: number;
-  /** Force a full DOM snapshot every N events. Defaults to 200. */
+  /**
+   * Force a full DOM snapshot every N events. Defaults to 1000, or 200 with
+   * `recordCanvas`.
+   */
   checkoutEveryNth?: number;
   /**
    * Upper bound on events buffered while the server is unreachable. Past this

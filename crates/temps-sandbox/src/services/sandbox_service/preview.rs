@@ -104,12 +104,11 @@ impl SandboxService {
         crate::services::preview_password::validate(plaintext)
             .map_err(|message| SandboxError::Validation { message })?;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
-        let hp = crate::services::preview_password::hash_password(plaintext).map_err(|reason| {
-            SandboxError::PasswordHashFailed {
-                sandbox_id: public_id_value.to_string(),
-                reason,
-            }
-        })?;
+        let hp = crate::services::preview_password::hash_password(plaintext)
+            .await
+            .map_err(|error| {
+                crate::services::preview_password::hash_error(public_id_value, error)
+            })?;
         let sandbox_id = row.id;
         let previous_access = row.preview_access;
         let mut active: sandboxes::ActiveModel = row.into();

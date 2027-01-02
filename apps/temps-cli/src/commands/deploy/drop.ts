@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { lstat, open, readFile, readdir, stat } from 'node:fs/promises'
+import { lstat, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import {
   createProject,
@@ -161,11 +161,10 @@ export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
 /** An archive on disk, read while it is sent: it is never held in memory, unless it comes from a pipe. */
 export async function openArchive(path: string, limit = MAX_ARCHIVE_BYTES): Promise<{ archive: Blob; size: number }> {
   const file = await stat(path)
-  // Say now why it cannot be read. A pipe can be opened only once, below.
-  if (file.isFile()) await (await open(path)).close()
+  // Over the limit nothing is sent: only the size is needed, to say so.
+  if (file.isFile() && file.size > limit) return { archive: new Blob(), size: file.size }
   const archive = await openFile(path, limit)
   if (!archive) throw new Error(`Could not read the archive ${path}: it is no longer there`)
-  // Node gives the size of a file's Blob modulo 4 GiB.
   if (file.isFile()) return { archive, size: file.size }
   // Of a pipe, nothing is read past the limit.
   return { archive, size: archive.size > limit ? Infinity : archive.size }

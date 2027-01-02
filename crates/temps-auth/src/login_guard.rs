@@ -260,6 +260,47 @@ pub(crate) async fn reserve_attempt<C: ConnectionTrait>(
     })
 }
 
+/// Give back the attempt [`reserve_attempt`] admitted for `user_id`, because
+/// the password was never evaluated: the server had no hashing slot for it
+/// (`crate::password_hashing`) and refused the login as busy.
+///
+/// Left counted, such a refusal would be a rejected password in all but
+/// name: a person retrying the right password through a saturated server
+/// would reach the threshold and then be answered "wrong password" for a
+/// whole window.
+///
+/// Nothing is gained by it that a guess would need: a reservation is only
+/// ever given back for a password that was not looked at, so every password
+/// that *is* evaluated still holds its count.
+///
+/// The deadline is cleared along with the count. Either this attempt set it
+/// (it was admitted, so the account was not inside a window before it), or a
+/// later attempt set it by counting this one, and without this one the count
+/// is below the threshold again. That holds because a request keeps its
+/// reservation for the slot wait at most, far less than the shortest window
+/// ([`LOCKOUT_BASE_SECONDS`]).
+pub(crate) async fn release_attempt<C: ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<(), LoginGuardError> {
+    let statement = Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE user_login_guards \
+         SET failed_attempts = GREATEST(failed_attempts - 1, 0), locked_until = NULL, \
+             updated_at = now() \
+         WHERE user_id = $1 AND failed_attempts > 0",
+        [user_id.into()],
+    );
+    conn.execute(statement)
+        .await
+        .map(|_| ())
+        .map_err(|source| LoginGuardError::Database {
+            operation: "give back a password attempt of",
+            user_id,
+            source,
+        })
+}
+
 /// Clear `user_id`'s throttle after a password was accepted.
 ///
 /// This also releases the reservation [`reserve_attempt`] made for the
@@ -298,6 +339,9 @@ pub(crate) async fn record_success<C: ConnectionTrait>(
 const _: () = {
     assert!(LOCKOUT_THRESHOLD >= 5);
     assert!(LOCKOUT_BASE_SECONDS > 0);
+    // `release_attempt` relies on a reservation being held for less than the
+    // shortest window.
+    assert!(crate::password_hashing::MAX_SLOT_WAIT.as_secs() < LOCKOUT_BASE_SECONDS.unsigned_abs());
     assert!(LOCKOUT_MAX_SECONDS >= LOCKOUT_BASE_SECONDS);
     assert!(LOCKOUT_MAX_SECONDS <= 60 * 60);
     assert!(LOCKOUT_MAX_DOUBLINGS > 0);

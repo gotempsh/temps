@@ -145,6 +145,7 @@ impl From<UserServiceError> for Problem {
                     .with_title("Internal Error")
                     .with_detail("An unexpected error occurred. Please try again.")
             }
+            UserServiceError::PasswordHashingBusy { .. } => crate::password_hashing::busy_problem(),
             UserServiceError::Internal(msg) => {
                 error!("Internal error: {}", msg);
                 problem_new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -251,6 +252,42 @@ mod tests {
             assert!(detail.contains(address), "{detail}");
             assert!(detail.contains("then restore them again"), "{detail}");
         }
+    }
+
+    /// A user operation refused for lack of a hashing slot is the shared
+    /// retryable `503`; a hashing failure stays an internal error that shows
+    /// the client nothing about it.
+    #[test]
+    fn a_busy_hashing_refusal_is_a_retryable_503_and_a_failure_is_a_500() {
+        let busy = Problem::from(UserServiceError::PasswordHashingBusy {
+            operation: "hash the temporary password for user 41".to_string(),
+            waited_ms: 10_000,
+        });
+        assert_eq!(
+            busy.status_code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{busy:?}"
+        );
+        assert!(busy.retry_after_secs().is_some(), "{busy:?}");
+        assert_eq!(
+            busy.body.get("error_code").and_then(|code| code.as_str()),
+            Some("PASSWORD_HASHING_BUSY")
+        );
+
+        let failed = Problem::from(UserServiceError::Internal(
+            "Failed to hash the temporary password for user 41: the task panicked".to_string(),
+        ));
+        assert_eq!(
+            failed.status_code,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{failed:?}"
+        );
+        let detail = failed
+            .body
+            .get("detail")
+            .and_then(|detail| detail.as_str())
+            .unwrap_or_default();
+        assert!(!detail.contains("panicked"), "{detail}");
     }
 
     #[test]

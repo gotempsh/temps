@@ -381,6 +381,9 @@ impl From<SandboxError> for Problem {
                     .with_title("Password Hashing Failed")
                     .with_detail(error.to_string())
             }
+            SandboxError::PasswordHashingBusy { .. } => {
+                temps_auth::password_hashing::busy_problem()
+            }
             SandboxError::PreviewGrantFailed { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Preview Grant Minting Failed")
@@ -1539,7 +1542,8 @@ async fn build_summary_responses(
         (status = 401, description = "Unauthorized"),
         (status = 422, description = "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows; or a plugin does not allow the image or the snapshot", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error"),
-        (status = 502, description = "The project's git connection could not look up the project's repository", body = temps_core::problemdetails::ProblemDetails)
+        (status = 502, description = "The project's git connection could not look up the project's repository", body = temps_core::problemdetails::ProblemDetails),
+        (status = 503, description = "A `preview_password` was sent while too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was created, retry after `retry_after_seconds`")
     ),
     security(("bearer_auth" = []))
 )]
@@ -3277,7 +3281,8 @@ pub struct SetPreviewPasswordResponse {
     responses(
         (status = 200, description = "Preview password set or rotated", body = SetPreviewPasswordResponse),
         (status = 400, description = "Password too short or too long"),
-        (status = 404, description = "Sandbox not found")
+        (status = 404, description = "Sandbox not found"),
+        (status = 503, description = "Too many password operations are in progress (`PASSWORD_HASHING_BUSY`); nothing was changed, retry after `retry_after_seconds`")
     ),
     security(("bearer_auth" = []))
 )]
