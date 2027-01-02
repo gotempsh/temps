@@ -140,6 +140,8 @@ export interface ZipFileEntry {
   path: string
   mode?: number
   modified?: Date
+  /** Called with each chunk of the file as it goes into the archive. */
+  onChunk?: (chunk: Buffer) => void
 }
 
 /**
@@ -183,6 +185,7 @@ export async function writeZipFile(archivePath: string, entries: ZipFileEntry[])
         const buf = chunk as Buffer
         crc = crc32(buf, crc)
         size += buf.length
+        entry.onChunk?.(buf)
       })
       const deflate = createDeflateRaw()
       const piping = pipeline(input, deflate)
