@@ -306,6 +306,31 @@ describe('following the logs of a deployment that is going', () => {
     expect(world.printed.filter((line) => line.includes('Log streaming complete'))).toHaveLength(1)
   })
 
+  test('a log the server replaced with only its late lines is followed into the new one', async () => {
+    // With logs archived to object storage when a job ends, the server
+    // removes its local copy, and the start-up output written after that
+    // starts a new one: its reads then answer with the late lines alone,
+    // numbered from 1 again. What was read while the job ran is not
+    // printed twice, and the late lines are printed once each.
+    const world = going()
+    finishing(world, 2, 3)
+    const ends = world.meanwhile
+    world.meanwhile = (waits) => {
+      ends(waits)
+      if (waits === 3 + 4) world.logs.set('deploy', [entry(1, 'Listening on port 3000')])
+      if (waits === 3 + 13) world.logs.get('deploy')!.push(entry(2, 'Log streaming complete'))
+    }
+    await followDeploymentLogs(world.deps())
+
+    expect(world.printed.filter((line) => line.startsWith('DEPLOY'))).toEqual([
+      'DEPLOY: Starting container',
+      'DEPLOY: Listening on port 3000',
+      'DEPLOY: Log streaming complete',
+    ])
+    expect(world.incomplete).toEqual([])
+    expect(world.retries).toEqual([])
+  })
+
   test('asks less and less often for the log of a job that ended and says nothing', async () => {
     const world = going()
     finishing(world, 2, 3)
