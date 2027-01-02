@@ -219,9 +219,10 @@ test.skipIf(!node || process.platform === 'win32')('sends what comes out of a pi
 }, 30_000)
 
 test.skipIf(process.platform === 'win32')('gives no size for a pipe over the limit: it is not read to its end', async () => {
-  const pipe = join(dir, 'over-pipe.zip')
-  expect(Bun.spawnSync(['mkfifo', pipe]).exitCode).toBe(0)
   for (const [limit, size] of [[9, Infinity], [10, 10]] as const) {
+    // Its own pipe: what a writer puts in one that the last reader is still closing is lost.
+    const pipe = join(dir, `over-pipe-${limit}.zip`)
+    expect(Bun.spawnSync(['mkfifo', pipe]).exitCode).toBe(0)
     const writer = Bun.spawn(['sh', '-c', 'printf 0123456789 > "$0"', pipe])
     try {
       expect((await openArchive(pipe, limit)).size).toBe(size)
