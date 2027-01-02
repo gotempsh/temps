@@ -29,8 +29,9 @@ use temps_core::{Job, JobQueue};
 use temps_entities::alarms;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
-use outbox::{with_notification, Kind, Owes, Stored};
+use outbox::{with_digest, with_notification, Kind, Owes, Stored};
 
 mod auto_resolve;
 mod outbox;
@@ -748,14 +749,31 @@ impl AlarmService {
     /// Fire a new alarm WITHOUT sending its individual notification, but otherwise
     /// identical to [`Self::fire_alarm`] (same cooldown check, same alarm-row
     /// insert, same `Job::AlarmFired` emission — job consumers like dashboards and
-    /// webhooks still react per-alarm). Used when the caller suppresses the N
-    /// per-alarm notifications in favour of a single combined digest
-    /// ([`Self::send_digest_notification`]).
+    /// webhooks still react per-alarm). Used when the caller tells people itself.
     pub async fn fire_alarm_silent(
         &self,
         request: FireAlarmRequest,
     ) -> Result<Option<i32>, AlarmError> {
         self.fire_alarm_internal(request, Recipients::Nobody).await
+    }
+
+    /// Fire an alarm that the digest `digest` announces together with others,
+    /// instead of a notification of its own. Finish the digest with
+    /// [`Self::send_digest_notification`]; if the process stops before that,
+    /// the alarms stored for it are announced all the same.
+    pub async fn fire_alarm_for_digest(
+        &self,
+        request: FireAlarmRequest,
+        digest: Uuid,
+    ) -> Result<Option<i32>, AlarmError> {
+        let Some((alarm_id, _)) = self
+            .store_alarm(self.db.as_ref(), &request, Announce::InDigest(digest))
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.emit(alarm_id, fired_job(&request, alarm_id)).await;
+        Ok(Some(alarm_id))
     }
 
     /// [`Self::fire_alarm`] inside the caller's transaction: the alarm and the
@@ -769,7 +787,7 @@ impl AlarmService {
     ) -> Result<Option<CommittedChange>, AlarmError> {
         let owes = Owes::page(&[]).later();
         Ok(self
-            .store_alarm(db, request, Some(owes))
+            .store_alarm(db, request, Announce::Alone(owes))
             .await?
             .map(|(alarm_id, _)| CommittedChange {
                 alarm_id,
@@ -808,7 +826,11 @@ impl AlarmService {
             Recipients::Nobody | Recipients::AsItsRaiserSays => None,
         };
         let Some((alarm_id, stored)) = self
-            .store_alarm(self.db.as_ref(), &request, excluded.map(Owes::page))
+            .store_alarm(
+                self.db.as_ref(),
+                &request,
+                excluded.map_or(Announce::Nobody, |kinds| Announce::Alone(Owes::page(kinds))),
+            )
             .await?
         else {
             return Ok(None);
@@ -819,13 +841,13 @@ impl AlarmService {
         Ok(Some(alarm_id))
     }
 
-    /// Store the alarm of `request` and, with it, the notification it `owes`.
+    /// Store the alarm of `request` and, with it, the notification it owes.
     /// `None` when one like it fired recently.
     async fn store_alarm<C: ConnectionTrait>(
         &self,
         db: &C,
         request: &FireAlarmRequest,
-        owes: Option<Owes<'_>>,
+        announce: Announce<'_>,
     ) -> Result<Option<(i32, Stored)>, AlarmError> {
         // Check cooldown: is there a recent firing alarm of the same type for the same deployment+container?
         if self.is_in_cooldown(db, request).await? {
@@ -859,14 +881,21 @@ impl AlarmService {
         };
         let insert = DatabaseBackend::Postgres
             .build(sea_orm::Insert::one(alarm).into_query().returning_all());
-        let statement = match owes {
-            Some(owes) => with_notification(
+        let values = |values: Option<sea_orm::Values>| values.map(|v| v.0).unwrap_or_default();
+        let statement = match &announce {
+            Announce::Alone(owes) => with_notification(
                 &insert.sql,
-                insert.values.map(|values| values.0).unwrap_or_default(),
-                &owes,
+                values(insert.values),
+                owes,
                 Some(self.linked_account()),
             ),
-            None => insert,
+            Announce::InDigest(digest) => with_digest(
+                &insert.sql,
+                values(insert.values),
+                *digest,
+                self.linked_account(),
+            )?,
+            Announce::Nobody => insert,
         };
 
         let insert_error = |reason: String| AlarmError::Database {
@@ -885,9 +914,9 @@ impl AlarmService {
         let alarm_id: i32 = row
             .try_get("", "id")
             .map_err(|e| insert_error(e.to_string()))?;
-        let stored = match owes {
-            Some(_) => Stored::from_row(&row),
-            None => Stored::Nothing,
+        let stored = match announce {
+            Announce::Alone(_) => Stored::from_row(&row),
+            Announce::InDigest(_) | Announce::Nobody => Stored::Nothing,
         };
 
         info!(
@@ -994,7 +1023,7 @@ impl AlarmService {
     }
 
     /// Resolve the alarm and store the recovery it `owes`. Returns the alarm
-    /// as it was, `None` when it was resolved already.
+    /// as it is now, `None` when it was resolved already.
     async fn store_resolution<C: ConnectionTrait>(
         &self,
         db: &C,
@@ -1048,6 +1077,8 @@ impl AlarmService {
         };
 
         info!("Alarm resolved: id={}, type={}", alarm_id, alarm.alarm_type);
+        // The row as written: its severity may have been raised since the read.
+        let alarm = alarms::Model::from_query_result(&row, "")?;
         Ok(Some((alarm, Stored::from_row(&row))))
     }
 
@@ -1783,14 +1814,15 @@ impl AlarmService {
             .await
             .map_err(database_error)?
             .iter()
-            .map(|row| Ok((row.try_get::<i32>("", "id")?, Stored::from_row(row))))
-            .collect::<Result<HashMap<i32, Stored>, _>>()
+            .map(|row| {
+                Ok((
+                    alarms::Model::from_query_result(row, "")?,
+                    Stored::from_row(row),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
-
-        let resolved: Vec<&alarms::Model> = firing_alarms
-            .iter()
-            .filter(|alarm| closed.contains_key(&alarm.id))
-            .collect();
+        let resolved: Vec<&alarms::Model> = closed.iter().map(|(alarm, _)| alarm).collect();
 
         info!(
             "Resolved {} alarm(s) of type={}",
@@ -1806,10 +1838,9 @@ impl AlarmService {
             Recipients::AsItsRaiserSays => self.policy_audiences(&resolved).await,
             Recipients::RoutedExcept(_) | Recipients::Nobody => Vec::new(),
         };
-        for (index, alarm) in resolved.iter().enumerate() {
+        for (index, (alarm, stored)) in closed.iter().enumerate() {
             self.emit(alarm.id, resolved_job(alarm)).await;
 
-            let stored = closed.get(&alarm.id).unwrap_or(&Stored::Nothing);
             let audience = match recipients {
                 Recipients::RoutedExcept(excluded) => RecoveryTo::Except(excluded),
                 Recipients::Nobody => RecoveryTo::Nobody,
@@ -1821,7 +1852,7 @@ impl AlarmService {
                 .await;
         }
 
-        Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
+        Ok(closed.into_iter().map(|(alarm, _)| alarm.id).collect())
     }
 
     /// Acknowledge an alarm (mark it as seen but not resolved)
@@ -2670,6 +2701,17 @@ enum Recipients<'a> {
     AsItsRaiserSays,
 }
 
+/// How an alarm being stored is announced.
+#[derive(Debug, Clone, Copy)]
+enum Announce<'a> {
+    /// Not by this service.
+    Nobody,
+    /// By a notification of its own.
+    Alone(Owes<'a>),
+    /// By the digest with this id, with others.
+    InDigest(Uuid),
+}
+
 /// Who one recovery notification goes to.
 #[derive(Debug, Clone, Copy)]
 enum RecoveryTo<'a> {
@@ -3488,6 +3530,7 @@ mod tests {
 
         service
             .send_digest_notification(AlarmDigest {
+                id: Uuid::new_v4(),
                 project_id: 4,
                 environment_id: Some(40),
                 severity: AlarmSeverity::Warning,
@@ -3604,6 +3647,35 @@ mod tests {
             let recovery = recovery.as_ref().expect("a recovery was sent");
             assert!(recovery.title.starts_with("Resolved: "));
             assert_eq!(recovery.severity.as_deref(), sent, "stored as {stored}");
+        }
+    }
+
+    /// A severity raised between the read and the write is the one people
+    /// were told of, so the recovery has it, one alarm at a time or several.
+    #[tokio::test]
+    async fn a_recovery_has_the_severity_the_alarm_was_closed_at() {
+        for batch in [false, true] {
+            let read = sample_alarm(1, "outage", "warning", "firing");
+            let closed = sample_alarm(1, "outage", "critical", "resolved");
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[read], [closed]])
+                .into_connection();
+            let notifications = Arc::new(TrackingNotificationService::new());
+            let service = AlarmService::new(
+                Arc::new(db),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            if batch {
+                service
+                    .resolve_alarms_by_type(1, 1, AlarmType::Outage)
+                    .await
+                    .expect("resolves");
+            } else {
+                service.resolve_alarm(1, Some(1)).await.expect("resolves");
+            }
+            let recovery = notifications.last_notification().expect("a recovery");
+            assert_eq!(recovery.severity.as_deref(), Some("critical"), "{batch}");
         }
     }
 
@@ -3760,9 +3832,7 @@ mod tests {
             .append_query_results(vec![Vec::<temps_entities::projects::Model>::new()])
             .append_query_results(vec![Vec::<temps_entities::environments::Model>::new()])
             // Resolve: the batch update, then the names again.
-            .append_query_results([[maplit::btreemap! {
-                "id" => sea_orm::Value::Int(Some(1)),
-            }]])
+            .append_query_results([[alarm.clone()]])
             .append_query_results(vec![Vec::<temps_entities::projects::Model>::new()])
             .append_query_results(vec![Vec::<temps_entities::environments::Model>::new()])
             .into_connection();
@@ -3815,11 +3885,7 @@ mod tests {
             .collect();
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([(1..=3)
-                    .map(|id| {
-                        maplit::btreemap! { "id" => sea_orm::Value::Int(Some(id)) }
-                    })
-                    .collect::<Vec<_>>()])
+                .append_query_results([alarms.clone()])
                 // The one lookup of the service the three alarms share: a
                 // second one would find nothing staged, and lose the name.
                 .append_query_results(vec![vec![sample_service(7, "cache", "redis")]])
@@ -3993,8 +4059,7 @@ mod tests {
 
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![vec![alarm]])
-                .append_query_results([closed_ids(&[7])])
+                .append_query_results([[alarm.clone()], [alarm]])
                 .into_connection(),
         );
         let notification_service = Arc::new(TrackingNotificationService::new());
@@ -4063,8 +4128,7 @@ mod tests {
         let alarm = sample_alarm(11, "deployment_failed", "critical", "acknowledged");
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![vec![alarm]])
-                .append_query_results([closed_ids(&[11])])
+                .append_query_results([[alarm.clone()], [alarm]])
                 .into_connection(),
         );
         let notification_service = Arc::new(TrackingNotificationService::new());
@@ -4110,8 +4174,7 @@ mod tests {
         alarm.service_id = Some(7);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![vec![alarm]])
-                .append_query_results([closed_ids(&[12])])
+                .append_query_results([[alarm.clone()], [alarm]])
                 .into_connection(),
         );
         let job_queue = Arc::new(TrackingJobQueue::new());
@@ -5912,9 +5975,9 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([batch(1..=full)])
                 // Restored since they were read: the update closes none.
-                .append_query_results([closed_ids(&[])])
+                .append_query_results([Vec::<alarms::Model>::new()])
                 .append_query_results([batch(full + 1..=full + 3)])
-                .append_query_results([closed_ids(&[])])
+                .append_query_results([Vec::<alarms::Model>::new()])
                 .into_connection(),
         );
         let notifications = Arc::new(TrackingNotificationService::new());
@@ -6014,13 +6077,6 @@ mod tests {
         assert!(sql.contains("metadata->>'node_id'"), "{sql}");
         assert!(sql.contains("\"7\""), "bound to this node: {sql}");
         assert!(sql.contains("acknowledged"), "{sql}");
-    }
-
-    /// The rows an `UPDATE ... RETURNING id` closes.
-    fn closed_ids(ids: &[i32]) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
-        ids.iter()
-            .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::from(*id))]))
-            .collect()
     }
 
     /// Runs `action` on an alarm of `project_id` that read as firing and was
@@ -6162,7 +6218,7 @@ mod tests {
     #[tokio::test]
     async fn an_alarm_closed_meanwhile_is_neither_returned_nor_notified() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([closed_ids(&[6])])
+            .append_query_results([[sample_alarm(6, "node_offline", "critical", "resolved")]])
             .into_connection();
         let notifications = Arc::new(TrackingNotificationService::new());
         let jobs = Arc::new(TrackingJobQueue::new());
@@ -6217,8 +6273,7 @@ mod tests {
         let acknowledged = sample_alarm(5, "node_offline", "critical", "acknowledged");
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![acknowledged]])
-                .append_query_results([closed_ids(&[5])])
+                .append_query_results([[acknowledged.clone()], [acknowledged]])
                 .into_connection(),
         );
         let service = AlarmService::new(

@@ -114,6 +114,9 @@ pub struct ClearedCondition<'a> {
     pub detail: &'a str,
 }
 
+/// A resolved alarm and the notification stored with it.
+type Recovered = (alarms::Model, Stored);
+
 /// The `alarm_type IN (...)` list and the `CASE alarm_type WHEN ... END`
 /// detail expression for `cleared`, with placeholders from `$first`, and
 /// their values (type, detail, type, detail, ...).
@@ -358,23 +361,24 @@ impl AlarmService {
     }
 
     /// One recovery notification for a container whose alarms cleared, or one
-    /// per severity they had, since each severity has its own routes. Each
+    /// per severity they had and per set of destinations that were told of
+    /// them, as they were stored. Each
     /// carries the notification source of every alarm it reports, so a
     /// destination that forwards any of them receives it, and one that
     /// forwards several receives it once.
-    async fn send_container_recovery_notification(&self, recovered: &[(alarms::Model, Stored)]) {
-        let mut by_severity: BTreeMap<&str, Vec<&(alarms::Model, Stored)>> = BTreeMap::new();
+    async fn send_container_recovery_notification(&self, recovered: &[Recovered]) {
+        let mut groups: BTreeMap<(&str, Option<i64>), Vec<&Recovered>> = BTreeMap::new();
         for alarm in recovered {
             // One whose page reached nobody is not announced.
             if !matches!(alarm.1, Stored::Nothing) {
-                by_severity
-                    .entry(&alarm.0.severity)
+                groups
+                    .entry((&alarm.0.severity, alarm.1.id()))
                     .or_default()
                     .push(alarm);
             }
         }
-        let mixed = by_severity.len() > 1;
-        for recovered in by_severity.values() {
+        let mixed = groups.len() > 1;
+        for recovered in groups.values() {
             let [(first, stored), others @ ..] = recovered.as_slice() else {
                 continue;
             };
@@ -393,9 +397,8 @@ impl AlarmService {
 
     /// The recovery of container alarms sharing a severity, carrying the
     /// recorded `resolution_detail` of each. When others `mixed` with them
-    /// recover on their own, the title says the severity, so the messages
-    /// can be told apart. Each is throttled separately, since the throttle
-    /// key includes the severity a notification is routed at.
+    /// recover on their own, the title says the severity and the types, so the
+    /// messages can be told apart and do not throttle each other.
     pub(super) async fn recovery_of_several(
         &self,
         first: &alarms::Model,
@@ -427,6 +430,20 @@ impl AlarmService {
             .map(|(alarm_type, count)| format!("{count} {alarm_type}"))
             .collect();
         counts.sort();
+        let (severity, types) = if mixed {
+            let mut types: Vec<&str> = resolved
+                .iter()
+                .map(|alarm| alarm.alarm_type.as_str())
+                .collect();
+            types.sort_unstable();
+            types.dedup();
+            (
+                format!(" {}", first.severity),
+                format!(" ({})", types.join(", ")),
+            )
+        } else {
+            (String::new(), String::new())
+        };
 
         let mut metadata = self
             .build_notification_metadata(first.project_id, first.service_id, first.environment_id)
@@ -438,13 +455,8 @@ impl AlarmService {
         NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
             title: format!(
-                "Resolved: {}{} alarms for container '{container_name}'",
+                "Resolved: {}{severity} alarms{types} for container '{container_name}'",
                 resolved.len(),
-                if mixed {
-                    format!(" {}", first.severity)
-                } else {
-                    String::new()
-                }
             ),
             message: format!("{}\nResolved: {}.", details.join("\n"), counts.join(", ")),
             notification_type: NotificationType::Info,
@@ -642,11 +654,14 @@ mod tests {
                 vec!["warning", "critical", "warning", "critical", "info"],
                 vec![
                     (
-                        "Resolved: 2 critical alarms for container 'web'",
+                        "Resolved: 2 critical alarms (high_cpu) for container 'web'",
                         "critical",
                     ),
                     ("Resolved: Synthetic alarm 4", "info"),
-                    ("Resolved: 2 warning alarms for container 'web'", "warning"),
+                    (
+                        "Resolved: 2 warning alarms (high_cpu) for container 'web'",
+                        "warning",
+                    ),
                 ],
             ),
         ] {

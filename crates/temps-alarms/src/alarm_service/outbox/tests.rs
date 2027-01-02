@@ -35,6 +35,8 @@ struct Scripted {
     sent: Mutex<Vec<Sent>>,
     /// The linked Temps Cloud account.
     linked: Mutex<Option<String>>,
+    /// Never answer, as when the process stops during an attempt.
+    hang: std::sync::atomic::AtomicBool,
 }
 
 impl Scripted {
@@ -65,6 +67,9 @@ impl NotificationService for Scripted {
             cloud_account: alert.cloud_account.map(str::to_string),
             counted: alert.counted,
         });
+        if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.outcomes
             .lock()
             .unwrap()
@@ -163,6 +168,18 @@ impl Outbox {
         self.run("UPDATE alarm_notifications SET next_attempt_at = now() WHERE status = 'pending'")
             .await;
         self.service.deliver_due().await.unwrap();
+    }
+
+    /// A destination accepted the notification `id`, and the process stopped
+    /// before it could record that.
+    async fn accepted_then_stopped(&self, id: &str) {
+        self.run(&format!(
+            "INSERT INTO notifications (notification_id, title, message, notification_type, \
+             priority, batch_key, metadata, sent_at, occurrence_count, created_at, \
+             next_allowed_at) VALUES ('{id}', 'Down', '', 'warning', 'normal', 'k', '{{}}', \
+             now(), 1, now(), now()); UPDATE alarm_notifications SET claimed_until = now()"
+        ))
+        .await;
     }
 
     /// Each stored notification, oldest first.
@@ -662,15 +679,19 @@ async fn a_digest_is_sent_again_and_decides_the_recoveries_of_its_alarms() {
     else {
         return;
     };
+    let digest = Uuid::new_v4();
     let mut alarm_ids = Vec::new();
     for title in ["Series a", "Series b"] {
         let request = outbox.request(title, serde_json::json!({}));
-        alarm_ids.extend(outbox.service.fire_alarm_silent(request).await.unwrap());
+        let fired = outbox.service.fire_alarm_for_digest(request, digest).await;
+        alarm_ids.extend(fired.unwrap());
     }
-    assert!(outbox.stored().await.is_empty());
+    assert_eq!(outbox.service.deliver_due().await.unwrap(), 0);
+    assert!(outbox.sends.sent().is_empty(), "the digest is not finished");
     outbox
         .service
         .send_digest_notification(AlarmDigest {
+            id: digest,
             project_id: outbox.base.project_id,
             environment_id: Some(outbox.base.environment_id),
             severity: AlarmSeverity::Critical,
@@ -736,10 +757,12 @@ async fn the_table_stays_within_its_bounds() {
 /// Three alarms stored without a page each, and the digest that announces
 /// them, which listed each in its metadata.
 async fn digest_of_three(outbox: &Outbox) -> Vec<i32> {
+    let digest = Uuid::new_v4();
     let mut alarm_ids = Vec::new();
     for title in ["Series a", "Series b", "Series c"] {
         let request = outbox.request(title, serde_json::json!({ "series": title }));
-        alarm_ids.extend(outbox.service.fire_alarm_silent(request).await.unwrap());
+        let fired = outbox.service.fire_alarm_for_digest(request, digest).await;
+        alarm_ids.extend(fired.unwrap());
     }
     let breaches: Vec<_> = alarm_ids
         .iter()
@@ -748,6 +771,7 @@ async fn digest_of_three(outbox: &Outbox) -> Vec<i32> {
     outbox
         .service
         .send_digest_notification(AlarmDigest {
+            id: digest,
             project_id: outbox.base.project_id,
             environment_id: Some(outbox.base.environment_id),
             severity: AlarmSeverity::Warning,
@@ -778,6 +802,10 @@ async fn a_digest_sent_again_names_only_what_is_still_wrong() {
         breaches,
         serde_json::json!([{ "alarm_id": alarms[1] }, { "alarm_id": alarms[2] }])
     );
+
+    let states = outbox.service.notification_states(&alarms).await.unwrap();
+    assert!(!states.contains_key(&alarms[0]), "nobody was told of it");
+    assert_eq!(states[&alarms[1]].status, "delivered");
 
     // Nobody was told of the first, so only the others have a recovery.
     outbox.resolve(alarms[1]).await;
@@ -981,14 +1009,11 @@ async fn a_page_accepted_before_the_process_stopped_has_its_recovery() {
         .unwrap()
         .unwrap();
     let page = outbox.service.claim_due(5).await.unwrap().remove(0);
-    // It was accepted, and the process stopped before it could record that.
+    outbox.accepted_then_stopped(&page.notification_id).await;
+    // That was its last attempt.
     outbox
         .run(&format!(
-            "INSERT INTO notifications (notification_id, title, message, notification_type, \
-             priority, batch_key, metadata, sent_at, occurrence_count, created_at, \
-             next_allowed_at) VALUES ('{}', 'Down', '', 'warning', 'normal', 'k', '{{}}', now(), \
-             1, now(), now()); UPDATE alarm_notifications SET claimed_until = now()",
-            page.notification_id
+            "UPDATE alarm_notifications SET attempts = {MAX_ATTEMPTS}"
         ))
         .await;
     outbox.resolve(change.alarm_id()).await;
@@ -1014,10 +1039,156 @@ async fn a_late_sender_leaves_a_notification_another_process_took_over() {
         .unwrap();
     let page = outbox.service.claim_due(5).await.unwrap().remove(0);
     let claim = page.claim.unwrap();
-    assert!(outbox.service.renew(page.id, claim).await.unwrap());
+    assert!(outbox.service.renew(page.id, claim, None).await.unwrap());
     outbox
         .run("UPDATE alarm_notifications SET claimed_until = now()")
         .await;
     assert_eq!(outbox.service.claim_due(5).await.unwrap().len(), 1);
-    assert!(!outbox.service.renew(page.id, claim).await.unwrap());
+    outbox.service.deliver(page.clone()).await;
+    assert!(outbox.sends.sent().is_empty(), "the other process sends it");
+    assert!(!outbox.service.renew(page.id, claim, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn alarms_whose_digest_was_never_finished_are_announced_together() {
+    let test = "alarms_whose_digest_was_never_finished_are_announced_together";
+    let Some(outbox) = Outbox::new(test, []).await else {
+        return;
+    };
+    let digest = Uuid::new_v4();
+    for title in ["Series a", "Series b"] {
+        let request = outbox.request(title, serde_json::json!({ "series": title }));
+        let fired = outbox.service.fire_alarm_for_digest(request, digest).await;
+        fired.unwrap().unwrap();
+    }
+    // The process stopped here; another one starts on the same database.
+    let restarted = service(&outbox.base.db, &outbox.sends);
+    assert_eq!(restarted.deliver_due().await.unwrap(), 0);
+    outbox
+        .run("UPDATE alarm_notifications SET next_attempt_at = now()")
+        .await;
+    restarted.deliver_due().await.unwrap();
+    let sent = outbox.sends.sent();
+    assert_eq!(outbox.sends.titles(), ["2 alarms: Series a"]);
+    assert_eq!(sent[0].message, "Series a\nSeries b");
+
+    // The first process was only slow: what it says now is not sent too.
+    outbox
+        .service
+        .send_digest_notification(AlarmDigest {
+            id: digest,
+            project_id: outbox.base.project_id,
+            environment_id: None,
+            severity: AlarmSeverity::Warning,
+            title: "2 series".to_string(),
+            message: "a, b".to_string(),
+            metadata: None,
+            alarm_ids: outbox.stored().await[0].alarm_ids.clone(),
+        })
+        .await;
+    assert_eq!(outbox.sends.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn alarms_told_to_different_destinations_recover_separately() {
+    let test = "alarms_told_to_different_destinations_recover_separately";
+    let outcomes = [
+        Ok(delivered_to(&["provider:1"])),
+        Ok(delivered_to(&["provider:2"])),
+        Ok(delivered_to(&["provider:2"])),
+        refused(),
+    ];
+    let Some(outbox) = Outbox::new(test, outcomes).await else {
+        return;
+    };
+    for title in ["One", "Two", "Three", "Refused"] {
+        outbox.fire(title).await;
+    }
+    let owes = Owes::recovery(Some(&[])).together();
+    let change = "UPDATE alarms SET status = 'resolved', resolved_at = now() RETURNING *";
+    let rows = outbox
+        .base
+        .db
+        .query_all(with_notification(change, Vec::new(), &owes, None))
+        .await
+        .unwrap();
+    let mut groups: HashMap<i64, (Vec<String>, Option<Vec<String>>)> = HashMap::new();
+    for row in rows {
+        let Stored::Owed(owed) = Stored::from_row(&row) else {
+            panic!("each owes a recovery");
+        };
+        let group = groups.entry(owed.id).or_default();
+        group.0.push(row.try_get("", "title").unwrap());
+        group.1 = owed.recipients;
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort();
+    let only = |key: &str| Some(vec![key.to_string()]);
+    assert_eq!(
+        groups,
+        [
+            (vec!["One".to_string()], only("provider:1")),
+            (vec!["Refused".to_string()], None),
+            (
+                vec!["Two".to_string(), "Three".to_string()],
+                only("provider:2")
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_digest_accepted_before_the_process_stopped_says_whom_it_named() {
+    let test = "a_digest_accepted_before_the_process_stopped_says_whom_it_named";
+    let Some(outbox) = Outbox::new(test, [refused()]).await else {
+        return;
+    };
+    let alarms = digest_of_three(&outbox).await;
+    outbox.resolve(alarms[0]).await;
+    let hang = &outbox.sends.hang;
+    hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let attempt = outbox.deliver_later();
+    tokio::time::timeout(std::time::Duration::from_secs(2), attempt)
+        .await
+        .expect_err("it stopped while sending");
+    hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(outbox.sends.titles()[1..], ["2 alarms: Series b"]);
+    let id = outbox.stored().await[0].notification_id.clone();
+    outbox.accepted_then_stopped(&id).await;
+
+    outbox.deliver_later().await;
+    let digest = outbox.stored().await.remove(0);
+    assert_eq!(digest.status, "delivered");
+    assert_eq!(digest.sent_alarm_ids.as_deref(), Some(&alarms[1..]));
+    // The first was not named, so it has no recovery.
+    assert_eq!(outbox.sends.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn alarms_of_different_cloud_accounts_recover_separately() {
+    let test = "alarms_of_different_cloud_accounts_recover_separately";
+    let Some(outbox) = Outbox::new(test, []).await else {
+        return;
+    };
+    for account in ["first", "second"] {
+        *outbox.sends.linked.lock().unwrap() = Some(account.to_string());
+        outbox.fire(account).await;
+    }
+    let owes = Owes::recovery(Some(&[])).together();
+    let change = "UPDATE alarms SET status = 'resolved', resolved_at = now() RETURNING *";
+    outbox
+        .base
+        .db
+        .query_all(with_notification(change, Vec::new(), &owes, None))
+        .await
+        .unwrap();
+    let recoveries: Vec<_> = outbox
+        .stored()
+        .await
+        .into_iter()
+        .filter(|row| row.kind == "resolved")
+        .map(|row| (row.alarm_ids.len(), row.cloud_account))
+        .collect();
+    let account = |name: &str| (1, Some(name.to_string()));
+    assert_eq!(recoveries, [account("first"), account("second")]);
 }

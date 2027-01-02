@@ -65,6 +65,8 @@ const MONITOR_RECHECK_SECONDS: i64 = 15;
 const MAX_WAITING: i64 = 10_000;
 /// How long a settled notification is kept, and longer while its alarm is open.
 const KEEP_SETTLED_DAYS: i64 = 30;
+/// How long a digest waits for its sender to finish it ([`with_digest`]).
+const DIGEST_WAIT_SECONDS: i64 = 300;
 const MAINTENANCE_EVERY: StdDuration = StdDuration::from_secs(300);
 /// Rows one maintenance statement touches.
 const MAINTENANCE_BATCH: i64 = 1_000;
@@ -111,7 +113,8 @@ pub(super) struct Owes<'a> {
     pub(super) kind: Kind,
     /// The provider types left out, `None` when the alarm's raiser decides.
     pub(super) excluded: Option<&'a [&'a str]>,
-    /// One notification for all the alarms of a severity, not one per alarm.
+    /// One notification for all the alarms of a severity that the same
+    /// destinations were told of, not one per alarm.
     pub(super) together: bool,
     /// Whether whoever makes the change sends it: not inside a transaction,
     /// which could still roll back and holds its locks meanwhile.
@@ -174,6 +177,14 @@ pub(super) enum Stored {
 }
 
 impl Stored {
+    /// Which notification it is, when that is known.
+    pub(super) fn id(&self) -> Option<i64> {
+        match self {
+            Self::Owed(owed) => Some(owed.id),
+            Self::Nothing | Self::Unknown => None,
+        }
+    }
+
     pub(super) fn from_row(row: &QueryResult) -> Self {
         // A missing column reads as no value, so the row says that it has them.
         if row.try_get::<bool>("", "owed_known").is_err() {
@@ -256,11 +267,25 @@ pub(super) fn with_notification(
 ) -> Statement {
     let first = values.len() + 1;
     let (kind, excluded, linked, claim) = (first, first + 1, first + 2, first + 3);
-    let group = if owes.together { "c.severity" } else { "c.id" };
+    // What a page still to be sent will reach is not known, so the recovery of
+    // its alarm is on its own.
+    let group = if owes.together {
+        format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM alarm_notifications p WHERE p.status = 'pending' \
+                 AND p.alarm_ids @> ARRAY[c.id] AND p.kind <> 'resolved') THEN 'alarm:' || c.id \
+             ELSE c.severity || ':' || COALESCE((SELECT string_agg(DISTINCT d.key, ',' ORDER BY d.key) \
+                 FROM alarm_notifications p \
+                 CROSS JOIN LATERAL jsonb_array_elements_text(p.destinations) d(key) \
+                 WHERE p.alarm_ids @> ARRAY[c.id] AND p.kind <> 'resolved' AND {told}), '') END",
+            told = told("p", "c.id"),
+        )
+    } else {
+        "'alarm:' || c.id".to_string()
+    };
     let sql = format!(
         "WITH changed AS ({change}), \
          owing AS (SELECT c.id, c.severity, c.project_id, c.environment_id, \
-                 {ORDER_KEY} AS order_key, \
+                 {ORDER_KEY} AS order_key, {group} AS together, \
                  COALESCE((SELECT p.cloud_account FROM alarm_notifications p \
                      WHERE p.alarm_ids @> ARRAY[c.id] AND p.cloud_account IS NOT NULL \
                      ORDER BY p.id LIMIT 1), ${linked}::text) AS account \
@@ -282,15 +307,15 @@ pub(super) fn with_notification(
               notification_id, severity, excluded_kinds, content, attempts, claim, claimed_until) \
              SELECT min(c.id), array_agg(c.id ORDER BY c.id), min(c.project_id), \
                  min(c.environment_id), \
-                 CASE WHEN count(DISTINCT c.account) > 1 THEN '' ELSE min(c.account) END, \
-                 ${kind}, min(c.order_key), \
+                 c.account, ${kind}, min(c.order_key), \
                  gen_random_uuid()::text, min(c.severity), ${excluded}::jsonb, \
-                 CASE WHEN (SELECT count(DISTINCT severity) FROM owing) > 1 AND count(*) > 1 \
+                 CASE WHEN (SELECT count(DISTINCT (together, account)) FROM owing) > 1 \
+                         AND count(*) > 1 \
                      THEN '{{\"mixed\": true}}'::jsonb END, \
                  CASE WHEN {free} THEN 1 ELSE 0 END, \
                  CASE WHEN {free} THEN ${claim}::uuid END, \
                  CASE WHEN {free} THEN now() + interval '{CLAIM_SECONDS} seconds' END \
-             FROM owing c GROUP BY {group} \
+             FROM owing c GROUP BY c.together, c.account \
              RETURNING id, alarm_ids, notification_id, claim, cloud_account) \
          SELECT c.*, TRUE AS owed_known, o.id AS owed_id, o.notification_id AS owed_notification_id, \
              o.claim AS owed_claim, o.cloud_account AS owed_account, \
@@ -320,6 +345,53 @@ pub(super) fn with_notification(
     Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values)
 }
 
+/// `insert`, which stores one alarm and returns every column, adding it in the
+/// same statement to what the digest `digest` announces. Its sender finishes
+/// the digest once it stored every alarm. One that stopped before that leaves
+/// it to the worker, which names the alarms it finds.
+pub(super) fn with_digest(
+    insert: &str,
+    values: Vec<Value>,
+    digest: Uuid,
+    account: String,
+) -> Result<Statement, AlarmError> {
+    let content = encode(&Digest {
+        environment_id: None,
+        title: String::new(),
+        message: String::new(),
+        metadata: None,
+        unfinished: true,
+    })?;
+    let first = values.len() + 1;
+    let (id, linked, content_value) = (first, first + 1, first + 2);
+    let sql = format!(
+        "WITH changed AS ({insert}), \
+         owed AS (INSERT INTO alarm_notifications \
+             (alarm_id, alarm_ids, project_id, environment_id, cloud_account, kind, order_key, \
+              notification_id, severity, excluded_kinds, content, next_attempt_at) \
+             SELECT c.id, ARRAY[c.id], c.project_id, c.environment_id, ${linked}::text, 'fired', \
+                 {ORDER_KEY}, ${id}::text, c.severity, '[]'::jsonb, ${content_value}::jsonb, \
+                 now() + interval '{DIGEST_WAIT_SECONDS} seconds' FROM changed c \
+             ON CONFLICT (notification_id) DO UPDATE \
+                 SET alarm_ids = alarm_notifications.alarm_ids || excluded.alarm_ids) \
+         SELECT c.* FROM changed c"
+    );
+    let mut values = values;
+    values.extend([digest.to_string().into(), account.into(), content.into()]);
+    Ok(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+}
+
+fn encode(content: &Digest) -> Result<serde_json::Value, AlarmError> {
+    serde_json::to_value(content).map_err(|error| AlarmError::Database {
+        operation: "encode a digest notification".to_string(),
+        reason: error.to_string(),
+    })
+}
+
 /// What a notification about several alarms at once says.
 #[derive(Debug, Serialize, Deserialize)]
 struct Digest {
@@ -327,6 +399,9 @@ struct Digest {
     title: String,
     message: String,
     metadata: Option<serde_json::Value>,
+    /// Its sender has not said yet what it says ([`with_digest`]).
+    #[serde(default)]
+    unfinished: bool,
 }
 
 /// The alarms a digest lists by name at most.
@@ -369,6 +444,9 @@ impl Digest {
 /// A digest of alarms that were stored without a page each.
 #[derive(Debug, Clone)]
 pub struct AlarmDigest {
+    /// The one its alarms were stored for
+    /// ([`AlarmService::fire_alarm_for_digest`]).
+    pub id: Uuid,
     pub project_id: i32,
     pub environment_id: Option<i32>,
     pub severity: AlarmSeverity,
@@ -534,8 +612,6 @@ enum Decision {
         /// The alarms it names, `None` for all of its own.
         named: Option<Vec<i32>>,
     },
-    /// A destination took it in an attempt whose outcome was lost.
-    Accepted,
     /// Not now, without counting an attempt.
     Wait,
     Drop(&'static str),
@@ -582,7 +658,7 @@ impl AlarmService {
         };
         // Several stored together are sent one after another, and a slow
         // destination can outlast the claims of the last ones.
-        match self.renew(owed.id, claim).await {
+        match self.renew(owed.id, claim, None).await {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
@@ -621,19 +697,27 @@ impl AlarmService {
             .unwrap_or_default()
     }
 
-    /// Hold the claim for a whole attempt from now. `false` when somebody
-    /// else took the notification over.
-    async fn renew(&self, id: i64, claim: Uuid) -> Result<bool, AlarmError> {
+    /// Hold the claim for a whole attempt from now, which names only the alarms
+    /// `named`, or all of them. Stored before the attempt, so that one cut
+    /// short still says whom it was about. `false` when somebody else took the
+    /// notification over.
+    async fn renew(&self, id: i64, claim: Uuid, named: Option<&[i32]>) -> Result<bool, AlarmError> {
         let renewed = self
             .db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
                     "UPDATE alarm_notifications \
-                     SET claimed_until = now() + interval '{CLAIM_SECONDS} seconds' \
+                     SET claimed_until = now() + interval '{CLAIM_SECONDS} seconds', \
+                     sent_alarm_ids = CASE WHEN $3::jsonb IS NOT NULL \
+                         THEN ARRAY(SELECT jsonb_array_elements_text($3::jsonb)::int) END \
                      WHERE id = $1 AND claim = $2 AND status = 'pending'"
                 ),
-                [id.into(), claim.into()],
+                [
+                    id.into(),
+                    claim.into(),
+                    named.map(|named| serde_json::json!(named)).into(),
+                ],
             ))
             .await
             .map_err(database_error("renew the claim of an alarm notification"))?;
@@ -743,9 +827,9 @@ impl AlarmService {
                     "UPDATE alarm_notifications SET status = $3, last_error = $4, \
                      destinations = $5, attempts = $6, severity = COALESCE($8, severity), \
                      held_back = held_back OR $9, \
-                     sent_alarm_ids = CASE WHEN $3 = 'delivered' \
-                         AND $10::jsonb IS NOT NULL \
-                         THEN ARRAY(SELECT jsonb_array_elements_text($10::jsonb)::int) END, \
+                     sent_alarm_ids = CASE WHEN $10::jsonb IS NOT NULL \
+                         THEN ARRAY(SELECT jsonb_array_elements_text($10::jsonb)::int) \
+                         ELSE sent_alarm_ids END, \
                      next_attempt_at = CASE \
                          WHEN next_attempt_at > claimed_until - interval '{CLAIM_SECONDS} seconds' \
                              THEN now() \
@@ -772,8 +856,8 @@ impl AlarmService {
         Ok(())
     }
 
-    /// Store one notification for all the alarms of `digest` and send it.
-    /// They were stored without one each ([`Self::fire_alarm_silent`]). A
+    /// Finish the one notification for all the alarms of `digest` and send it.
+    /// They were stored without one each ([`Self::fire_alarm_for_digest`]). A
     /// failure is logged and, once stored, tried again.
     pub async fn send_digest_notification(&self, digest: AlarmDigest) {
         let content = Digest {
@@ -781,9 +865,11 @@ impl AlarmService {
             title: digest.title,
             message: digest.message,
             metadata: digest.metadata,
+            unfinished: false,
         };
         let stored = match self
             .store_digest(
+                digest.id,
                 &digest.alarm_ids,
                 digest.project_id,
                 digest.severity,
@@ -807,6 +893,7 @@ impl AlarmService {
 
     async fn store_digest(
         &self,
+        digest: Uuid,
         alarm_ids: &[i32],
         project_id: i32,
         severity: AlarmSeverity,
@@ -816,10 +903,7 @@ impl AlarmService {
             return Ok(Stored::Unknown);
         };
         let environment_id = content.environment_id;
-        let content = serde_json::to_value(content).map_err(|error| AlarmError::Database {
-            operation: "encode a digest notification".to_string(),
-            reason: error.to_string(),
-        })?;
+        let content = encode(content)?;
         let row = self
             .db
             .query_one(Statement::from_sql_and_values(
@@ -829,8 +913,13 @@ impl AlarmService {
                      notification_id, severity, excluded_kinds, content, attempts, claim, \
                      claimed_until, project_id, environment_id, cloud_account) \
                      VALUES ($1, ARRAY(SELECT jsonb_array_elements_text($2)::int), 'fired', \
-                     'alarm:' || $1, gen_random_uuid()::text, $3, '[]'::jsonb, $4, 1, $5, \
+                     'alarm:' || $1, $9, $3, '[]'::jsonb, $4, 1, $5, \
                      now() + interval '{CLAIM_SECONDS} seconds', $6, $7, $8) \
+                     ON CONFLICT (notification_id) DO UPDATE SET severity = excluded.severity, \
+                         content = excluded.content, attempts = 1, claim = excluded.claim, \
+                         claimed_until = excluded.claimed_until \
+                         WHERE alarm_notifications.status = 'pending' \
+                         AND alarm_notifications.attempts = 0 \
                      RETURNING TRUE AS owed_known, id AS owed_id, notification_id AS owed_notification_id, \
                      claim AS owed_claim, cloud_account AS owed_account"
                 ),
@@ -843,11 +932,13 @@ impl AlarmService {
                     project_id.into(),
                     environment_id.into(),
                     self.linked_account().into(),
+                    digest.to_string().into(),
                 ],
             ))
             .await
             .map_err(database_error("store a digest notification"))?;
-        Ok(row.as_ref().map_or(Stored::Unknown, Stored::from_row))
+        // No row: the worker took it over already.
+        Ok(row.as_ref().map_or(Stored::Nothing, Stored::from_row))
     }
 
     async fn digest_notification(
@@ -917,7 +1008,8 @@ impl AlarmService {
 
     /// What became of the latest notification of each of `alarm_ids`. An alarm
     /// that owed none, or raised by a release that kept no record, is left
-    /// out, and one dropped because it no longer applied is passed over.
+    /// out, and one dropped because it no longer applied, or sent without
+    /// naming the alarm, is passed over.
     pub async fn notification_states(
         &self,
         alarm_ids: &[i32],
@@ -933,6 +1025,8 @@ impl AlarmService {
              FROM (SELECT value::int AS id FROM jsonb_array_elements_text($1)) a \
              CROSS JOIN LATERAL (SELECT * FROM alarm_notifications n \
                  WHERE n.alarm_ids @> ARRAY[a.id] AND n.status <> 'dropped' \
+                 AND (n.status <> 'delivered' OR n.sent_alarm_ids IS NULL \
+                     OR a.id = ANY(n.sent_alarm_ids)) \
                  ORDER BY n.id DESC LIMIT 1) n",
             [serde_json::json!(alarm_ids).into()],
         ))
@@ -1040,7 +1134,10 @@ impl AlarmService {
         };
         let now = Utc::now();
         let too_old = owed.created_at + Duration::hours(MAX_AGE_HOURS) <= now;
-        let settled = if owed.attempts > MAX_ATTEMPTS || too_old {
+        let accepted = self.accepted_before(&owed).await;
+        let settled = if matches!(accepted, Ok(true)) {
+            Settled::over(DELIVERED, None, owed.attempts - 1)
+        } else if accepted.is_ok() && (owed.attempts > MAX_ATTEMPTS || too_old) {
             // Attempts cut short count: one that never ends must not repeat
             // forever.
             error!(
@@ -1058,9 +1155,8 @@ impl AlarmService {
                 owed.attempts - 1,
             )
         } else {
-            let decision = match self.accepted_before(&owed).await {
-                Ok(true) => Ok(Decision::Accepted),
-                Ok(false) => self.decide(&owed, kind).await,
+            let decision = match accepted {
+                Ok(_) => self.decide(&owed, kind).await,
                 Err(error) => Err(error),
             };
             match decision {
@@ -1078,6 +1174,15 @@ impl AlarmService {
                         only: recipients.as_deref(),
                         account: owed.cloud_account.as_deref(),
                     };
+                    match self.renew(owed.id, claim, named.as_deref()).await {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(error) => {
+                            // Its claim expires, and it is sent then.
+                            error!(alarm_notification_id = owed.id, %error, "Failed to start sending an alarm notification");
+                            return;
+                        }
+                    }
                     let outcome = self.attempt(*notification, to, owed.held_back).await;
                     let claimed = Claimed {
                         id: owed.id,
@@ -1094,7 +1199,6 @@ impl AlarmService {
                     self.settle(claimed, outcome).await;
                     return;
                 }
-                Ok(Decision::Accepted) => Settled::over(DELIVERED, None, owed.attempts - 1),
                 Ok(Decision::Wait) => Settled {
                     again_at: Some(now + Duration::seconds(MONITOR_RECHECK_SECONDS)),
                     ..Settled::over(PENDING, owed.last_error.clone(), owed.attempts - 1)
@@ -1212,7 +1316,7 @@ impl AlarmService {
                         reason: error.to_string(),
                     }
                 })?;
-                if open.len() == owed.alarm_ids.len() {
+                if open.len() == owed.alarm_ids.len() && !content.unfinished {
                     let severity = AlarmSeverity::of_rule(&owed.severity);
                     let notification = self
                         .digest_notification(alarm.project_id, severity, content)
