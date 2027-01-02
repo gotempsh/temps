@@ -57,10 +57,19 @@ export async function openFile(path: string, limit = Infinity): Promise<Blob | u
     // Of a pipe, such as `<(command)`, the size is only known at the end.
     const chunks: Buffer<ArrayBuffer>[] = []
     let size = 0
-    for await (const chunk of fs.createReadStream(path)) {
-      chunks.push(Buffer.from(chunk).subarray(0, limit + 1 - size))
-      size += chunk.length
-      if (size > limit) break
+    // Not a stream: it reads ahead, and the process could not end before a
+    // writer that has gone quiet.
+    const pipe = await open(path)
+    try {
+      const buffer = Buffer.alloc(64 * 1024)
+      while (size <= limit) {
+        const { bytesRead } = await pipe.read(buffer, 0, buffer.length, null)
+        if (bytesRead === 0) break
+        chunks.push(Buffer.from(buffer.subarray(0, Math.min(bytesRead, limit + 1 - size))))
+        size += bytesRead
+      }
+    } finally {
+      await pipe.close()
     }
     return new Blob(chunks)
   } catch (error) {
