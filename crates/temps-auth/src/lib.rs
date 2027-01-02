@@ -43,6 +43,8 @@ pub mod oidc_errors;
 mod oidc_handler;
 pub mod oidc_service;
 mod oidc_types;
+pub mod passkey_handler;
+pub mod passkey_service;
 mod permission_denial_recorder;
 mod plugin;
 pub mod plugin_page;

@@ -132,6 +132,10 @@ pub enum SensitiveAction {
     ChangeExternalUrl,
     /// Change the email address of the account that is signed in.
     UpdateAccountEmail,
+    /// Change what an enrolled account's second factor consists of: add or
+    /// remove a passkey, add or remove the authenticator app. Whoever can do
+    /// this can replace the account's factors with their own.
+    ManageSecondFactors,
     RotateClusterCa,
     /// Put this server's encryption key on record although it does not open every
     /// stored secret.
@@ -319,6 +323,7 @@ impl SensitiveAction {
             | Self::ResetUserSsoLink { .. }
             | Self::AllowOwnSsoLink
             | Self::UpdateAccountEmail
+            | Self::ManageSecondFactors
             | Self::CreateOidcProvider
             | Self::UpdateOidcProvider { .. }
             | Self::CreateOidcRoleMapping { .. }
@@ -441,6 +446,7 @@ impl SensitiveAction {
             Self::ChangeAccountMailServer => "change_account_mail_server",
             Self::ChangeExternalUrl => "change_external_url",
             Self::UpdateAccountEmail => "update_account_email",
+            Self::ManageSecondFactors => "manage_second_factors",
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::KeepEncryptionKey => "keep_encryption_key",
             Self::RestoreExternalService { .. } => "restore_external_service",
@@ -654,6 +660,10 @@ mod tests {
         assert_eq!(
             SensitiveAction::UpdateAccountEmail.as_str(),
             "update_account_email"
+        );
+        assert_eq!(
+            SensitiveAction::ManageSecondFactors.as_str(),
+            "manage_second_factors"
         );
         assert_eq!(
             SensitiveAction::RestoreExternalService { service_id: 1 }.as_str(),

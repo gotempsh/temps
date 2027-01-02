@@ -6807,7 +6807,9 @@ export type ChangeKind = 'deployment' | 'flag_change' | 'alarm' | 'instant';
 export type ChangePasswordRequest = {
     current_password: string;
     /**
-     * TOTP code (or recovery code). Required iff the user has MFA enabled.
+     * TOTP code (or recovery code). Needed when the account has a second
+     * factor and the session was not verified recently; without either the
+     * request is answered with a `STEP_UP_REQUIRED` challenge.
      */
     mfa_code?: string | null;
     new_password: string;
@@ -15210,7 +15212,13 @@ export type DisableKvResponse = {
 };
 
 export type DisableMfaRequest = {
-    code: string;
+    /**
+     * A TOTP code or an unused recovery code. Optional: omit it when the
+     * session was verified recently (`POST /auth/step-up` or its passkey
+     * variant), which is the only way for an account whose second factors
+     * are all passkeys.
+     */
+    code?: string | null;
 };
 
 export type DiscoverProviderModelsRequest = {
@@ -28384,6 +28392,29 @@ export type MetricsSummaryResponse = {
     current_mrr_minor: number;
 };
 
+/**
+ * Ways the pending sign-in can be completed.
+ */
+export type MfaChallengeMethodsResponse = {
+    /**
+     * One of the account's passkeys.
+     */
+    passkey: boolean;
+    /**
+     * Set when the account has passkeys but this instance can no longer
+     * accept them (its external URL changed or was removed).
+     */
+    passkey_unavailable_reason?: string | null;
+    /**
+     * A recovery code.
+     */
+    recovery_code: boolean;
+    /**
+     * A code from the authenticator app.
+     */
+    totp: boolean;
+};
+
 export type MfaRequiredResponse = {
     requires_mfa: boolean;
     session_token: string;
@@ -32645,6 +32676,94 @@ export type PaginationMeta = {
 export type PaginationParams = {
     page?: number;
     per_page?: number;
+};
+
+export type PasskeyAssertionRequest = {
+    /**
+     * The assertion `navigator.credentials.get()` returned, in the
+     * specification's JSON form.
+     */
+    credential: {
+        [key: string]: unknown;
+    };
+};
+
+export type PasskeyAuthenticationOptionsResponse = {
+    /**
+     * WebAuthn credential request options (`{ "publicKey": { ... } }`) in
+     * the specification's JSON form, for `navigator.credentials.get()`.
+     */
+    options: {
+        [key: string]: unknown;
+    };
+};
+
+/**
+ * Whether this instance can offer passkeys, and what to change when it
+ * cannot.
+ */
+export type PasskeyCapabilityResponse = {
+    /**
+     * Passkeys can be registered and used on this instance.
+     */
+    configured: boolean;
+    /**
+     * Page origin passkey prompts must come from.
+     */
+    origin?: string | null;
+    /**
+     * Why passkeys are unavailable, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Hostname passkeys are bound to. The console has to be open on this
+     * host (or a subdomain of it) for the browser to offer them.
+     */
+    rp_id?: string | null;
+    /**
+     * Console path where the missing configuration is set, when
+     * `configured` is false.
+     */
+    setup_path?: string | null;
+};
+
+/**
+ * A user's passkeys, newest first. Never more than `max_passkeys`, so the
+ * list is returned whole.
+ */
+export type PasskeyListResponse = {
+    /**
+     * Most passkeys one account can hold.
+     */
+    max_passkeys: number;
+    passkeys: Array<PasskeyResponse>;
+};
+
+export type PasskeyRegistrationOptionsRequest = {
+    current_password?: SecretString | null;
+};
+
+export type PasskeyRegistrationOptionsResponse = {
+    /**
+     * WebAuthn credential creation options (`{ "publicKey": { ... } }`) in
+     * the specification's JSON form, for `navigator.credentials.create()`.
+     */
+    options: {
+        [key: string]: unknown;
+    };
+};
+
+export type PasskeyResponse = {
+    created_at: string;
+    id: number;
+    /**
+     * Last time this passkey completed a sign-in or a verification.
+     */
+    last_used_at?: string | null;
+    /**
+     * Label chosen when the passkey was added.
+     */
+    name: string;
 };
 
 /**
@@ -38493,6 +38612,30 @@ export type RegisterNodeResponse = {
     status: string;
 };
 
+export type RegisterPasskeyRequest = {
+    /**
+     * The credential `navigator.credentials.create()` returned, in the
+     * specification's JSON form.
+     */
+    credential: {
+        [key: string]: unknown;
+    };
+    /**
+     * Label to recognise this passkey by later.
+     */
+    name: string;
+};
+
+export type RegisterPasskeyResponse = {
+    passkey: PasskeyResponse;
+    /**
+     * Recovery codes, present only when this passkey turned two-factor
+     * authentication on. They are shown exactly once and cannot be read
+     * back.
+     */
+    recovery_codes?: Array<string> | null;
+};
+
 export type RegisterRequest = {
     email: string;
     name: string;
@@ -38915,6 +39058,10 @@ export type RenameConversationRequest = {
      * New human-facing title. Trimmed; must be non-empty after trimming.
      */
     title: string;
+};
+
+export type RenamePasskeyRequest = {
+    name: string;
 };
 
 /**
@@ -42198,6 +42345,41 @@ export type SearchLogsResponse = {
  * Seasonality model for an anomaly baseline.
  */
 export type Seasonality = 'none' | 'hourly' | 'daily' | 'weekly';
+
+/**
+ * The signed-in user's second factors.
+ */
+export type SecondFactorStatusResponse = {
+    /**
+     * The account has a local password, which adding a first second factor
+     * asks for again.
+     */
+    has_password: boolean;
+    /**
+     * Most passkeys one account can hold.
+     */
+    max_passkeys: number;
+    /**
+     * At least one second factor is enabled.
+     */
+    mfa_enabled: boolean;
+    /**
+     * Passkeys registered as a second factor.
+     */
+    passkey_count: number;
+    /**
+     * Whether this instance can offer passkeys.
+     */
+    passkeys: PasskeyCapabilityResponse;
+    /**
+     * Unused recovery codes left. Zero while no factor is enabled.
+     */
+    recovery_codes_remaining: number;
+    /**
+     * A confirmed authenticator app is one of them.
+     */
+    totp_enabled: boolean;
+};
 
 export type SecretDetectionView = {
     candidates: Array<Candidate>;
@@ -65901,6 +66083,88 @@ export type VerifyStepUpResponses = {
 
 export type VerifyStepUpResponse = VerifyStepUpResponses[keyof VerifyStepUpResponses];
 
+export type VerifyStepUpPasskeyData = {
+    body: PasskeyAssertionRequest;
+    path?: never;
+    query?: never;
+    url: '/auth/step-up/passkey';
+};
+
+export type VerifyStepUpPasskeyErrors = {
+    /**
+     * The passkey was not accepted, or the session expired
+     */
+    401: unknown;
+    /**
+     * Browser session required
+     */
+    403: unknown;
+    /**
+     * The passkey prompt expired or was already used (PASSKEY_CHALLENGE_EXPIRED)
+     */
+    409: unknown;
+    /**
+     * MFA setup required
+     */
+    428: unknown;
+    /**
+     * Too many verification attempts
+     */
+    429: unknown;
+    /**
+     * Verification infrastructure failed
+     */
+    500: unknown;
+};
+
+export type VerifyStepUpPasskeyResponses = {
+    /**
+     * Session elevated for sensitive actions
+     */
+    200: StepUpResponse;
+};
+
+export type VerifyStepUpPasskeyResponse = VerifyStepUpPasskeyResponses[keyof VerifyStepUpPasskeyResponses];
+
+export type StartStepUpPasskeyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/step-up/passkey/options';
+};
+
+export type StartStepUpPasskeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Browser session required
+     */
+    403: unknown;
+    /**
+     * The account has no passkey, or passkeys are not available on this instance
+     */
+    409: unknown;
+    /**
+     * Second factor locked after repeated failures
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartStepUpPasskeyResponses = {
+    /**
+     * Challenge to pass to navigator.credentials.get()
+     */
+    200: PasskeyAuthenticationOptionsResponse;
+};
+
+export type StartStepUpPasskeyResponse = StartStepUpPasskeyResponses[keyof StartStepUpPasskeyResponses];
+
 export type VerifyEmailData = {
     body?: never;
     path?: never;
@@ -65971,6 +66235,103 @@ export type VerifyMfaChallengeResponses = {
 };
 
 export type VerifyMfaChallengeResponse = VerifyMfaChallengeResponses[keyof VerifyMfaChallengeResponses];
+
+export type MfaChallengeMethodsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/verify-mfa/methods';
+};
+
+export type MfaChallengeMethodsErrors = {
+    /**
+     * No pending sign-in, or it expired (MFA_CHALLENGE_ENDED)
+     */
+    401: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type MfaChallengeMethodsResponses = {
+    /**
+     * Ways the pending sign-in can be completed
+     */
+    200: MfaChallengeMethodsResponse;
+};
+
+export type MfaChallengeMethodsResponse2 = MfaChallengeMethodsResponses[keyof MfaChallengeMethodsResponses];
+
+export type VerifyMfaChallengePasskeyData = {
+    body: PasskeyAssertionRequest;
+    path?: never;
+    query?: never;
+    url: '/auth/verify-mfa/passkey';
+};
+
+export type VerifyMfaChallengePasskeyErrors = {
+    /**
+     * The passkey was not accepted (MFA_PASSKEY_INVALID), or the sign-in ended (MFA_CHALLENGE_ENDED)
+     */
+    401: unknown;
+    /**
+     * The passkey prompt expired or was already used (PASSKEY_CHALLENGE_EXPIRED)
+     */
+    409: unknown;
+    /**
+     * Second factor locked after repeated failures
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type VerifyMfaChallengePasskeyResponses = {
+    /**
+     * Sign-in completed; the session cookie is set
+     */
+    204: void;
+};
+
+export type VerifyMfaChallengePasskeyResponse = VerifyMfaChallengePasskeyResponses[keyof VerifyMfaChallengePasskeyResponses];
+
+export type StartMfaChallengePasskeyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/verify-mfa/passkey/options';
+};
+
+export type StartMfaChallengePasskeyErrors = {
+    /**
+     * No pending sign-in, or it expired (MFA_CHALLENGE_ENDED)
+     */
+    401: unknown;
+    /**
+     * The account has no passkey, or passkeys are not available on this instance
+     */
+    409: unknown;
+    /**
+     * Second factor locked after repeated failures
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartMfaChallengePasskeyResponses = {
+    /**
+     * Challenge to pass to navigator.credentials.get()
+     */
+    200: PasskeyAuthenticationOptionsResponse;
+};
+
+export type StartMfaChallengePasskeyResponse = StartMfaChallengePasskeyResponses[keyof StartMfaChallengePasskeyResponses];
 
 export type ListBackupAlertsData = {
     body?: never;
@@ -127640,6 +128001,10 @@ export type DisableMfaErrors = {
      */
     409: unknown;
     /**
+     * No code was sent and the session was not verified recently (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
      * Second factor locked after repeated wrong codes
      */
     429: unknown;
@@ -127651,12 +128016,252 @@ export type DisableMfaErrors = {
 
 export type DisableMfaResponses = {
     /**
-     * MFA disabled
+     * Two-factor authentication turned off: the authenticator app, every passkey and the recovery codes are removed
      */
     204: void;
 };
 
 export type DisableMfaResponse = DisableMfaResponses[keyof DisableMfaResponses];
+
+export type GetMfaStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/mfa';
+};
+
+export type GetMfaStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetMfaStatusResponses = {
+    /**
+     * The caller's second factors and whether this instance can offer passkeys
+     */
+    200: SecondFactorStatusResponse;
+};
+
+export type GetMfaStatusResponse = GetMfaStatusResponses[keyof GetMfaStatusResponses];
+
+export type ListPasskeysData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/mfa/passkeys';
+};
+
+export type ListPasskeysErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListPasskeysResponses = {
+    /**
+     * The caller's passkeys, newest first
+     */
+    200: PasskeyListResponse;
+};
+
+export type ListPasskeysResponse = ListPasskeysResponses[keyof ListPasskeysResponses];
+
+export type RegisterPasskeyData = {
+    body: RegisterPasskeyRequest;
+    path?: never;
+    query?: never;
+    url: '/users/me/mfa/passkeys';
+};
+
+export type RegisterPasskeyErrors = {
+    /**
+     * Invalid name, or the browser's answer was not accepted
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * The challenge expired or was already used, the passkey is already registered, or the account holds the maximum
+     */
+    409: unknown;
+    /**
+     * The account already has a second factor: verify it first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RegisterPasskeyResponses = {
+    /**
+     * Passkey registered. Recovery codes are included once, when it turned two-factor authentication on
+     */
+    201: RegisterPasskeyResponse;
+};
+
+export type RegisterPasskeyResponse2 = RegisterPasskeyResponses[keyof RegisterPasskeyResponses];
+
+export type StartPasskeyRegistrationData = {
+    body: PasskeyRegistrationOptionsRequest;
+    path?: never;
+    query?: never;
+    url: '/users/me/mfa/passkeys/options';
+};
+
+export type StartPasskeyRegistrationErrors = {
+    /**
+     * Current password is required but was not provided
+     */
+    400: unknown;
+    /**
+     * Unauthorized or current password is incorrect
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Passkeys are not available on this instance, or the account already holds the maximum
+     */
+    409: unknown;
+    /**
+     * The account already has a second factor: verify it first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartPasskeyRegistrationResponses = {
+    /**
+     * Challenge to pass to navigator.credentials.create()
+     */
+    200: PasskeyRegistrationOptionsResponse;
+};
+
+export type StartPasskeyRegistrationResponse = StartPasskeyRegistrationResponses[keyof StartPasskeyRegistrationResponses];
+
+export type RemovePasskeyData = {
+    body?: never;
+    path: {
+        /**
+         * Passkey to remove
+         */
+        passkey_id: number;
+    };
+    query?: never;
+    url: '/users/me/mfa/passkeys/{passkey_id}';
+};
+
+export type RemovePasskeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * The caller has no such passkey
+     */
+    404: unknown;
+    /**
+     * It is the account's only second factor (LAST_SECOND_FACTOR)
+     */
+    409: unknown;
+    /**
+     * Verify a second factor first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RemovePasskeyResponses = {
+    /**
+     * Passkey removed
+     */
+    204: void;
+};
+
+export type RemovePasskeyResponse = RemovePasskeyResponses[keyof RemovePasskeyResponses];
+
+export type RenamePasskeyData = {
+    body: RenamePasskeyRequest;
+    path: {
+        /**
+         * Passkey to rename
+         */
+        passkey_id: number;
+    };
+    query?: never;
+    url: '/users/me/mfa/passkeys/{passkey_id}';
+};
+
+export type RenamePasskeyErrors = {
+    /**
+     * Invalid name
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * The caller has no such passkey
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RenamePasskeyResponses = {
+    /**
+     * Passkey renamed
+     */
+    200: PasskeyResponse;
+};
+
+export type RenamePasskeyResponse = RenamePasskeyResponses[keyof RenamePasskeyResponses];
 
 export type SetupMfaData = {
     body: SetupMfaRequest;
@@ -127679,9 +128284,13 @@ export type SetupMfaErrors = {
      */
     403: unknown;
     /**
-     * MFA is already enabled; verify and disable it before re-enrollment
+     * An authenticator app is already set up; remove it before enrolling another
      */
     409: unknown;
+    /**
+     * The account already has a second factor: verify it first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -127696,6 +128305,49 @@ export type SetupMfaResponses = {
 };
 
 export type SetupMfaResponse = SetupMfaResponses[keyof SetupMfaResponses];
+
+export type RemoveAuthenticatorAppData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/mfa/totp';
+};
+
+export type RemoveAuthenticatorAppErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * The account has no authenticator app
+     */
+    404: unknown;
+    /**
+     * It is the account's only second factor (LAST_SECOND_FACTOR)
+     */
+    409: unknown;
+    /**
+     * Verify a second factor first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RemoveAuthenticatorAppResponses = {
+    /**
+     * Authenticator app removed; passkeys and recovery codes are kept
+     */
+    204: void;
+};
+
+export type RemoveAuthenticatorAppResponse = RemoveAuthenticatorAppResponses[keyof RemoveAuthenticatorAppResponses];
 
 export type VerifyAndEnableMfaData = {
     body: VerifyMfaRequest;
@@ -127722,6 +128374,10 @@ export type VerifyAndEnableMfaErrors = {
      */
     409: unknown;
     /**
+     * The account already has a second factor: verify it first (STEP_UP_REQUIRED)
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -127745,7 +128401,7 @@ export type ChangePasswordSelfData = {
 
 export type ChangePasswordSelfErrors = {
     /**
-     * Validation error (weak password, same as current, MFA missing)
+     * Validation error (weak password, same as current)
      */
     400: unknown;
     /**
@@ -127756,6 +128412,10 @@ export type ChangePasswordSelfErrors = {
      * Account has no password set (SSO only)
      */
     403: unknown;
+    /**
+     * The account has a second factor: verify it first (STEP_UP_REQUIRED), or send mfa_code
+     */
+    428: unknown;
     /**
      * Second factor locked after repeated wrong codes
      */

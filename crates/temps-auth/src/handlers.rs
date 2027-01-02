@@ -5,9 +5,8 @@ use super::AuthState;
 use crate::audit::{
     AdminMfaResetAudit, AdminPasswordResetAudit, ConcurrentSessionDetectedAudit,
     EmailVerifiedAudit, LoginAudit, LogoutAudit, MfaDisabledAudit, MfaEnabledAudit,
-    MfaSetupStartedAudit, MfaVerifiedAudit, PasswordResetAudit, PendingLoginStep,
-    RoleAssignedAudit, UpdatedFields, UserCreatedAudit, UserDeletedAudit, UserRestoredAudit,
-    UserUpdatedAudit,
+    MfaSetupStartedAudit, PasswordResetAudit, PendingLoginStep, RoleAssignedAudit, UpdatedFields,
+    UserCreatedAudit, UserDeletedAudit, UserRestoredAudit, UserUpdatedAudit,
 };
 use crate::avatar::generate_avatar_data_url;
 use crate::context::AuthContext;
@@ -49,18 +48,16 @@ pub(crate) mod account_approval;
 mod account_email;
 mod previous_address;
 mod role_audit;
+mod second_factor_challenge;
 mod self_service;
 mod sign_in_audit;
 mod user_problem;
 pub use account_email::*;
 use previous_address::{affects_administrator, tell_previous_address};
-use self_service::require_self_service_mfa_user;
-use sign_in_audit::{
-    record_login_failure, record_mfa_rejection, record_pending_login,
-    record_step_up_verification_audit,
-};
-pub(crate) use user_problem::mfa_challenge_ended_problem;
-use user_problem::{invalid_mfa_problem, mfa_locked_problem};
+pub use second_factor_challenge::*;
+pub(crate) use self_service::require_self_service_mfa_user;
+use sign_in_audit::{record_login_failure, record_pending_login};
+pub(crate) use user_problem::{mfa_challenge_ended_problem, mfa_locked_problem};
 
 fn normalized_login_email(email: &str) -> Option<String> {
     normalize_user_email(email)
@@ -176,443 +173,19 @@ pub async fn logout(
     }
 }
 
-#[utoipa::path(
-    post,
-    path = "/auth/verify-mfa",
-    request_body = MfaVerificationRequest,
-    responses(
-        (status = 204, description = "MFA verification successful"),
-        (status = 401, description = "Invalid MFA code"),
-        (status = 400, description = "Invalid request"),
-        (status = 409, description = "The stored second factor does not open with the server's encryption key"),
-        (status = 429, description = "Second factor locked after repeated wrong codes"),
-        (status = 500, description = "Internal server error")
-    ),
-    tag = "Authentication"
-)]
-pub async fn verify_mfa_challenge(
-    State(auth_state): State<Arc<AuthState>>,
-    Extension(metadata): Extension<RequestMetadata>,
-    headers: HeaderMap,
-    Json(verification): Json<MfaVerificationRequest>,
-) -> Result<impl IntoResponse, Problem> {
-    // Extract and decrypt MFA session from cookie, host-only name first.
-    let encrypted_mfa_session = crate::auth_cookies::read(
-        &headers,
-        crate::auth_cookies::MFA_SESSION,
-        metadata.is_secure,
-    );
-    let encrypted_mfa_session = match encrypted_mfa_session {
-        Some(session) => session,
-        None => {
-            record_mfa_rejection(
-                auth_state.as_ref(),
-                &metadata,
-                None,
-                "missing_session_cookie",
-            )
-            .await;
-            return Err(mfa_challenge_ended_problem(
-                "MFA Session Required",
-                "No MFA session found. Please log in first to start the MFA verification flow.",
-            ));
-        }
-    };
-
-    // Decrypt the MFA session cookie
-    let mfa_session = match auth_state.cookie_crypto.decrypt(&encrypted_mfa_session) {
-        Ok(session) => session,
-        Err(error) => {
-            record_mfa_rejection(
-                auth_state.as_ref(),
-                &metadata,
-                None,
-                "invalid_session_cookie",
-            )
-            .await;
-            tracing::error!("Failed to decrypt MFA session cookie: {}", error);
-            return Err(mfa_challenge_ended_problem(
-                "MFA Session Expired",
-                "Your MFA session has expired or is invalid. Please log in again.",
-            ));
-        }
-    };
-
-    tracing::debug!("MFA session decrypted successfully");
-
-    match auth_state
-        .auth_service
-        .complete_mfa_sign_in(&mfa_session, &verification.code)
-        .await
-    {
-        Ok((user, session_token)) => {
-            let audit_context = AuditContext {
-                user_id: user.id,
-                ip_address: Some(metadata.ip_address.to_string()),
-                user_agent: metadata.user_agent.as_str().to_string(),
-            };
-
-            // Count this user's other active sessions. The challenge was
-            // spent and this sign-in's session issued in one transaction
-            // above, so the count includes the new session; leave it out.
-            // Purely observational -- see bherila/temps#24; a lookup failure
-            // must never block the login.
-            let existing_active_sessions =
-                match auth_state.auth_service.count_active_sessions(user.id).await {
-                    Ok(count) => count.saturating_sub(1),
-                    Err(e) => {
-                        error!(
-                        "Failed to count active sessions for user {} after MFA verification: {}",
-                        user.id, e
-                    );
-                        0
-                    }
-                };
-
-            if existing_active_sessions > 0 {
-                if let Err(e) = auth_state
-                    .audit_service
-                    .create_audit_log(&ConcurrentSessionDetectedAudit {
-                        context: audit_context.clone(),
-                        login_method: "password-mfa".to_string(),
-                        existing_active_session_count: existing_active_sessions,
-                    })
-                    .await
-                {
-                    error!(
-                        "Failed to create concurrent-session audit log for user {}: {}",
-                        user.id, e
-                    );
-                }
-            }
-
-            let session_token_encrypted = match auth_state.cookie_crypto.encrypt(&session_token) {
-                Ok(enc) => enc,
-                Err(e) => {
-                    error!("Failed to encrypt session token: {}", e);
-                    record_login_failure(
-                        auth_state.as_ref(),
-                        &metadata,
-                        Some(user.id),
-                        &user.email,
-                        "password-mfa",
-                        "session_encryption_failed",
-                    )
-                    .await;
-                    return Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .with_title("Session Error")
-                        .with_detail("Could not secure your session. Please try again."));
-                }
-            };
-
-            let mut response_headers = auth_state
-                .auth_service
-                .create_session_cookie(&session_token_encrypted, metadata.is_secure);
-
-            // // Clear the MFA session cookie
-            let clear_mfa_cookie = crate::auth_cookies::builder(
-                crate::auth_cookies::MFA_SESSION,
-                "",
-                metadata.is_secure,
-            )
-            .max_age(cookie::time::Duration::seconds(0))
-            .build();
-            let clear_cookie_header = match clear_mfa_cookie.to_string().parse() {
-                Ok(cookie_header) => cookie_header,
-                Err(error) => {
-                    error!("Failed to create MFA clear-cookie header: {}", error);
-                    record_login_failure(
-                        auth_state.as_ref(),
-                        &metadata,
-                        Some(user.id),
-                        &user.email,
-                        "password-mfa",
-                        "session_cookie_creation_failed",
-                    )
-                    .await;
-                    return Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .with_title("Session Error")
-                        .with_detail("Could not finalize your session. Please try again."));
-                }
-            };
-            response_headers.append(SET_COOKIE, clear_cookie_header);
-
-            // Last, as the password flow does: this row says the account
-            // signed in, so it is not written for a sign-in that failed after
-            // the code was accepted (those are recorded as failures above).
-            let audit = MfaVerifiedAudit {
-                context: audit_context.clone(),
-                username: user.email.clone(),
-                administrator: auth_state.is_administrator_for_audit(user.id).await,
-            };
-            if let Err(e) = auth_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
-            crate::awaited_second_factor_rule::turn_on(&auth_state, audit_context).await;
-
-            Ok((StatusCode::NO_CONTENT, response_headers))
-        }
-        Err(crate::auth_service::MfaChallengeError::InvalidOrExpiredSession) => {
-            record_mfa_rejection(
-                auth_state.as_ref(),
-                &metadata,
-                None,
-                "invalid_or_expired_session",
-            )
-            .await;
-            Err(mfa_challenge_ended_problem(
-                "MFA Session Expired",
-                "Your MFA session has expired or is invalid. Please log in again.",
-            ))
-        }
-        Err(crate::auth_service::MfaChallengeError::ChallengeExhausted { user_id }) => {
-            record_mfa_rejection(
-                auth_state.as_ref(),
-                &metadata,
-                Some(user_id),
-                "challenge_exhausted",
-            )
-            .await;
-            Err(mfa_challenge_ended_problem(
-                "Too Many Incorrect Codes",
-                "Too many incorrect verification codes for this sign-in attempt. Sign in again with your password to get a new verification step.",
-            ))
-        }
-        Err(crate::auth_service::MfaChallengeError::InvalidCode { user_id }) => {
-            record_mfa_rejection(
-                auth_state.as_ref(),
-                &metadata,
-                Some(user_id),
-                "invalid_code",
-            )
-            .await;
-            Err(invalid_mfa_problem())
-        }
-        Err(crate::auth_service::MfaChallengeError::LockedOut {
-            user_id,
-            retry_after_seconds,
-        }) => {
-            record_mfa_rejection(auth_state.as_ref(), &metadata, Some(user_id), "locked_out").await;
-            Err(mfa_locked_problem(retry_after_seconds))
-        }
-        Err(crate::auth_service::MfaChallengeError::SessionCreation {
-            user_id,
-            email,
-            source,
-        }) => {
-            if let crate::auth_service::AuthError::Unauthorized(detail) = *source {
-                record_login_failure(
-                    auth_state.as_ref(),
-                    &metadata,
-                    Some(user_id),
-                    &email,
-                    "oidc-mfa",
-                    "oidc_provider_revoked",
-                )
-                .await;
-                return Err(problem_new(StatusCode::UNAUTHORIZED)
-                    .with_title("OIDC Provider Revoked")
-                    .with_detail(detail));
-            }
-            error!(
-                user_id,
-                error = %source,
-                "Failed to create session after MFA verification"
-            );
-            record_login_failure(
-                auth_state.as_ref(),
-                &metadata,
-                Some(user_id),
-                &email,
-                "password-mfa",
-                "session_creation_failed",
-            )
-            .await;
-            Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Session Creation Failed")
-                .with_detail("Could not create session. Please try logging in again."))
-        }
-        Err(error @ crate::auth_service::MfaChallengeError::SecretUnreadable { .. }) => {
-            error!(%error, "A sign-in cannot be completed");
-            Err(second_factor_unreadable())
-        }
-        Err(error) => {
-            error!("MFA verification infrastructure failed: {}", error);
-            Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("MFA Verification Error")
-                .with_detail("MFA verification could not be completed. Please try again."))
-        }
-    }
-}
-
-/// No code helps. The key can be the wrong one, so this names the command that
-/// needs no second factor.
-pub(crate) fn second_factor_unreadable() -> Problem {
-    temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
-        .type_("https://temps.sh/probs/second-factor-unreadable")
-        .title("Second Factor Unreadable")
-        .detail(
-            "Your stored second factor does not open with this server's encryption key, so no code \
-             can be checked. Put the original encryption_key file back. If it is lost, run \
-             these on the server: `temps encryption-key keep`, then `temps reset-admin-password \
-             --clear-mfa`",
-        )
-        .value("error_code", "SECOND_FACTOR_UNREADABLE")
-        .build()
-}
-
-#[utoipa::path(
-    post,
-    path = "/auth/step-up",
-    request_body = VerifyStepUpRequest,
-    responses(
-        (status = 200, description = "Session elevated for sensitive actions", body = StepUpResponse),
-        (status = 400, description = "Verification code is empty"),
-        (status = 401, description = "Invalid code or expired session"),
-        (status = 403, description = "Browser session required"),
-        (status = 409, description = "The stored second factor does not open with the server's encryption key"),
-        (status = 429, description = "Too many verification attempts"),
-        (status = 428, description = "MFA setup required"),
-        (status = 500, description = "Verification infrastructure failed")
-    ),
-    tag = "Authentication",
-    security(("session_token" = []))
-)]
-pub async fn verify_step_up(
-    State(auth_state): State<Arc<AuthState>>,
-    RequireAuth(auth): RequireAuth,
-    Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<VerifyStepUpRequest>,
-) -> Result<Json<StepUpResponse>, Problem> {
-    let code = request.code.trim();
-    if code.is_empty() {
-        return Err(temps_core::error_builder::bad_request()
-            .title("Verification Code Required")
-            .detail("Provide a TOTP code or recovery code")
-            .value("error_code", "STEP_UP_CODE_REQUIRED")
-            .build());
-    }
-
-    let session_id = auth.session_id().ok_or_else(|| {
-        temps_core::error_builder::forbidden()
-            .title("Browser Session Required")
-            .detail("Sensitive-action verification is available only to browser sessions")
-            .value("error_code", "STEP_UP_SESSION_REQUIRED")
-            .build()
-    })?;
-    let user_id = auth.user_id();
-    let rate_limit_key = format!("user:{user_id}:session:{session_id}");
-    if auth_state
-        .step_up_rate_limiter
-        .check(&rate_limit_key)
-        .await
-        .is_err()
-    {
-        record_step_up_verification_audit(
-            &auth_state,
-            &metadata,
-            user_id,
-            session_id,
-            false,
-            Some("rate_limited"),
-        )
-        .await;
-        return Err(
-            temps_core::error_builder::ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
-                .title("Too Many Verification Attempts")
-                .detail("Wait before trying another verification code")
-                .value("error_code", "STEP_UP_RATE_LIMITED")
-                .build(),
-        );
-    }
-
-    let result = auth_state
-        .step_up_service
-        .verify_and_elevate(user_id, session_id, code)
-        .await;
-
-    let (success, reason) = match &result {
-        Ok(_) => (true, None),
-        Err(crate::StepUpError::SessionRequired) => (false, Some("session_required")),
-        Err(crate::StepUpError::MfaNotConfigured { .. }) => (false, Some("mfa_not_configured")),
-        Err(crate::StepUpError::InvalidCode { .. }) => (false, Some("invalid_code")),
-        Err(crate::StepUpError::LockedOut { .. }) => (false, Some("locked_out")),
-        Err(crate::StepUpError::UserNotFound { .. }) => (false, Some("user_not_found")),
-        Err(crate::StepUpError::SessionNotFound { .. }) => (false, Some("session_not_found")),
-        Err(crate::StepUpError::SecretUnreadable { .. }) => (false, Some("secret_unreadable")),
-        Err(crate::StepUpError::Verification { .. }) => (false, Some("verification_failed")),
-        Err(crate::StepUpError::Database { .. }) => (false, Some("database_failed")),
-    };
-    record_step_up_verification_audit(&auth_state, &metadata, user_id, session_id, success, reason)
-        .await;
-
-    match result {
-        Ok(expires_at) => Ok(Json(StepUpResponse {
-            expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        })),
-        Err(crate::StepUpError::SessionRequired) => Err(temps_core::error_builder::forbidden()
-            .title("Browser Session Required")
-            .detail("Sensitive-action verification is available only to browser sessions")
-            .value("error_code", "STEP_UP_SESSION_REQUIRED")
-            .build()),
-        Err(crate::StepUpError::MfaNotConfigured { .. }) => Err(
-            temps_core::error_builder::ErrorBuilder::new(StatusCode::PRECONDITION_REQUIRED)
-                .type_("https://temps.sh/probs/mfa-setup-required")
-                .title("MFA Setup Required")
-                .detail("Configure MFA before performing sensitive actions")
-                .value("error_code", "MFA_SETUP_REQUIRED")
-                .build(),
-        ),
-        Err(crate::StepUpError::InvalidCode { .. }) => {
-            Err(temps_core::error_builder::unauthorized()
-                .title("Invalid Verification Code")
-                .detail("The TOTP or recovery code is invalid")
-                .value("error_code", "STEP_UP_CODE_INVALID")
-                .build())
-        }
-        Err(crate::StepUpError::LockedOut {
-            retry_after_seconds,
-            ..
-        }) => Err(mfa_locked_problem(retry_after_seconds)),
-        Err(crate::StepUpError::SessionNotFound { .. })
-        | Err(crate::StepUpError::UserNotFound { .. }) => {
-            Err(temps_core::error_builder::unauthorized()
-                .title("Session Expired")
-                .detail("The authenticated browser session is no longer active")
-                .value("error_code", "STEP_UP_SESSION_EXPIRED")
-                .build())
-        }
-        Err(crate::StepUpError::SecretUnreadable { user_id, reason }) => {
-            warn!(user_id, %reason, "The stored second factor cannot be read");
-            Err(second_factor_unreadable())
-        }
-        Err(crate::StepUpError::Verification { user_id, reason }) => {
-            error!(user_id, %reason, "Sensitive-action MFA verification failed");
-            Err(temps_core::error_builder::internal_server_error()
-                .title("Verification Failed")
-                .detail("The verification service could not complete the request")
-                .value("error_code", "STEP_UP_VERIFICATION_FAILED")
-                .build())
-        }
-        Err(error @ crate::StepUpError::Database { .. }) => {
-            error!(%error, "Sensitive-action verification database failure");
-            Err(temps_core::error_builder::internal_server_error()
-                .title("Verification Failed")
-                .detail("The verification service could not complete the request")
-                .value("error_code", "STEP_UP_VERIFICATION_FAILED")
-                .build())
-        }
-    }
-}
-
 #[derive(OpenApi)]
 #[openapi(
     paths(
         get_current_user,
         logout,
         verify_mfa_challenge,
+        crate::passkey_handler::mfa_challenge_methods,
+        crate::passkey_handler::start_mfa_challenge_passkey,
+        crate::passkey_handler::verify_mfa_challenge_passkey,
         crate::sso_mfa_enrollment::start_sso_mfa_enrollment,
         verify_step_up,
+        crate::passkey_handler::start_step_up_passkey,
+        crate::passkey_handler::verify_step_up_passkey,
         register,
         login,
         email_status,
@@ -632,6 +205,13 @@ pub async fn verify_step_up(
         setup_mfa,
         verify_and_enable_mfa,
         disable_mfa,
+        crate::passkey_handler::get_mfa_status,
+        crate::passkey_handler::list_passkeys,
+        crate::passkey_handler::start_passkey_registration,
+        crate::passkey_handler::register_passkey,
+        crate::passkey_handler::rename_passkey,
+        crate::passkey_handler::remove_passkey,
+        crate::passkey_handler::remove_authenticator_app,
         crate::cli_auth_handler::cli_logout,
         crate::cli_device_handler::cli_device_start,
         crate::cli_device_handler::cli_device_poll,
@@ -673,6 +253,18 @@ pub async fn verify_step_up(
             StepUpResponse,
             MfaSetupResponse,
             DisableMfaRequest,
+            crate::passkey_handler::PasskeyCapabilityResponse,
+            crate::passkey_handler::SecondFactorStatusResponse,
+            crate::passkey_handler::PasskeyResponse,
+            crate::passkey_handler::PasskeyListResponse,
+            crate::passkey_handler::PasskeyRegistrationOptionsRequest,
+            crate::passkey_handler::PasskeyRegistrationOptionsResponse,
+            crate::passkey_handler::RegisterPasskeyRequest,
+            crate::passkey_handler::RegisterPasskeyResponse,
+            crate::passkey_handler::RenamePasskeyRequest,
+            crate::passkey_handler::PasskeyAuthenticationOptionsResponse,
+            crate::passkey_handler::PasskeyAssertionRequest,
+            crate::passkey_handler::MfaChallengeMethodsResponse,
             crate::cli_device_handler::CliDeviceStartRequest,
             crate::cli_device_handler::CliDeviceStartResponse,
             crate::cli_device_handler::CliDevicePollRequest,
@@ -701,6 +293,12 @@ pub struct AuthApiDoc;
 /// of 10 a minute.
 const OIDC_LOGIN_MAX_REQUESTS_PER_MINUTE: u32 = 120;
 
+/// Per-address budget, per minute, for the requests that start a passkey
+/// verification or list a sign-in's methods. Three times the brute-force
+/// budget, because a verification needs up to two of them for each answer it
+/// submits.
+const CEREMONY_START_REQUESTS_PER_MINUTE: u32 = 30;
+
 pub fn configure_routes() -> Router<Arc<AuthState>> {
     use crate::rate_limit::{auth_rate_limit_middleware, AuthRateLimitConfig, AuthRateLimiter};
 
@@ -716,10 +314,18 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         .route("/auth/login", post(login))
         .route("/auth/verify-mfa", post(verify_mfa_challenge))
         .route(
+            "/auth/verify-mfa/passkey",
+            post(crate::passkey_handler::verify_mfa_challenge_passkey),
+        )
+        .route(
             "/auth/mfa-enrollment",
             post(crate::sso_mfa_enrollment::start_sso_mfa_enrollment),
         )
         .route("/auth/step-up", post(verify_step_up))
+        .route(
+            "/auth/step-up/passkey",
+            post(crate::passkey_handler::verify_step_up_passkey),
+        )
         .route(
             "/auth/cli/device/start",
             post(crate::cli_device_handler::cli_device_start),
@@ -736,6 +342,32 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         // everything before it, seeing the request first.
         .layer(axum::middleware::from_fn(auth_rate_limit_middleware))
         .layer(axum::Extension(rate_limiter));
+
+    // Starting a passkey verification, and asking which methods a sign-in
+    // accepts, submit no guess: the answer is checked by the routes above.
+    // Counted against the brute-force budget they would make a passkey
+    // verification cost two to three times what a code costs, and one person
+    // signing in and confirming a couple of actions would lock out everyone
+    // behind the same address. They are still bounded, by a budget of their
+    // own. Same layer order as above.
+    let ceremony_start_routes = Router::new()
+        .route(
+            "/auth/verify-mfa/methods",
+            get(crate::passkey_handler::mfa_challenge_methods),
+        )
+        .route(
+            "/auth/verify-mfa/passkey/options",
+            post(crate::passkey_handler::start_mfa_challenge_passkey),
+        )
+        .route(
+            "/auth/step-up/passkey/options",
+            post(crate::passkey_handler::start_step_up_passkey),
+        )
+        .layer(axum::middleware::from_fn(auth_rate_limit_middleware))
+        .layer(axum::Extension(AuthRateLimiter::new(AuthRateLimitConfig {
+            max_requests: CEREMONY_START_REQUESTS_PER_MINUTE,
+            ..AuthRateLimitConfig::default()
+        })));
 
     // OIDC login start and callback take no credentials: the start routes only
     // redirect to the identity provider and the callback checks a signed
@@ -811,7 +443,28 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         .route("/users/me/password", post(change_password_self))
         .route("/users/me/mfa/setup", post(setup_mfa))
         .route("/users/me/mfa/verify", post(verify_and_enable_mfa))
-        .route("/users/me/mfa", delete(disable_mfa))
+        .route(
+            "/users/me/mfa",
+            get(crate::passkey_handler::get_mfa_status).delete(disable_mfa),
+        )
+        .route(
+            "/users/me/mfa/totp",
+            delete(crate::passkey_handler::remove_authenticator_app),
+        )
+        .route(
+            "/users/me/mfa/passkeys",
+            get(crate::passkey_handler::list_passkeys)
+                .post(crate::passkey_handler::register_passkey),
+        )
+        .route(
+            "/users/me/mfa/passkeys/options",
+            post(crate::passkey_handler::start_passkey_registration),
+        )
+        .route(
+            "/users/me/mfa/passkeys/{passkey_id}",
+            patch(crate::passkey_handler::rename_passkey)
+                .delete(crate::passkey_handler::remove_passkey),
+        )
         .route("/users/{user_id}", get(crate::user_read_handler::get_user))
         .route("/users/{user_id}", delete(delete_user))
         .route("/users/{user_id}", patch(update_user))
@@ -862,6 +515,7 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         .route("/users/{user_id}/roles/{role_type}", delete(remove_role));
 
     rate_limited_auth_routes
+        .merge(ceremony_start_routes)
         .merge(oidc_login_routes)
         .merge(authenticated_routes)
         .layer(axum::middleware::from_fn(
@@ -1813,10 +1467,14 @@ pub async fn verify_email(
         update_self,
         setup_mfa,
         verify_and_enable_mfa,
-        disable_mfa
+        disable_mfa,
+        // Shares `/users/me/mfa` with `disable_mfa`. The plugin merges this
+        // document over `AuthApiDoc` one whole path at a time, so a method
+        // declared only there would be dropped from the published spec.
+        crate::passkey_handler::get_mfa_status
     ),
     components(
-        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest, crate::sso_link_handler::SsoLinkStatusResponse, crate::sso_link_handler::SsoLinkedIdentity, crate::sso_link_handler::SsoWithheldLink, crate::sso_link_handler::AllowSsoLinkRequest, crate::sso_link_handler::AllowSsoLinkResponse, crate::sso_link_handler::ResetUserSsoLinkResponse, crate::sso_role_elevation_handler::SsoRoleElevationResponse, crate::sso_role_elevation_handler::SsoRoleElevationListResponse, crate::sso_role_elevation_handler::SsoRoleElevationResolvedResponse, crate::session_handler::UserSessionResponse, crate::session_handler::UserSessionListResponse, crate::session_handler::SessionsRevokedResponse)
+        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest, crate::passkey_handler::SecondFactorStatusResponse, crate::passkey_handler::PasskeyCapabilityResponse, crate::sso_link_handler::SsoLinkStatusResponse, crate::sso_link_handler::SsoLinkedIdentity, crate::sso_link_handler::SsoWithheldLink, crate::sso_link_handler::AllowSsoLinkRequest, crate::sso_link_handler::AllowSsoLinkResponse, crate::sso_link_handler::ResetUserSsoLinkResponse, crate::sso_role_elevation_handler::SsoRoleElevationResponse, crate::sso_role_elevation_handler::SsoRoleElevationListResponse, crate::sso_role_elevation_handler::SsoRoleElevationResolvedResponse, crate::session_handler::UserSessionResponse, crate::session_handler::UserSessionListResponse, crate::session_handler::SessionsRevokedResponse)
     ),
     tags(
         (name = "Users", description = "User management API")
@@ -2892,7 +2550,8 @@ async fn reset_user_mfa(
         (status = 400, description = "Current password is required but was not provided"),
         (status = 401, description = "Unauthorized or current password is incorrect"),
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
-        (status = 409, description = "MFA is already enabled; verify and disable it before re-enrollment"),
+        (status = 409, description = "An authenticator app is already set up; remove it before enrolling another"),
+        (status = 428, description = "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2909,9 +2568,21 @@ async fn setup_mfa(
     // account (see `require_self_service_mfa_user`).
     let user = require_self_service_mfa_user(&auth)?;
 
+    // Adding an authenticator app to an account that already has a passkey
+    // changes its second factors, so it needs a recently verified session.
+    // The service re-checks that under the user lock.
+    if user.mfa_enabled {
+        crate::sensitive_action::require_sensitive_action(
+            app_state.sensitive_action_authorizer.as_ref(),
+            &auth,
+            temps_core::SensitiveAction::ManageSecondFactors,
+        )
+        .await?;
+    }
+
     let setup_data = app_state
         .user_service
-        .setup_mfa(user.id, req.current_password.as_deref())
+        .setup_mfa(user.id, req.current_password.as_deref(), auth.session_id())
         .await?;
 
     // Starting enrollment replaces the account's pending MFA secret, so it is
@@ -2943,9 +2614,10 @@ async fn setup_mfa(
     request_body = ChangePasswordRequest,
     responses(
         (status = 204, description = "Password updated"),
-        (status = 400, description = "Validation error (weak password, same as current, MFA missing)"),
+        (status = 400, description = "Validation error (weak password, same as current)"),
         (status = 401, description = "Current password incorrect or MFA code invalid"),
         (status = 403, description = "Account has no password set (SSO only)"),
+        (status = 428, description = "The account has a second factor: verify it first (STEP_UP_REQUIRED), or send mfa_code"),
         (status = 429, description = "Second factor locked after repeated wrong codes"),
         (status = 500, description = "Internal server error")
     ),
@@ -3010,9 +2682,13 @@ async fn change_password_self(
                     .with_title("Invalid Current Password")
                     .with_detail("The current password you entered is incorrect.")
             }
-            crate::auth_service::AuthError::MfaCodeRequired => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("MFA Code Required")
-                .with_detail("Your account has MFA enabled. Provide a TOTP code or recovery code."),
+            // No code was sent and the session was not verified recently.
+            // Answered as a step-up challenge so the console can offer every
+            // factor the account has (a passkey has no code to type) and
+            // retry; API clients may still send `mfa_code` instead.
+            crate::auth_service::AuthError::MfaCodeRequired => {
+                temps_authz::second_person::verification_required_problem("change_password", false)
+            }
             crate::auth_service::AuthError::InvalidMfaCode => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Invalid MFA Code")
                 .with_detail("The MFA code you entered is incorrect or expired."),
@@ -3052,6 +2728,7 @@ async fn change_password_self(
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
         (status = 400, description = "Invalid code"),
         (status = 409, description = "MFA is already enabled for this account"),
+        (status = 428, description = "The account already has a second factor: verify it first (STEP_UP_REQUIRED)"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -3067,6 +2744,13 @@ async fn verify_and_enable_mfa(
     // Self-service: authenticated session only, acting on the caller's own
     // account (see `require_self_service_mfa_user`).
     let user = require_self_service_mfa_user(&auth)?;
+    // The pending seed belongs to the account, not to the session that asked
+    // for it, and it does not expire. On an account that already has a second
+    // factor, confirming it adds one, so it is held to the same rule as
+    // starting it: a code for the seed is not enough from a session that did
+    // not verify a factor the account already has.
+    crate::passkey_handler::require_recent_verification_if_enrolled(&app_state, &auth, user)
+        .await?;
 
     app_state
         .user_service
@@ -3098,11 +2782,12 @@ async fn verify_and_enable_mfa(
     path = "/users/me/mfa",
     request_body = DisableMfaRequest,
     responses(
-        (status = 204, description = "MFA disabled"),
+        (status = 204, description = "Two-factor authentication turned off: the authenticator app, every passkey and the recovery codes are removed"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
         (status = 400, description = "Invalid verification code"),
         (status = 409, description = "The caller is an administrator who could not sign in again without a second factor"),
+        (status = 428, description = "No code was sent and the session was not verified recently (STEP_UP_REQUIRED)"),
         (status = 429, description = "Second factor locked after repeated wrong codes"),
         (status = 500, description = "Internal server error")
     ),
@@ -3120,11 +2805,43 @@ async fn disable_mfa(
     // account (see `require_self_service_mfa_user`).
     let user = require_self_service_mfa_user(&auth)?;
 
-    // First verify code and then disable MFA
-    app_state
-        .user_service
-        .verify_and_disable_mfa(user.id, &req.code)
-        .await?;
+    // Two ways to prove the second factor: a code in the request, or a
+    // session verified recently (the only way for an account whose factors
+    // are all passkeys). Either way every factor and the recovery codes go.
+    match req
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        Some(code) => {
+            app_state
+                .user_service
+                .verify_and_disable_mfa(user.id, code)
+                .await?;
+        }
+        None => {
+            let session_id = auth.session_id().ok_or_else(|| {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Interactive Session Required")
+                    .with_detail(
+                        "Turning two-factor authentication off requires a signed-in browser session.",
+                    )
+            })?;
+            if user.mfa_enabled {
+                crate::sensitive_action::require_sensitive_action(
+                    app_state.sensitive_action_authorizer.as_ref(),
+                    &auth,
+                    temps_core::SensitiveAction::ManageSecondFactors,
+                )
+                .await?;
+            }
+            app_state
+                .user_service
+                .disable_mfa_after_step_up(user.id, session_id)
+                .await?;
+        }
+    }
     // Create audit log
     let audit_context = AuditContext {
         user_id: user.id,
@@ -4443,13 +4160,170 @@ mod tests {
                     RequireAuth(auth.clone()),
                     Extension(request_metadata()),
                     Json(DisableMfaRequest {
-                        code: "123456".to_string(),
+                        code: Some("123456".to_string()),
                     }),
                 )
                 .await;
                 assert_problem_status(
                     expect_problem(disable, &format!("{label} must not disable MFA")),
                     StatusCode::FORBIDDEN,
+                );
+            }
+        }
+
+        /// The passkey routes are for a person at a browser as well: an API
+        /// key, a CLI token or a deployment token is refused before anything
+        /// is read, whatever role or permission it holds.
+        #[tokio::test]
+        async fn machine_credentials_cannot_manage_passkeys() {
+            use crate::passkey_handler::{
+                get_mfa_status, list_passkeys, register_passkey, remove_authenticator_app,
+                remove_passkey, rename_passkey, start_passkey_registration, start_step_up_passkey,
+                verify_step_up_passkey,
+            };
+
+            fn body<T: serde::de::DeserializeOwned>(value: Value) -> Json<T> {
+                Json(serde_json::from_value(value).expect("a well-formed request body"))
+            }
+
+            for (label, auth) in machine_principals() {
+                // An empty mock database: any attempt to reach the service
+                // would surface as a 500, so a 403 proves the guard ran first.
+                let state = || {
+                    auth_state_with_audit(
+                        MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+                        Arc::new(NoopAuditLogger),
+                    )
+                };
+                let refused = |problem: temps_core::problemdetails::Problem, route: &str| {
+                    assert_eq!(
+                        problem.status_code,
+                        StatusCode::FORBIDDEN,
+                        "{label} on {route}"
+                    );
+                };
+
+                refused(
+                    expect_problem(
+                        get_mfa_status(State(state()), RequireAuth(auth.clone())).await,
+                        &format!("{label} must not read second factors"),
+                    ),
+                    "GET /users/me/mfa",
+                );
+                refused(
+                    expect_problem(
+                        list_passkeys(State(state()), RequireAuth(auth.clone())).await,
+                        &format!("{label} must not list passkeys"),
+                    ),
+                    "GET /users/me/mfa/passkeys",
+                );
+                refused(
+                    expect_problem(
+                        start_passkey_registration(
+                            State(state()),
+                            RequireAuth(auth.clone()),
+                            Extension(request_metadata()),
+                            body(serde_json::json!({})),
+                        )
+                        .await,
+                        &format!("{label} must not start a passkey registration"),
+                    ),
+                    "POST /users/me/mfa/passkeys/options",
+                );
+                refused(
+                    expect_problem(
+                        register_passkey(
+                            State(state()),
+                            RequireAuth(auth.clone()),
+                            Extension(request_metadata()),
+                            body(serde_json::json!({
+                                "name": "Laptop",
+                                "credential": {
+                                    "id": "AAAA",
+                                    "rawId": "AAAA",
+                                    "type": "public-key",
+                                    "response": {
+                                        "attestationObject": "AAAA",
+                                        "clientDataJSON": "AAAA"
+                                    }
+                                }
+                            })),
+                        )
+                        .await,
+                        &format!("{label} must not register a passkey"),
+                    ),
+                    "POST /users/me/mfa/passkeys",
+                );
+                refused(
+                    expect_problem(
+                        rename_passkey(
+                            State(state()),
+                            RequireAuth(auth.clone()),
+                            Extension(request_metadata()),
+                            Path(1),
+                            body(serde_json::json!({ "name": "Laptop" })),
+                        )
+                        .await,
+                        &format!("{label} must not rename a passkey"),
+                    ),
+                    "PATCH /users/me/mfa/passkeys/{passkey_id}",
+                );
+                refused(
+                    expect_problem(
+                        remove_passkey(
+                            State(state()),
+                            RequireAuth(auth.clone()),
+                            Extension(request_metadata()),
+                            Path(1),
+                        )
+                        .await,
+                        &format!("{label} must not remove a passkey"),
+                    ),
+                    "DELETE /users/me/mfa/passkeys/{passkey_id}",
+                );
+                refused(
+                    expect_problem(
+                        remove_authenticator_app(
+                            State(state()),
+                            RequireAuth(auth.clone()),
+                            Extension(request_metadata()),
+                        )
+                        .await,
+                        &format!("{label} must not remove the authenticator app"),
+                    ),
+                    "DELETE /users/me/mfa/totp",
+                );
+                refused(
+                    expect_problem(
+                        start_step_up_passkey(State(state()), RequireAuth(auth.clone())).await,
+                        &format!("{label} must not start a passkey verification"),
+                    ),
+                    "POST /auth/step-up/passkey/options",
+                );
+                refused(
+                    expect_problem(
+                        verify_step_up_passkey(
+                            State(state()),
+                            RequireAuth(auth.clone()),
+                            Extension(request_metadata()),
+                            body(serde_json::json!({
+                                "credential": {
+                                    "id": "AAAA",
+                                    "rawId": "AAAA",
+                                    "type": "public-key",
+                                    "response": {
+                                        "authenticatorData": "AAAA",
+                                        "clientDataJSON": "AAAA",
+                                        "signature": "AAAA",
+                                        "userHandle": null
+                                    }
+                                }
+                            })),
+                        )
+                        .await,
+                        &format!("{label} must not verify with a passkey"),
+                    ),
+                    "POST /auth/step-up/passkey",
                 );
             }
         }
@@ -4635,6 +4509,72 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "credential routes keep the 10-a-minute limit"
         );
+    }
+
+    /// Starting a passkey verification submits no guess, so it must not spend
+    /// the brute-force budget that sign-in and code verification share: a
+    /// person who signs in with a passkey and then confirms a couple of
+    /// sensitive actions would otherwise be refused, along with everyone
+    /// behind the same address. The starts still have a limit of their own.
+    #[tokio::test]
+    async fn test_passkey_ceremony_starts_have_their_own_budget() {
+        use tower::ServiceExt;
+
+        let app = super::configure_routes().with_state(admin_owner_state());
+        let peer: std::net::SocketAddr = "203.0.113.4:12345".parse().unwrap();
+        // None of these requests carries a session or a sign-in challenge, so
+        // each is refused before the mock database is touched; only the
+        // rate-limit decision is under test.
+        let send = |app: axum::Router, method: &'static str, uri: &'static str| async move {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            app.oneshot(request).await.unwrap().status()
+        };
+
+        let starts = [
+            ("GET", "/auth/verify-mfa/methods"),
+            ("POST", "/auth/verify-mfa/passkey/options"),
+            ("POST", "/auth/step-up/passkey/options"),
+        ];
+        for i in 0..super::CEREMONY_START_REQUESTS_PER_MINUTE as usize {
+            let (method, uri) = starts[i % starts.len()];
+            assert_ne!(
+                send(app.clone(), method, uri).await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "ceremony start {i} ({method} {uri}) was rate limited within its budget"
+            );
+        }
+        for (method, uri) in starts {
+            assert_eq!(
+                send(app.clone(), method, uri).await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{method} {uri} past the ceremony budget should be rate limited"
+            );
+        }
+
+        // The brute-force budget is untouched by all of the above...
+        for i in 0..10 {
+            assert_ne!(
+                send(app.clone(), "POST", "/auth/login").await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "login {i} was rate limited by passkey ceremony starts"
+            );
+        }
+        // ...and it is the one a submitted passkey answer is counted against.
+        for uri in ["/auth/verify-mfa/passkey", "/auth/step-up/passkey"] {
+            assert_eq!(
+                send(app.clone(), "POST", uri).await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{uri} submits an answer and must share the brute-force budget"
+            );
+        }
     }
 
     /// Regression: `/auth/cli/device/poll` used to share the 10-per-minute

@@ -139,8 +139,8 @@ pub struct ClearedMfaEnrollment {
 /// Remove a user's second factor entirely so they can sign in with their
 /// password alone and enroll again.
 ///
-/// Clears the TOTP secret (including one from an unfinished enrollment), the
-/// recovery codes and `mfa_enabled`, drops the user's second-factor guard
+/// Clears the TOTP secret (including one from an unfinished enrollment), every
+/// passkey, the recovery codes and `mfa_enabled`, drops the user's second-factor guard
 /// state (replay watermark, failure counter and any lockout, all of which
 /// describe the removed factor), and deletes every session of the user:
 /// signed-in sessions, sign-in challenges still waiting for a code, and with
@@ -168,6 +168,7 @@ pub async fn clear_mfa_enrollment<C: sea_orm::ConnectionTrait>(
         .filter(temps_entities::user_mfa_guards::Column::UserId.eq(user_id))
         .exec(conn)
         .await?;
+    delete_passkeys(conn, user_id).await?;
 
     let revoked = revoke_sessions_except(conn, user_id, None).await?;
 
@@ -305,6 +306,14 @@ pub enum UserServiceError {
         user_id: i32,
         retry_after_seconds: i64,
     },
+
+    #[error(
+        "User {user_id} must re-verify their second factor in this session before changing it"
+    )]
+    StepUpRequired { user_id: i32 },
+
+    #[error("The second factor of user {user_id} changed during the request; start again")]
+    SecondFactorChanged { user_id: i32 },
 
     #[error(
         "Failed to revoke the ingress login grants of user {user_id} while {operation}: {reason}"
@@ -474,8 +483,9 @@ pub struct MfaSetupData {
 struct MfaSetupCandidate {
     secret_key: String,
     qr_code: String,
-    recovery_codes: Vec<String>,
-    hashed_recovery_codes: Vec<String>,
+    /// `None` when the account already has a second factor and keeps its
+    /// existing recovery codes.
+    recovery_codes: Option<RecoveryCodeSet>,
 }
 
 const TEMPORARY_PASSWORD_LENGTH: usize = 20;
@@ -514,21 +524,33 @@ fn generate_temporary_password() -> String {
     chars.into_iter().map(char::from).collect()
 }
 
-fn generate_mfa_setup_candidate(email: &str) -> Result<MfaSetupCandidate, UserServiceError> {
+/// A fresh set of recovery codes: what the user is shown once, and the hashes
+/// that are stored.
+pub(crate) struct RecoveryCodeSet {
+    /// Codes grouped for reading off a screen (`XXXXX-XXXXX`).
+    pub display: Vec<String>,
+    /// Argon2 hashes of the canonical (ungrouped) codes, in the same order.
+    pub hashed: Vec<String>,
+}
+
+/// Recovery codes issued with an account's first second factor.
+const RECOVERY_CODES_PER_SET: usize = 8;
+
+/// Generate and hash a recovery-code set. CPU-bound (one Argon2 hash per
+/// code): run it on the blocking pool.
+fn generate_recovery_code_set() -> Result<RecoveryCodeSet, UserServiceError> {
     use argon2::Argon2;
     use argon2::PasswordHasher;
 
-    let secret: Vec<u8> = (0..20).map(|_| rand::rng().random::<u8>()).collect();
-    let secret_key = base32::RFC4648.encode(&secret);
     // Each code is shown grouped (`XXXXX-XXXXX`) but hashed in canonical
     // form, which is what `mfa_guard::normalize_recovery_code` reduces the
     // typed code to before comparing.
-    let (recovery_codes, canonical_codes): (Vec<String>, Vec<String>) = (0..8)
+    let (display, canonical_codes): (Vec<String>, Vec<String>) = (0..RECOVERY_CODES_PER_SET)
         .map(|_| crate::mfa_guard::generate_recovery_code())
         .unzip();
 
     let argon2 = Argon2::default();
-    let hashed_recovery_codes = canonical_codes
+    let hashed = canonical_codes
         .iter()
         .map(|code| {
             argon2
@@ -539,6 +561,65 @@ fn generate_mfa_setup_candidate(email: &str) -> Result<MfaSetupCandidate, UserSe
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(RecoveryCodeSet { display, hashed })
+}
+
+/// Re-authenticate `user` with their current password before a new second
+/// factor is bound to the account. Accounts with no password set (SSO-only)
+/// have nothing to re-verify and pass.
+///
+/// A stolen session alone must not be able to enrol the attacker's own
+/// factor, which would both satisfy later challenges and lock the owner out.
+pub(crate) fn verify_current_password(
+    user: &temps_entities::users::Model,
+    current_password: Option<&str>,
+) -> Result<(), UserServiceError> {
+    let user_id = user.id;
+    let Some(hash) = &user.password_hash else {
+        return Ok(());
+    };
+    let provided = current_password
+        .filter(|p| !p.is_empty())
+        .ok_or(UserServiceError::CurrentPasswordRequired { user_id })?;
+    // Only Argon2 hashes are acceptable. A legacy bcrypt row would already
+    // have been migrated at login, so this path should never be reached in
+    // practice; treat it as a mismatch to be safe.
+    if !hash.starts_with("$argon2") {
+        warn!(
+            user_id,
+            "Second-factor enrollment blocked: unsupported password hash format"
+        );
+        return Err(UserServiceError::InvalidCurrentPassword { user_id });
+    }
+    use argon2::PasswordVerifier;
+    let parsed = argon2::PasswordHash::new(hash)
+        .map_err(|_| UserServiceError::InvalidCurrentPassword { user_id })?;
+    if argon2::Argon2::default()
+        .verify_password(provided.as_bytes(), &parsed)
+        .is_err()
+    {
+        warn!(
+            user_id,
+            "Second-factor enrollment blocked: current password mismatch"
+        );
+        return Err(UserServiceError::InvalidCurrentPassword { user_id });
+    }
+    Ok(())
+}
+
+fn generate_mfa_setup_candidate(
+    email: &str,
+    with_recovery_codes: bool,
+) -> Result<MfaSetupCandidate, UserServiceError> {
+    let secret: Vec<u8> = (0..20).map(|_| rand::rng().random::<u8>()).collect();
+    let secret_key = base32::RFC4648.encode(&secret);
+    // An account that already has a second factor keeps the recovery codes
+    // issued with it; only a first factor comes with a new set.
+    let recovery_codes = if with_recovery_codes {
+        Some(generate_recovery_code_set()?)
+    } else {
+        None
+    };
 
     // Validate that the generated secret can produce a well-formed TOTP.
     // In totp-rs 6.0.0 Secret is a struct (From<Vec<u8>>) and Builder replaces
@@ -576,7 +657,6 @@ fn generate_mfa_setup_candidate(email: &str) -> Result<MfaSetupCandidate, UserSe
         secret_key,
         qr_code,
         recovery_codes,
-        hashed_recovery_codes,
     })
 }
 
@@ -805,6 +885,19 @@ impl UserService {
             _user: user,
             _global: global,
         })
+    }
+
+    /// [`verify_current_password`] under the limits of authenticator setup,
+    /// for the other way of adding a first second factor (a passkey): the
+    /// password hashing of one account is serialized and the total across
+    /// accounts is capped, whichever factor is being added.
+    pub(crate) async fn verify_current_password_for_second_factor(
+        &self,
+        user: &temps_entities::users::Model,
+        current_password: Option<&str>,
+    ) -> Result<(), UserServiceError> {
+        let _permit = self.acquire_mfa_setup_permit(user.id).await?;
+        verify_current_password(user, current_password)
     }
 
     pub async fn initialize_roles(&self) -> Result<(), UserServiceError> {
@@ -1774,33 +1867,76 @@ impl UserService {
         Ok(user_with_roles)
     }
 
+    /// Generate a recovery-code set for `user_id` off the async workers,
+    /// under the same per-user and global limits as authenticator-app setup
+    /// (both hash the same number of codes with Argon2).
+    pub(crate) async fn issue_recovery_code_set(
+        &self,
+        user_id: i32,
+    ) -> Result<RecoveryCodeSet, UserServiceError> {
+        let permit = self.acquire_mfa_setup_permit(user_id).await?;
+        let (_permit, codes) = run_mfa_setup_blocking(permit, generate_recovery_code_set).await?;
+        Ok(codes)
+    }
+
+    /// Start enrolling an authenticator app: issue a new TOTP seed and store
+    /// it as pending until [`Self::verify_and_enable_mfa`] confirms it.
+    ///
+    /// What the caller must prove depends on the account:
+    ///
+    /// - **No second factor yet.** The current password, when the account has
+    ///   one. A new set of recovery codes is issued and returned.
+    /// - **Already has one (a passkey).** The current password as above, and
+    ///   the session `session_id` must have been verified with that factor
+    ///   recently, or [`UserServiceError::StepUpRequired`] is returned. The
+    ///   account keeps its recovery codes; none are returned.
+    ///
+    /// An authenticator app that is already confirmed is never replaced here:
+    /// it has to be removed first.
     pub async fn setup_mfa(
         &self,
         user_id: i32,
         current_password: Option<&str>,
+        session_id: Option<i32>,
     ) -> Result<MfaSetupData, UserServiceError> {
-        self.setup_mfa_with(user_id, MfaSetupReauth::CurrentPassword(current_password))
-            .await
+        self.setup_mfa_with(
+            user_id,
+            MfaSetupReauth::CurrentPassword(current_password),
+            session_id,
+        )
+        .await
     }
 
     /// [`Self::setup_mfa`] for a user who has just signed in through single
     /// sign-on and must enrol before their sign-in completes: the identity
     /// provider's sign-in, held as a pending challenge, stands in for the
     /// password re-check. Callers verify that challenge first.
+    ///
+    /// A sign-in challenge is not a session and holds no verification, so an
+    /// account that already has a second factor is refused
+    /// ([`UserServiceError::StepUpRequired`]): it answers its challenge with
+    /// that factor instead.
     pub(crate) async fn setup_mfa_at_sso_sign_in(
         &self,
         user_id: i32,
         challenge_token: &str,
     ) -> Result<MfaSetupData, UserServiceError> {
-        self.setup_mfa_with(user_id, MfaSetupReauth::SsoSignInChallenge(challenge_token))
-            .await
+        self.setup_mfa_with(
+            user_id,
+            MfaSetupReauth::SsoSignInChallenge(challenge_token),
+            None,
+        )
+        .await
     }
 
     async fn setup_mfa_with(
         &self,
         user_id: i32,
         reauth: MfaSetupReauth<'_>,
+        session_id: Option<i32>,
     ) -> Result<MfaSetupData, UserServiceError> {
+        use crate::mfa_guard::{totp_enrolment, TotpEnrolment};
+
         // Serialize setup per user and cap total Argon2 work across accounts.
         // This guard is acquired before any database or CPU work so repeated
         // requests cannot amplify password hashing for one account.
@@ -1814,44 +1950,20 @@ impl UserService {
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        if initial_user.mfa_enabled {
+        if totp_enrolment(&initial_user) == TotpEnrolment::Confirmed {
             return Err(UserServiceError::MfaAlreadyEnabled(user_id));
         }
 
-        // Re-authenticate via current password before generating any new
-        // credentials. Accounts with no password set (SSO-only) skip this
-        // check entirely — there is nothing to re-verify, and so does an
-        // enrolment the caller holds a fresh SSO sign-in challenge for.
-        let current_password = match reauth {
-            MfaSetupReauth::CurrentPassword(current_password) => Some(current_password),
-            MfaSetupReauth::SsoSignInChallenge(_) => None,
-        };
-        if let (Some(current_password), Some(hash)) =
-            (current_password, &initial_user.password_hash)
-        {
-            let provided = current_password
-                .filter(|p| !p.is_empty())
-                .ok_or(UserServiceError::CurrentPasswordRequired { user_id })?;
-            // Only Argon2 hashes are acceptable. A legacy bcrypt row would
-            // already have been migrated at login, so this path should never
-            // be reached in practice; treat it as a mismatch to be safe.
-            if !hash.starts_with("$argon2") {
-                warn!(
-                    user_id,
-                    "MFA enrollment blocked: unsupported password hash format"
-                );
-                return Err(UserServiceError::InvalidCurrentPassword { user_id });
-            }
-            use argon2::PasswordVerifier;
-            let parsed = argon2::PasswordHash::new(hash)
-                .map_err(|_| UserServiceError::InvalidCurrentPassword { user_id })?;
-            if argon2::Argon2::default()
-                .verify_password(provided.as_bytes(), &parsed)
-                .is_err()
-            {
-                warn!(user_id, "MFA enrollment blocked: current password mismatch");
-                return Err(UserServiceError::InvalidCurrentPassword { user_id });
-            }
+        // A first second factor is confirmed with the account password,
+        // before any new credentials are generated. Accounts with no password
+        // set (SSO-only) have nothing to re-verify, and neither does an
+        // enrolment the caller holds a fresh SSO sign-in challenge for. An
+        // account that already has a second factor proves that one instead:
+        // the verified-session check under the lock below, which a password
+        // cannot replace.
+        let first_factor = !initial_user.mfa_enabled;
+        if let (true, MfaSetupReauth::CurrentPassword(current_password)) = (first_factor, reauth) {
+            verify_current_password(&initial_user, current_password)?;
         }
 
         // Argon2 and PNG encoding are intentionally kept off Tokio's async
@@ -1861,8 +1973,10 @@ impl UserService {
         // The permit moves into the non-cancellable blocking task. If the HTTP
         // request is cancelled, Argon2 retains both guards until it actually
         // exits instead of silently escaping the concurrency cap.
-        let (_permit, candidate) =
-            run_mfa_setup_blocking(permit, move || generate_mfa_setup_candidate(&email)).await?;
+        let (_permit, candidate) = run_mfa_setup_blocking(permit, move || {
+            generate_mfa_setup_candidate(&email, first_factor)
+        })
+        .await?;
 
         // Lock only for the final state check and atomic bundle replacement.
         // A concurrent request may have enabled MFA while the candidate was
@@ -1873,8 +1987,33 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
-        if user.mfa_enabled {
+        if totp_enrolment(&user) == TotpEnrolment::Confirmed {
             return Err(UserServiceError::MfaAlreadyEnabled(user_id));
+        }
+        if user.mfa_enabled == first_factor {
+            // The account gained or lost its second factor while the
+            // candidate was generated; what this request proved (and whether
+            // it carries recovery codes) no longer matches the account.
+            return Err(UserServiceError::SecondFactorChanged { user_id });
+        }
+        if user.mfa_enabled {
+            // Adding a factor to an enrolled account is as sensitive as
+            // removing one: it must come from a session that just proved the
+            // existing factor, not merely from one that knows the password.
+            let elevated = match session_id {
+                Some(session_id) => {
+                    crate::sensitive_action::session_has_recent_step_up(
+                        &transaction,
+                        user_id,
+                        session_id,
+                    )
+                    .await?
+                }
+                None => false,
+            };
+            if !elevated {
+                return Err(UserServiceError::StepUpRequired { user_id });
+            }
         }
         // An enrolment authorized by a single sign-on challenge writes only
         // while that challenge is still live: waiting for the setup permit
@@ -1924,19 +2063,26 @@ impl UserService {
         }
 
         // Only the encrypted seed is persisted; the plaintext goes back to the
-        // caller once, for the authenticator QR code / manual entry.
-        let sealed_secret = crate::mfa_guard::seal_mfa_secret(
+        // caller once, for the authenticator QR code / manual entry. It is
+        // tagged pending so it verifies nothing until it is confirmed.
+        let sealed_secret = crate::mfa_guard::seal_pending_mfa_secret(
             &self.encryption_service,
             user_id,
             &candidate.secret_key,
         )?;
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.mfa_secret = Set(Some(sealed_secret));
-        user_update.mfa_enabled = Set(false);
-        user_update.mfa_recovery_codes = Set(Some(
-            serde_json::to_string(&candidate.hashed_recovery_codes)
-                .map_err(UserServiceError::Serialization)?,
-        ));
+        let recovery_codes = match candidate.recovery_codes {
+            Some(codes) => {
+                user_update.mfa_enabled = Set(false);
+                user_update.mfa_recovery_codes = Set(Some(
+                    serde_json::to_string(&codes.hashed)
+                        .map_err(UserServiceError::Serialization)?,
+                ));
+                codes.display
+            }
+            None => Vec::new(),
+        };
         user_update.update(&transaction).await?;
         // The accepted-step watermark belongs to the secret being replaced;
         // carried over, it would reject the new authenticator's first codes.
@@ -1946,32 +2092,36 @@ impl UserService {
         Ok(MfaSetupData {
             secret_key: candidate.secret_key,
             qr_code: candidate.qr_code,
-            recovery_codes: candidate.recovery_codes,
+            recovery_codes,
         })
     }
 
-    /// Confirm a pending enrolment with a TOTP code and turn MFA on.
+    /// Confirm a pending authenticator-app enrolment with a TOTP code.
     ///
-    /// Every other session for the user is revoked in the same transaction:
+    /// When this is the account's first second factor, MFA is turned on and
+    /// every other session for the user is revoked in the same transaction:
     /// a session established before the second factor existed must not keep
     /// working as if it had passed it. `current_session_id` (the caller's
     /// own session) is kept so the enrolling tab stays signed in; `None`
-    /// revokes everything.
+    /// revokes everything. An account that already had a second factor (a
+    /// passkey) keeps its sessions: each of them already passed it.
     ///
     /// The confirming code is subject to the same single-use rule as every
     /// other TOTP check. Wrong codes here are not counted towards the
     /// per-user lockout: the caller is choosing their own secret, so there is
     /// nothing to brute-force, and counting would only let a typo lock the
     /// user out of the factor they are setting up. That exemption only holds
-    /// while the secret is still pending, so an account whose factor is
-    /// already enabled is refused here: its codes go through the counted,
-    /// lockout-aware paths instead.
+    /// while the secret is still pending, so an account whose authenticator
+    /// app is already confirmed is refused here: its codes go through the
+    /// counted, lockout-aware paths instead.
     pub async fn verify_and_enable_mfa(
         &self,
         user_id: i32,
         code: &str,
         current_session_id: Option<i32>,
     ) -> Result<(), UserServiceError> {
+        use crate::mfa_guard::{totp_enrolment, FactorCheck, TotpEnrolment};
+
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .filter(temps_entities::users::Column::DeletedAt.is_null())
@@ -1980,11 +2130,10 @@ impl UserService {
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        if user.mfa_enabled {
-            return Err(UserServiceError::MfaAlreadyEnabled(user_id));
-        }
-        if user.mfa_secret.is_none() {
-            return Err(UserServiceError::MfaNotSetup(user_id));
+        match totp_enrolment(&user) {
+            TotpEnrolment::Confirmed => return Err(UserServiceError::MfaAlreadyEnabled(user_id)),
+            TotpEnrolment::None => return Err(UserServiceError::MfaNotSetup(user_id)),
+            TotpEnrolment::Pending => {}
         }
 
         let now = Utc::now();
@@ -1994,7 +2143,7 @@ impl UserService {
             &user,
             guard.last_totp_step,
             code,
-            false,
+            FactorCheck::EnrolmentConfirmation,
             now,
         )
         .await?
@@ -2011,18 +2160,32 @@ impl UserService {
         )
         .await?;
 
+        let first_factor = !user.mfa_enabled;
+        let confirmed_secret = user
+            .mfa_secret
+            .as_deref()
+            .map(|stored| crate::mfa_guard::confirmed_mfa_secret(stored).to_string());
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.mfa_enabled = Set(true);
+        user_update.mfa_secret = Set(confirmed_secret);
         user_update.update(&transaction).await?;
 
-        let revoked = revoke_sessions_except(&transaction, user_id, current_session_id).await?;
+        let revoked = if first_factor {
+            revoke_sessions_except(&transaction, user_id, current_session_id).await?
+        } else {
+            RevokedAccess {
+                sessions: 0,
+                ingress_grants: 0,
+            }
+        };
         transaction.commit().await?;
 
         info!(
             user_id,
+            first_factor,
             revoked_sessions = revoked.sessions,
             revoked_ingress_grants = revoked.ingress_grants,
-            "MFA enabled; other sessions and ingress login grants revoked"
+            "Authenticator app confirmed as a second factor; other sessions and ingress login grants revoked if it is the first"
         );
         Ok(())
     }
@@ -2053,8 +2216,10 @@ impl UserService {
     /// transaction. Step-up authorization uses this to make recovery-code
     /// consumption and session elevation one atomic state transition.
     ///
-    /// Accepts a TOTP code whose step is newer than any accepted before, or
-    /// an unused recovery code (consumed here). Returns `Ok(false)` for a
+    /// Accepts a TOTP code from the confirmed authenticator app whose step is
+    /// newer than any accepted before, or an unused recovery code (consumed
+    /// here). An account whose only factor is a passkey has no authenticator
+    /// app, so only its recovery codes can match. Returns `Ok(false)` for a
     /// wrong code **after recording the failure in `transaction`**: callers
     /// must commit on `Ok(false)` too, or the failure is rolled back and the
     /// per-user throttle never engages. Returns
@@ -2075,7 +2240,7 @@ impl UserService {
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        if !user.mfa_enabled || user.mfa_secret.is_none() {
+        if !user.mfa_enabled {
             return Err(UserServiceError::MfaNotSetup(user_id));
         }
 
@@ -2093,7 +2258,7 @@ impl UserService {
             &user,
             guard.last_totp_step,
             code,
-            true,
+            crate::mfa_guard::FactorCheck::Verification,
             now,
         )
         .await?
@@ -2150,6 +2315,41 @@ impl UserService {
         transaction.commit().await?;
         Ok(())
     }
+
+    /// Turn the second factor off from a session that was verified with it
+    /// recently, for accounts that have no code to type (passkey only).
+    /// Returns [`UserServiceError::StepUpRequired`] when `session_id` holds
+    /// no current elevation.
+    pub async fn disable_mfa_after_step_up(
+        &self,
+        user_id: i32,
+        session_id: i32,
+    ) -> Result<(), UserServiceError> {
+        let transaction = self.db.begin().await?;
+        let user = temps_entities::users::Entity::find_by_id(user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
+            .lock_exclusive()
+            .one(&transaction)
+            .await?
+            .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        if !user.mfa_enabled {
+            return Err(UserServiceError::MfaNotSetup(user_id));
+        }
+        // Held, so that a save that starts to require a second factor either
+        // is seen here or sees this one gone.
+        let settings = crate::auth_service::hold_settings_on(&transaction).await?;
+        if crate::auth_service::needs_to_keep_mfa_on(&transaction, &settings, user_id).await? {
+            return Err(UserServiceError::MfaNeededToSignIn { user_id });
+        }
+        if !crate::sensitive_action::session_has_recent_step_up(&transaction, user_id, session_id)
+            .await?
+        {
+            return Err(UserServiceError::StepUpRequired { user_id });
+        }
+        disable_mfa_in(&transaction, user).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
 }
 
 /// Clear the user's second factor and every recent verification made with it.
@@ -2172,7 +2372,28 @@ async fn disable_mfa_in(
         .filter(temps_entities::sessions::Column::UserId.eq(user_id))
         .exec(transaction)
         .await?;
+    delete_passkeys(transaction, user_id).await?;
     Ok(())
+}
+
+/// Delete every passkey of `user_id` and any ceremony still in flight.
+///
+/// Whatever turns `mfa_enabled` off must call this in the same transaction: a
+/// credential left behind would be a factor the account does not know it
+/// has, and it would come back to life the next time a factor is enrolled.
+pub(crate) async fn delete_passkeys<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<u64, sea_orm::DbErr> {
+    temps_entities::user_passkey_ceremonies::Entity::delete_many()
+        .filter(temps_entities::user_passkey_ceremonies::Column::UserId.eq(user_id))
+        .exec(conn)
+        .await?;
+    Ok(temps_entities::user_passkeys::Entity::delete_many()
+        .filter(temps_entities::user_passkeys::Column::UserId.eq(user_id))
+        .exec(conn)
+        .await?
+        .rows_affected)
 }
 
 /// A duplicate email on insert is the caller's to fix, not a database
@@ -3077,7 +3298,7 @@ mod tests {
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
         let setup = service
-            .setup_mfa(7, None)
+            .setup_mfa(7, None, None)
             .await
             .expect("pending MFA setup should be resumable");
 
@@ -3161,7 +3382,7 @@ mod tests {
         );
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
-        let result = service.setup_mfa(7, None).await;
+        let result = service.setup_mfa(7, None, None).await;
 
         assert!(matches!(
             result,
@@ -3292,10 +3513,21 @@ mod tests {
         let disabled = user(false, None);
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![disabled]])
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 2,
-            }])
+            // Session elevations, passkey ceremonies, passkeys.
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 2,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ])
             .into_connection();
         let transaction = db.begin().await.unwrap();
         disable_mfa_in(&transaction, enabled)
@@ -3312,6 +3544,13 @@ mod tests {
             statement.sql.starts_with("UPDATE \"sessions\"")
                 && statement.sql.contains("step_up_expires_at")
         }));
+        // Turning the second factor off leaves no passkey behind.
+        assert!(statements
+            .iter()
+            .any(|statement| statement.sql.starts_with("DELETE FROM \"user_passkeys\"")));
+        assert!(statements.iter().any(|statement| statement
+            .sql
+            .starts_with("DELETE FROM \"user_passkey_ceremonies\"")));
     }
 
     #[tokio::test]
@@ -3593,6 +3832,195 @@ mod tests {
         assert!(!crate::ingress_grants::test_support::is_revoked(&db.db, users[1].1).await);
     }
 
+    /// An enrolled account with one passkey, a passkey prompt in flight, and a
+    /// session that, when `elevated`, verified the second factor just now.
+    /// Returns the user and the session.
+    async fn passkey_account(
+        db: &temps_test_utils::TestDatabase,
+        name: &str,
+        elevated: bool,
+    ) -> (i32, i32) {
+        let now = Utc::now();
+        let user = temps_entities::users::ActiveModel {
+            email: Set(format!("{name}@example.com")),
+            name: Set(name.to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(true),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let session = temps_entities::sessions::ActiveModel {
+            user_id: Set(user.id),
+            session_token: Set(format!("session-of-{name}")),
+            expires_at: Set(now + chrono::Duration::days(1)),
+            mfa_pending: Set(false),
+            step_up_expires_at: Set(elevated.then(|| now + chrono::Duration::minutes(5))),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        temps_entities::user_passkeys::ActiveModel {
+            user_id: Set(user.id),
+            name: Set("Laptop".to_string()),
+            credential_id: Set(format!("credential-of-{name}")),
+            credential: Set("{}".to_string()),
+            user_handle: Set(sea_orm::prelude::Uuid::new_v4()),
+            created_at: Set(now),
+            last_used_at: Set(None),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        temps_entities::user_passkey_ceremonies::ActiveModel {
+            user_id: Set(user.id),
+            session_id: Set(session.id),
+            purpose: Set("authenticate".to_string()),
+            state: Set("{}".to_string()),
+            expires_at: Set(now + chrono::Duration::minutes(5)),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        (user.id, session.id)
+    }
+
+    /// How many passkeys and passkey prompts `user_id` has.
+    async fn passkey_rows(db: &temps_test_utils::TestDatabase, user_id: i32) -> (u64, u64) {
+        use sea_orm::PaginatorTrait;
+        let passkeys = temps_entities::user_passkeys::Entity::find()
+            .filter(temps_entities::user_passkeys::Column::UserId.eq(user_id))
+            .count(db.db.as_ref())
+            .await
+            .unwrap();
+        let ceremonies = temps_entities::user_passkey_ceremonies::Entity::find()
+            .filter(temps_entities::user_passkey_ceremonies::Column::UserId.eq(user_id))
+            .count(db.db.as_ref())
+            .await
+            .unwrap();
+        (passkeys, ceremonies)
+    }
+
+    /// A passkey is a live second factor: a reset that left one behind would
+    /// leave the account a factor nobody knows it has, which would work again
+    /// the next time one is enrolled. Another account's passkeys stay.
+    #[tokio::test]
+    async fn resetting_mfa_removes_that_accounts_passkeys_and_nobody_elses() {
+        let Some(db) = mfa_db().await else {
+            return;
+        };
+        let (lost, _) = passkey_account(&db, "lost-passkey", false).await;
+        let (bystander, _) = passkey_account(&db, "bystander", false).await;
+
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service
+            .admin_reset_mfa(lost, &Clearance::Settled)
+            .await
+            .unwrap();
+
+        assert_eq!(passkey_rows(&db, lost).await, (0, 0));
+        assert_eq!(passkey_rows(&db, bystander).await, (1, 1));
+        let stored = temps_entities::users::Entity::find_by_id(lost)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.mfa_enabled);
+    }
+
+    /// An account whose only factor is a passkey has no code to turn it off
+    /// with, so it does that from a session that just verified the passkey.
+    /// That path answers to the same rules as the one that takes a code.
+    #[tokio::test]
+    async fn turning_mfa_off_from_a_verified_session_keeps_the_rules_of_the_code_path() {
+        let Some(db) = mfa_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        let (admin, elevated_session) = passkey_account(&db, "passkey-admin", true).await;
+        service
+            .assign_role_by_type(admin, RoleType::Admin)
+            .await
+            .unwrap();
+        let stale_session = temps_entities::sessions::ActiveModel {
+            user_id: Set(admin),
+            session_token: Set("session-without-step-up".to_string()),
+            expires_at: Set(Utc::now() + chrono::Duration::days(1)),
+            mfa_pending: Set(false),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let (bystander, _) = passkey_account(&db, "bystander", true).await;
+
+        let set_rules = |on: bool| {
+            let db = db.db.clone();
+            async move {
+                let data = serde_json::json!({
+                    "require_mfa_for_all_users": on,
+                    "require_mfa_for_admins": on,
+                });
+                let existing = temps_entities::settings::Entity::find_by_id(1)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap();
+                let row = temps_entities::settings::ActiveModel {
+                    id: Set(1),
+                    data: Set(data),
+                    ..Default::default()
+                };
+                if existing.is_some() {
+                    row.update(db.as_ref()).await.unwrap();
+                } else {
+                    row.insert(db.as_ref()).await.unwrap();
+                }
+            }
+        };
+
+        // With both rules on, an administrator without a second factor could
+        // not sign in again.
+        set_rules(true).await;
+        let refused = service
+            .disable_mfa_after_step_up(admin, elevated_session)
+            .await;
+        assert!(
+            matches!(refused, Err(UserServiceError::MfaNeededToSignIn { user_id }) if user_id == admin),
+            "{refused:?}"
+        );
+        assert_eq!(passkey_rows(&db, admin).await, (1, 1));
+
+        // A session that did not just verify the factor proves nothing.
+        set_rules(false).await;
+        let refused = service
+            .disable_mfa_after_step_up(admin, stale_session.id)
+            .await;
+        assert!(
+            matches!(refused, Err(UserServiceError::StepUpRequired { user_id }) if user_id == admin),
+            "{refused:?}"
+        );
+        assert_eq!(passkey_rows(&db, admin).await, (1, 1));
+
+        service
+            .disable_mfa_after_step_up(admin, elevated_session)
+            .await
+            .unwrap();
+        assert_eq!(passkey_rows(&db, admin).await, (0, 0));
+        assert_eq!(passkey_rows(&db, bystander).await, (1, 1));
+        let stored = temps_entities::users::Entity::find_by_id(admin)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.mfa_enabled);
+    }
+
     #[tokio::test]
     async fn re_enrolment_accepts_the_new_secret_right_after_disabling() {
         let Some(db) = mfa_db().await else {
@@ -3624,7 +4052,7 @@ mod tests {
             .expect("disable with a valid code");
 
         let setup = service
-            .setup_mfa(user.id, None)
+            .setup_mfa(user.id, None, None)
             .await
             .expect("start a new enrolment");
         let code = crate::mfa_guard::test_support::code_at(&setup.secret_key, Utc::now());

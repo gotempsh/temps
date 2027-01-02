@@ -426,6 +426,10 @@ pub const NOT_ENCRYPTED: &[(&str, &str, NotEncrypted)] = &[
         "claim_token",
         NotEncrypted::NotSecret,
     ),
+    // A passkey's public key and identifier; the private key never leaves
+    // the authenticator.
+    ("user_passkeys", "credential", NotEncrypted::NotSecret),
+    ("user_passkeys", "credential_id", NotEncrypted::NotSecret),
     ("users", "email_verification_token", NotEncrypted::Presented),
     ("users", "mfa_recovery_codes", NotEncrypted::Derived),
     ("users", "password_hash", NotEncrypted::Derived),

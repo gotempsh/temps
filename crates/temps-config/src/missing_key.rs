@@ -23,9 +23,9 @@ enum Sealed {
     Whole,
     /// Those in the rows where this boolean column is true.
     When(&'static str),
-    /// Those with this marker. One without it was written before the column
-    /// was encrypted.
-    Marked(&'static str),
+    /// Those that start with one of these markers. One without any was
+    /// written before the column was encrypted.
+    Marked(&'static [&'static str]),
     /// The strings at these paths of a JSON document.
     At(&'static [&'static str]),
     /// The strings at this path that carry the marker.
@@ -39,7 +39,11 @@ impl Sealed {
         match self {
             Self::Whole => format!("{column} <> ''"),
             Self::When(flag) => format!("{column} <> '' AND {flag}"),
-            Self::Marked(marker) => format!("{column} LIKE '{marker}%'"),
+            Self::Marked(markers) => markers
+                .iter()
+                .map(|marker| format!("{column} LIKE '{marker}%'"))
+                .collect::<Vec<_>>()
+                .join(" OR "),
             Self::At(paths) => paths
                 .iter()
                 .map(|path| {
@@ -219,7 +223,13 @@ const ENCRYPTED: &[(&str, &str, Sealed)] = &[
     ("status_page_webhooks", "secret_encrypted", Sealed::Whole),
     ("template_instantiations", "secrets", Sealed::Whole),
     ("tls_acme_certificates", "private_key", Sealed::Whole),
-    ("users", "mfa_secret", Sealed::Marked("enc:v1:")),
+    // An authenticator app that is not confirmed yet keeps its encrypted seed
+    // behind `pending:`.
+    (
+        "users",
+        "mfa_secret",
+        Sealed::Marked(&["enc:v1:", "pending:enc:v1:"]),
+    ),
     ("webhooks", "secret", Sealed::Whole),
     ("workflow_dev_requests", "request_encrypted", Sealed::Whole),
     ("workflow_dev_requests", "response_encrypted", Sealed::Whole),
@@ -513,14 +523,22 @@ mod tests {
             .iter()
             .find(|(table, _, _)| *table == "project_mcp_definitions")
             .unwrap();
+        let (_, _, mfa_secret) = *ENCRYPTED
+            .iter()
+            .find(|(table, column, _)| (*table, *column) == ("users", "mfa_secret"))
+            .unwrap();
         let paths = Sealed::At(&["$.one", "$.all.*.key"]);
         for (sealed, value, counts) in [
             (Sealed::Whole, "x", true),
             (Sealed::Whole, "", false),
             (Sealed::When("flag"), "x", true),
             (Sealed::When("NOT flag"), "x", false),
-            (Sealed::Marked("enc:v1:"), "enc:v1:x", true),
-            (Sealed::Marked("enc:v1:"), "plain", false),
+            (Sealed::Marked(&["enc:v1:"]), "enc:v1:x", true),
+            (Sealed::Marked(&["enc:v1:"]), "plain", false),
+            (mfa_secret, "enc:v1:x", true),
+            (mfa_secret, "pending:enc:v1:x", true),
+            (mfa_secret, "pending:plain", false),
+            (mfa_secret, "plain", false),
             (paths, r#"{"one": "x"}"#, true),
             (
                 paths,

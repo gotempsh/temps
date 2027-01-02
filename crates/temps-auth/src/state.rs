@@ -27,6 +27,8 @@ pub struct AuthState {
     pub cli_device_service: Arc<crate::cli_device_service::CliDeviceService>,
     /// User service
     pub user_service: Arc<UserService>,
+    /// Passkeys as a second factor
+    pub passkey_service: Arc<crate::passkey_service::PasskeyService>,
     /// Session-scoped sensitive-action verification service
     pub step_up_service: Arc<crate::StepUpService>,
     /// Final sensitive-action policy used by every auth-owned credential path.
@@ -99,6 +101,10 @@ impl AuthState {
         let cli_device_service =
             Arc::new(crate::cli_device_service::CliDeviceService::new(db.clone()));
         let user_service = Arc::new(UserService::new(db.clone(), encryption_service.clone()));
+        let passkey_service = Arc::new(crate::passkey_service::PasskeyService::new(
+            db.clone(),
+            user_service.clone(),
+        ));
         let step_up_service = Arc::new(crate::StepUpService::new(db.clone(), user_service.clone()));
         let sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer> =
             Arc::new(crate::DefaultSensitiveActionAuthorizer::new(db.clone()));
@@ -118,6 +124,7 @@ impl AuthState {
             cli_device_service,
             encryption_service,
             user_service,
+            passkey_service,
             step_up_service,
             sensitive_action_authorizer,
             approval_gate,

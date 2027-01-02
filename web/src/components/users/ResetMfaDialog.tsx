@@ -152,8 +152,8 @@ export function ResetMfaDialog({ user, onClose }: ResetMfaDialogProps) {
               </DialogHeader>
               <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
                 <li>
-                  Their authenticator app and recovery codes stop working
-                  immediately.
+                  Their authenticator app, passkeys and recovery codes stop
+                  working immediately.
                 </li>
                 <li>They are signed out of every browser session.</li>
                 <li>

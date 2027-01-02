@@ -345,6 +345,16 @@ function describe(
       return `${user?.name ?? 'User'} verified multi-factor authentication`
     case 'MFA_VERIFICATION_FAILED':
       return 'Rejected an MFA verification attempt'
+    case 'MFA_AUTHENTICATOR_APP_REMOVED':
+      return `${user?.name ?? 'User'} removed their authenticator app`
+    case 'PASSKEY_REGISTRATION_STARTED':
+      return `${user?.name ?? 'User'} started adding a passkey`
+    case 'PASSKEY_REGISTERED':
+      return `${user?.name ?? 'User'} added a passkey`
+    case 'PASSKEY_RENAMED':
+      return `${user?.name ?? 'User'} renamed a passkey`
+    case 'PASSKEY_REMOVED':
+      return `${user?.name ?? 'User'} removed a passkey`
 
     // External services
     case 'EXTERNAL_SERVICE_CREATED':

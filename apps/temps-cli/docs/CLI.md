@@ -6989,7 +6989,7 @@ Disable mfa
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--code <value>` | Body field code [required] | - | Value needed |
+| `--code <value>` | TOTP code or recovery code | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |

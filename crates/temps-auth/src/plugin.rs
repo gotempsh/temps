@@ -406,4 +406,63 @@ mod tests {
             &context.require_service::<AuthState>().oidc_service,
         ));
     }
+
+    /// The plugin publishes one document merged from several, a whole path
+    /// at a time, so a method can be routed and still go missing from the
+    /// spec the API clients are generated from.
+    #[test]
+    fn published_spec_lists_every_second_factor_operation() {
+        let spec = AuthPlugin::new()
+            .openapi_schema()
+            .expect("the auth plugin publishes an OpenAPI document");
+        let spec = serde_json::to_value(&spec).expect("the document serializes");
+
+        let expected = [
+            ("/users/me/mfa", "get", "get_mfa_status"),
+            ("/users/me/mfa", "delete", "disable_mfa"),
+            ("/users/me/mfa/setup", "post", "setup_mfa"),
+            ("/users/me/mfa/verify", "post", "verify_and_enable_mfa"),
+            ("/users/me/mfa/totp", "delete", "remove_authenticator_app"),
+            ("/users/me/mfa/passkeys", "get", "list_passkeys"),
+            ("/users/me/mfa/passkeys", "post", "register_passkey"),
+            (
+                "/users/me/mfa/passkeys/options",
+                "post",
+                "start_passkey_registration",
+            ),
+            (
+                "/users/me/mfa/passkeys/{passkey_id}",
+                "patch",
+                "rename_passkey",
+            ),
+            (
+                "/users/me/mfa/passkeys/{passkey_id}",
+                "delete",
+                "remove_passkey",
+            ),
+            ("/auth/verify-mfa/methods", "get", "mfa_challenge_methods"),
+            (
+                "/auth/verify-mfa/passkey/options",
+                "post",
+                "start_mfa_challenge_passkey",
+            ),
+            (
+                "/auth/verify-mfa/passkey",
+                "post",
+                "verify_mfa_challenge_passkey",
+            ),
+            (
+                "/auth/step-up/passkey/options",
+                "post",
+                "start_step_up_passkey",
+            ),
+            ("/auth/step-up/passkey", "post", "verify_step_up_passkey"),
+        ];
+        for (path, method, operation_id) in expected {
+            assert_eq!(
+                spec["paths"][path][method]["operationId"], operation_id,
+                "{method} {path} is missing from the published spec"
+            );
+        }
+    }
 }

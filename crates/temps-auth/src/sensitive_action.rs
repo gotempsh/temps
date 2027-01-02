@@ -3,7 +3,9 @@
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use std::sync::Arc;
 use temps_core::{
     problemdetails::Problem, SensitiveAction, SensitiveActionAuthorizationError,
@@ -29,8 +31,8 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 /// API keys, CLI tokens, and deployment tokens are not challenged and are
 /// not denied — they pass straight through to [`SensitiveActionDecision::Allow`].
 /// This is a deliberate product decision, not an oversight: step-up is an
-/// interactive TOTP/recovery-code prompt, which has no equivalent a script or
-/// CI job can satisfy. Denying these principals outright (the original
+/// interactive prompt (a passkey, a TOTP code or a recovery code), which has
+/// no equivalent a script or CI job can satisfy. Denying these principals outright (the original
 /// policy) does not add security for a stolen key — the key already grants
 /// whatever `permission_guard!` allows for its scope — it just silently
 /// breaks any existing automation that calls a newly-gated endpoint, which
@@ -58,7 +60,8 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 /// attacker who controls account settings must clear.
 ///
 /// What it is *not* weakened by: a stolen session cannot unenrol to escape the
-/// challenge, because disabling MFA itself requires a valid TOTP code.
+/// challenge, because turning MFA off, and adding or removing any of its
+/// factors, itself requires proving a factor the account already has.
 ///
 /// # Why this is not the loss it looks like — and what would change that
 ///
@@ -379,6 +382,31 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
     }
 }
 
+/// Whether `session_id` is a live, fully authenticated session of `user_id`
+/// that completed second-factor verification within the step-up window.
+///
+/// This is the proof that "someone who holds this account's second factor is
+/// at the keyboard right now". Changes to the factors themselves are checked
+/// against it directly, under the `users` row lock, rather than only through
+/// the pluggable [`SensitiveActionAuthorizer`]: a policy may add to that
+/// requirement but must not be able to remove it.
+pub(crate) async fn session_has_recent_step_up<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+    session_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    let now = Utc::now();
+    let session = temps_entities::sessions::Entity::find_by_id(session_id)
+        .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+        .filter(temps_entities::sessions::Column::ExpiresAt.gt(now))
+        .filter(temps_entities::sessions::Column::MfaPending.eq(false))
+        .one(conn)
+        .await?;
+    Ok(session
+        .and_then(|session| session.step_up_expires_at)
+        .is_some_and(|expires_at| expires_at > now))
+}
+
 /// What the default policy asks of an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActionAssurance {
@@ -487,10 +515,10 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ResetUserPassword { .. }
         | SensitiveAction::ResetUserMfa { .. }
         | SensitiveAction::ResetUserSsoLink { .. } => ActionAssurance::SecondPersonElseStepUp,
-        // Both decide who can sign in as the caller from now on.
-        SensitiveAction::UpdateAccountEmail | SensitiveAction::AllowOwnSsoLink => {
-            ActionAssurance::StepUpInPerson
-        }
+        // Each decides who can sign in as the caller from now on.
+        SensitiveAction::UpdateAccountEmail
+        | SensitiveAction::AllowOwnSsoLink
+        | SensitiveAction::ManageSecondFactors => ActionAssurance::StepUpInPerson,
         SensitiveAction::UpdateComposeSecurityPolicy { .. }
         | SensitiveAction::CreateProject
         | SensitiveAction::ChangeProjectSource { .. }
@@ -516,6 +544,12 @@ pub enum StepUpError {
     MfaNotConfigured { user_id: i32 },
     #[error("MFA code is invalid for user {user_id}")]
     InvalidCode { user_id: i32 },
+    #[error("Passkey assertion is invalid for user {user_id}")]
+    InvalidPasskey { user_id: i32 },
+    #[error(
+        "No passkey challenge is outstanding for user {user_id} in session {session_id}; it expired or was already used"
+    )]
+    PasskeyChallengeMissing { user_id: i32, session_id: i32 },
     #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
@@ -540,8 +574,8 @@ pub enum StepUpError {
     },
 }
 
-/// Verifies a user's configured MFA method and elevates only the current
-/// browser session for a short, bounded window.
+/// Verifies a user's configured MFA method (a code, or a passkey) and
+/// elevates only the current browser session for a short, bounded window.
 pub struct StepUpService {
     db: Arc<sea_orm::DatabaseConnection>,
     user_service: Arc<UserService>,
@@ -619,6 +653,123 @@ impl StepUpService {
             return Err(StepUpError::InvalidCode { user_id });
         }
 
+        self.elevate_and_commit(transaction, user_id, session_id)
+            .await
+    }
+
+    /// Step up with a passkey: check `credential` against the challenge
+    /// issued to this session and, when it is valid, elevate the session.
+    ///
+    /// Shares the per-user failure counter and lockout with code
+    /// verification. A rejected assertion is committed before it is
+    /// reported, exactly like a wrong code.
+    pub async fn verify_passkey_and_elevate(
+        &self,
+        relying_party: &crate::passkey_service::RelyingParty,
+        user_id: i32,
+        session_id: i32,
+        credential: &webauthn_rs::prelude::PublicKeyCredential,
+    ) -> Result<chrono::DateTime<Utc>, StepUpError> {
+        use crate::passkey_service::{AssertionOutcome, PasskeyError};
+
+        let database = |operation: &'static str| {
+            move |error: sea_orm::DbErr| StepUpError::Database {
+                operation,
+                user_id,
+                session_id: Some(session_id),
+                reason: error.to_string(),
+            }
+        };
+        let transaction = self
+            .db
+            .begin()
+            .await
+            .map_err(database("begin atomic verification"))?;
+
+        // The assertion check, the failure counter and the elevation below
+        // all rely on this exclusive row lock.
+        let user = temps_entities::users::Entity::find_by_id(user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
+            .lock_exclusive()
+            .one(&transaction)
+            .await
+            .map_err(database("lock the user"))?
+            .ok_or(StepUpError::UserNotFound { user_id })?;
+        if !user.mfa_enabled {
+            return Err(StepUpError::MfaNotConfigured { user_id });
+        }
+
+        let now = Utc::now();
+        let guard = crate::mfa_guard::load_guard(&transaction, user_id)
+            .await
+            .map_err(|error| StepUpError::Verification {
+                user_id,
+                reason: error.to_string(),
+            })?;
+        if let Some(retry_after_seconds) = guard.lockout_remaining_seconds(now) {
+            return Err(StepUpError::LockedOut {
+                user_id,
+                retry_after_seconds,
+            });
+        }
+
+        let outcome = crate::passkey_service::verify_assertion(
+            &transaction,
+            relying_party,
+            user_id,
+            session_id,
+            &guard,
+            credential,
+            now,
+        )
+        .await
+        .map_err(|error| match error {
+            PasskeyError::Database {
+                operation, source, ..
+            } => StepUpError::Database {
+                operation,
+                user_id,
+                session_id: Some(session_id),
+                reason: source.to_string(),
+            },
+            other => StepUpError::Verification {
+                user_id,
+                reason: other.to_string(),
+            },
+        })?;
+        match outcome {
+            AssertionOutcome::Accepted { .. } => {}
+            AssertionOutcome::Rejected => {
+                // The rejection was recorded against the user's failure
+                // counter inside this transaction; commit it so the per-user
+                // throttle sees it.
+                transaction
+                    .commit()
+                    .await
+                    .map_err(database("commit the rejected verification"))?;
+                return Err(StepUpError::InvalidPasskey { user_id });
+            }
+            AssertionOutcome::NoCeremony => {
+                return Err(StepUpError::PasskeyChallengeMissing {
+                    user_id,
+                    session_id,
+                });
+            }
+        }
+
+        self.elevate_and_commit(transaction, user_id, session_id)
+            .await
+    }
+
+    /// Mark `session_id` as recently verified and commit `transaction`, which
+    /// already holds the accepted factor. One commit, so a spent recovery
+    /// code or passkey counter and the elevation it bought cannot come apart.
+    async fn elevate_and_commit(
+        &self,
+        transaction: sea_orm::DatabaseTransaction,
+        user_id: i32,
+        session_id: i32,
+    ) -> Result<chrono::DateTime<Utc>, StepUpError> {
         let session = temps_entities::sessions::Entity::find_by_id(session_id)
             .filter(temps_entities::sessions::Column::UserId.eq(user_id))
             .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
@@ -1230,6 +1381,7 @@ mod tests {
         for action in [
             SensitiveAction::UpdateAccountEmail,
             SensitiveAction::AllowOwnSsoLink,
+            SensitiveAction::ManageSecondFactors,
         ] {
             for (enabled, expected) in [
                 (true, SensitiveActionDecision::RequireApproval),

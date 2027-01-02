@@ -197,15 +197,18 @@ pub struct ResetUserMfaResponse {
 // In-app password change for the authenticated user. Distinct from the
 // out-of-band password-reset flow because it requires the current
 // password as a re-auth gate and runs while the user is logged in. When
-// the user has MFA enabled, `mfa_code` is required and validated against
-// either a TOTP value or a recovery code (same gate as login).
+// the user has a second factor, the request must either carry `mfa_code`
+// (a TOTP value or a recovery code, same gate as login) or come from a
+// session that was verified recently.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct ChangePasswordRequest {
     #[schema(example = "current_password_value")]
     pub current_password: String,
     #[schema(example = "new_password_value")]
     pub new_password: String,
-    /// TOTP code (or recovery code). Required iff the user has MFA enabled.
+    /// TOTP code (or recovery code). Needed when the account has a second
+    /// factor and the session was not verified recently; without either the
+    /// request is answered with a `STEP_UP_REQUIRED` challenge.
     #[schema(example = "123456")]
     pub mfa_code: Option<String>,
     /// When true, every session OTHER than the one making this request is
@@ -251,7 +254,12 @@ pub struct MfaSetupResponse {
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DisableMfaRequest {
-    pub code: String,
+    /// A TOTP code or an unused recovery code. Optional: omit it when the
+    /// session was verified recently (`POST /auth/step-up` or its passkey
+    /// variant), which is the only way for an account whose second factors
+    /// are all passkeys.
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 // Add mapping functions

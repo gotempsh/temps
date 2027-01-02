@@ -28,7 +28,7 @@ use crate::context::AuthContext;
 /// session, never from the request, so a caller can only ever touch their own
 /// factor. Acting on *other* users stays behind the admin permissions on the
 /// `/users/{user_id}/...` routes.
-pub(super) fn require_self_service_mfa_user(
+pub(crate) fn require_self_service_mfa_user(
     auth: &AuthContext,
 ) -> Result<&temps_entities::users::Model, Problem> {
     match (&auth.source, auth.user.as_ref()) {
