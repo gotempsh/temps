@@ -12,8 +12,6 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::change_approval::ApprovedChange;
-
 /// Middleware that runs every write (any method but `GET`, `HEAD` and
 /// `OPTIONS`) to completion; see [`run_to_completion`].
 pub async fn run_writes_to_completion(request: Request, next: Next) -> Response {
@@ -34,14 +32,10 @@ pub async fn run_writes_to_completion(request: Request, next: Next) -> Response 
 /// For routes whose handlers finish on their own. A handler that waits for
 /// the client must not be behind it.
 ///
-/// An approved change being run stays with its caller. No client can drop it:
-/// the approval runs to completion itself. Only the approval's deadline does,
-/// and a change that went on after it would be made once the approval had
-/// already been recorded as interrupted, and its target checked.
+/// An approved change whose approval stops waiting goes on like any other, so
+/// that one already saved is also recorded. One not saved yet is refused where
+/// it is written: see [`crate::ApprovalRun`].
 pub async fn run_to_completion(request: Request, next: Next) -> Response {
-    if request.extensions().get::<ApprovedChange>().is_some() {
-        return next.run(request).await;
-    }
     let running = crate::saves::note_for_caller(next.run(request));
     let running = tracing::Instrument::in_current_span(running);
     match tokio::spawn(running).await {
@@ -108,7 +102,7 @@ mod tests {
     async fn records_after_drop(
         layer: Layer,
         method: Method,
-        approved: Option<ApprovedChange>,
+        approved: Option<crate::ApprovedChange>,
     ) -> bool {
         let (saved, release, recorded) = (
             Arc::new(Notify::new()),
@@ -142,12 +136,13 @@ mod tests {
         assert!(records_after_disconnect(Layer::Writes, Method::POST).await);
     }
 
-    /// Its approval has been recorded as interrupted by then.
+    /// It was saved in time, so it is not left without its record.
     #[tokio::test]
-    async fn an_approved_change_stops_at_the_deadline_of_its_approval() {
+    async fn an_approved_change_is_recorded_after_its_approval_stopped_waiting() {
         for layer in [Layer::Writes, Layer::Everything] {
-            let approved = ApprovedChange::new(7, "environment.restore");
-            assert!(!records_after_drop(layer, Method::POST, Some(approved)).await);
+            let approved = crate::ApprovedChange::new(7, "environment.restore");
+            approved.run().end();
+            assert!(records_after_drop(layer, Method::POST, Some(approved)).await);
         }
     }
 

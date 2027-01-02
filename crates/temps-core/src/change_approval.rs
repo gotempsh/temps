@@ -300,6 +300,35 @@ pub struct RequesterRights {
     pub permissions: Vec<String>,
 }
 
+/// Whether the approval of a change still waits for it to be made.
+///
+/// An approved change is given a limited time. Once that is over, its request
+/// is recorded as interrupted and the approver is told to check the target, so
+/// a change that was still waiting for a lock must not be made after all. The
+/// approval says so here, and the write reads it in its own transaction with
+/// the rest of its [`crate::Clearance`].
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalRun(Arc<AtomicBool>);
+
+impl ApprovalRun {
+    /// The approval no longer waits.
+    pub fn end(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for ApprovalRun {
+    fn eq(&self, other: &Self) -> bool {
+        self.has_ended() == other.has_ended()
+    }
+}
+
+impl Eq for ApprovalRun {}
+
 /// In-process evidence that this request is an approved change being run.
 ///
 /// Inserted into the request's extensions by the approvals service when it
@@ -314,6 +343,7 @@ pub struct ApprovedChange {
     requested_by: Option<i32>,
     requester_rights: RequesterRights,
     claimed: Arc<AtomicBool>,
+    run: ApprovalRun,
 }
 
 impl ApprovedChange {
@@ -325,6 +355,7 @@ impl ApprovedChange {
             requested_by: None,
             requester_rights: RequesterRights::default(),
             claimed: Arc::new(AtomicBool::new(false)),
+            run: ApprovalRun::default(),
         }
     }
 
@@ -365,6 +396,11 @@ impl ApprovedChange {
 
     pub fn request_id(&self) -> i32 {
         self.request_id
+    }
+
+    /// Shared with every copy of this approval and its clearances.
+    pub fn run(&self) -> &ApprovalRun {
+        &self.run
     }
 
     pub fn action(&self) -> &str {

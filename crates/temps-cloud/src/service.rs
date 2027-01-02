@@ -3097,6 +3097,7 @@ mod tests {
             request_id: 41,
             action: "enable_cloud_console_access".to_string(),
             held_state: Some("another organization".to_string()),
+            run: Default::default(),
         };
         for clearance in [&asked_nobody, &approved_for_another] {
             let mock = || {

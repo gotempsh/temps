@@ -768,6 +768,7 @@ impl ApprovalService {
             .with_precondition(row.precondition.clone())
             .with_requested_by(row.requested_by)
             .with_requester_rights(standing.rights);
+        let run = approved.run().clone();
         let mut outcome = match tokio::time::timeout(
             RUN_TIMEOUT,
             run_approved_request(router, &stored, approver.clone(), approved),
@@ -775,15 +776,20 @@ impl ApprovalService {
         .await
         {
             Ok(outcome) => outcome,
-            Err(_) => ReplayOutcome {
-                status: None,
-                error: Some(format!(
-                    "The change did not answer within {} minutes, so it may or may not have \
-                     taken effect. Check the target before asking again.",
-                    RUN_TIMEOUT.as_secs() / 60
-                )),
-                issued: None,
-            },
+            Err(_) => {
+                // It may still be going on a task of its own: what it has
+                // saved gets recorded, and what it has not is refused.
+                run.end();
+                ReplayOutcome {
+                    status: None,
+                    error: Some(format!(
+                        "The change did not answer within {} minutes, so it may or may not have \
+                         taken effect. Check the target before asking again.",
+                        RUN_TIMEOUT.as_secs() / 60
+                    )),
+                    issued: None,
+                }
+            }
         };
         self.record_outcome(request_id, &row.action, &outcome)
             .await?;

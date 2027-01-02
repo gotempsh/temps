@@ -768,13 +768,23 @@ async fn a_run_that_never_answers_is_recorded_as_interrupted_not_failed() {
         .append_query_results([count_row(1)])
         .append_query_results([vec![interrupted]])
         .append_query_results([vec![user(REQUESTER, false)]]);
-    let never = Router::new().fallback(|| async {
-        std::future::pending::<()>().await;
-        StatusCode::OK
-    });
+    let handed = Arc::new(Mutex::new(None));
+    let to_handler = handed.clone();
+    let never = Router::new().fallback(
+        move |axum::Extension(approved): axum::Extension<temps_core::ApprovedChange>| async move {
+            assert!(!approved.run().has_ended(), "its time has just begun");
+            *to_handler.lock().expect("handed lock") = Some(approved);
+            std::future::pending::<()>().await;
+            StatusCode::OK
+        },
+    );
     let (service, db) = service_with(db, Some(never));
 
     service.approve(41, &approver()).await.expect("answered");
+
+    // A handler that went on by itself is told that it is too late to write.
+    let handed = handed.lock().expect("handed lock").take();
+    assert!(handed.expect("the change ran").run().has_ended());
 
     let log = statements(service, db);
     assert!(log.contains("interrupted"), "{log}");

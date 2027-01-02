@@ -171,11 +171,11 @@ pub enum RestoreOnBranch {
     /// Any: Temps creates the environment itself, with nobody to ask.
     Allowed,
     /// Any, as long as what let the request through still holds: nobody was
-    /// asked, because approvals were off.
+    /// asked, because approvals were off, or a second person approved the
+    /// environment in this [`settings_fingerprint`].
     Cleared(Clearance),
-    /// Only the one in this [`settings_fingerprint`], which was put before a
-    /// second person; `None` when there was none to ask about.
-    Checked(Option<String>),
+    /// None: there was none to ask a second person about.
+    Unasked,
 }
 
 /// What a settings save overwrites, as it is now: the columns
@@ -1105,10 +1105,7 @@ impl EnvironmentService {
         if let Some(deleted_env) = deleted {
             let same_branch = deleted_env.branch.as_deref() == Some(branch.as_str());
             match &restore {
-                RestoreOnBranch::Checked(state)
-                    if !same_branch
-                        && state.as_deref() != Some(&settings_fingerprint(&deleted_env)) =>
-                {
+                RestoreOnBranch::Unasked if !same_branch => {
                     return Err(EnvironmentError::RestoreNotChecked {
                         project_id,
                         environment_id: deleted_env.id,
@@ -1124,7 +1121,7 @@ impl EnvironmentService {
                 }
                 RestoreOnBranch::Allowed
                 | RestoreOnBranch::Cleared(_)
-                | RestoreOnBranch::Checked(_) => {}
+                | RestoreOnBranch::Unasked => {}
             }
             info!(
                 "Restoring soft-deleted environment {} ({:?}) in project {}",
@@ -4398,14 +4395,16 @@ pub(crate) mod tests {
             protected: !deleted.protected,
             ..deleted.clone()
         };
+        // Approved as it is, by an approval that stopped waiting while the
+        // restore waited for the project's lock.
+        let too_late = temps_core::ApprovedChange::new(41, "change_project_source")
+            .with_precondition(Some(settings_fingerprint(&deleted)));
+        too_late.run().end();
         for (restore, code) in [
+            (RestoreOnBranch::Unasked, "ENVIRONMENT_RESTORE_NOT_CHECKED"),
             (
-                RestoreOnBranch::Checked(None),
-                "ENVIRONMENT_RESTORE_NOT_CHECKED",
-            ),
-            (
-                RestoreOnBranch::Checked(Some(settings_fingerprint(&earlier))),
-                "ENVIRONMENT_RESTORE_NOT_CHECKED",
+                RestoreOnBranch::Cleared(Clearance::approved(&too_late)),
+                "APPROVAL_RUN_ENDED",
             ),
             // Approved as it was then.
             (
@@ -4413,6 +4412,7 @@ pub(crate) mod tests {
                     request_id: 41,
                     action: "change_project_source".to_string(),
                     held_state: Some(settings_fingerprint(&earlier)),
+                    run: Default::default(),
                 }),
                 "APPROVED_CHANGE_STALE",
             ),
