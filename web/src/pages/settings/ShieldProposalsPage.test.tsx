@@ -13,6 +13,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -125,24 +126,27 @@ function renderPage(path = '/settings/shield-proposals') {
   return { view, failures, location }
 }
 
-/** Picks a state in the filter, as a pointer would. */
-async function chooseFilter(
-  view: ReturnType<typeof render>,
-  label: 'To review' | 'Active bans' | 'Rejected' | 'All'
-) {
-  const trigger = view.getByRole('combobox', { name: 'Show proposals' })
+type ListName = 'To review' | 'Active bans' | 'Ended bans' | 'Rejected' | 'All'
+
+/** The tabs that choose which list the page shows. */
+function lists(view: ReturnType<typeof render>) {
+  return within(view.getByRole('tablist', { name: 'Show proposals' }))
+}
+
+/** Opens a list from its tab, as a pointer would. */
+async function chooseFilter(view: ReturnType<typeof render>, label: ListName) {
   await act(async () => {
-    // Radix opens a Select on pointer-down only for a mouse.
-    fireEvent.pointerDown(trigger, {
+    // Radix selects a tab on the mouse button going down.
+    fireEvent.mouseDown(lists(view).getByRole('tab', { name: label }), {
       button: 0,
       ctrlKey: false,
-      pointerType: 'mouse',
     })
   })
-  const option = await view.findByRole('option', { name: label })
-  await act(async () => {
-    fireEvent.click(option)
-  })
+}
+
+/** The list the page shows, by its tab. */
+function shownList(view: ReturnType<typeof render>) {
+  return lists(view).getByRole('tab', { selected: true }).textContent
 }
 
 /** Moves to the next page with the pager's own button. */
@@ -265,6 +269,17 @@ test('the filter asks the server for that state, from the first page', async () 
     page: '1',
     page_size: '25',
   })
+  // The rows are the selected tab's panel, and only that tab points at it.
+  const panel = view.getByRole('tabpanel', { name: 'Active bans' })
+  within(panel).getAllByText(/^Automatic ban 2, ends in/)
+  const tabs = lists(view).getAllByRole('tab')
+  expect(tabs.map((tab) => tab.getAttribute('aria-controls'))).toEqual([
+    null,
+    panel.id,
+    null,
+    null,
+    null,
+  ])
 
   await chooseFilter(view, 'All')
   await waitFor(() => expect(latest(requests)?.state).toBeUndefined())
@@ -435,9 +450,10 @@ test('pages and the search go to the server, and a search starts at page 1', asy
   expect(view.queryByText('198.51.101.1')).toBeNull()
   expect(latest(requests)?.page).toBe('2')
 
-  fireEvent.change(view.getByRole('searchbox', { name: 'Search proposals' }), {
-    target: { value: ' 100.12 ' },
-  })
+  const box = view.getByRole('searchbox', { name: 'Search proposals' })
+  // The endpoint refuses longer text, so the box stops there.
+  expect(box.getAttribute('maxlength')).toBe('64')
+  fireEvent.change(box, { target: { value: ' 100.12 ' } })
   await view.findByText('198.51.100.120')
   // The first request with the search already asks for page 1.
   expect(listQueries(requests).find((query) => query.q)).toEqual({
@@ -537,9 +553,7 @@ test('a shared link opens on its filter, search and page', async () => {
       }) as HTMLInputElement
     ).value
   ).toBe('203.0')
-  expect(
-    view.getByRole('combobox', { name: 'Show proposals' }).textContent
-  ).toContain('Rejected')
+  expect(shownList(view)).toBe('Rejected')
   api.restore()
 })
 
@@ -554,9 +568,7 @@ test('a link from before automatic bans still opens on its list', async () => {
   const rejected = renderPage('/settings/shield-proposals?status=rejected')
   await rejected.view.findByText('No rejected proposals')
   expect(latest(requests)?.state).toBe('rejected')
-  expect(
-    rejected.view.getByRole('combobox', { name: 'Show proposals' }).textContent
-  ).toContain('Rejected')
+  expect(shownList(rejected.view)).toBe('Rejected')
   // Choosing a list drops the old word from the address.
   await chooseFilter(rejected.view, 'To review')
   await waitFor(() => expect(latest(requests)?.state).toBe('review'))
@@ -572,9 +584,7 @@ test('a link from before automatic bans still opens on its list', async () => {
   const all = renderPage('/settings/shield-proposals?status=all')
   await waitFor(() => expect(requests).toHaveLength(4))
   expect(latest(requests)?.state).toBeUndefined()
-  expect(
-    all.view.getByRole('combobox', { name: 'Show proposals' }).textContent
-  ).toContain('All')
+  expect(shownList(all.view)).toBe('All')
   api.restore()
 })
 

@@ -14,6 +14,7 @@ import { useState } from 'react'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router'
 import { installBrowserWindow } from '../../../../src/test/dom'
 import { FilterBar } from './filter-bar'
+import { defineFilters } from './schema'
 import { exampleFilters as schema } from './test-schema'
 import { useFilterState } from './use-filter-state'
 
@@ -207,6 +208,77 @@ test('typed search is debounced: no write before the pause, one after, and Enter
   fireEvent.keyDown(box, { key: 'Enter' })
   await act(async () => {})
   expect(view.search().get('path')).toBe('/cart')
+})
+
+// A list that can only be searched: the box is the whole filter.
+const searchOnly = defineFilters({
+  groups: ['Subject'],
+  fields: [
+    {
+      id: 'q',
+      label: 'Name',
+      group: 'Subject',
+      kind: 'text',
+      operators: { contains: 'q' },
+    },
+  ],
+  search: {
+    field: 'q',
+    operator: 'contains',
+    placeholder: 'Search names…',
+    maxLength: 64,
+  },
+})
+
+function SearchOnlyBar() {
+  const state = useFilterState(searchOnly, { debounceMs: 20 })
+  const location = useLocation()
+  return (
+    <>
+      <FilterBar schema={searchOnly} state={state} noun="names" />
+      <output data-testid="search">{location.search}</output>
+    </>
+  )
+}
+
+test('a schema with only its search shows no Filter menu, on a desktop or a phone, and still searches', async () => {
+  const view = render(
+    <MemoryRouter initialEntries={['/?page=4&state=active']}>
+      <SearchOnlyBar />
+    </MemoryRouter>
+  )
+  expect(view.queryByRole('button', { name: /^Filters?/ })).toBeNull()
+  const box = view.getByRole('searchbox', { name: 'Search names' })
+  // The box stops at the length the schema says the endpoint accepts.
+  expect(box.getAttribute('maxlength')).toBe('64')
+  fireEvent.change(box, { target: { value: 'web' } })
+  const search = () =>
+    new URLSearchParams(view.getByTestId('search').textContent ?? '')
+  await waitFor(() => expect(search().get('q')).toBe('web'))
+  expect(search().has('page')).toBe(false)
+  expect(search().get('state')).toBe('active')
+  // The search is not a chip: emptying the box is how it is removed.
+  expect(view.queryByRole('group', { name: 'Name filter' })).toBeNull()
+  expect(view.queryByRole('button', { name: 'Clear all' })).toBeNull()
+  fireEvent.change(view.getByRole('searchbox', { name: 'Search names' }), {
+    target: { value: '' },
+  })
+  await waitFor(() => expect(search().has('q')).toBe(false))
+  view.unmount()
+
+  const width = window.innerWidth
+  happyDOM()?.setViewport({ width: 390 })
+  try {
+    const phone = render(
+      <MemoryRouter>
+        <SearchOnlyBar />
+      </MemoryRouter>
+    )
+    phone.getByRole('searchbox', { name: 'Search names' })
+    expect(phone.queryByRole('button', { name: /^Filters?/ })).toBeNull()
+  } finally {
+    happyDOM()?.setViewport({ width })
+  }
 })
 
 test('a disabled field is listed with its reason and does not open', async () => {

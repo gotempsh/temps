@@ -145,6 +145,8 @@ export type FilterSearch<Id extends string = string> = {
   field: Id
   operator: TextOperator
   placeholder: string
+  /** The longest text the endpoint accepts; the box stops there. */
+  maxLength?: number
 }
 
 export type FilterSchema<
