@@ -54,12 +54,18 @@ const MAX_DETAIL_VALUE_CHARS: usize = 400;
 const SEALED_VALUE: &str = "Shown to a person who can decide this request, when they open it";
 /// Longest note an approver can leave on a rejection.
 pub const MAX_DECISION_NOTE_CHARS: usize = 500;
-/// How long an approved request may run before its outcome is recorded as
-/// unknown.
+/// How long an approved request may take to start its write. One that has not
+/// by then is stopped, and its outcome recorded as unknown.
 const RUN_TIMEOUT: StdDuration = StdDuration::from_secs(30 * 60);
+/// How much longer one whose write has started may take to answer.
+const FINISH_TIMEOUT: StdDuration = StdDuration::from_secs(10 * 60);
 /// A request still `executing` this long after approval was cut off by a
-/// restart; it is longer than [`RUN_TIMEOUT`], so a live run is never swept.
+/// restart; it is longer than [`RUN_TIMEOUT`] and [`FINISH_TIMEOUT`] together,
+/// so a live run is never swept.
 const INTERRUPTED_AFTER_MINUTES: i64 = 45;
+const _: () = assert!(
+    RUN_TIMEOUT.as_secs() + FINISH_TIMEOUT.as_secs() < INTERRUPTED_AFTER_MINUTES as u64 * 60
+);
 /// How long the audit event of a decision may stay unwritten before the
 /// background sweep writes it (again).
 const AUDIT_RETRY_MINUTES: i64 = 10;
@@ -290,6 +296,37 @@ pub struct ApprovalService {
     /// Team access to projects, set once every plugin has registered. Unset
     /// means no plugin restricts projects.
     project_access: OnceLock<Arc<dyn ProjectAccessChecker>>,
+}
+
+/// Run an approved request for as long as it may take. By the time this
+/// answers, a change that was stopped is gone with the locks it held, so none
+/// of them is in the way of recording the outcome.
+async fn run_in_time(
+    router: axum::Router,
+    stored: &ReplayableRequest,
+    approver: AuthContext,
+    approved: ApprovedChange,
+) -> ReplayOutcome {
+    let run = approved.run().clone();
+    let running = run_approved_request(router, stored, approver, approved);
+    tokio::pin!(running);
+    let mut waited = RUN_TIMEOUT;
+    let mut answered = tokio::time::timeout(RUN_TIMEOUT, &mut running).await.ok();
+    // Either that stopped it, so nothing is made once this is recorded, or its
+    // write had started and is worth waiting for.
+    if answered.is_none() && !run.end() {
+        waited += FINISH_TIMEOUT;
+        answered = tokio::time::timeout(FINISH_TIMEOUT, running).await.ok();
+    }
+    answered.unwrap_or_else(|| ReplayOutcome {
+        status: None,
+        error: Some(format!(
+            "The change did not answer within {} minutes, so it may or may not have taken \
+             effect. Check the target before asking again.",
+            waited.as_secs() / 60
+        )),
+        issued: None,
+    })
 }
 
 impl ApprovalService {
@@ -768,29 +805,7 @@ impl ApprovalService {
             .with_precondition(row.precondition.clone())
             .with_requested_by(row.requested_by)
             .with_requester_rights(standing.rights);
-        let run = approved.run().clone();
-        let mut outcome = match tokio::time::timeout(
-            RUN_TIMEOUT,
-            run_approved_request(router, &stored, approver.clone(), approved),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                // It may still be going on a task of its own: what it has
-                // saved gets recorded, and what it has not is refused.
-                run.end();
-                ReplayOutcome {
-                    status: None,
-                    error: Some(format!(
-                        "The change did not answer within {} minutes, so it may or may not have \
-                         taken effect. Check the target before asking again.",
-                        RUN_TIMEOUT.as_secs() / 60
-                    )),
-                    issued: None,
-                }
-            }
-        };
+        let mut outcome = run_in_time(router, &stored, approver.clone(), approved).await;
         self.record_outcome(request_id, &row.action, &outcome)
             .await?;
 

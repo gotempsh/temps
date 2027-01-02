@@ -23,6 +23,7 @@ use axum::http::Method;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
+use tokio::sync::watch;
 
 use crate::SensitiveActionPrincipal;
 
@@ -300,30 +301,83 @@ pub struct RequesterRights {
     pub permissions: Vec<String>,
 }
 
-/// Whether the approval of a change still waits for it to be made.
+/// Which came first: the write of an approved change, or the end of the time
+/// its approval had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    /// The change is being prepared, or waits for a lock.
+    Waiting,
+    /// The write confirmed its [`crate::Clearance`] and is being made.
+    Started,
+    /// The time ran out first.
+    Ended,
+}
+
+/// The run of an approved change, shared by its approval and its write.
 ///
 /// An approved change is given a limited time. Once that is over, its request
 /// is recorded as interrupted and the approver is told to check the target, so
-/// a change that was still waiting for a lock must not be made after all. The
-/// approval says so here, and the write reads it in its own transaction with
-/// the rest of its [`crate::Clearance`].
-#[derive(Debug, Clone, Default)]
-pub struct ApprovalRun(Arc<AtomicBool>);
+/// a change that was still waiting must not be made after all. One whose write
+/// has started can no longer be called back, so its approval waits for it.
+/// Whichever of [`start`](Self::start) and [`end`](Self::end) comes first
+/// decides, once.
+#[derive(Debug, Clone)]
+pub struct ApprovalRun(Arc<watch::Sender<RunState>>);
 
-impl ApprovalRun {
-    /// The approval no longer waits.
-    pub fn end(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    pub fn has_ended(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+impl Default for ApprovalRun {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(RunState::Waiting)))
     }
 }
 
+impl ApprovalRun {
+    /// The time is over. Answers whether that stopped the change: `false` when
+    /// its write had started, and goes on.
+    pub fn end(&self) -> bool {
+        self.settle(RunState::Ended) == RunState::Ended
+    }
+
+    /// The write is about to be made. Answers `false` when its time is over,
+    /// and then it must not be.
+    pub fn start(&self) -> bool {
+        self.settle(RunState::Started) == RunState::Started
+    }
+
+    fn settle(&self, state: RunState) -> RunState {
+        self.0.send_if_modified(|now| {
+            let waiting = *now == RunState::Waiting;
+            if waiting {
+                *now = state;
+            }
+            waiting
+        });
+        *self.0.borrow()
+    }
+
+    pub fn has_ended(&self) -> bool {
+        *self.0.borrow() == RunState::Ended
+    }
+
+    /// Returns once the time ran out on a change that had not started; never
+    /// for one that has.
+    pub async fn ended(&self) {
+        let ended = self
+            .0
+            .subscribe()
+            .wait_for(|state| *state == RunState::Ended)
+            .await
+            .is_ok();
+        if !ended {
+            // The sender is gone, which `self` rules out.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The same run, not one that happens to be in the same state.
 impl PartialEq for ApprovalRun {
     fn eq(&self, other: &Self) -> bool {
-        self.has_ended() == other.has_ended()
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

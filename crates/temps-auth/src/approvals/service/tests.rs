@@ -792,6 +792,72 @@ async fn a_run_that_never_answers_is_recorded_as_interrupted_not_failed() {
     assert!(!log.contains(r#""failed""#), "{log}");
 }
 
+/// Its write can no longer be called back, so what it answers is recorded, and
+/// not that nobody knows.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_is_writing_when_its_time_is_over_is_waited_for() {
+    for (takes, status, recorded) in [
+        (FINISH_TIMEOUT / 2, ApprovalStatus::Executed, "executed"),
+        // Not for ever: the sweep would call it interrupted soon after.
+        (
+            FINISH_TIMEOUT * 2,
+            ApprovalStatus::Interrupted,
+            "interrupted",
+        ),
+    ] {
+        let mut done = pending(41);
+        done.status = status.as_str().to_string();
+        let db = eligible_approver(mock(), pending(41))
+            .append_exec_results([updated(1), updated(1)])
+            .append_query_results([count_row(1)])
+            .append_query_results([vec![done]])
+            .append_query_results([vec![user(REQUESTER, false)]]);
+        let slow = Router::new().fallback(
+            move |axum::Extension(approved): axum::Extension<temps_core::ApprovedChange>| async move {
+                assert!(approved.run().start(), "in time");
+                tokio::time::sleep(RUN_TIMEOUT + takes).await;
+                StatusCode::OK
+            },
+        );
+        let (service, db) = service_with(db, Some(slow));
+        service.approve(41, &approver()).await.expect("answered");
+        let log = statements(service, db);
+        for outcome in ["executed", "interrupted"] {
+            let said = log.contains(&format!("\"{outcome}\""));
+            assert_eq!(said, outcome == recorded, "{outcome}: {log}");
+        }
+    }
+}
+
+/// A handler that runs on no task of its own is stopped here. A row or a lock
+/// it held would otherwise hold up recording that it was.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_run_is_gone_before_its_outcome_is_recorded() {
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let held = lock.clone();
+    let waiting = Router::new().fallback(move || async move {
+        let _guard = held.lock().await;
+        std::future::pending::<()>().await;
+    });
+    let stored = ReplayableRequest {
+        method: Method::POST,
+        uri: "/projects".to_string(),
+        body: Bytes::new(),
+    };
+    let outcome = run_in_time(
+        waiting,
+        &stored,
+        approver(),
+        ApprovedChange::new(41, "create_project"),
+    )
+    .await;
+    assert_eq!(outcome.status, None);
+    assert!(outcome
+        .error
+        .is_some_and(|error| error.contains("30 minutes")));
+    assert!(lock.try_lock().is_ok());
+}
+
 // -- the audit event of a decision ---------------------------------------------
 
 /// An audit log that is down until told otherwise.

@@ -40,7 +40,7 @@ pub enum Clearance {
         request_id: i32,
         action: String,
         held_state: Option<String>,
-        /// Whether the approval still waits for the change.
+        /// Started by the write, unless its time is over.
         run: ApprovalRun,
     },
 }
@@ -102,21 +102,37 @@ impl Clearance {
         }
     }
 
-    /// Refuse an approved change whose approval no longer waits for it, or
-    /// whose target is no longer what the approver read about. `now` builds the
-    /// fingerprint the request was held with, from the row the write holds; it
-    /// is only called when there is one to compare. A write calls `confirm`, which also covers the other half.
+    /// For the write: [`Self::still_current`], and then [`Self::start`]. A
+    /// write calls `confirm`, which also covers the other half.
     pub fn ensure_current(&self, now: impl FnOnce() -> String) -> Result<(), ClearanceRefused> {
+        self.still_current(now)?;
+        self.start()
+    }
+
+    /// The write of an approved change is about to be made. Refused when the
+    /// time its approval had is over; from here on the approval waits for it
+    /// (see [`ApprovalRun`]). A later step of the same change may ask again.
+    pub fn start(&self) -> Result<(), ClearanceRefused> {
         match self {
             Self::Approved {
                 request_id,
                 action,
                 run,
                 ..
-            } if run.has_ended() => Err(ClearanceRefused::RunEnded {
+            } if !run.start() => Err(ClearanceRefused::RunEnded {
                 request_id: *request_id,
                 action: action.clone(),
             }),
+            Self::Approved { .. } | Self::NotAsked { .. } | Self::Settled => Ok(()),
+        }
+    }
+
+    /// Refuse an approved change whose target is no longer what the approver
+    /// read about. `now` builds the fingerprint the request was held with; it
+    /// is only called when there is one to compare. Starts nothing, so it is
+    /// for a look before the write.
+    pub fn still_current(&self, now: impl FnOnce() -> String) -> Result<(), ClearanceRefused> {
+        match self {
             Self::Approved {
                 request_id,
                 action,
@@ -247,9 +263,10 @@ mod tests {
         for held in [None, Some("before".to_string())] {
             let approved = ApprovedChange::new(41, "update_oidc_provider").with_precondition(held);
             let clearance = Clearance::approved(&approved);
-            assert_eq!(clearance.ensure_current(|| "before".to_string()), Ok(()));
+            // A look before the write does not start it.
+            assert_eq!(clearance.still_current(|| "before".to_string()), Ok(()));
 
-            approved.run().end();
+            assert!(approved.run().end(), "nothing was being written");
             assert_eq!(
                 clearance.ensure_current(|| "before".to_string()),
                 Err(ClearanceRefused::RunEnded {
@@ -258,6 +275,34 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_change_that_started_in_time_is_not_stopped() {
+        let approved = ApprovedChange::new(41, "update_oidc_provider")
+            .with_precondition(Some("before".to_string()));
+        let clearance = Clearance::approved(&approved);
+        // Refused, so not started.
+        assert!(clearance.ensure_current(|| "after".to_string()).is_err());
+        assert!(!approved.run().has_ended());
+
+        assert_eq!(clearance.ensure_current(|| "before".to_string()), Ok(()));
+        assert!(!approved.run().end(), "its write goes on");
+        assert!(!approved.run().has_ended());
+        // So does the next step of the same change.
+        assert_eq!(clearance.start(), Ok(()));
+    }
+
+    /// Two runs in the same state are still two runs: one can end without the
+    /// other. A run is the same as its copies in every state.
+    #[test]
+    fn a_clearance_equals_only_one_of_the_same_run() {
+        let approved = ApprovedChange::new(41, "update_oidc_provider");
+        let another = ApprovedChange::new(41, "update_oidc_provider");
+        let clearance = Clearance::approved(&approved);
+        assert_ne!(clearance, Clearance::approved(&another));
+        approved.run().end();
+        assert_eq!(clearance, Clearance::approved(&approved));
     }
 
     #[test]

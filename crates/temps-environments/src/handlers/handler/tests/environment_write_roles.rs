@@ -417,20 +417,35 @@ async fn held_up_by<F: std::future::Future>(
     change: sea_orm::DatabaseTransaction,
     request: F,
 ) -> F::Output {
-    let sql = |text: String| Statement::from_string(DatabaseBackend::Postgres, text);
+    held_up_by_while(test_db, change, || {}, request).await
+}
+
+/// [`held_up_by`], with something that happens while the request waits.
+async fn held_up_by_while<F: std::future::Future>(
+    test_db: &temps_test_utils::TestDatabase,
+    change: sea_orm::DatabaseTransaction,
+    meanwhile: impl FnOnce(),
+    request: F,
+) -> F::Output {
     let pid: i32 = change
-        .query_one(sql("SELECT pg_backend_pid() AS pid".to_string()))
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
         .await
         .unwrap()
         .unwrap()
         .try_get("", "pid")
         .unwrap();
     let held_up = async {
-        let waiting =
-            format!("SELECT 1 FROM pg_stat_activity WHERE {pid} = ANY(pg_blocking_pids(pid))");
+        let waiting = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            [pid.into()],
+        );
         while test_db
             .connection()
-            .query_one(sql(waiting.clone()))
+            .query_one(waiting.clone())
             .await
             .unwrap()
             .is_none()
@@ -445,6 +460,7 @@ async fn held_up_by<F: std::future::Future>(
             held.expect("the request never met the change");
         }
     }
+    meanwhile();
     change.commit().await.unwrap();
     request.await
 }
@@ -511,6 +527,82 @@ async fn deleting_a_domain_that_is_being_renamed_logs_the_name_it_removed() {
     assert_eq!(kind, "ENVIRONMENT_DOMAIN_DELETED");
     let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
     assert_eq!(entry["domain"], "new.example.test");
+}
+
+/// An approved restore on another branch meets another transaction's claim on
+/// the same hostname, and its time runs out while it waits. Its request is
+/// recorded as interrupted by then, so it must not be made after all.
+#[tokio::test]
+async fn an_approved_restore_still_waiting_when_its_time_is_over_is_not_made() {
+    let Some(test_db) = test_database().await else {
+        return;
+    };
+    let project_id = insert_project(&test_db).await;
+    let environment_id = insert_environment(&test_db, project_id).await;
+    let deleted = environments::ActiveModel {
+        id: Set(environment_id),
+        branch: Set(Some("main".to_string())),
+        deleted_at: Set(Some(chrono::Utc::now())),
+        ..Default::default()
+    }
+    .update(test_db.connection())
+    .await
+    .unwrap();
+    let config = temps_config::ServerConfig::new(
+        "127.0.0.1:3000".to_string(),
+        "postgres://localhost/test".to_string(),
+        None,
+        None,
+    )
+    .unwrap();
+    let service = crate::services::environment_service::EnvironmentService::new(
+        test_db.connection_arc(),
+        Arc::new(temps_config::ConfigService::new(
+            Arc::new(config),
+            test_db.connection_arc(),
+        )),
+    );
+    let restore = |approved: &temps_core::ApprovedChange| {
+        service.create_new_environment_checked(
+            project_id,
+            deleted.name.clone(),
+            "release".to_string(),
+            None,
+            crate::RestoreOnBranch::Cleared(temps_core::Clearance::approved(approved)),
+        )
+    };
+    let approval = || {
+        temps_core::ApprovedChange::new(41, "change_project_source").with_precondition(Some(
+            crate::services::environment_service::settings_fingerprint(&deleted),
+        ))
+    };
+    let claim = || async {
+        let claim = test_db.connection().begin().await.unwrap();
+        environments::claim_subdomain(&claim, &deleted.subdomain, &[])
+            .await
+            .unwrap();
+        claim
+    };
+
+    let late = approval();
+    let over = || assert!(late.run().end(), "the restore has not started");
+    let refused = held_up_by_while(&test_db, claim().await, over, restore(&late)).await;
+    let problem = temps_core::problemdetails::Problem::from(refused.expect_err("too late"));
+    assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    assert_eq!(problem.body["error_code"], "APPROVAL_RUN_ENDED");
+    let now = environments::Entity::find_by_id(environment_id)
+        .one(test_db.connection())
+        .await
+        .unwrap();
+    assert_eq!(now, Some(deleted.clone()), "nothing was changed");
+
+    // The same wait, in time.
+    let in_time = approval();
+    let restored = held_up_by(&test_db, claim().await, restore(&in_time)).await;
+    let restored = restored.expect("approved, and in time").environment;
+    assert_eq!(restored.id, environment_id);
+    assert_eq!(restored.branch.as_deref(), Some("release"));
+    assert!(!in_time.run().end(), "it is made already");
 }
 
 /// A client generated from the API description can tell a refusal apart from

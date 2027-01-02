@@ -1104,24 +1104,13 @@ impl EnvironmentService {
         // Restore the soft-deleted environment found above, if any.
         if let Some(deleted_env) = deleted {
             let same_branch = deleted_env.branch.as_deref() == Some(branch.as_str());
-            match &restore {
-                RestoreOnBranch::Unasked if !same_branch => {
-                    return Err(EnvironmentError::RestoreNotChecked {
-                        project_id,
-                        environment_id: deleted_env.id,
-                        name,
-                        branch,
-                    });
-                }
-                RestoreOnBranch::Cleared(clearance) if !same_branch => {
-                    approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
-                        settings_fingerprint(&deleted_env)
-                    })
-                    .await?;
-                }
-                RestoreOnBranch::Allowed
-                | RestoreOnBranch::Cleared(_)
-                | RestoreOnBranch::Unasked => {}
+            if restore == RestoreOnBranch::Unasked && !same_branch {
+                return Err(EnvironmentError::RestoreNotChecked {
+                    project_id,
+                    environment_id: deleted_env.id,
+                    name,
+                    branch,
+                });
             }
             info!(
                 "Restoring soft-deleted environment {} ({:?}) in project {}",
@@ -1132,6 +1121,17 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // Confirmed once no lock is left to wait for. Nobody has to be
+            // asked about the branch it was deleted on, but an approval was
+            // for the environment as it was then, and has a limited time.
+            if let RestoreOnBranch::Cleared(clearance) = &restore {
+                if !same_branch || clearance.not_asked().is_none() {
+                    approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
+                        settings_fingerprint(&deleted_env)
+                    })
+                    .await?;
+                }
+            }
             // A restored environment starts without an image source, also
             // when it was deleted before deleting removed one.
             Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
@@ -4395,8 +4395,8 @@ pub(crate) mod tests {
             protected: !deleted.protected,
             ..deleted.clone()
         };
-        // Approved as it is, by an approval that stopped waiting while the
-        // restore waited for the project's lock.
+        // Approved as it is, in a time that was over before the restore was
+        // written.
         let too_late = temps_core::ApprovedChange::new(41, "change_project_source")
             .with_precondition(Some(settings_fingerprint(&deleted)));
         too_late.run().end();
@@ -4424,14 +4424,24 @@ pub(crate) mod tests {
                 "APPROVAL_NOW_REQUIRED",
             ),
         ] {
+            let mut db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![hosting_project(
+                    temps_entities::source_type::SourceType::Git,
+                )]])
+                .append_query_results([Vec::<environments::Model>::new()])
+                .append_query_results([vec![deleted.clone()]]);
+            if restore != RestoreOnBranch::Unasked {
+                // Confirmed after its hostname is claimed, the last lock it
+                // waits for.
+                db = db
+                    .append_exec_results([MockExecResult {
+                        rows_affected: 1,
+                        last_insert_id: 0,
+                    }])
+                    .append_query_results([Vec::<environments::Model>::new()]);
+            }
             let db = Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([vec![hosting_project(
-                        temps_entities::source_type::SourceType::Git,
-                    )]])
-                    .append_query_results([Vec::<environments::Model>::new()])
-                    .append_query_results([vec![deleted.clone()]])
-                    .append_query_results([vec![approvals_on()]])
+                db.append_query_results([vec![approvals_on()]])
                     .into_connection(),
             );
             let mut service =
@@ -4462,6 +4472,54 @@ pub(crate) mod tests {
                 "nothing is written: {log}"
             );
         }
+    }
+
+    /// Between the check and the lock, another restore moved the environment
+    /// to the requested branch and somebody deleted it again. Nobody is asked
+    /// about a restore on the branch an environment had, but what was approved
+    /// was another restore, which must not undo that deletion.
+    #[tokio::test]
+    async fn an_approval_does_not_restore_an_environment_deleted_again_meanwhile() {
+        let approved_as = environments::Model {
+            branch: Some("main".into()),
+            deleted_at: Some(chrono::Utc::now()),
+            ..make_env_model(false, false)
+        };
+        let deleted_again = environments::Model {
+            branch: Some("release".into()),
+            ..approved_as.clone()
+        };
+        let approved = temps_core::ApprovedChange::new(41, "change_project_source")
+            .with_precondition(Some(settings_fingerprint(&approved_as)));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![hosting_project(
+                temps_entities::source_type::SourceType::Git,
+            )]])
+            .append_query_results([Vec::<environments::Model>::new()])
+            .append_query_results([vec![deleted_again]])
+            .append_exec_results([MockExecResult {
+                rows_affected: 1,
+                last_insert_id: 0,
+            }])
+            .append_query_results([Vec::<environments::Model>::new()])
+            .into_connection();
+        let error = make_service(db)
+            .create_new_environment_checked(
+                10,
+                "staging".into(),
+                "release".into(),
+                None,
+                RestoreOnBranch::Cleared(Clearance::approved(&approved)),
+            )
+            .await
+            .expect_err("the approval was for the environment as it was");
+        assert!(
+            matches!(
+                &error,
+                EnvironmentError::Clearance(temps_core::ClearanceRefused::Stale { .. })
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

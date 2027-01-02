@@ -272,11 +272,15 @@ changes:
   enables an identity provider therefore never undoes a disable that committed
   just before it, and an approved rollback never builds from settings saved
   while it waited.
-  The write also answers `409 APPROVAL_RUN_ENDED` when the 30 minutes an
-  approved change has are over. Its request is recorded as `interrupted` by
-  then and its target may have been checked, so a change that was still waiting
-  for a lock is not made after that. One that had committed in time goes on,
-  and is audit-logged, although nobody waits for its answer.
+  Confirming it also starts the write, which has to happen within 30 minutes
+  of the approval. Whichever comes first decides, once. When the time is over
+  first, the change is stopped where it waits, gives back the locks it holds,
+  and its request is recorded as `interrupted`; a write that gets that far all
+  the same answers `409 APPROVAL_RUN_ENDED`. When the write has started first,
+  it can no longer be called back: it goes on and is audit-logged, and the
+  approval waits up to 10 minutes more to record what it answered. Only a
+  write still unanswered after that is recorded as `interrupted` and may take
+  effect later, which is why that outcome says to check the target.
 - `NotAsked`: approvals were off when the gate looked. That can go out of date
   too: checking a repository takes as long as its host likes, and somebody may
   turn approvals on meanwhile. The write reads the settings row `FOR SHARE` and

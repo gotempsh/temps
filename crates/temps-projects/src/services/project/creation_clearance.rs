@@ -15,7 +15,7 @@ use crate::services::types::{ProjectError, SlugClaimCaller};
 /// approval gate is refused here, so a path that cannot be held (an import,
 /// an application workspace, a template run) is not a way around the
 /// approval. With approvals off, and for a cleared caller, this changes
-/// nothing; a creation a second person approved is not even looked up.
+/// nothing; for one a second person approved, only its time is checked.
 ///
 /// Asked before anything is created for the project, and again in the
 /// transaction that inserts it, where the settings stay as they are read
@@ -32,7 +32,8 @@ pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
         None => None,
         Some(clearance) => match clearance.not_asked() {
             Some(action) => Some(action),
-            None => return Ok(()),
+            // Nothing may be created once its time is over.
+            None => return Ok(clearance.start()?),
         },
     };
     let enabled = temps_entities::approval_settings::enabled_for_write(conn)
@@ -122,6 +123,23 @@ mod tests {
         require_creation_clearance(&db, "shop", &SlugClaimCaller::project_writer())
             .await
             .expect("approvals are off");
+    }
+
+    #[tokio::test]
+    async fn an_approved_creation_is_refused_once_its_time_is_over() {
+        let approval = ApprovedChange::new(5, "create_project");
+        approval.run().end();
+        let caller = SlugClaimCaller::project_writer().cleared(Clearance::approved(&approval));
+        let error = require_creation_clearance(&mock().into_connection(), "shop", &caller)
+            .await
+            .expect_err("its request is recorded as interrupted");
+        assert!(
+            matches!(
+                error,
+                ProjectError::Clearance(ClearanceRefused::RunEnded { request_id: 5, .. })
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
