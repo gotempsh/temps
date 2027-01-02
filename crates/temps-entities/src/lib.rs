@@ -354,6 +354,7 @@ pub mod vulnerability_scans;
 pub mod log_chunks;
 pub mod log_events;
 pub mod log_ingest_keys;
+pub mod log_purge_cutoffs;
 pub mod log_saved_searches;
 
 // Standalone sandbox API (Vercel-compatible)

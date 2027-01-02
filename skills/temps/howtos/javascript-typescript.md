@@ -1,5 +1,9 @@
 # JavaScript and TypeScript observability
 
+Defaults, limits and console screens: <https://temps.sh/docs/deploy-nextjs.md>,
+<https://temps.sh/docs/deploy-nodejs.md>,
+<https://temps.sh/docs/react-analytics-sdk.md>.
+
 Use the repository's package manager and preserve its lockfile. Explain and get
 approval before installing dependencies.
 

@@ -266,16 +266,16 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
     },
     // Not a reference either: each log compaction run looks up the
     // containers that have an unfinished merge (`log_chunks.merged_from`,
-    // normally none). Building it reads every stored chunk, so it is not in
-    // `m20261218_000003_log_chunks_merged_from`; until it exists the lookup
-    // scans `log_chunks` and returns the same rows.
+    // normally none, and live only if an earlier release left it). Building it
+    // reads every stored chunk, so it is not in a migration; until it exists
+    // the lookup scans `log_chunks` and returns the same rows.
     ReferenceIndex {
-        name: "idx_log_chunks_unfinished_merges",
+        name: "idx_log_chunks_merging",
         table: "log_chunks",
         column: "merged_from",
         key: Some("container_id"),
         partial: true,
-        predicate: Some("deleted_at IS NULL AND merged_from IS NOT NULL"),
+        predicate: None,
         hypertable: false,
         unique: false,
     },
@@ -1782,12 +1782,12 @@ mod tests {
     fn unfinished_log_merges_are_indexed_after_boot() {
         let index = REFERENCE_INDEXES
             .iter()
-            .find(|index| index.name == "idx_log_chunks_unfinished_merges")
+            .find(|index| index.name == "idx_log_chunks_merging")
             .expect("the unfinished log merges index is built");
         assert_eq!(
             index.create_sql(),
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_log_chunks_unfinished_merges ON \
-             log_chunks (container_id) WHERE deleted_at IS NULL AND merged_from IS NOT NULL"
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_log_chunks_merging ON \
+             log_chunks (container_id) WHERE merged_from IS NOT NULL"
         );
     }
 
