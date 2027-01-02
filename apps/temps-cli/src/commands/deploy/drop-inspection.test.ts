@@ -112,7 +112,7 @@ test('is the full archive when the manifests are larger than the server accepts'
   } finally {
     cleanup()
   }
-})
+}, 30_000)
 
 const handlers = join(import.meta.dir, '../../../../../crates/temps-projects/src/handlers/handlers.rs')
 

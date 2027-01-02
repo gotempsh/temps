@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { randomUUID } from 'node:crypto'
-import { constants, existsSync, statSync } from 'node:fs'
-import { access, lstat, readFile, readdir, stat } from 'node:fs/promises'
+import { existsSync, statSync } from 'node:fs'
+import { lstat, open, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import {
   createProject,
@@ -142,13 +142,16 @@ export async function collectDropFiles(
 /** What the server accepts in every endpoint an archive is sent to. */
 export const MAX_ARCHIVE_BYTES = 500 * 1024 * 1024
 
-/** Refuse what the server would refuse, before sending it. */
+/** Refuse what the server would refuse, before sending it. `bytes` is `Infinity` when only that it is over is known. */
 export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
   if (bytes <= MAX_ARCHIVE_BYTES) return
+  const limit = `${MAX_ARCHIVE_BYTES / 1024 / 1024} MiB`
   throw new Error(
-    // Two decimals, rounded up: just over the limit must not read as the limit.
-    `The archive is ${(Math.ceil((bytes / 1024 / 1024) * 100) / 100).toFixed(2)} MiB and Temps accepts ` +
-      `at most ${MAX_ARCHIVE_BYTES / 1024 / 1024} MiB. Nothing was uploaded. ` +
+    (Number.isFinite(bytes)
+      ? // Two decimals, rounded up: just over the limit must not read as the limit.
+        `The archive is ${(Math.ceil((bytes / 1024 / 1024) * 100) / 100).toFixed(2)} MiB and Temps accepts at most ${limit}`
+      : `The archive is larger than the ${limit} Temps accepts`) +
+      '. Nothing was uploaded. ' +
       (isDirectory
         ? 'Leave large files out with a .tempsignore file (same syntax as .gitignore)'
         : 'Make it again without its large files')
@@ -156,14 +159,16 @@ export function assertArchiveSize(bytes: number, isDirectory: boolean): void {
 }
 
 /** An archive on disk, read while it is sent: it is never held in memory, unless it comes from a pipe. */
-async function openArchive(path: string): Promise<{ archive: Blob; size: number }> {
-  // Say now why it cannot be read.
-  await access(path, constants.R_OK)
+export async function openArchive(path: string, limit = MAX_ARCHIVE_BYTES): Promise<{ archive: Blob; size: number }> {
   const file = await stat(path)
-  const archive = await openFile(path, MAX_ARCHIVE_BYTES)
+  // Say now why it cannot be read. A pipe can be opened only once, below.
+  if (file.isFile()) await (await open(path)).close()
+  const archive = await openFile(path, limit)
   if (!archive) throw new Error(`Could not read the archive ${path}: it is no longer there`)
   // Node gives the size of a file's Blob modulo 4 GiB.
-  return { archive, size: file.isFile() ? file.size : archive.size }
+  if (file.isFile()) return { archive, size: file.size }
+  // Of a pipe, nothing is read past the limit.
+  return { archive, size: archive.size > limit ? Infinity : archive.size }
 }
 
 function archiveForm(archive: Blob, filename = 'source.zip'): FormData | Blob {

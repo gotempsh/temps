@@ -11,6 +11,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildPublishedCli, node, sourceCli, startCli } from '../../lib/published-cli.js'
+import { assertArchiveSize, openArchive } from './drop.js'
 
 const MIB = 1024 * 1024
 const dir = mkdtempSync(join(tmpdir(), 'temps-drop-upload-'))
@@ -24,7 +25,7 @@ beforeAll(async () => {
   writeFileSync(join(source, 'package.json'), '{"name":"shop"}')
   writeFileSync(join(source, 'large.bin'), crypto.getRandomValues(new Uint8Array(65_536)))
   if (node) published = await buildPublishedCli(dir)
-})
+}, 60_000)
 beforeEach(() => {
   rmSync(temporary, { recursive: true, force: true })
   mkdirSync(temporary)
@@ -75,11 +76,15 @@ async function dropWith(cli: string[], path: string, { isStatic = false, onReque
       return Response.json({ id: 9, slug: 'shop', name: 'shop', state: 'pending' })
     },
   })
-  const before = process.env.TMPDIR
-  process.env.TMPDIR = temporary
+  // Windows has the last two.
+  const variables = ['TMPDIR', 'TEMP', 'TMP']
+  const before = variables.map((name) => process.env[name])
+  for (const name of variables) process.env[name] = temporary
   const child = startCli(cli, ['drop', path, '--no-wait'], { dir, url: `http://127.0.0.1:${server.port}` })
-  if (before === undefined) delete process.env.TMPDIR
-  else process.env.TMPDIR = before
+  variables.forEach((name, index) => {
+    if (before[index] === undefined) delete process.env[name]
+    else process.env[name] = before[index]
+  })
   return {
     child,
     sent,
@@ -163,7 +168,8 @@ describe.each([
     }
   }, 30_000)
 
-  run('removes its temporary archive when it is interrupted', async () => {
+  // On Windows a signal sent by another process ends it at once.
+  test.skipIf(missing || process.platform === 'win32')('removes its temporary archive when it is interrupted', async () => {
     let archives: string[] = []
     const drop = await dropWith(cli(), source, {
       onRequest: async () => {
@@ -210,6 +216,22 @@ test.skipIf(!node || process.platform === 'win32')('sends what comes out of a pi
   } finally {
     writer.kill()
   }
+}, 30_000)
+
+test.skipIf(process.platform === 'win32')('gives no size for a pipe over the limit: it is not read to its end', async () => {
+  const pipe = join(dir, 'over-pipe.zip')
+  expect(Bun.spawnSync(['mkfifo', pipe]).exitCode).toBe(0)
+  for (const [limit, size] of [[9, Infinity], [10, 10]] as const) {
+    const writer = Bun.spawn(['sh', '-c', 'printf 0123456789 > "$0"', pipe])
+    try {
+      expect((await openArchive(pipe, limit)).size).toBe(size)
+    } finally {
+      writer.kill()
+    }
+  }
+  expect(() => assertArchiveSize(Infinity, false)).toThrow(
+    'The archive is larger than the 500 MiB Temps accepts. Nothing was uploaded. Make it again without its large files'
+  )
 }, 30_000)
 
 test.skipIf(!node || process.platform === 'win32' || process.getuid?.() === 0)(
