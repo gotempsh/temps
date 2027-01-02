@@ -66,10 +66,17 @@ export function pluginDatabaseName(serviceName: string): string {
   return `${serviceName}-db`
 }
 
+/** The MongoDB image Temps maintains, as the form for a service has it. */
+const MONGODB_IMAGE = 'gotempsh/mongodb-walg:8.0'
+
 /**
  * What the server cannot create an engine without. It chooses the database
  * name and user of the others itself; MongoDB is refused without both. They
  * are named after the plugin's service, with no character a name cannot have.
+ *
+ * The image is the one the console creates MongoDB with. Its backup is of the
+ * whole server. That of a plain MongoDB image is of the database named here,
+ * and the plugin is given another: one named after its environment too.
  */
 export function pluginDatabaseParameters(
   engine: PluginDatabaseEngine,
@@ -77,7 +84,7 @@ export function pluginDatabaseParameters(
 ): Record<string, string> | undefined {
   if (engine !== 'mongodb') return undefined
   const named = serviceName.replace(/[^a-z0-9]+/g, '_')
-  return { database: named, username: named }
+  return { database: named, username: named, docker_image: MONGODB_IMAGE }
 }
 
 function sameDatabase(one: PluginDatabase, other: PluginDatabase): boolean {

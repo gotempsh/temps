@@ -115,6 +115,10 @@ interface Fake {
   createAnswer?: () => Response;
   /** What asking whether plugins can be added here answers instead. */
   capability?: () => Response;
+  /** The server asks for a second factor before access is given. */
+  secondFactor?: boolean;
+  /** The server does not let the settings be read. */
+  settingsDown?: boolean;
 }
 
 /** The server's answer to a request it refuses or cannot carry out. */
@@ -210,6 +214,12 @@ function server(fake: Fake) {
         retired: [],
       });
     }
+    if (request.method === "GET" && path === "/settings")
+      return fake.settingsDown
+        ? problem(403, "Insufficient permissions")
+        : Response.json({
+            require_mfa_for_sensitive_actions: fake.secondFactor === true,
+          });
     if (
       request.method === "GET" &&
       /^\/projects\/(by-slug\/)?[^/]+$/.test(path)
@@ -429,7 +439,7 @@ test("a service that cannot be set aside for a plugin gets no image", async () =
   const api = server({ refuseReserve: true });
   try {
     await expect(run(["--image", IMAGE])).rejects.toThrow(
-      /could not be set aside for a plugin, so nothing was deployed: .*reservation could not be saved.*--project 7 /s,
+      /could not be set aside for a plugin, so nothing was deployed: .*reservation could not be saved.*--project 7\./s,
     );
     expect(api.posts()).toEqual(["/projects", "/x/plugins/services/reserve"]);
     expect(api.watched).toEqual([]);
@@ -501,7 +511,7 @@ test("a deployment whose status is refused adds nothing and ends with exit code 
       "Once the deployment is live, run this again with --project 7.",
     );
     expect(printed).toContain(
-      "Run this again with --project 7, or give the service back with temps plugin release-service --project 7.",
+      "To go on, run this again with --project 7, or give the service back with temps plugin release-service --project 7.",
     );
   } finally {
     stderr.mockRestore();
@@ -712,7 +722,7 @@ test("a build or an upload that fails adds nothing and says what was left", asyn
   const refused = server({ localImages: ["reports:dev"], refuseUpload: true });
   try {
     await expect(run(["--local-image", "reports:dev"])).rejects.toThrow(
-      /was not uploaded to reports.*--project 7 /,
+      /was not uploaded to reports.*--project 7\./,
     );
     expect(refused.watched).toEqual([]);
     expect(refused.posts()).toEqual([
@@ -867,6 +877,7 @@ describe("a database for the plugin's data", () => {
             parameters: {
               database: "monthly_reports",
               username: "monthly_reports",
+              docker_image: "gotempsh/mongodb-walg:8.0",
             },
           },
         ],
@@ -895,6 +906,7 @@ describe("a database for the plugin's data", () => {
     expect(pluginDatabaseParameters("mongodb", "報告")).toEqual({
       database: "plugin",
       username: "plugin",
+      docker_image: "gotempsh/mongodb-walg:8.0",
     });
   });
 
@@ -1045,6 +1057,11 @@ describe("a database for the plugin's data", () => {
           }),
         /cannot run a plugin as a service, so nothing was created: Docker is not available/,
       ],
+      // An answer that does not say it can is none.
+      [
+        () => Response.json({}),
+        /cannot run a plugin as a service, so nothing was created/,
+      ],
     ];
     const context = mkdtempSync(join(tmpdir(), "plugin-image-"));
     writeFileSync(join(context, "Dockerfile"), "FROM scratch\n");
@@ -1067,6 +1084,79 @@ describe("a database for the plugin's data", () => {
         }
     } finally {
       rmSync(context, { recursive: true, force: true });
+    }
+  });
+
+  test("a login the server would refuse at the end is refused before anything is made", async () => {
+    // Adding a plugin gives access, and a command's login has no second
+    // factor: the last request would be refused with all of it running.
+    const api = server({ secondFactor: true });
+    try {
+      await expect(
+        run(["--image", IMAGE, "--database", "postgres"]),
+      ).rejects.toThrow(
+        /asks for a second factor .* so nothing was created\. Add the plugin in the console/,
+      );
+      expect(api.posts()).toEqual([]);
+    } finally {
+      api.restore();
+    }
+    // Not being let to read the setting is no word that it is on.
+    const unread = server({ settingsDown: true });
+    try {
+      await run(["--image", IMAGE, "--database", "postgres"]);
+      expect(unread.posts()).toContain("/x/plugins/services");
+    } finally {
+      unread.restore();
+    }
+  });
+
+  test("how to try again names the service and leaves out the database it has", async () => {
+    const failures: Array<[string, Fake, string[]]> = [
+      ["set aside", { refuseReserve: true }, ["--image", IMAGE]],
+      ["live", { live: false }, ["--image", IMAGE]],
+      ["status", { refuseStatus: true }, ["--image", IMAGE]],
+      [
+        "upload",
+        { localImages: ["reports:dev"], refuseUpload: true },
+        ["--local-image", "reports:dev"],
+      ],
+    ];
+    for (const [, fake, source] of failures) {
+      const api = server(fake);
+      try {
+        const error = (await run([...source, "--database", "postgres"]).catch(
+          (thrown: unknown) => thrown,
+        )) as Error;
+        const told = error.message.match(/run this again with [^.]*/g) ?? [];
+        expect(told.length).toBeGreaterThan(0);
+        for (const retry of told)
+          expect(retry).toStartWith(
+            "run this again with --project 7 without --database, as its database is linked already",
+          );
+      } finally {
+        api.restore();
+      }
+    }
+    // What it says is taken: the service and its database are gone on with.
+    const next = server({ existing: true });
+    try {
+      await run(["--image", IMAGE, "--project", "7"]);
+      expect(next.posts()).not.toContain("/projects");
+      expect(next.posts()).toContain("/x/plugins/services");
+    } finally {
+      next.restore();
+    }
+    // A service made without one has none to leave out.
+    const plain = server({ refuseReserve: true });
+    try {
+      const error = (await run(["--image", IMAGE]).catch(
+        (thrown: unknown) => thrown,
+      )) as Error;
+      expect(error.message).toContain("run this again with --project 7.");
+      expect(error.message).not.toContain("--database");
+    } finally {
+      plain.restore();
     }
   });
 
@@ -1125,6 +1215,7 @@ describe("a database for the plugin's data", () => {
             parameters: {
               database: "weekly_reports",
               username: "weekly_reports",
+              docker_image: "gotempsh/mongodb-walg:8.0",
             },
           },
         ],

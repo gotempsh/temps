@@ -9,6 +9,7 @@ import {
   getEnvironments,
   getProject,
   getProjectBySlug,
+  getSettings,
   listProjectServices,
 } from "../../api/sdk.gen.js";
 import { requireAuth } from "../../config/store.js";
@@ -97,10 +98,17 @@ export function pluginDatabaseName(serviceName: string): string {
   return `${serviceSlug(serviceName) || "plugin"}-db`;
 }
 
+/** The MongoDB image Temps maintains, which the console offers first. */
+const MONGODB_IMAGE = "gotempsh/mongodb-walg:8.0";
+
 /**
  * What the server cannot create an engine without. It chooses the database
  * name and user of the others itself; MongoDB is refused without both. They
  * are named after the plugin's service, with no character a name cannot have.
+ *
+ * The image is the one the console creates MongoDB with. Its backup is of the
+ * whole server. That of a plain MongoDB image is of the database named here,
+ * and the plugin is given another: one named after its environment too.
  */
 export function pluginDatabaseParameters(
   engine: DatabaseEngine,
@@ -108,7 +116,11 @@ export function pluginDatabaseParameters(
 ): Record<string, string> | undefined {
   if (engine !== "mongodb") return undefined;
   const named = (serviceSlug(serviceName) || "plugin").replace(/-+/g, "_");
-  return { database: named, username: named };
+  return {
+    database: named,
+    username: named,
+    docker_image: MONGODB_IMAGE,
+  };
 }
 
 /**
@@ -259,6 +271,14 @@ interface Service {
   id: number;
   name: string;
   slug: string;
+}
+
+/**
+ * How the command is run again for a service it made. The database was made
+ * with the service: asking for one again is refused, and another is not needed.
+ */
+function again(found: Service, database: PluginDatabase): string {
+  return `run this again with --project ${found.id}${database.kind === "new" ? " without --database, as its database is linked already" : ""}`;
 }
 
 /** What was created, with where the plugin keeps its data. */
@@ -449,6 +469,7 @@ async function uploaded(
   image: string,
   health: string,
   timeoutSecs: number,
+  retry: string,
 ): Promise<{ id: number }> {
   const started = await imageDeployment.upload({
     imageName: image,
@@ -459,7 +480,7 @@ async function uploaded(
   });
   if (!started)
     throw new PluginCommandError(
-      `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Run this again with --project ${found.id} once the reason above is fixed.`,
+      `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Once the reason above is fixed, ${retry}.`,
     );
   // The upload leaves its progress line running for whoever goes on from
   // there. Left running, it would write over the deployment's progress and
@@ -493,7 +514,7 @@ async function hasDatabase(
 }
 
 /**
- * Refuse to go on when this login cannot add a plugin here, or the server
+ * Refuse to go on when the server would not add a plugin for this login, or
  * cannot run one as a service.
  */
 async function canAddPlugins() {
@@ -505,9 +526,19 @@ async function canAddPlugins() {
     throw new PluginCommandError(
       `Whether a plugin can be added here could not be confirmed, so nothing was created: ${getErrorMessage(error)}`,
     );
-  if (data.configured === false)
+  // Only a server that says it can is taken at its word.
+  if (data.configured !== true)
     throw new PluginCommandError(
       `This server cannot run a plugin as a service, so nothing was created: ${data.reason ?? "it does not say why"}`,
+    );
+  // Where a second factor is asked for, the server refuses to add a plugin to
+  // a login that has none to give, which every login of this command is. It
+  // says so only when the plugin is added, after all of it is running. When
+  // the setting cannot be read, that is where the refusal is still told.
+  const settings = await getSettings({ client });
+  if (settings.data?.require_mfa_for_sensitive_actions === true)
+    throw new PluginCommandError(
+      "This server asks for a second factor before a plugin is added, and a login of this command has none to give, so nothing was created. Add the plugin in the console, under Settings, Plugins, Add plugin.",
     );
 }
 
@@ -557,7 +588,7 @@ async function pluginOf(
  * never holds a token that works, not even between its first start and
  * being added. Asking again for the same service changes nothing.
  */
-async function reserve(found: Service) {
+async function reserve(found: Service, retry: string) {
   try {
     await client.post<{ 200: { project_id: number } }, unknown, true>({
       url: "/x/plugins/services/reserve",
@@ -567,7 +598,7 @@ async function reserve(found: Service) {
     });
   } catch (error) {
     throw new PluginCommandError(
-      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Run this again with --project ${found.id} once that is fixed.`,
+      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Once that is fixed, ${retry}.`,
     );
   }
 }
@@ -623,6 +654,7 @@ async function addFromImage(options: PluginImageOptions) {
     // Said before anything else can fail: what exists now is known even
     // when the run stops at the next step.
     if (created) console.log(createdLine(found, database));
+    const retry = again(found, database);
     const environment = await environmentOf(found, wanted);
     const bound = () => pluginOf(found, environment.id);
     const existing = created ? undefined : await bound();
@@ -635,13 +667,20 @@ async function addFromImage(options: PluginImageOptions) {
     // A service that is a plugin already has no working token. Any other is
     // set aside before the image first runs in it.
     if (!existing) {
-      await reserve(found);
+      await reserve(found, retry);
       setAside = found;
     }
     const deployment =
       source.kind === "registry"
         ? await pulled(found, environment.id, image, health)
-        : await uploaded(found, environment.id, image, health, timeoutSecs);
+        : await uploaded(
+            found,
+            environment.id,
+            image,
+            health,
+            timeoutSecs,
+            retry,
+          );
     const deployed = await imageDeployment.watch({
       projectId: found.id,
       deploymentId: deployment.id,
@@ -651,12 +690,12 @@ async function addFromImage(options: PluginImageOptions) {
     });
     if (deployed.statusUnknown)
       throw new PluginCommandError(
-        `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, run this again with --project ${found.id}.`,
+        `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, ${retry}.`,
         EXIT_OUTCOME_UNKNOWN,
       );
     if (!deployed.success)
       throw new PluginCommandError(
-        `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and run this again with --project ${found.id}.`,
+        `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and ${retry}.`,
       );
 
     if (!existing) {
@@ -707,7 +746,7 @@ async function addFromImage(options: PluginImageOptions) {
     // refusing its deployment tokens: say so, and how that is undone.
     throw new PluginCommandError(
       setAside
-        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. Run this again with --project ${setAside.id}, or give the service back with temps plugin release-service --project ${setAside.id}.`
+        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. To go on, ${again(setAside, database)}, or give the service back with temps plugin release-service --project ${setAside.id}.`
         : message,
       error instanceof PluginCommandError ? error.exitCode : EXIT_FAILURE,
     );

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
+import { MONGO_MANAGED_IMAGE } from '@/components/forms/ServiceTypePresets-shared'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
 import {
   PluginImageError,
@@ -487,7 +488,13 @@ test('MongoDB is created with the database and user the server requires', async 
       {
         name: 'weekly-reports-db',
         service_type: 'mongodb',
-        parameters: { database: 'weekly_reports', username: 'weekly_reports' },
+        parameters: {
+          database: 'weekly_reports',
+          username: 'weekly_reports',
+          // The image whose backup is of the whole server: the plugin's own
+          // database is not the one that is named here.
+          docker_image: MONGO_MANAGED_IMAGE,
+        },
       },
     ],
   })
