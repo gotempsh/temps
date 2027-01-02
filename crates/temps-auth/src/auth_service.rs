@@ -395,7 +395,8 @@ struct UnevaluatedAttempt {
 }
 
 impl UnevaluatedAttempt {
-    /// The password was looked at: the attempt stays counted.
+    /// The request has its hashing slot, so its password is evaluated
+    /// whatever becomes of the request: the attempt stays counted.
     fn evaluated(&mut self) {
         self.reserved = false;
     }
@@ -1152,9 +1153,8 @@ impl AuthService {
             None => {}
         }
 
-        // From here the attempt is counted. It stays counted once the
-        // password has been evaluated, and is given back if this request
-        // ends before that, refused or abandoned.
+        // From here the attempt is counted. It is given back if this
+        // request ends, refused or abandoned, before it has a hashing slot.
         let mut attempt = UnevaluatedAttempt {
             db: Arc::clone(&self.db),
             user_id: user.id,
@@ -1164,12 +1164,19 @@ impl AuthService {
             ),
         };
 
+        // The slot is taken before the password is looked at. With the slot
+        // in hand the verification starts without waiting and runs to its
+        // end even if the client goes away meanwhile, so from here the
+        // password counts as evaluated and the attempt stays counted.
+        let slot = match crate::password_hashing::hold_slot().await {
+            Ok(slot) => slot,
+            Err(refused) => return Err(attempt.refuse(refused).await),
+        };
+        attempt.evaluated();
+
         // Check if user has a password (might be GitHub-only user)
         let Some(password_hash) = user.password_hash.as_ref() else {
-            if let Err(refused) = spend_dummy_verification(&request.password).await {
-                return Err(attempt.refuse(refused).await);
-            }
-            attempt.evaluated();
+            spend_dummy_verification_in(&slot, &request.password).await?;
             warn!("Login attempt for user {} with no password hash", user.id);
             return Err(UserAuthError::InvalidCredentials);
         };
@@ -1184,18 +1191,12 @@ impl AuthService {
         {
             Some(Ok(())) => {
                 debug!("Verifying Argon2 password for user {}", user.id);
-                match crate::password_hashing::verify_password(&request.password, password_hash)
-                    .await
-                {
-                    Ok(valid) => valid,
-                    Err(refused) => return Err(attempt.refuse(refused).await),
-                }
+                slot.verify_password(&request.password, password_hash)
+                    .await?
             }
             Some(Err(e)) => {
                 error!("Failed to parse Argon2 hash for user {}: {}", user.id, e);
-                if let Err(refused) = spend_dummy_verification(&request.password).await {
-                    return Err(attempt.refuse(refused).await);
-                }
+                spend_dummy_verification_in(&slot, &request.password).await?;
                 false
             }
             None => {
@@ -1205,15 +1206,10 @@ impl AuthService {
                     user.id,
                     &password_hash[..std::cmp::min(20, password_hash.len())]
                 );
-                if let Err(refused) = spend_dummy_verification(&request.password).await {
-                    return Err(attempt.refuse(refused).await);
-                }
+                spend_dummy_verification_in(&slot, &request.password).await?;
                 false
             }
         };
-
-        // Every branch above either returned or looked at the password.
-        attempt.evaluated();
 
         if !password_valid {
             // The attempt was already counted by the reservation above.
@@ -2402,10 +2398,21 @@ fn verify_against_dummy_hash(password: &str) -> bool {
 /// frees in time they are refused alike (`PasswordHashingBusy`), whether or
 /// not the address has an account.
 async fn spend_dummy_verification(password: &str) -> Result<(), UserAuthError> {
+    let slot = crate::password_hashing::hold_slot().await?;
+    spend_dummy_verification_in(&slot, password).await
+}
+
+/// [`spend_dummy_verification`] in a slot the caller already holds, so it
+/// starts without waiting.
+async fn spend_dummy_verification_in(
+    slot: &crate::password_hashing::HeldSlot,
+    password: &str,
+) -> Result<(), UserAuthError> {
     #[cfg(test)]
     DUMMY_VERIFICATIONS.with(|count| count.set(count.get() + 1));
     let password = password.to_owned();
-    crate::password_hashing::run(move || verify_against_dummy_hash(&password)).await?;
+    slot.run(move || verify_against_dummy_hash(&password))
+        .await?;
     Ok(())
 }
 

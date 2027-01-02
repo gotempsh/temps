@@ -708,6 +708,78 @@ async fn a_sign_in_abandoned_while_waiting_for_a_slot_gives_back_its_attempt() {
     );
 }
 
+/// A sign-in whose client goes away once the request has its slot is another
+/// matter: the verification runs to its end without the request, so the
+/// password was evaluated and the attempt stays counted. Otherwise a client
+/// that hangs up at the right moment would guess without being counted.
+#[test]
+fn a_sign_in_abandoned_while_its_password_is_verified_keeps_its_attempt() {
+    // One blocking thread, kept busy, so the verification is started but
+    // cannot finish before the request is dropped.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let slots = Arc::new(HashingSlots::new(1, Duration::from_secs(120)));
+        let _own = use_slots(Arc::clone(&slots));
+        let hash = crate::password_hashing::hash_blocking(PASSWORD.as_bytes()).unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            entered_tx.send(()).ok();
+            release_rx.recv().ok();
+        });
+        entered_rx.await.unwrap();
+
+        let db = Arc::new(
+            admitted_account(
+                MockDatabase::new(DatabaseBackend::Postgres),
+                account(7, Some(hash)),
+            )
+            .into_connection(),
+        );
+        let auth = auth_sharing(&db);
+        let verifying = tokio::spawn(async move {
+            auth.login(attempt("user-7@example.test", "Not-The-Password-1!"))
+                .await
+        });
+        for _ in 0..400 {
+            if slots.free_slots() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots.free_slots(), 0, "the sign-in has its slot");
+        assert!(!verifying.is_finished(), "its verification cannot end yet");
+
+        verifying.abort();
+        assert!(verifying.await.unwrap_err().is_cancelled());
+
+        // The verification still runs, and frees the slot when it ends.
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        for _ in 0..2000 {
+            if slots.free_slots() == 1 && Arc::strong_count(&db) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots.free_slots(), 1, "the verification ended");
+        assert_eq!(slots.admitted(), 1, "one verification ran");
+
+        let statements = statements_of(db);
+        assert!(
+            statements
+                .iter()
+                .all(|statement| !statement.contains(RELEASE)),
+            "an evaluated password keeps its count: {statements:#?}"
+        );
+    });
+}
+
 /// A password change checks the current password in the slots and still
 /// refuses a wrong one as wrong, before anything else is hashed.
 #[tokio::test]
